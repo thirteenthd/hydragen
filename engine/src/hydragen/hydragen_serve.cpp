@@ -579,6 +579,12 @@ struct Engine {
     int df_inflight_slot = -1;
     int64_t sp_solo_win = 0, sp_multi_win = 0, sp_multi_rounds = 0, sp_multi_proposed = 0, sp_multi_accepted = 0;
     int64_t sp_launches = 0, sp_skips = 0, sp_ring_adopts = 0, sp_ring_resets = 0;
+    // §v0.3.3 Stage A 3a-c (Architect ruling msg_735b365181ef): the dynamic drafter ring mapper - the
+    // LRU-by-round replacement for the ring = slot id binding - and its recency clock (one tick per
+    // window).  Configured at drafter open with the drafter's ring count, reset on every SpecPilot mode
+    // flip.  Inert with SpecPilot off: the shipped ring = slot id / ring 0 paths never consult it.
+    hydragen::DrafterRingMapper sp_rings;
+    int64_t sp_ring_round = 0;
     // §328 A1 probe: the serve-side walls the hook cannot see - the logits read-back (one synchronous
     // n_vocab-float DtoH per window row, into pageable host memory) and the bulk pass's open/close.
     double ms_logits_sum = 0.0, ms_bulk_open_sum = 0.0, ms_bulk_close_sum = 0.0;
@@ -3778,8 +3784,8 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
 void df_begin(Engine& E, Slot& r, int ring = 0) {
     if (r.df_started || !E.drafter) return;
     r.df_started = true;
-    // §345 M4-3B / M11-A1: the ring argument names the pool slot this conversation owns (0 in solo mode,
-    // the slot id in multi mode).
+    // §345 M4-3B / M11-A1: the ring argument names the pool slot this conversation owns (0 in solo mode;
+    // in multi mode, since §v0.3.3 Stage A 3a-c, the E.sp_rings mapper's LRU ring - never the slot id).
     if (E.drafter->begin_turn(r.id, r.toks.data(), r.prompt_tokens, ring)) {
         if (E.specpilot && ring != 0) ++E.sp_ring_adopts;
     }
@@ -4063,7 +4069,8 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
 }
 
 // §345 M4-3B: one multi-stream speculative window under SpecPilot.  Every decoding stream owns its own
-// drafter ring (ring = slot id), the allocator hands out the shared T budget (canonical descending-k_i
+// drafter ring - since §v0.3.3 Stage A 3a-c the ring comes from the E.sp_rings LRU mapper (pool ring,
+// never the slot id), the allocator hands out the shared T budget (canonical descending-k_i
 // row order - load-bearing for the §344 spec-graph key collapse), and the window carries each stream's
 // anchor row plus its k_i draft rows.  Returns 1 = a window ran, 0 = the allocator declined (all k_i
 // zero: the standard path runs this window), -1 = error (E.err set; the caller ends the window).
@@ -4107,7 +4114,10 @@ int run_spec_window_multi(Engine& E) {
     }
     for (int i = 0; i < C; ++i) {
         Slot& r = *act[i];
-        const int ring = r.id;
+        // §v0.3.3 Stage A 3a-c: the dynamic ring - the mapper hands this stream the pool ring it holds
+        // (or the least-recently-used one), never its slot id.  Idempotent within the round: the Fix B
+        // kick below re-asks the same mapper and rides the same ring.
+        const int ring = E.sp_rings.assign(r.id, E.sp_ring_round);
         if (!r.df_started) df_begin(E, r, ring);
         if (r.df_taps_ready) {
             if (!token_only) {
@@ -4331,7 +4341,10 @@ int run_spec_window_multi(Engine& E) {
             kin.pos0 = pos0;
             kin.anchor_token = emitted.back();
             kin.max_draft = nd_max;
-            kin.ring = r.id;
+            // §v0.3.3 Stage A 3a-c: the same mapper call as this stream's assign in the loop above -
+            // idempotent for a stream that still holds its ring, so the kick rides the ring the round
+            // drafted on (never the slot id).
+            kin.ring = E.sp_rings.assign(r.id, E.sp_ring_round);
             kin.device_stream = (void*) E.ex.stream();
             if (E.drafter->draft_launch(r.id, kin, derr)) {
                 ++E.df_launches; ++E.sp_launches;
@@ -4517,6 +4530,19 @@ void pp_refresh_b(Engine& E) {
 }
 
 bool run_window(Engine& E) {
+    // §v0.3.3 Stage A 3a-a (Architect ruling msg_735b365181ef): the SpecPilot / 2-lane ping-pong
+    // concurrency-band split.  SpecPilot plans the band C = 1..sp_max_c; the ping-pong lane owns the
+    // band above it.  sp_max_c is derived from the ping-pong threshold - pp_min_t - 1, capped at the
+    // 4-stream multi ceiling - so with the shipped min_t = 4 SpecPilot owns C = 1..3 and C >= 4 hands
+    // to ping-pong; with ping-pong unarmed (HG_PINGPONG off, or hook B never opened) SpecPilot keeps
+    // the whole 1..4 band.  pp_min_t is clamped >= 2 (the Engine field above), so sp_max_c >= 1.
+    // Pure arithmetic: with SpecPilot off, neither site below reads it differently than the shipped
+    // clauses did (the engage test n > sp_max_c is implied by pingpong_engageable for every clamped
+    // pp_min_t, and the spec-section sites only run under E.specpilot).
+    const int sp_max_c = (E.pingpong && E.hook_b_open) ? std::min(4, E.pp_min_t - 1) : 4;
+    // §v0.3.3 Stage A 3a-c: the mapper's recency clock - one tick per window, so a ring's LRU age is
+    // the last window that used it.
+    ++E.sp_ring_round;
     // §343 M4-2: C1 engage / C4 safe fallback, before any row is built.  A pure single-slot decode window
     // drafts; every other window shape runs the standard path, and the first such window after a drafted
     // run drops the ring epoch once so the next C1 turn starts clean (M4-3 moves the multi-stream rings).
@@ -4536,14 +4562,17 @@ bool run_window(Engine& E) {
         // The pool mode follows the live width: one decoding stream rides the solo ring (ring 0, the
         // M4-3A geometry, byte-identical posture); two to four ride their own rings and share one T
         // budget.  A mode flip drains the overlap round, bumps every ring epoch (O(1), no GPU work) and
-        // re-arms every turn.
+        // re-arms every turn.  (§v0.3.3 Stage A 3a amends this block: under SpecPilot the solo re-entry
+        // is disabled, the multi band is capped at sp_max_c, and the multi rings come from E.sp_rings -
+        // see the comments inside the branch below.)
         if (E.specpilot && E.drafter) {
-            const int max_rings = E.drafter->taps().max_rings;
-            bool rings_ok = true;
-            for (auto& r : E.slots)
-                if (r.active && r.pos < (int64_t) r.toks.size() && max_rings > 0 && r.id >= max_rings)
-                    rings_ok = false;
-            const bool want_multi = (n_act >= 2 && n_act <= 4) && rings_ok;
+            // §v0.3.3 Stage A 3a-a: SpecPilot plans the band C = 2..sp_max_c (ping-pong owns C above the
+            // ceiling), so the flip and the engage below are both capped at sp_max_c.
+            // §v0.3.3 Stage A 3a-c: the ring = slot id binding is gone - E.sp_rings hands every live
+            // stream a ring in the pool regardless of its slot id, so the old slot-id guard (any active
+            // slot at or past max_rings -> no multi mode) is discharged by construction and no longer
+            // gates the flip or the engage.
+            const bool want_multi = (n_act >= 2 && n_act <= sp_max_c);
             if (want_multi != E.sp_multi) {
                 if (E.df_inflight) {
                     int32_t d[8]; float p[8]; std::string derr;
@@ -4557,13 +4586,30 @@ bool run_window(Engine& E) {
                 E.drafter->set_multi_mode(want_multi);
                 E.sp_multi = want_multi;
                 ++E.sp_ring_resets;
+                E.sp_rings.reset();   // 3a-c: re-arm every turn - the mapper's holds age out with the flip
                 for (auto& r : E.slots) {
                     r.df_started = false; r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1; r.sp_cool = 0;
                 }
             }
+            if (n_act >= 2 && n_act <= sp_max_c && pure_decode) {
+                const int ran = run_spec_window_multi(E);
+                if (ran < 0) { std::printf("ERR spec window multi: %s\n", E.err.c_str()); return false; }
+                if (ran > 0) return true;
+            }
+            // §v0.3.3 Stage A 3a-b (Architect ruling msg_f617ff109b2f): the C = 1 DRAFTED arm stays under
+            // SpecPilot.  df_draft is already planner-mediated - row_cap is capped by spec_sched->max_t()
+            // and the SpecPilot-only context caps at :3861-3864, kd = plan_solo(p, nd, row_cap) at :3869
+            // decides the round and may decline it entirely, and note_draft_ms(false, ...) at :3870 prices
+            // the launch - so this engage only decides whether to ASK.  What the ruling removes is the
+            // §343 M4-2b r.conc_max <= 1 BAR: a stream that rode C = 2..3 or the C >= pp_min_t ping-pong
+            // band and came back down to C = 1 must re-enter plan_solo, not sit out the rest of its run.
+            // Ring discipline is unchanged: a solo window has one stream, so it rides ring 0 (df_begin's
+            // default at :3801, in.ring = 0 at :3832, kin.ring = 0 at :4012) and never touches the mapper.
+            // The mode-flip reset above (:4586-4593) already cleared df_started when sp_multi went false,
+            // and invariant 1 below clears it on every ping-pong window, so the re-entry always re-seeds.
             if (n_act == 1 && pure_decode) {
                 Slot& r = E.slots[(size_t) only];
-                if (r.conc_max <= 1 && r.max_new - r.produced > 1) {
+                if (r.max_new - r.produced > 1) {
                     int32_t dset[8];
                     const int kd = df_draft(E, r, dset);
                     if (kd > 0) {
@@ -4571,10 +4617,6 @@ bool run_window(Engine& E) {
                         return true;
                     }
                 }
-            } else if (n_act >= 2 && n_act <= 4 && pure_decode && rings_ok) {
-                const int ran = run_spec_window_multi(E);
-                if (ran < 0) { std::printf("ERR spec window multi: %s\n", E.err.c_str()); return false; }
-                if (ran > 0) return true;
             }
         } else if (n_act == 1 && pure_decode) {
             Slot& r = E.slots[(size_t) only];
@@ -4731,14 +4773,14 @@ bool run_window(Engine& E) {
     }
     if (wrows.empty()) return true;
     // §351 (351 M5-A2): the ping-pong engage law, evaluated per window.  All of: the knob is on and hook B
-    // opened; NOT the drafted-speculative combination (a drafted run is one whole-run row and its ring state
-    // belongs to one lane - the C1 draft path and the ping-pong are mutually exclusive by construction, and
-    // the spec pins that); wide enough (never C=1..3 at the shipped min_t = 4) and narrow enough for the two
-    // lane caps; a PURE decode window (every row is one fed token of a decoding stream) with distinct stream
-    // ids.  A window that fails any test runs the shipped path below verbatim.
+    // opened; ABOVE the SpecPilot ceiling (§v0.3.3 Stage A 3a-a: n > sp_max_c - SpecPilot plans the band
+    // C = 1..sp_max_c and the lane owns the band above it; the shipped !(draft_on && specpilot) clause
+    // that starved the lane entirely under SpecPilot is gone); wide enough (never below min_t) and narrow
+    // enough for the two lane caps; a PURE decode window (every row is one fed token of a decoding stream)
+    // with distinct stream ids.  A window that fails any test runs the shipped path below verbatim.
     bool pp = false;
     size_t nA = 0;
-    if (E.pingpong && E.hook_b_open && !(E.draft_on && E.specpilot)) {
+    if (E.pingpong && E.hook_b_open) {
         const int n = (int) wrows.size();
         bool pure = true, distinct = true;
         for (int a = 0; a < n && pure; ++a) {
@@ -4746,7 +4788,7 @@ bool run_window(Engine& E) {
             for (int b = a + 1; b < n; ++b)
                 if (wrows[a].stream_id == wrows[b].stream_id) { distinct = false; break; }
         }
-        if (pure && distinct &&
+        if (pure && distinct && n > sp_max_c &&
             CompositionHook::pingpong_engageable(n, E.pp_min_t, E.hook_b.window_cap())) {
             int a_i = 0, b_i = 0;
             CompositionHook::pingpong_split(n, a_i, b_i);
@@ -4792,13 +4834,34 @@ bool run_window(Engine& E) {
         const bool token_only = E.drafter->taps().token_only();
         if (E.specpilot) {
             size_t fi = 0;
+            if (pp) {
+                // §v0.3.3 Stage A 3a-b invariant 1 (msg_f617ff109b2f): a ping-pong window split its rows
+                // between E.hook (lane A) and E.hook_b (lane B), so E.hook.tap_row(fi) is NOT that stream's
+                // transcript tail - feeding it would write a wrong tail into the ring.  Nothing is fed; the
+                // turn is dropped instead, so the first C = 1 window after the lane re-runs df_begin(ring 0)
+                // and re-seeds from a row that actually executed.  The drafter needs no ring wipe of its own:
+                // begin_turn's LCP rule is transcript-keyed (drafter_adapter.hpp:498), so a re-begin on a
+                // stale ring replaces it.  The mapper's holds go with the window.
+                while (fi < wrows.size()) {
+                    Slot& fr = E.slots[(size_t) wrows[fi].stream_id];
+                    fr.df_started = false; fr.df_src_row = -1; fr.df_src_n = 0; fr.df_src_pos = -1;
+                    while (fi < wrows.size() && wrows[fi].stream_id == fr.id) ++fi;
+                }
+                E.sp_rings.reset();
+            } else {
             while (fi < wrows.size()) {
                 size_t fj = fi;
                 while (fj < wrows.size() && wrows[fj].stream_id == wrows[fi].stream_id) ++fj;
                 Slot& fr = E.slots[(size_t) wrows[fi].stream_id];
-                const bool feed = E.sp_multi || (fr.solo && fr.conc_max <= 1);
+                // §v0.3.3 Stage A 3a-b (msg_f617ff109b2f): the solo feed clause loses the §343 M4-2b
+                // fr.conc_max <= 1 bar - a stream that came back down to C = 1 keeps its ring-0 transcript
+                // fed on prefill-tail and kd == 0 standard windows, exactly like a virgin C = 1 stream.
+                // §v0.3.3 Stage A 3a-c: the multi ring comes from the mapper, never the slot id - the
+                // feed and the spec round must name the SAME ring for a stream.  A solo window has one
+                // stream, so it rides ring 0 and never enters the mapper.
+                const bool feed = E.sp_multi || fj == wrows.size();
                 if (feed) {
-                    const int ring = E.sp_multi ? fr.id : 0;
+                    const int ring = E.sp_multi ? E.sp_rings.assign(fr.id, E.sp_ring_round) : 0;
                     if (!fr.df_started) df_begin(E, fr, ring);
                     std::vector<int32_t> ftok;
                     ftok.reserve(fj - fi);
@@ -4808,6 +4871,7 @@ bool run_window(Engine& E) {
                         std::fprintf(stderr, "v2 draft: window feed failed: %s\n", E.err.c_str());
                 }
                 fi = fj;
+            }
             }
         } else {
             bool one_slot = true;
@@ -5002,7 +5066,12 @@ bool run_window(Engine& E) {
             // draft, and it is the single committed row since the last draft.  A chunked prompt block
             // overwrites this per emitting row, so it ends on the block's last row - the cell the draft
             // anchors from.
-            if (E.draft_on) { r.df_src_row = (int) wi; r.df_src_n = 1; r.df_src_pos = fed; }
+            // §v0.3.3 Stage A 3a-b invariant 2 (msg_f617ff109b2f): NOT on a ping-pong window.  Lane B's rows
+            // ran on E.hook_b, so E.hook.tap_row(wi) was never written for them and df_draft would anchor the
+            // next draft at a stale cell.  On the first C = 1 window after the lane, !token_only drafters run
+            // one standard k = 1 window to re-seed df_begin(ring 0) and this capture, then resume solo
+            // drafting; a token_only (ngram) drafter re-seeds from the fed tokens immediately.
+            if (E.draft_on && !pp) { r.df_src_row = (int) wi; r.df_src_n = 1; r.df_src_pos = fed; }
         }
     }
     return true;
@@ -5222,6 +5291,11 @@ int main(int argc, char** argv) {
         E.k_draft_max = (int) dcfg.max_draft;
         E.specpilot = dcfg.multi_mode_support;
         E.sp_max_t = (int) std::min<int64_t>(8, std::max<int64_t>(1, env_i64("HG_SPECPILOT_MAX_T", 8)));
+        // §v0.3.3 Stage A 3a-c: arm the ring mapper with the drafter's ring count (DFlash2: 4; a
+        // token-only drafter with unbounded per-stream transcripts still gets the 4-ring default - its
+        // ring argument is ignored).  Inert with SpecPilot off: the shipped ring = slot id paths never
+        // consult the mapper.
+        E.sp_rings.configure(E.drafter->taps().max_rings > 0 ? (int) E.drafter->taps().max_rings : 4);
         if (E.specpilot) {
             auto sp = std::make_unique<hydragen::SpecPilotScheduler>(E.sp_max_t, o.draft_conf);
             E.sp_sched = sp.get();

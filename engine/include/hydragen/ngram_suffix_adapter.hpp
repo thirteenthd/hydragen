@@ -60,6 +60,12 @@ public:
     int64_t stream_transcript_len(int64_t stream_id) const;
     int64_t last_match_len(int64_t stream_id) const;
 
+    /// v0.3.3 Stage A 3a-d: the empirical acceptance calibration.  `acceptance_calibrated()` names the
+    /// posture the adapter was opened with (DrafterOpenConfig::multi_mode_support, the SpecPilot flag);
+    /// `acceptance_ewma()` is the observed-acceptance EWMA the calibrated rounds report.
+    bool acceptance_calibrated() const { return calib_on_; }
+    double acceptance_ewma() const { return accept_ewma_; }
+
 private:
     struct StreamTranscript {
         std::vector<int32_t> tokens;
@@ -92,6 +98,12 @@ private:
     int64_t ring_invalidations_ = 0;
     int64_t ctx_rows_ = 0;
     double ms_draft_ = 0.0;
+    // v0.3.3 Stage A 3a-d: empirical acceptance calibration, gated on the SpecPilot posture at open
+    // (DrafterOpenConfig::multi_mode_support).  Off: the adapter keeps reporting 1.0f exactly as shipped.
+    // On: staged drafts carry the EWMA of the acceptance observed in on_commit_rollback.  The EWMA is
+    // folded in both postures (pure bookkeeping); only the reported probability is gated.
+    bool calib_on_ = false;
+    double accept_ewma_ = kAcceptancePrior;
 };
 
 /// Registers "ngram" with DrafterRegistry::instance().

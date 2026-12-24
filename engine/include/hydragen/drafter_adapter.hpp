@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hydragen {
@@ -459,6 +460,113 @@ private:
     double D_multi_ = 0.0;
     int64_t rounds_ = 0, proposed_ = 0, accepted_ = 0;
     double ms_total_ = 0.0;
+};
+
+// ------------------------------------------------------------------ acceptance calibration (v0.3.3 Stage A 3a-d)
+//
+// The n-gram tiers used to report every staged draft at probability 1.0f - a certainty the drafter has
+// never demonstrated.  The planner prices a growth step with the CUMULATIVE product of the reported
+// probabilities (specpilot_allocate), so 1.0f made every n-gram round look free.  These two pure
+// helpers replace that with an EWMA of the acceptance the adapter actually observed in
+// on_commit_rollback (drafts offered vs accepted).  Pure CPU, no engine state: the unit suite grades
+// them with no GPU.  The adapters gate the REPORTED probability on the SpecPilot posture they see at
+// open (DrafterOpenConfig::multi_mode_support); with SpecPilot off they keep reporting 1.0f exactly as
+// shipped, and the EWMA is folded either way (pure bookkeeping, zero behaviour change).
+
+/// The neutral prior for a cold adapter's acceptance EWMA: 0.5, the maximally uncertain rate in
+/// [0, 1].  It keeps a cold adapter out of both failure modes - 0 would freeze every plan at the
+/// anchor row until the first observation lands, 1.0 is the unearned certainty this replaces.
+inline constexpr double kAcceptancePrior = 0.5;
+
+/// One EWMA step (alpha 0.25, the §348 admission EWMA's rate) of the observed per-round acceptance
+/// accepted/proposed.  A round that offered nothing (proposed <= 0) observes nothing and returns the
+/// EWMA unchanged.  The observation is clamped to [0, 1], and the prior keeps the result strictly
+/// above 0: a cold or badly-rejecting adapter never collapses to "never draft again" on one sample.
+inline double acceptance_ewma_step(double ewma, int64_t proposed, int64_t accepted, double alpha = 0.25) {
+    if (proposed <= 0) return ewma;
+    const double obs = std::min(1.0, std::max(0.0, (double) accepted / (double) proposed));
+    return (1.0 - alpha) * ewma + alpha * obs;
+}
+
+// ------------------------------------------------------------------ DrafterRingMapper (v0.3.3 Stage A 3a-c)
+//
+// The serve used to bind a stream's drafter ring to its slot id (ring = r.id): with --batch auto's 16
+// slots against DFlash2's 4-ring pool that pinned streams to rings statically, and any active slot at
+// or past max_rings had no ring in the pool at all.  The mapper hands rings out LRU-by-round instead:
+// a live stream keeps the ring it holds, a stream without a ring takes the least-recently-used one,
+// and a ring held by a stream outside the window's live set is simply evicted - the drafter's ring
+// state is transcript-keyed and self-defending (begin_turn's LCP rule), so a reused ring needs no
+// cleanup here.  Pure CPU bookkeeping (no CUDA, no engine state), the ring count a constructor
+// parameter, so the unit suite grades it with no GPU.
+//
+// Contract: while the number of simultaneously live streams is <= n_rings, no two live streams share
+// a ring (serve asks for at most 4 at a time - the multi spec band - against a 4-ring pool).  A
+// released ring ages to the front of the LRU queue, so a free ring always beats a held one.
+struct DrafterRingMapper {
+    explicit DrafterRingMapper(int n_rings = 4) { configure(n_rings); }
+
+    void configure(int n_rings) {
+        n_rings_ = std::max(1, n_rings);
+        owner_.assign((size_t) n_rings_, -1);       // ring -> stream id holding it (-1: free)
+        last_use_.assign((size_t) n_rings_, -1);    // ring -> the round it was last handed out
+        held_.clear();                              // stream id -> its ring
+    }
+
+    /// Hand `stream_id` a ring for `round` (a monotonic window counter) and return it.  Idempotent:
+    /// re-asking for a stream that still holds its ring - within a round or a later one - returns the
+    /// same ring and refreshes its recency.
+    int assign(int64_t stream_id, int64_t round) {
+        const auto it = held_.find(stream_id);
+        if (it != held_.end()) {
+            const int ring = it->second;
+            if (ring >= 0 && ring < n_rings_ && owner_[(size_t) ring] == stream_id) {
+                last_use_[(size_t) ring] = round;
+                return ring;
+            }
+            held_.erase(it);   // defensive: a hold the owner vector no longer agrees with
+        }
+        // Least-recently-used ring: smallest last_use, ties by smallest index.  A ring still held by a
+        // stream outside this window's live set is simply evicted - that stream is no longer live.
+        int best = 0;
+        for (int r = 1; r < n_rings_; ++r)
+            if (last_use_[(size_t) r] < last_use_[(size_t) best]) best = r;
+        const int64_t prev = owner_[(size_t) best];
+        if (prev >= 0) held_.erase(prev);
+        owner_[(size_t) best] = stream_id;
+        held_[stream_id] = best;
+        last_use_[(size_t) best] = round;
+        return best;
+    }
+
+    /// Release a stream's hold; its ring becomes reusable and ages to the front of the LRU queue.
+    /// Pure bookkeeping - the drafter's ring state is transcript-keyed, so nothing on the device
+    /// needs to happen for a release.
+    void release(int64_t stream_id) {
+        const auto it = held_.find(stream_id);
+        if (it == held_.end()) return;
+        const int ring = it->second;
+        held_.erase(it);
+        if (ring >= 0 && ring < n_rings_ && owner_[(size_t) ring] == stream_id) {
+            owner_[(size_t) ring] = -1;
+            last_use_[(size_t) ring] = -1;
+        }
+    }
+
+    void reset() { configure(n_rings_); }
+
+    int n_rings() const { return n_rings_; }
+
+    /// The ring `stream_id` holds, or -1 (inspection: the census and the unit suite).
+    int ring_of(int64_t stream_id) const {
+        const auto it = held_.find(stream_id);
+        return it == held_.end() ? -1 : it->second;
+    }
+
+private:
+    int n_rings_ = 4;
+    std::vector<int64_t> owner_;
+    std::vector<int64_t> last_use_;
+    std::unordered_map<int64_t, int> held_;
 };
 
 }  // namespace hydragen

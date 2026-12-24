@@ -1503,6 +1503,174 @@ static void test_m5a2_pingpong_math() {
        "unopened hook graph_ready false at every width");
 }
 
+// §v0.3.3 Stage A 3a-c: [stagea3a ring mapper] - the dynamic LRU-by-round ring mapper that replaces the
+// ring = slot id binding.  Pure CPU (no GPU, no engine state, ring count a constructor parameter):
+// distinctness while live streams stay at or under the pool size, slot-id independence, idempotent
+// re-assignment, LRU reuse of a released ring, recency eviction of a held ring, the pool-size clamp,
+// and reset.
+static void test_stagea3a_ring_mapper() {
+    using hydragen::DrafterRingMapper;
+    // (a) Distinctness + slot-id independence: four streams with slot ids 10..13 - PAST the 4-ring
+    // pool, the exact case the old ring = r.id binding could not serve - get four distinct rings,
+    // all inside the pool.  First-come first-served hands out 0,1,2,3 (ties by smallest index).
+    DrafterRingMapper m(4);
+    CHECK(m.n_rings() == 4, "mapper pool size is not 4");
+    int rings[4];
+    bool distinct = true, in_pool = true;
+    for (int i = 0; i < 4; ++i) {
+        rings[i] = m.assign(10 + i, 1);
+        if (rings[i] < 0 || rings[i] >= 4) in_pool = false;
+        for (int j = 0; j < i; ++j) if (rings[j] == rings[i]) distinct = false;
+        CHECK(m.ring_of(10 + i) == rings[i], "stream %d does not hold its ring", 10 + i);
+    }
+    CHECK(distinct, "four live streams share rings at or under the pool size");
+    CHECK(in_pool, "mapper handed out a ring outside [0, n_rings)");
+    CHECK(rings[0] == 0 && rings[1] == 1 && rings[2] == 2 && rings[3] == 3,
+          "first-come assignment is not 0,1,2,3");
+    // (b) Idempotent re-assignment: the same round and a later round both keep the held ring.
+    for (int i = 0; i < 4; ++i) {
+        CHECK(m.assign(10 + i, 1) == rings[i], "same-round re-assign moved stream %d", 10 + i);
+        CHECK(m.assign(10 + i, 7) == rings[i], "later-round re-assign moved stream %d", 10 + i);
+    }
+    // (c) LRU reuse of a released ring: stream 12 releases ring 2; a new stream takes it - a
+    // released ring ages to the front of the queue and always beats a held one.
+    m.release(12);
+    CHECK(m.ring_of(12) == -1, "released stream still holds a ring");
+    CHECK(m.assign(20, 8) == 2, "new stream did not take the released ring 2");
+    CHECK(m.ring_of(20) == 2, "stream 20 does not hold ring 2");
+    // (d) Recency eviction: the pool is full (10/11/20/13 on rings 0/1/2/3, last use 7/7/8/7); a
+    // fifth stream evicts the least-recently-used held ring - ring 0, stream 10.
+    CHECK(m.assign(21, 9) == 0, "fifth stream did not take the LRU ring 0");
+    CHECK(m.ring_of(10) == -1, "evicted stream 10 still holds its ring");
+    CHECK(m.ring_of(21) == 0, "stream 21 does not hold ring 0");
+    // (e) Pool-size parameterization: a 2-ring pool holds two streams and evicts the older on the third.
+    DrafterRingMapper m2(2);
+    CHECK(m2.n_rings() == 2, "2-ring mapper did not keep its size");
+    CHECK(m2.assign(0, 1) == 0 && m2.assign(1, 1) == 1, "2-ring first assigns are not 0,1");
+    CHECK(m2.assign(2, 2) == 0, "third stream did not evict the LRU ring of the 2-ring pool");
+    CHECK(m2.ring_of(0) == -1 && m2.ring_of(2) == 0 && m2.ring_of(1) == 1,
+          "2-ring eviction left the wrong holds");
+    // (f) The clamp: a zero ring count is refused up to one ring, never a divide-by-zero or an
+    // out-of-pool ring.
+    DrafterRingMapper m3(0);
+    CHECK(m3.n_rings() == 1, "zero-ring mapper did not clamp to one ring");
+    CHECK(m3.assign(7, 1) == 0, "1-ring mapper did not hand out ring 0");
+    CHECK(m3.assign(8, 2) == 0 && m3.ring_of(7) == -1, "1-ring mapper did not evict on the second stream");
+    // (g) Release of a stream that holds nothing is a no-op, and reset() re-arms every hold.
+    m.release(999);
+    CHECK(m.ring_of(999) == -1, "releasing an unheld stream invented a hold");
+    m.reset();
+    CHECK(m.ring_of(10) == -1 && m.ring_of(13) == -1 && m.ring_of(20) == -1 && m.ring_of(21) == -1,
+          "reset left holds behind");
+    CHECK(m.assign(30, 50) == 0 && m.assign(31, 50) == 1 && m.assign(32, 50) == 2 && m.assign(33, 50) == 3,
+          "reset did not re-arm the pool for distinct assignment");
+    OK("stagea3a ring mapper: 4 live streams distinct in-pool at slot ids 10..13, re-assign idempotent, "
+       "released ring reused first, LRU ring evicted on the fifth stream, 2/1-ring pools clamp, reset re-arms");
+}
+
+// §v0.3.3 Stage A 3a-d: [stagea3a acceptance ewma] - the empirical acceptance calibration that
+// replaces the unearned 1.0f staged-draft probabilities.  Pure CPU: the neutral prior, the no-op
+// round, the step math and its clamps, convergence without collapse, and the adapter postures -
+// a cold SpecPilot-posture adapter reports the prior on its first draft while the shipped posture
+// still reports 1.0f exactly as before (the EWMA folds in both; only the reported prob is gated).
+static void test_stagea3a_acceptance_ewma() {
+    using hydragen::acceptance_ewma_step;
+    using hydragen::kAcceptancePrior;
+    // (a) The neutral prior: the maximally uncertain rate in [0, 1].  0 would freeze every plan at
+    // the anchor row until the first observation lands; 1.0 is the unearned certainty this replaces.
+    CHECK(kAcceptancePrior == 0.5, "prior is not 0.5");
+    // (b) A round that offered nothing observes nothing.
+    CHECK(acceptance_ewma_step(0.5, 0, 0) == 0.5, "empty round moved the EWMA");
+    CHECK(acceptance_ewma_step(0.3, -1, 0) == 0.3, "negative-proposed round moved the EWMA");
+    // (c) The step math at alpha 0.25 (the §348 admission EWMA's rate); all-exact doubles here.
+    CHECK(acceptance_ewma_step(0.5, 4, 4) == 0.625, "all-accept step is not 0.75*0.5 + 0.25*1");
+    CHECK(acceptance_ewma_step(0.5, 4, 0) == 0.375, "all-reject step is not 0.75*0.5 + 0.25*0");
+    CHECK(acceptance_ewma_step(0.5, 2, 1) == 0.5, "half-accept step moved the EWMA off 0.5");
+    CHECK(acceptance_ewma_step(0.5, 3, 1) > 0.45 && acceptance_ewma_step(0.5, 3, 1) < 0.47,
+          "one-of-three step is not near 0.458");
+    CHECK(acceptance_ewma_step(0.5, 4, 1, 1.0) == 0.25, "alpha 1 did not take the observation exactly");
+    // (d) The clamps: an observation outside [0, 1] clamps to the edge.
+    CHECK(acceptance_ewma_step(0.5, 2, 5, 1.0) == 1.0, "over-accept did not clamp to 1");
+    CHECK(acceptance_ewma_step(0.5, 2, -1, 1.0) == 0.0, "negative-accept did not clamp to 0");
+    // (e) Convergence without collapse: sustained rounds drive the EWMA to the observed rate, and
+    // an all-rejecting adapter approaches 0 geometrically but never reaches it - one bad streak must
+    // not freeze drafting forever.
+    double e = kAcceptancePrior;
+    for (int i = 0; i < 60; ++i) e = acceptance_ewma_step(e, 4, 4);
+    CHECK(e > 0.99, "all-accept EWMA did not converge toward 1");
+    e = kAcceptancePrior;
+    for (int i = 0; i < 60; ++i) e = acceptance_ewma_step(e, 4, 0);
+    CHECK(e > 0.0 && e < 0.01, "all-reject EWMA did not converge toward 0 without collapsing");
+    // (f) The calibrated posture: opened with the SpecPilot flag, a COLD adapter reports the prior
+    // (not the shipped 1.0f) on its first draft, and one all-accept round moves the EWMA to 0.625.
+    {
+        hydragen::DrafterOpenConfig cfg;
+        cfg.multi_mode_support = true;
+        hydragen::NgramSuffixAdapter ng(2, 8, 5, 1024);
+        std::string err;
+        CHECK(ng.open(cfg, err), "ngram open (calibrated): %s", err.c_str());
+        CHECK(ng.acceptance_calibrated(), "SpecPilot posture did not arm the calibration");
+        CHECK(ng.acceptance_ewma() == kAcceptancePrior, "cold calibrated EWMA is not the prior");
+        CHECK(ng.bind_stream(0, err), "ngram bind: %s", err.c_str());
+        const std::vector<int32_t> p1 = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+        CHECK(!ng.begin_turn(0, p1.data(), (int64_t) p1.size()), "cold turn must not adopt");
+        hydragen::DraftLaunchInput in{};
+        in.pos0 = 9; in.anchor_token = 30; in.max_draft = 4;
+        CHECK(ng.draft_launch(0, in, err), "ngram launch: %s", err.c_str());
+        int32_t out_ids[8] = {}; float out_probs[8] = {};
+        const int64_t got = ng.draft_finish(0, out_ids, out_probs, 8, err);
+        CHECK(got == 4 && out_ids[0] == 40 && out_ids[1] == 50 && out_ids[2] == 60 && out_ids[3] == 70,
+              "ngram draft drifted under calibration: %lld", (long long) got);
+        CHECK(out_probs[0] == (float) kAcceptancePrior && out_probs[3] == (float) kAcceptancePrior,
+              "cold calibrated draft reports %f, want the prior", out_probs[0]);
+        ng.on_commit_rollback(0, 4, 4, nullptr, 0, 0, 0);
+        CHECK(ng.acceptance_ewma() == 0.625, "all-accept fold did not move the EWMA to 0.625");
+    }
+    // (g) The shipped posture: SpecPilot off, the same cold draft still reports 1.0f exactly as
+    // shipped (I2), the calibration flag stays false, and the EWMA folds anyway (pure bookkeeping).
+    {
+        hydragen::DrafterOpenConfig cfg;   // multi_mode_support = false: the shipped posture.
+        hydragen::NgramSuffixAdapter ng(2, 8, 5, 1024);
+        std::string err;
+        CHECK(ng.open(cfg, err), "ngram open (shipped): %s", err.c_str());
+        CHECK(!ng.acceptance_calibrated(), "shipped posture armed the calibration");
+        CHECK(ng.bind_stream(0, err), "ngram bind: %s", err.c_str());
+        const std::vector<int32_t> p1 = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+        ng.begin_turn(0, p1.data(), (int64_t) p1.size());
+        hydragen::DraftLaunchInput in{};
+        in.pos0 = 9; in.anchor_token = 30; in.max_draft = 4;
+        ng.draft_launch(0, in, err);
+        int32_t out_ids[8] = {}; float out_probs[8] = {};
+        ng.draft_finish(0, out_ids, out_probs, 8, err);
+        CHECK(out_probs[0] == 1.0f && out_probs[3] == 1.0f,
+              "shipped draft does not report 1.0f: %f", out_probs[0]);
+        ng.on_commit_rollback(0, 4, 0, nullptr, 0, 0, 0);
+        CHECK(ng.acceptance_ewma() == 0.375, "shipped posture did not fold the EWMA");
+        CHECK(!ng.acceptance_calibrated(), "folding armed the calibration");
+    }
+    // (h) The hybrid arms per-tier EWMAs at the prior with the posture, and a pure-ngram round
+    // (no neural tier, no tier offer) folds the sub-adapter's EWMA, never the tier EWMAs.
+    {
+        hydragen::DrafterOpenConfig cfg;
+        cfg.multi_mode_support = true;
+        hydragen::HybridDrafterAdapter hy;
+        std::string err;
+        CHECK(hy.open(cfg, err), "hybrid open: %s", err.c_str());
+        CHECK(!hy.neural_active(), "pure-ngram hybrid armed a neural tier");
+        CHECK(hy.acceptance_calibrated(), "hybrid calibration did not arm with the posture");
+        CHECK(hy.acceptance_ewma_t1() == kAcceptancePrior && hy.acceptance_ewma_t2() == kAcceptancePrior,
+              "hybrid tier EWMAs did not start at the prior");
+        CHECK(hy.bind_stream(0, err), "hybrid bind: %s", err.c_str());
+        const std::vector<int32_t> p1 = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+        hy.begin_turn(0, p1.data(), (int64_t) p1.size());
+        hy.on_commit_rollback(0, 4, 4, nullptr, 0, 0, 0);
+        CHECK(hy.acceptance_ewma_t1() == kAcceptancePrior && hy.acceptance_ewma_t2() == kAcceptancePrior,
+              "a pure round folded a tier EWMA");
+    }
+    OK("stagea3a acceptance ewma: prior 0.5, no-op rounds, exact step math + clamps, convergence "
+       "without collapse, cold calibrated draft reports the prior / shipped reports 1.0f, folds in both");
+}
+
 // §352 M2-A: [state_io] unit arm (Gate 1).  Grades the shipped StateIOService/HostPagePool classes
 // directly: HostPagePool inline dedup + true-LRU eviction + guard pinning; the disk v2 tier's atomic
 // write/read with strict 1-byte-corruption rejection and unlink; HG_STATE_IO=0 inertness; and a
@@ -8933,6 +9101,8 @@ int unit_tests() {
     test_m6_hg_env();
     test_m5a_borrow_posture();
     test_m5a2_pingpong_math();
+    test_stagea3a_ring_mapper();      // v0.3.3 Stage A 3a-c: the dynamic LRU ring mapper (pure CPU)
+    test_stagea3a_acceptance_ewma();  // v0.3.3 Stage A 3a-d: the acceptance calibration (pure CPU)
     test_state_io_service();
     test_basin_kv();
     test_m9b_basin_dedup();          // M9-B B1 (HG_M9B_BASIN_DEDUP): content-addressed refcounted host slots

@@ -72,6 +72,13 @@ public:
     int64_t ngram_rounds() const { return ngram_rounds_; }
     int64_t neural_rounds() const { return neural_rounds_; }
 
+    /// v0.3.3 Stage A 3a-d: the per-tier empirical acceptance calibration.  The hybrid reports the
+    /// n-gram tiers' observed-acceptance EWMAs (Tier 1 fast skip / Tier 2 consensus) instead of 1.0f
+    /// when it was opened with the SpecPilot posture (DrafterOpenConfig::multi_mode_support).
+    bool acceptance_calibrated() const { return calib_on_; }
+    double acceptance_ewma_t1() const { return accept_ewma_t1_; }
+    double acceptance_ewma_t2() const { return accept_ewma_t2_; }
+
 private:
     enum class RoundSource : uint8_t { kNone = 0, kNgram = 1, kNeural = 2, kConsensus = 3 };
 
@@ -79,6 +86,10 @@ private:
         RoundSource source = RoundSource::kNone;
         std::vector<int32_t> ngram_ids;
         std::vector<float> ngram_probs;
+        // v0.3.3 Stage A 3a-d: which n-gram tier staged this round's drafts (1 = Tier-1 fast skip,
+        // 2 = Tier-2 consensus, 0 = pure ngram / none), so on_commit_rollback can attribute the
+        // verifier's accept/reject to the right per-tier EWMA.
+        uint8_t offer_tier = 0;
     };
 
     NgramSuffixAdapter ngram_;
@@ -97,6 +108,15 @@ private:
     int64_t neural_rounds_ = 0;
     int64_t proposed_total_ = 0;
     int64_t accepted_total_ = 0;
+    // v0.3.3 Stage A 3a-d: per-tier empirical acceptance calibration, gated on the SpecPilot posture at
+    // open (DrafterOpenConfig::multi_mode_support).  Off: the two n-gram tier sites keep reporting 1.0f
+    // exactly as shipped.  On: Tier 1 (fast skip) and Tier 2 (consensus) carry their own observed-
+    // acceptance EWMA, folded in on_commit_rollback from the rounds whose n-gram drafts the verifier
+    // actually saw (a Tier-2 disagreement commits the neural drafts and observes nothing here).  The
+    // pure-ngram path observes through the sub-adapter's own EWMA.  Folded in both postures.
+    bool calib_on_ = false;
+    double accept_ewma_t1_ = kAcceptancePrior;
+    double accept_ewma_t2_ = kAcceptancePrior;
 };
 
 /// Registers "hybrid" with DrafterRegistry::instance().

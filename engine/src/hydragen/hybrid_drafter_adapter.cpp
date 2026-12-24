@@ -29,6 +29,11 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
     neural_rounds_ = 0;
     proposed_total_ = 0;
     accepted_total_ = 0;
+    // v0.3.3 Stage A 3a-d: the per-tier acceptance calibration arms with the SpecPilot posture (the
+    // flag serve passes at open); with SpecPilot off the tier sites keep reporting 1.0f as shipped.
+    calib_on_ = cfg.multi_mode_support;
+    accept_ewma_t1_ = kAcceptancePrior;
+    accept_ewma_t2_ = kAcceptancePrior;
 
     if (min_match_override_ > 0) {
         min_match_len_ = std::max<int64_t>(2, min_match_override_);
@@ -146,6 +151,7 @@ void HybridDrafterAdapter::invalidate_stream(int64_t stream_id) {
     auto it = streams_.find(stream_id);
     if (it != streams_.end()) {
         it->second.source = RoundSource::kNone;
+        it->second.offer_tier = 0;
         it->second.ngram_ids.clear();
         it->second.ngram_probs.clear();
     }
@@ -156,6 +162,7 @@ void HybridDrafterAdapter::invalidate_stream(int64_t stream_id) {
 void HybridDrafterAdapter::invalidate_all() {
     for (auto& kv : streams_) {
         kv.second.source = RoundSource::kNone;
+        kv.second.offer_tier = 0;
         kv.second.ngram_ids.clear();
         kv.second.ngram_probs.clear();
     }
@@ -169,6 +176,7 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
     st.source = RoundSource::kNone;
     st.ngram_ids.clear();
     st.ngram_probs.clear();
+    st.offer_tier = 0;
 
     if (!neural_active_ || !neural_) {
         if (!ngram_.draft_launch(stream_id, in, err)) return false;
@@ -210,7 +218,10 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
             }
         }
         st.ngram_ids.assign(tmp_ids, tmp_ids + got_ngram);
-        st.ngram_probs.assign((size_t) got_ngram, 1.0f);
+        // v0.3.3 Stage A 3a-d: Tier 1 (fast skip) reports its own observed-acceptance EWMA instead of
+        // the unearned 1.0f when opened with the SpecPilot posture; SpecPilot-off keeps 1.0f as shipped.
+        st.ngram_probs.assign((size_t) got_ngram, calib_on_ ? (float) accept_ewma_t1_ : 1.0f);
+        st.offer_tier = 1;
         st.source = RoundSource::kNgram;
         ++ngram_rounds_;
         return true;
@@ -218,7 +229,11 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
 
     if (got_ngram >= 2 && match_len >= min_match_len_) {
         st.ngram_ids.assign(tmp_ids, tmp_ids + got_ngram);
-        st.ngram_probs.assign((size_t) got_ngram, 1.0f);
+        // v0.3.3 Stage A 3a-d: Tier 2 (consensus) reports its own observed-acceptance EWMA; the round
+        // observes through this tier's EWMA only when the consensus agrees (draft_finish keeps the
+        // n-gram source) - a disagreement commits the neural drafts and observes nothing here.
+        st.ngram_probs.assign((size_t) got_ngram, calib_on_ ? (float) accept_ewma_t2_ : 1.0f);
+        st.offer_tier = 2;
         ngram_.on_commit_rollback(stream_id, 0, 0, nullptr, 0, 0, in.ring);
         if (!neural_->draft_launch(stream_id, in, err)) {
             st.ngram_ids.clear();
@@ -290,10 +305,21 @@ void HybridDrafterAdapter::on_commit_rollback(int64_t stream_id, int64_t propose
     accepted_total_ += accepted;
     auto it = streams_.find(stream_id);
     const RoundSource src = (it != streams_.end()) ? it->second.source : RoundSource::kNone;
+    const uint8_t offer_tier = (it != streams_.end()) ? it->second.offer_tier : 0;
     if (it != streams_.end()) {
         it->second.source = RoundSource::kNone;
+        it->second.offer_tier = 0;
         it->second.ngram_ids.clear();
         it->second.ngram_probs.clear();
+    }
+    // v0.3.3 Stage A 3a-d: per-tier acceptance observation.  A round's n-gram drafts reached the
+    // verifier only when the round ended on the n-gram source: Tier 1 keeps kNgram, Tier 2 keeps it
+    // exactly when the consensus agreed (draft_finish rewrote the source to kNgram).  A Tier-2
+    // disagreement commits the neural drafts and observes nothing here; the pure-ngram path
+    // (offer_tier 0) observes through the sub-adapter's own EWMA in the fold below.
+    if (src == RoundSource::kNgram) {
+        if (offer_tier == 1) accept_ewma_t1_ = acceptance_ewma_step(accept_ewma_t1_, proposed, accepted);
+        else if (offer_tier == 2) accept_ewma_t2_ = acceptance_ewma_step(accept_ewma_t2_, proposed, accepted);
     }
 
     if (src == RoundSource::kNeural && neural_active_ && neural_) {
