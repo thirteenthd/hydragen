@@ -9738,6 +9738,38 @@ static void test_mtp_registry_geometry() {
        "head_dim 128 accepted; no-MTP-layer, head multiple, n_rot, head_dim, FF-shared and zero-dim refuse");
 }
 
+// (4) §v0.3.3 Stage B 4b: the hybrid's neural-member choice - the pure function grades the WHOLE
+// decision table without a GPU (the same table HybridDrafterAdapter::open consults at boot):
+// precedence 1 (an injected drafter or an armed model path) stays dflash2 byte-identically; precedence
+// 2 (an MTP-layer model with the registry's "mtp" arm) takes mtp; everything else is ngram only.
+static void test_hybrid_neural_choice() {
+    using hydragen::HybridNeuralMember;
+    // (a) precedence 1: whatever the model or the registry say, an injected neural drafter or an armed
+    //     DF2P model path keeps the dflash2 member - the M11-C pairing never regresses to MTP.
+    CHECK(hydragen::hybrid_neural_choice(true, false, 1, true) == HybridNeuralMember::kDflash2,
+          "an injected neural drafter must stay dflash2 even with MTP available");
+    CHECK(hydragen::hybrid_neural_choice(true, false, 0, false) == HybridNeuralMember::kDflash2,
+          "an injected drafter with no MTP layer and no registry arm must still stay dflash2");
+    CHECK(hydragen::hybrid_neural_choice(false, true, 1, true) == HybridNeuralMember::kDflash2,
+          "an armed model path must stay dflash2 even with MTP available");
+    CHECK(hydragen::hybrid_neural_choice(false, true, 0, false) == HybridNeuralMember::kDflash2,
+          "an armed model path is dflash2 on its own");
+    // (b) precedence 2: nothing DF2P-armed, the model reports an MTP layer AND the registry carries it.
+    CHECK(hydragen::hybrid_neural_choice(false, false, 1, true) == HybridNeuralMember::kMtp,
+          "n_mtp_layers > 0 with the registry arm must take mtp");
+    CHECK(hydragen::hybrid_neural_choice(false, false, 8, true) == HybridNeuralMember::kMtp,
+          "any positive MTP layer count takes mtp");
+    // (c) precedence 3: nothing armed - and both failure modes of precedence 2 land on ngram only.
+    CHECK(hydragen::hybrid_neural_choice(false, false, 0, true) == HybridNeuralMember::kNone,
+          "no MTP layer must stay ngram only");
+    CHECK(hydragen::hybrid_neural_choice(false, false, 1, false) == HybridNeuralMember::kNone,
+          "an MTP layer without the registry arm must stay ngram only");
+    CHECK(hydragen::hybrid_neural_choice(false, false, 0, false) == HybridNeuralMember::kNone,
+          "nothing armed is ngram only");
+    OK("hybrid neural choice: injected/model-path stays dflash2 (both precedence-1 arms, whatever the "
+       "model/registry say), n_mtp_layers > 0 + registry mtp takes mtp, everything else ngram only");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -9793,6 +9825,7 @@ int unit_tests() {
     test_mtp_name_map();           // v0.3.3 Stage B: the written-down Qwen4 <-> dense-contract name map
     test_mtp_telemetry();          // v0.3.3 Stage B: the dflash2 telemetry law, no pack opened
     test_mtp_registry_geometry();  // v0.3.3 Stage B: the registry arm + geometry derivation
+    test_hybrid_neural_choice();   // v0.3.3 Stage B 4b: the hybrid's neural-member choice (pure CPU)
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

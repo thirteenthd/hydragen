@@ -476,6 +476,20 @@ sandbox.renderAbout({}, {}, {}, {drafts_accepted: 0, drafts_offered: 0});
 const rows4 = Object.fromEntries(factsLog['facts-engine']);
 if ('Experts in VRAM' in rows4) throw new Error('no-cache experts row must stay hidden');
 if ('Speculation' in rows4) throw new Error('no-drafter speculation row must stay hidden');
+
+// 5. §v0.3.3 Stage B 4b: an active MTP drafter - the engine names it "mtp" in INFO draft_mode, the
+//    shipped server mapping renders drafting_note "Drafting: mtp", and the Speculation cell shows it
+//    as-is: no app.js change was needed for the MTP state.
+sandbox.renderAbout(
+  {draft_mode: 'mtp', drafting_note: 'Drafting: mtp', spec_pilot: 0,
+   expert_cache_mib: 6144, expert_slots: 0, model: 'q4', kv: 'q4_0'},
+  {}, {},
+  {drafts_accepted: 12, drafts_offered: 20},
+);
+const rows5 = Object.fromEntries(factsLog['facts-engine']);
+if (rows5['Speculation'] !== 'Drafting: mtp · SpecPilot off · 12 / 20 drafts accepted/offered') {
+  throw new Error('mtp speculation: ' + rows5['Speculation']);
+}
 console.log('U7U8_DOM_OK');
 """
         res = subprocess.run([node, "-e", driver, str(app_js)], capture_output=True, text=True, timeout=15)

@@ -188,6 +188,58 @@ class LiveCensusScraperTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_mtp_active_info_keys_reach_the_metrics_engine_block(self):
+        """§v0.3.3 Stage B 4b: with an active MTP drafter the engine's INFO line names it (draft_mode=mtp)
+        and carries the residency keys with it; /metrics spreads them into the engine block and the
+        hydragen posture block reports the resolved draft_mode.  The shipped server.py mapping turns the
+        same draft_mode into drafting=mtp / drafting_note "Drafting: mtp" (graded end-to-end by
+        test_v033_stageb_hybrid_mtp's fake-engine arm); no server.py or app.js change was needed."""
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "hydragen-serve.log"
+            log.write_text(BOOT_LOG_V032, encoding="utf-8")
+
+            tok = ByteTokenizer()
+            engine = MockEngine(tok, "Hello.", max_context=131072)
+            engine.log_path = str(log)
+            engine.log_start = 0
+            engine.info = {
+                "engine": "0.3.3",
+                "batch_auto": 1,
+                "pingpong": 1,
+                "state_io": 1,
+                "basinkv": 1,
+                "host_experts": "arena",
+                "coalesce_prefill": 4,
+                "draft_mode": "mtp",
+                "spec_pilot": 0,
+                # The residency keys the engine rides in the same INFO line when MTP is active.
+                "mtp_active": 1,
+                "mtp_backend": "gguf",
+                "mtp_experts": "host",
+                "mtp_total_vram_mib": 24576,
+                "mtp_free_mib": 8192,
+                "mtp_experts_mib": 432,
+            }
+
+            svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+            httpd = serve(svc, port=0)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
+                    m = json.loads(r.read())
+                eng = m["engine"]
+                self.assertEqual(eng["draft_mode"], "mtp")
+                self.assertEqual(eng["mtp_active"], 1)
+                self.assertEqual(eng["mtp_backend"], "gguf")
+                self.assertEqual(eng["mtp_experts"], "host")
+                self.assertEqual(eng["mtp_total_vram_mib"], 24576)
+                self.assertEqual(eng["mtp_free_mib"], 8192)
+                self.assertEqual(eng["mtp_experts_mib"], 432)
+                self.assertEqual(m["hydragen"]["posture"]["draft_mode"], "mtp")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
     def test_state_io_off_uses_pinned_kv_plus_ckpt_ram_bytes(self):
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "sio_off.log"

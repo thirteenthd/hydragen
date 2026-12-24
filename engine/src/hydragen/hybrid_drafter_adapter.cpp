@@ -48,10 +48,21 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
 
     if (!ngram_.open(cfg, err)) return false;
 
-    const bool want_neural = neural_injected_ || !cfg.model_path.empty();
+    // §v0.3.3 Stage B 4b: the neural member comes from the one pure decision (hybrid_neural_choice,
+    // the header): a DF2P pack (cfg.model_path) or an injected drafter stays dflash2 byte-identically;
+    // else an MTP-layer model with the registry's "mtp" arm takes the MTP adapter; else ngram only.
+    // The registry is read here and now - the decision function stays pure.
+    const bool mtp_registered = DrafterRegistry::instance().has("mtp");
+    const int64_t n_mtp_layers = cfg.geometry ? cfg.geometry->n_mtp_layers : 0;
+    const HybridNeuralMember member =
+        hybrid_neural_choice(neural_injected_, !cfg.model_path.empty(), n_mtp_layers, mtp_registered);
+    // The member's registry name; dflash2's messages below stay byte-identical to the M11-C texts.
+    const char* member_name = (member == HybridNeuralMember::kMtp) ? "mtp" : "dflash2";
+
+    const bool want_neural = member != HybridNeuralMember::kNone;
     if (want_neural) {
         if (!neural_) {
-            neural_ = DrafterRegistry::instance().create("dflash2");
+            neural_ = DrafterRegistry::instance().create(member_name);
         }
         if (!neural_) {
             if (cfg.allow_neural_fallback) {
@@ -60,7 +71,7 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
                 std::fflush(stderr);
                 fell_back_to_ngram_ = true;
             } else {
-                err = "hybrid drafter: secondary 'dflash2' drafter is not registered";
+                err = std::string("hybrid drafter: secondary '") + member_name + "' drafter is not registered";
                 return false;
             }
         } else {
@@ -80,6 +91,14 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
             }
         }
     }
+
+    // §v0.3.3 Stage B 4b: ONE boot line naming the ENGAGED pairing - the member that survived the
+    // resolution above, not the one asked for (a refused neural member ends as "ngram only").
+    const char* pairing = (fell_back_to_ngram_ || !neural_active_)
+                              ? "ngram only"
+                              : ((member == HybridNeuralMember::kMtp) ? "ngram+mtp" : "ngram+dflash2");
+    std::fprintf(stderr, "hydragen serve hybrid: drafter pairing %s\n", pairing);
+    std::fflush(stderr);
 
     open_ = true;
     return true;
@@ -365,6 +384,13 @@ SpecCensus HybridDrafterAdapter::census() const {
     c.hybrid_ngram_rounds = ngram_rounds_;
     c.hybrid_neural_rounds = neural_rounds_;
     return c;
+}
+
+// §v0.3.3 Stage B 4b: the MTP residency facts ride the active neural member - the MTP adapter answers
+// with its resolved residency; dflash2 and the not-present default answer with the defaulted struct,
+// so every non-MTP pairing keeps the pre-4b census surface.
+MtpCensusFacts HybridDrafterAdapter::mtp_census() const {
+    return (neural_active_ && neural_) ? neural_->mtp_census() : MtpCensusFacts{};
 }
 
 // §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): the per-stream miss EWMA folds into the hybrid's

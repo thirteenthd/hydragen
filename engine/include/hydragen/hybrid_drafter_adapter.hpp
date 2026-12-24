@@ -20,6 +20,31 @@
 
 namespace hydragen {
 
+// ------------------------------------------------------------------ §v0.3.3 Stage B 4b: the hybrid's
+// neural member - a pure, header-inline decision so the whole table is gradeable without a GPU (the
+// [hybrid neural choice] unit arm) and serve's boot line names the SAME pairing open() engages.
+
+/// Which neural member a HybridDrafterAdapter arms beside its zero-VRAM n-gram tier.
+enum class HybridNeuralMember {
+    kNone = 0,     ///< zero-VRAM ngram only: nothing armed, or the neural member refused at boot
+    kDflash2 = 1,  ///< Dflash2Adapter (the M11-C secondary: an injected drafter or --draft-model)
+    kMtp = 2,      ///< MtpAdapter (the target model's own blk.<mtp>.* layer)
+};
+
+/// The pairing decision, in the task's precedence order:
+///   1. a DF2P pack is armed (model_path non-empty) or a neural drafter was injected -> stay dflash2,
+///      byte-identically (the exact fallback message texts included);
+///   2. else the model reports an MTP layer (n_mtp_layers > 0) AND the registry carries "mtp" -> mtp;
+///   3. else ngram only.
+/// Pure: no registry, no CUDA, no engine state - the caller reads the two facts (geometry, registry)
+/// and passes them in.
+inline HybridNeuralMember hybrid_neural_choice(bool neural_injected, bool model_path_set,
+                                               int64_t n_mtp_layers, bool mtp_registered) {
+    if (neural_injected || model_path_set) return HybridNeuralMember::kDflash2;
+    if (n_mtp_layers > 0 && mtp_registered) return HybridNeuralMember::kMtp;
+    return HybridNeuralMember::kNone;
+}
+
 /// Tiered HybridDrafterAdapter (M11-C): tries zero-cost CPU NgramSuffixAdapter first on each round;
 /// falls through to the secondary neural drafter (DFlash2) when no strong n-gram match (>= min_match_len)
 /// exists, while keeping both adapters' transcripts and context rings synchronized across every round.
@@ -63,6 +88,10 @@ public:
     uint64_t vram_bytes() const override;
     const char* head_mode() const override;
     SpecCensus census() const override;
+    /// §v0.3.3 Stage B 4b: forwards to the active neural member (the MTP adapter answers; dflash2 and
+    /// the not-present default do not), so the serve census reports the MTP residency even when the
+    /// MTP tier is the hybrid's neural member rather than the standalone drafter.
+    MtpCensusFacts mtp_census() const override;
 
     /// Inspection helpers for serve banner and unit tests.
     bool neural_active() const { return neural_active_; }

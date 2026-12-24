@@ -77,9 +77,63 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <type_traits>
 #include <unordered_map>
 
 namespace hydragen {
+
+// §v0.3.3 Stage B 4b (defect 2b): the two function-local `using namespace strata::kernels;` directives
+// (mtp_front / mtp_rest) are gone - a blanket using-DIRECTIVE pulls the whole kernel namespace into
+// every unqualified lookup of those bodies.  The file-scope alias below (the convention
+// composition.cpp and dflash2_drafter.cpp already use) plus the explicit using-DECLARATIONS that
+// follow replace it: each name the draft passes call resolves to exactly one declaration, listed here,
+// and nothing else from strata::kernels is visible unqualified in this TU.
+namespace sk = strata::kernels;
+
+// The 34 names the two draft passes resolved through the old directives - 32 functions + 2 types,
+// measured name-by-name against the kernel headers (every one declared in namespace strata::kernels) -
+// plus the 3 verify_kernels names MtpAdapter::draft_launch already called unqualified with no
+// using-directive in scope (broadcast_streams / copy_row_to_first / mtp_select: latent unresolved
+// references in 42b0f6dc, fixed by the same declarations).  rope_neox appears only in comments here and
+// NativeSharedWeights is already strata::kernels-qualified: neither needs a declaration.
+using sk::add_streams_broadcast;
+using sk::argmax_rows;
+using sk::argmax_rows_wanted;
+using sk::bf16_gemv_fp32_mmvf;
+using sk::broadcast_streams;
+using sk::copy_row_to_first;
+using sk::f32_to_bf16_bulk;
+using sk::gr_read;
+using sk::gr_write;
+using sk::kv_append_step;
+using sk::moe_combine;
+using sk::moe_group_resident;
+using sk::moe_grouped_s2;
+using sk::mtp_select;
+using sk::multi_block_head_ops;
+using sk::native_expert_grouped;
+using sk::native_mmvq;
+using sk::native_norm_rope_usable;
+using sk::native_qsa_gate_apply;
+using sk::native_qsa_rms_norm_rope;
+using sk::native_qsa_rms_norm_weighted;
+using sk::native_quantize_q8_1;
+using sk::native_rope_apply;
+using sk::native_rope_enabled;
+using sk::native_router_topk;
+using sk::native_router_topk_supported;
+using sk::quantize_q8_0_scaled;
+using sk::qsa_decode_attn_batch;
+using sk::rope_scaling;
+using sk::router_top10;
+using sk::row_top_prob;
+using sk::row_top_prob_split;
+using sk::sample_tokens;
+using sk::shared_expert_multi;
+using sk::shared_expert_native_bf16_enabled;
+// The two types the draft passes name (qsa_decode_attn.hpp / sampler.hpp).
+using sk::QsaAttnPools;
+using sk::SamplerParams;
 
 namespace {
 
@@ -1049,11 +1103,15 @@ bool MtpAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
         }
         // The dense weights: verbatim blocks for the native-MMVQ tensors, host repacks for the gr
         // manifests / router / shared gate, +1-folded F32 for the norms, and the eh_proj column split.
-        auto dev_copy = [&](void*& dst, const void* src, size_t n, const char* what) {
-            dst = impl_->dev.take(n, err);
+        // §v0.3.3 Stage B 4b (ms01 Class 1): the out-parameter is generic (auto&) - the call sites pass
+        // typed pointer lvalues (*nm.dst is float*, *m.dst is uint16_t*), which never bind to void*&.
+        // take() returns void*, and C++ will not implicitly convert that to a typed pointer, so the
+        // assignment casts through decltype(dst); the call sites are untouched.
+        auto dev_copy = [&](auto& dst, const void* src, size_t n, const char* what) {
+            dst = static_cast<std::decay_t<decltype(dst)>>(impl_->dev.take(n, err));
             if (!dst) return false;
             if (cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice) != cudaSuccess) {
-                err = cuda_err(std::string("mtp: upload ") + what);
+                err = cuda_err((std::string("mtp: upload ") + what).c_str());  // ms01 Class 2: cuda_err takes const char*
                 return false;
             }
             return true;
@@ -1230,7 +1288,9 @@ bool MtpAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
     const size_t arena_bytes = (size_t)expert_bytes;
     if (impl_->residency == MtpExpertsResidency::Vram) {
         if (cudaMalloc(&impl_->experts_dev, arena_bytes) != cudaSuccess) {
-            err = cuda_err("mtp: cudaMalloc for the routed experts (" + std::to_string(arena_bytes >> 20) + " MiB)");
+            // ms01 Class 2: cuda_err takes const char* - the concatenated message needs .c_str().
+            err = cuda_err((std::string("mtp: cudaMalloc for the routed experts (") +
+                           std::to_string(arena_bytes >> 20) + " MiB").c_str());
             return false;
         }
     } else {
@@ -1282,16 +1342,19 @@ bool MtpAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
                 if (d.name == name) return &d;
             return nullptr;
         };
-        auto up = [&](const char* name, void*& dst, size_t n) {
+        // §v0.3.3 Stage B 4b (ms01 Class 1): generic out-parameter (auto&), same reason as dev_copy -
+        // the norm/mix/proj call sites pass float* / uint16_t* / void* lvalues, which never bind to
+        // void*&.  take()'s void* is cast through decltype(dst) to each typed destination.
+        auto up = [&](const char* name, auto& dst, size_t n) {
             const RtDense* d = find_dense(name);
             if (!d || (size_t)d->bytes != n || (size_t)d->off + n > rt_dense_bin.size()) {
                 err = std::string("mtp: dense.bin does not hold ") + name + " (" + std::to_string(n) + " B)";
                 return false;
             }
-            dst = impl_->dev.take(n, err);
+            dst = static_cast<std::decay_t<decltype(dst)>>(impl_->dev.take(n, err));
             if (!dst) return false;
             if (cudaMemcpy(dst, rt_dense_bin.data() + d->off, n, cudaMemcpyHostToDevice) != cudaSuccess) {
-                err = cuda_err(std::string("mtp: upload ") + name);
+                err = cuda_err((std::string("mtp: upload ") + name).c_str());  // ms01 Class 2: cuda_err takes const char*
                 return false;
             }
             return true;
@@ -1644,7 +1707,8 @@ namespace {
 /// and the ring append.  `step_st`/`pos_st` point at the cells' staged step records / rope positions.
 bool mtp_front(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, int T, const int32_t* step_st,
                const int32_t* pos_st, cudaStream_t cs, std::string& err) {
-    using namespace strata::kernels;
+    // §v0.3.3 Stage B 4b (defect 2b): the blanket `using namespace strata::kernels;` that stood here is
+    // replaced by the file-scope alias + explicit using-declarations at the top of namespace hydragen.
     const MtpGeometry& g = im.geo;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     im.embed->gather_dev(st.tok_dev, T, st.emb, cs);
@@ -1695,7 +1759,8 @@ bool mtp_front(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, int T, c
 /// `step_attn_st`/`ids_attn_st` its staged step record and window ids.
 bool mtp_rest(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, const int32_t* pos_st,
               const int32_t* step_attn_st, const int32_t* ids_attn_st, cudaStream_t cs, std::string& err) {
-    using namespace strata::kernels;
+    // §v0.3.3 Stage B 4b (defect 2b): the blanket `using namespace strata::kernels;` that stood here is
+    // replaced by the file-scope alias + explicit using-declarations at the top of namespace hydragen.
     const MtpGeometry& g = im.geo;
     const int64_t N = g.n_embd, K = g.k_expert, NE = g.n_expert, NH = g.n_head, HD = g.head_dim;
     // ---- dense attention over the ring's window
@@ -2043,6 +2108,21 @@ SpecCensus MtpAdapter::census() const {
     c.hidden_dim = open_ ? impl_->geo.n_embd : 0;
     c.vocab_head_active = false;
     return c;
+}
+
+// §v0.3.3 Stage B 4b: the resolved residency facts, read from the same Impl fields the boot residency
+// banner prints (open() stores them at the decision: expert_bytes / free_at_decide /
+// total_vram_mib_at_decide / residency / flash_next).  present stays false until open() succeeded.
+MtpCensusFacts MtpAdapter::mtp_census() const {
+    MtpCensusFacts f;
+    if (!open_ || !impl_) return f;
+    f.present = true;
+    f.backend = impl_->flash_next ? "rt" : "gguf";
+    f.residency = impl_->residency == MtpExpertsResidency::Vram ? "vram" : "host";
+    f.total_vram_mib = impl_->total_vram_mib_at_decide;
+    f.free_mib = (int64_t) (impl_->free_at_decide >> 20);
+    f.experts_mib = (int64_t) (impl_->expert_bytes >> 20);
+    return f;
 }
 
 void register_mtp_drafter() {

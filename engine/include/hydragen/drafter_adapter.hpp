@@ -65,6 +65,21 @@ struct SpecCensus {
     int64_t hybrid_neural_rounds = 0; ///< M11-C: hybrid rounds served by secondary neural tier
 };
 
+/// §v0.3.3 Stage B 4b: the MTP residency facts the serve census and the Monitor report.  A virtual on
+/// IDrafterAdapter with a not-present default, so every drafter that is not the MTP (or does not carry
+/// an MTP neural member) keeps the defaulted answer and the default boot/census surfaces stay
+/// byte-identical.  The numbers are the RESOLVED values at the adapter's open() decision - the same
+/// figures the adapter's own residency banner prints - repeated here so one reader (the serve census
+/// line, the INFO protocol line) can report them without re-querying the card.
+struct MtpCensusFacts {
+    bool present = false;         ///< true when an MTP drafter is the active neural member
+    const char* backend = "";     ///< "gguf" (the target's own blk.<mtp>.* tensors) | "rt" (Flash-Next rt-dir)
+    const char* residency = "";   ///< "host" | "vram" (the routed-expert tier's resolved residency)
+    int64_t total_vram_mib = 0;   ///< the card's total VRAM in MiB at the residency decision
+    int64_t free_mib = 0;         ///< the card's free VRAM in MiB at the residency decision
+    int64_t experts_mib = 0;      ///< the routed-expert tier as allocated, in MiB
+};
+
 // ------------------------------------------------------------------ S2-MoE lossless miss gate (v0.3.3 Stage A 3b)
 //
 // The expert tier's per-stream miss rate is the one signal the planner cannot see: W[9] prices a
@@ -223,6 +238,12 @@ public:
     virtual uint64_t vram_bytes() const { return 0; }
     virtual const char* head_mode() const { return "none"; }
     virtual SpecCensus census() const = 0;
+
+    /// §v0.3.3 Stage B 4b: the MTP residency facts for the serve census / Monitor (see MtpCensusFacts).
+    /// Virtual with a not-present default so every adapter that is not the MTP stays link-safe and its
+    /// census surface unchanged; MtpAdapter overrides it, and HybridDrafterAdapter forwards to its
+    /// active neural member.
+    virtual MtpCensusFacts mtp_census() const { return MtpCensusFacts{}; }
 };
 
 // ------------------------------------------------------------------ DrafterRegistry

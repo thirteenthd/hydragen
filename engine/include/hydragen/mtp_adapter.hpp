@@ -200,6 +200,10 @@ public:
     uint64_t vram_bytes() const override;
     const char* head_mode() const override { return "native"; }
     SpecCensus census() const override;
+    /// §v0.3.3 Stage B 4b: the resolved residency facts (backend, expert tier, the card's state at the
+    /// decision) for the serve census line and the INFO protocol line; reads the same Impl fields the
+    /// boot residency banner prints.  present is false until open() succeeds.
+    MtpCensusFacts mtp_census() const override;
 
     // Impl is declared here - PUBLIC, but an incomplete type (the definition lives in the .cpp, with
     // every CUDA type inside it) - because the .cpp's forward helpers (mtp_front / mtp_rest /

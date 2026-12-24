@@ -5411,10 +5411,11 @@ int main(int argc, char** argv) {
         dcfg.native_embed = (void*) &E.mc.embed();
         dcfg.native_head = (const void*) &E.mc.head();
         dcfg.allow_neural_fallback = allow_neural_fallback;
-        // §v0.3.3 Stage B: the MTP adapter reads the target's OWN blk.<mtp>.* tensors, so it is the one
-        // drafter that gets the target shard list; every other drafter keeps the defaulted-empty
-        // vector (the dflash2/ngram/hybrid paths never read it - their boot stays byte-identical).
-        if (draft_req == "mtp") dcfg.target_shards = mc.native_shards;
+        // §v0.3.3 Stage B 4b: the MTP adapter reads the target's OWN blk.<mtp>.* tensors, so the two
+        // drafter requests that can carry it get the target shard list: "mtp" standalone, and "hybrid"
+        // (whose neural member hybrid_neural_choice may resolve to the MTP adapter).  dflash2 / ngram /
+        // none keep the defaulted-empty vector - they never read it, their boot stays byte-identical.
+        if (draft_req == "mtp" || draft_req == "hybrid") dcfg.target_shards = mc.native_shards;
         if (!E.drafter->open(dcfg, E.err)) {
             std::fprintf(stderr, "ERR drafter open (%s): %s\n", draft_req.c_str(), E.err.c_str());
             return 3;
@@ -5984,7 +5985,25 @@ int main(int argc, char** argv) {
 #ifndef HYDRAGEN_VERSION
 #define HYDRAGEN_VERSION "0.3.2"
 #endif
-        const char* draft_mode = (E.draft_on && E.drafter) ? E.drafter->name() : "none";
+        // §v0.3.3 Stage B 4b: when the MTP drafter is active - standalone, or as the hybrid's neural
+        // member - the engine names it "mtp" natively, so server.py's shipped draft_mode mapping yields
+        // drafting=mtp / drafting_note="Drafting: mtp" with no server change; the residency keys ride
+        // the same line into the /metrics engine block.  Every other drafter reports its own name
+        // byte-identically (dflash2/hybrid/ngram/none), and with no MTP active neither line below
+        // carries an mtp_* key at all (the empty tail keeps the default surfaces byte-identical).
+        const hydragen::MtpCensusFacts mtp_facts =
+            (E.draft_on && E.drafter) ? E.drafter->mtp_census() : hydragen::MtpCensusFacts{};
+        const char* draft_mode = mtp_facts.present
+                                     ? "mtp"
+                                     : ((E.draft_on && E.drafter) ? E.drafter->name() : "none");
+        std::string mtp_info_tail;
+        if (mtp_facts.present) {
+            mtp_info_tail = std::string(" mtp_active=1 mtp_backend=") + mtp_facts.backend +
+                            " mtp_experts=" + mtp_facts.residency +
+                            " mtp_total_vram_mib=" + std::to_string(mtp_facts.total_vram_mib) +
+                            " mtp_free_mib=" + std::to_string(mtp_facts.free_mib) +
+                            " mtp_experts_mib=" + std::to_string(mtp_facts.experts_mib);
+        }
         const long long co_n = hg_coalesce_prefill_n();
         std::fprintf(stderr, "hydragen serve: HydraGen engine=%s posture batch_auto=%d pingpong=%d "
                              "state_io=%d basinkv=%d host_experts=%s coalesce_prefill=%lld draft_mode=%s "
@@ -5995,7 +6014,7 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
         std::printf("INFO engine=%s context=%lld kv=pages batch_slots=%d expert_slots=%lld "
                     "expert_cache_mib=%lld free_mib=%zu batch_auto=%d pingpong=%d state_io=%d basinkv=%d "
-                    "host_experts=%s coalesce_prefill=%lld draft_mode=%s spec_pilot=%d\n",
+                    "host_experts=%s coalesce_prefill=%lld draft_mode=%s spec_pilot=%d%s\n",
                     HYDRAGEN_VERSION,
                     // U7: expert_slots_live(), not expert_tier_filled() - a boot without --expert-profile fills
                     // no slots (the Monitor's "Experts in VRAM" cell went blank on the 0) while the cache is
@@ -6003,7 +6022,8 @@ int main(int argc, char** argv) {
                     (long long) o.max_context, o.batch, (long long) E.mc.expert_slots_live(),
                     (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20,
                     (int) o.batch_auto, (int) E.pingpong, (int) E.state_io_on, (int) E.basin_on,
-                    host_expert_mode_name(E.mc.host_expert_mode()), co_n, draft_mode, (int) E.specpilot);
+                    host_expert_mode_name(E.mc.host_expert_mode()), co_n, draft_mode, (int) E.specpilot,
+                    mtp_info_tail.c_str());
         // the same numbers for the log: INFO goes to the protocol pipe, and the runner's boot gates -
         // and every later reader of this arm's geometry - read the log file.
         std::fprintf(stderr,
@@ -6371,6 +6391,21 @@ int main(int argc, char** argv) {
                          E.sp_miss_gate ? "on" : "off",
                          (long long) E.sp_miss_gate_windows, (long long) E.sp_miss_cooled,
                          (long long) E.sp_miss_skips, E.sp_pool_ms_per_row_ewma);
+        }
+        // §v0.3.3 Stage B 4b: the MTP residency census - the resolved values the adapter's own boot
+        // banner stated at the decision, repeated here beside the SpecPilot block so the end-of-run log
+        // carries them with the rest of the drafter's facts.  Gated on present: a boot without an
+        // active MTP drafter prints nothing, the census surface stays byte-identical to pre-4b.
+        {
+            const hydragen::MtpCensusFacts mf =
+                (E.draft_on && E.drafter) ? E.drafter->mtp_census() : hydragen::MtpCensusFacts{};
+            if (mf.present) {
+                std::fprintf(stderr, "hydragen serve mtp: draft_mode=mtp backend=%s experts=%s "
+                                     "total_vram_mib=%lld free_mib=%lld experts_mib=%lld\n",
+                             mf.backend, mf.residency, (long long) mf.total_vram_mib,
+                             (long long) mf.free_mib, (long long) mf.experts_mib);
+                std::fflush(stderr);
+            }
         }
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
