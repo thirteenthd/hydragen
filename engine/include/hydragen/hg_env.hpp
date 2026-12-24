@@ -132,6 +132,13 @@ inline bool hg_basinkv_on() { return hg_env_bool("HG_BASINKV", true); }
 inline std::string hg_host_expert_mode() { return hg_env_str("HG_HOST_EXPERT_MODE", "arena"); }
 inline bool hg_specpilot_on() { return hg_env_bool("HG_SPECPILOT", false); }
 
+// §v0.3.3 Stage A 3b: the S2-MoE lossless miss gate.  DEFAULT ON under SpecPilot (the R3 posture):
+// serve arms it only when SpecPilot is enabled, so this knob never arms a gate on a non-SpecPilot
+// boot; HG_SPECPILOT_MISS_GATE=0 is the kill switch that restores the un-gated plans bit-identically
+// (the A/B arms of the Phase 2 measurement).  Declared HERE so the unit suite and the serve path
+// grade the same predicate.
+inline bool hg_specpilot_miss_gate() { return hg_env_bool("HG_SPECPILOT_MISS_GATE", true); }
+
 // ------------------------------------------------------------------ M9-B (B1-B3, v0.2.0 default ON)
 // The M9-B BasinKV levers, shipped DEFAULT ON for v0.2.0 after Phase 3 / Option A verification (18.2x-35.8x
 // D2H reduction, 3.99x active-spill host RAM, 99.96 pct >24K warm reuse, 0.00000 top-5 logit parity across B1/B2/B3).

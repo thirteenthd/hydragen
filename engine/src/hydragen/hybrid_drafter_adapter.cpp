@@ -367,6 +367,22 @@ SpecCensus HybridDrafterAdapter::census() const {
     return c;
 }
 
+// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): the per-stream miss EWMA folds into the hybrid's
+// own per-stream state (the same StreamState the tier attribution lives in), alpha 0.25 (one EWMA
+// family), independent of which tier staged the round - the miss rate is the expert tier's signal,
+// not the drafter's.  An unbound stream has nothing to fold; pool_ms_per_row is engine-level
+// telemetry serve keeps and the census reports.
+void HybridDrafterAdapter::note_window_telemetry(int64_t stream_id, double miss_rate, double) {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return;
+    it->second.miss_ewma = miss_rate_ewma_step(it->second.miss_ewma, miss_rate);
+}
+
+double HybridDrafterAdapter::stream_miss_ewma(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it == streams_.end() ? kMissEwmaPrior : it->second.miss_ewma;
+}
+
 void register_hybrid_drafter() {
     DrafterRegistry::instance().register_drafter("hybrid", []() {
         return std::make_unique<HybridDrafterAdapter>();

@@ -79,6 +79,16 @@ public:
     double acceptance_ewma_t1() const { return accept_ewma_t1_; }
     double acceptance_ewma_t2() const { return accept_ewma_t2_; }
 
+    /// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): folds one window's miss-rate observation into
+    /// the stream's miss EWMA (the IDrafterAdapter hook; the hybrid's own per-stream state, mirroring
+    /// the per-tier acceptance EWMAs - plain member, no per-window allocation).  Pure host
+    /// bookkeeping in both postures; only serve's gate (SpecPilot on AND HG_SPECPILOT_MISS_GATE not
+    /// =0) reads the EWMA.  The fold is independent of which tier staged the round: the miss rate is
+    /// the expert tier's, not the drafter's.
+    void note_window_telemetry(int64_t stream_id, double miss_rate, double pool_ms_per_row) override;
+    /// The stream's folded miss EWMA (kMissEwmaPrior for an unbound stream).  Read BEFORE unbind.
+    double stream_miss_ewma(int64_t stream_id) const override;
+
 private:
     enum class RoundSource : uint8_t { kNone = 0, kNgram = 1, kNeural = 2, kConsensus = 3 };
 
@@ -90,6 +100,9 @@ private:
         // 2 = Tier-2 consensus, 0 = pure ngram / none), so on_commit_rollback can attribute the
         // verifier's accept/reject to the right per-tier EWMA.
         uint8_t offer_tier = 0;
+        // §v0.3.3 Stage A 3b: the stream's expert-tier miss EWMA (cold prior = the un-gated posture).
+        // Dies with the state at unbind_stream, the same law as the tier counters it mirrors.
+        double miss_ewma = kMissEwmaPrior;
     };
 
     NgramSuffixAdapter ngram_;

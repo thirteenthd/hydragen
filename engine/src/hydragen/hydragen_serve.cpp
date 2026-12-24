@@ -516,6 +516,17 @@ struct Slot {
     // and feeds its committed rows through context_from_dev for sp_cool more windows (8) before the ring
     // re-probes a full draft_launch.
     int sp_cool = 0;
+    // §v0.3.3 Stage A 3b: the S2-MoE lossless miss gate's per-slot state (the sp_cool pattern: plain
+    // ints, 0 B VRAM, 0 extra GPU sync - it modulates draft length only).  sp_miss_cool counts the
+    // windows during which this stream's EXTENSION is suppressed (no fresh draft_launch; the anchor row
+    // still rides the window); armed when the stream's drafter-side miss EWMA crosses the gate
+    // threshold, decremented by the multi path's launch loop, cleared with sp_cool on a mode flip.
+    // sp_miss_prev_hit/look are the previous window's per-stream tier counters (the miss-rate delta's
+    // baseline; -1 = not yet seeded).  Read BEFORE unbind_stream - the hook's StreamCtx dies with it,
+    // the same law as §331d - and a counter that went BACKWARDS re-seeds instead of folding (a fresh
+    // bind on a reused slot must never diff against the previous request's counters).
+    int sp_miss_cool = 0;
+    int64_t sp_miss_prev_hit = -1, sp_miss_prev_look = -1;
     // §347 M3-1: coalesced bulk prefill (BCO/BCOK).  A BCO line stages a waiting request's prompt into a
     // reserved free slot: the slot is admitted (stream bound, prompt held, prefix adopted if one exists) and
     // bulk-prefilled inside the coalesced wave, but it must NOT decode or sample until the follower's BGEN
@@ -579,6 +590,19 @@ struct Engine {
     int df_inflight_slot = -1;
     int64_t sp_solo_win = 0, sp_multi_win = 0, sp_multi_rounds = 0, sp_multi_proposed = 0, sp_multi_accepted = 0;
     int64_t sp_launches = 0, sp_skips = 0, sp_ring_adopts = 0, sp_ring_resets = 0;
+    // §v0.3.3 Stage A 3b: the S2-MoE lossless miss gate.  sp_miss_gate arms ONLY when SpecPilot is on
+    // AND HG_SPECPILOT_MISS_GATE is not =0 (read once at boot, like the other HG_* switches; the state
+    // prints in the boot banner and the specpilot census so the Phase 2 A/B arms are auditable).  With
+    // it off (or SpecPilot off) every plan is today's bit-identically: the scheduler's miss scale stays
+    // all-1.0, cap_rows is never clamped, no cooldown is armed.  sp_pool_ms_per_row_ewma is the
+    // engine-level CPU-pool ms-per-row EWMA (Stats::ms_pool delta over the window's rows, alpha 0.25 -
+    // the same rate as every other EWMA here); sp_miss_* are the census counters (windows gated,
+    // cooldowns armed, launches the cooldown suppressed).  All host-side: 0 B VRAM, 0 extra GPU sync.
+    bool sp_miss_gate = false;
+    double sp_pool_ms_per_row_ewma = 0.0;
+    double sp_pool_ms_prev = 0.0;
+    bool sp_pool_ms_seen = false;
+    int64_t sp_miss_gate_windows = 0, sp_miss_cooled = 0, sp_miss_skips = 0;
     // §v0.3.3 Stage A 3a-c (Architect ruling msg_735b365181ef): the dynamic drafter ring mapper - the
     // LRU-by-round replacement for the ring = slot id binding - and its recency clock (one tick per
     // window).  Configured at drafter open with the drafter's ring count, reset on every SpecPilot mode
@@ -3873,6 +3897,10 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     return kd;
 }
 
+// §v0.3.3 Stage A 3b: forward declaration - the miss-gate telemetry fold is defined beside
+// run_spec_window_multi (the three window paths below/after it are its callers).
+void sp_note_window_telemetry(Engine& E, const std::vector<CompositionHook::WindowRow>& wrows);
+
 // One speculative window: 1 anchor row + kd draft rows (WindowRow::speculative), verified against the
 // target's own logits with the slot's own sampler, then committed as a prefix.  The page-boundary work is
 // the k=1 law verbatim at k == 0; the draft rows never cross a boundary because df_draft capped them.
@@ -3956,6 +3984,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)     // §348: the admit EWMA (inert when unset)
         E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
     if (E.specpilot && E.spec_sched) { E.spec_sched->note_window(1, (int) wrows.size(), st.ms_window); ++E.sp_solo_win; }
+    sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
     // Verify.  Read each row's OWN logits and sample with the slot's own sampler and rng - the exact k=1
     // sampler, consuming r.rng once per emitted token - so the emitted sequence follows the target model's
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.  Stop at the first
@@ -4068,6 +4097,46 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     return true;
 }
 
+// §v0.3.3 Stage A 3b: fold one finished window's expert-tier telemetry into the miss gate's state.
+// Two folds, both host-side (0 B VRAM, 0 extra GPU sync):
+//   - the engine-level pool ms-per-row EWMA: Stats::ms_pool is cumulative, so the window observes
+//     (ms_pool - sp_pool_ms_prev) / window-rows, folded at alpha 0.25 (the first sample seeds the
+//     EWMA directly, the §348 dec_ewma_ms pattern);
+//   - the per-stream miss rate: CompositionHook::stream_expert_stats hands back the stream's
+//     CUMULATIVE per-bind hit/look counters, so each window observes the delta against the slot's
+//     previous snapshot and the miss rate is (delta_look - delta_hit) / delta_look.  The fold itself
+//     happens inside the drafter adapter through note_window_telemetry (the ngram/hybrid per-stream
+//     state, alpha 0.25 - one EWMA family).  A stream that looked nothing up observes nothing; a
+//     snapshot that went BACKWARDS re-seeds (a fresh bind on a reused slot never diffs against the
+//     previous request's counters).  Rows of one window may repeat a stream - the delta law makes the
+//     repeat a no-op (delta 0), so no per-window container is needed.
+// Inert with SpecPilot off: the miss EWMA exists only to feed the SpecPilot miss gate.
+void sp_note_window_telemetry(Engine& E, const std::vector<CompositionHook::WindowRow>& wrows) {
+    if (!E.specpilot || !E.drafter || wrows.empty()) return;
+    const CompositionHook::Stats& hs = E.hook.stats();
+    if (!E.sp_pool_ms_seen) { E.sp_pool_ms_seen = true; E.sp_pool_ms_prev = hs.ms_pool; }
+    const double dms = hs.ms_pool - E.sp_pool_ms_prev;
+    E.sp_pool_ms_prev = hs.ms_pool;
+    if (dms > 0.0) {
+        const double per_row = dms / (double) wrows.size();
+        E.sp_pool_ms_per_row_ewma = E.sp_pool_ms_per_row_ewma > 0.0
+            ? 0.75 * E.sp_pool_ms_per_row_ewma + 0.25 * per_row : per_row;
+    }
+    for (const auto& w : wrows) {
+        int64_t hit = 0, look = 0;
+        if (!E.hook.stream_expert_stats(w.stream_id, hit, look)) continue;
+        Slot& r = E.slots[(size_t) w.stream_id];
+        const int64_t dlook = look - r.sp_miss_prev_look;
+        const int64_t dhit = hit - r.sp_miss_prev_hit;
+        const bool fresh = r.sp_miss_prev_look < 0;
+        r.sp_miss_prev_hit = hit;
+        r.sp_miss_prev_look = look;
+        if (fresh || dlook <= 0 || dhit < 0) continue;   // seed / no lookup / counters went backwards
+        const double miss_rate = (double) (dlook - dhit) / (double) dlook;
+        E.drafter->note_window_telemetry(w.stream_id, miss_rate, E.sp_pool_ms_per_row_ewma);
+    }
+}
+
 // §345 M4-3B: one multi-stream speculative window under SpecPilot.  Every decoding stream owns its own
 // drafter ring - since §v0.3.3 Stage A 3a-c the ring comes from the E.sp_rings LRU mapper (pool ring,
 // never the slot id), the allocator hands out the shared T budget (canonical descending-k_i
@@ -4144,6 +4213,19 @@ int run_spec_window_multi(Engine& E) {
                                                   nullptr, 1, r.df_src_pos, derr, ring))
                     std::fprintf(stderr, "v2 draft: cooldown feed failed: %s\n", derr.c_str());
             }
+        } else if (E.sp_miss_gate && r.sp_miss_cool > 0) {
+            // §v0.3.3 Stage A 3b: the miss cooldown - this stream's EXTENSION is suppressed for the
+            // cooldown's remaining windows (the sp_cool pattern: no fresh draft_launch, the committed
+            // rows still feed the ring through context, the anchor row still rides the window).  0 B
+            // VRAM, 0 extra GPU sync; modulates draft length k only (I1).  sp_cool keeps precedence -
+            // it is the older, confidence-ruled mechanism and both suppress the same launch.
+            --r.sp_miss_cool;
+            ++E.sp_miss_skips;
+            if (!token_only && r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos + r.df_src_n == r.pos) {
+                if (!E.drafter->on_window_context(r.id, (const void*) E.hook.tap_row((size_t) r.df_src_row),
+                                                  nullptr, 1, r.df_src_pos, derr, ring))
+                    std::fprintf(stderr, "v2 draft: miss-cooldown feed failed: %s\n", derr.c_str());
+            }
         } else if ((token_only || (r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos + r.df_src_n == r.pos)) &&
                    r.pos + 8 < E.o.max_context) {
             DraftLaunchInput in;
@@ -4188,6 +4270,34 @@ int run_spec_window_multi(Engine& E) {
         cap = std::min(cap, (int) std::min<int64_t>(8, E.o.max_context - r.pos - 8));
         cap_rows[i] = std::max(cap, 1);
         avail_rows[i] = avail[i] + 1;
+    }
+    // §v0.3.3 Stage A 3b: the S2-MoE lossless miss gate.  Armed only when SpecPilot is on AND
+    // HG_SPECPILOT_MISS_GATE is not =0 (boot-read, banner-printed): a stream whose miss EWMA crossed
+    // kSpecPilotMissThreshold gets its cap_rows clamped (at most ONE draft row this window) and a miss
+    // cooldown (extension suppressed for kSpecPilotMissCoolWindows windows, the sp_cool pattern), and
+    // every stream's marginal row cost is inflated by its miss EWMA (dW_eff = dW * dW_scale, the
+    // 9-argument specpilot_allocate overload).  A cold/clean stream scales at exactly 1.0, so the
+    // gate changes a plan only on miss evidence; with the gate off (or SpecPilot off) this block never
+    // runs and the plan below is today's bit-identically.  0 B VRAM, 0 extra GPU sync - the miss EWMA
+    // is folded from host-side tier counters (sp_note_window_telemetry), and I1 holds: this modulates
+    // k, cap_rows and cooldown state only - never verification, sampling, or the tap path.
+    double dW_scale[4] = {1.0, 1.0, 1.0, 1.0};
+    if (E.sp_miss_gate) {
+        bool gated = false;
+        for (int i = 0; i < C; ++i) {
+            const double m = E.drafter->stream_miss_ewma(act[i]->id);
+            dW_scale[i] = hydragen::specpilot_miss_scale(m);
+            if (m > hydragen::kSpecPilotMissThreshold) {
+                cap_rows[i] = std::min(cap_rows[i], 2);   // a high-miss stream never grows past one draft row
+                if (act[i]->sp_miss_cool <= 0) {
+                    act[i]->sp_miss_cool = hydragen::kSpecPilotMissCoolWindows;
+                    ++E.sp_miss_cooled;
+                }
+                gated = true;
+            }
+        }
+        if (gated) ++E.sp_miss_gate_windows;
+        if (E.sp_sched) E.sp_sched->set_miss_scale(dW_scale);
     }
     const hydragen::SpecPilotPlan pl = E.spec_sched->plan_multi(C, prob, avail_rows, cap_rows);
     if (pl.T <= C) return 0;   // every stream disabled (k_i=1): the standard path runs this window
@@ -4281,6 +4391,7 @@ int run_spec_window_multi(Engine& E) {
         E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
     E.spec_sched->note_window(C, (int) wrows.size(), st.ms_window);
     ++E.sp_multi_win;
+    sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
     // ---- verify per stream, in canonical order: read each row's OWN logits and sample with the slot's
     // own sampler and rng - the exact k=1 sampler - so the emitted sequence follows the target model's
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.
@@ -4328,10 +4439,11 @@ int run_spec_window_multi(Engine& E) {
                                       (int64_t) emitted.size(), pos0 + 1, r.id);
         // Overlap the NEXT round for the last continuing stream only (one mapped output buffer): kick it
         // on cs_ before the commit/flush below, exactly as the solo Fix B kick does.  Its taps (this
-        // window's rows base..base+n_keep-1) are device-synced above.
+        // window's rows base..base+n_keep-1) are device-synced above.  §v0.3.3 Stage A 3b: a stream in
+        // miss cooldown gets no kick either - the cooldown suppresses the extension, launch or async.
         const bool cont = !eos && !r.stop_req &&
                           r.produced + (int64_t) emitted.size() < r.max_new;
-        if (ts.supports_async_overlap && cont && oi == C - 1 && r.sp_cool <= 0 &&
+        if (ts.supports_async_overlap && cont && oi == C - 1 && r.sp_cool <= 0 && r.sp_miss_cool <= 0 &&
             r.produced + (int64_t) emitted.size() + 1 < r.max_new &&
             pos0 + n_keep + 8 < E.o.max_context) {
             std::string derr;
@@ -4589,6 +4701,7 @@ bool run_window(Engine& E) {
                 E.sp_rings.reset();   // 3a-c: re-arm every turn - the mapper's holds age out with the flip
                 for (auto& r : E.slots) {
                     r.df_started = false; r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1; r.sp_cool = 0;
+                    r.sp_miss_cool = 0;   // §v0.3.3 Stage A 3b: the flip re-arms every draft state
                 }
             }
             if (n_act >= 2 && n_act <= sp_max_c && pure_decode) {
@@ -4828,6 +4941,7 @@ bool run_window(Engine& E) {
             for (const auto& r : E.slots)
                 if (r.active && r.pos < (int64_t) r.toks.size()) ++n_cls;
             E.spec_sched->note_window(n_cls, (int) wrows.size(), st.ms_window);
+            sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
         }
     }
     if (E.draft_on && E.drafter && !wrows.empty()) {
@@ -5290,6 +5404,12 @@ int main(int argc, char** argv) {
         E.draft_on = true;
         E.k_draft_max = (int) dcfg.max_draft;
         E.specpilot = dcfg.multi_mode_support;
+        // §v0.3.3 Stage A 3b: the S2-MoE lossless miss gate arms WITH SpecPilot (the R3 posture)
+        // unless the kill switch HG_SPECPILOT_MISS_GATE=0 is set - read once here at boot, like the
+        // other HG_* switches, and printed in the boot banner + the specpilot census so the Phase 2
+        // A/B arms are auditable.  With SpecPilot off the gate never arms and every plan is the
+        // un-gated plan bit-identically.
+        E.sp_miss_gate = E.specpilot && hydragen::hg_specpilot_miss_gate();
         E.sp_max_t = (int) std::min<int64_t>(8, std::max<int64_t>(1, env_i64("HG_SPECPILOT_MAX_T", 8)));
         // §v0.3.3 Stage A 3a-c: arm the ring mapper with the drafter's ring count (DFlash2: 4; a
         // token-only drafter with unbounded per-stream transcripts still gets the 4-ring default - its
@@ -5307,12 +5427,13 @@ int main(int argc, char** argv) {
         const hydragen::SpecCensus dcen = E.drafter->census();
         E.draft_vocab_head = dcen.vocab_head_active;
         std::fprintf(stderr, "hydragen serve draft: %s layers=%d hidden=%lld vram=%lld MiB head=%s "
-                             "graphs=%lld wait_nodes=%lld capture=%.1f ms spec=%d conf=%.2f specpilot=%s max_t=%d\n",
+                             "graphs=%lld wait_nodes=%lld capture=%.1f ms spec=%d conf=%.2f specpilot=%s "
+                             "max_t=%d miss_gate=%d\n",
                      E.drafter->name(), (int) E.drafter->taps().layers.size(), (long long) dcen.hidden_dim,
                      (long long) (E.drafter->vram_bytes() >> 20), E.drafter->head_mode(),
                      (long long) dcen.graph_nodes, (long long) dcen.graph_wait_nodes,
                      dcen.ms_capture, E.k_draft_max, (double) o.draft_conf,
-                     E.specpilot ? "on" : "off", E.sp_max_t);
+                     E.specpilot ? "on" : "off", E.sp_max_t, (int) E.sp_miss_gate);
         std::fflush(stderr);
     }
 
@@ -5849,10 +5970,10 @@ int main(int argc, char** argv) {
         const long long co_n = hg_coalesce_prefill_n();
         std::fprintf(stderr, "hydragen serve: HydraGen engine=%s posture batch_auto=%d pingpong=%d "
                              "state_io=%d basinkv=%d host_experts=%s coalesce_prefill=%lld draft_mode=%s "
-                             "spec_pilot=%d\n",
+                             "spec_pilot=%d miss_gate=%d\n",
                      HYDRAGEN_VERSION, (int) o.batch_auto, (int) E.pingpong, (int) E.state_io_on,
                      (int) E.basin_on, host_expert_mode_name(E.mc.host_expert_mode()), co_n, draft_mode,
-                     (int) E.specpilot);
+                     (int) E.specpilot, (int) E.sp_miss_gate);
         std::fflush(stderr);
         std::printf("INFO engine=%s context=%lld kv=pages batch_slots=%d expert_slots=%lld "
                     "expert_cache_mib=%lld free_mib=%zu batch_auto=%d pingpong=%d state_io=%d basinkv=%d "
@@ -6214,7 +6335,9 @@ int main(int argc, char** argv) {
                                  "multi_ring_adopts %lld multi_ring_resets %lld "
                                  "W_solo %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f "
                                  "W_multi %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f "
-                                 "D_solo %.2f D_multi %.2f\n",
+                                 "D_solo %.2f D_multi %.2f "
+                                 "miss_gate=%s miss_gate_windows %lld miss_cooled %lld miss_skips %lld "
+                                 "pool_ms_per_row %.4f\n",
                          E.specpilot ? "on" : "off",
                          (long long) E.sp_solo_win, (long long) E.sp_multi_win,
                          (long long) E.sp_multi_rounds,
@@ -6223,7 +6346,13 @@ int main(int argc, char** argv) {
                          (long long) E.sp_ring_adopts, (long long) E.sp_ring_resets,
                          ws[1], ws[2], ws[3], ws[4], ws[5], ws[6], ws[7], ws[8],
                          wm[1], wm[2], wm[3], wm[4], wm[5], wm[6], wm[7], wm[8],
-                         ds, dm);
+                         ds, dm,
+                         // §v0.3.3 Stage A 3b: the miss gate's A/B readout - armed state, the windows
+                         // it gated, the cooldowns it armed, the launches they suppressed, and the
+                         // engine-level pool ms-per-row EWMA the gate's telemetry feeds.
+                         E.sp_miss_gate ? "on" : "off",
+                         (long long) E.sp_miss_gate_windows, (long long) E.sp_miss_cooled,
+                         (long long) E.sp_miss_skips, E.sp_pool_ms_per_row_ewma);
         }
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "

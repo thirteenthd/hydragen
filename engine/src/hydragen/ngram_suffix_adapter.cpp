@@ -315,6 +315,21 @@ SpecCensus NgramSuffixAdapter::census() const {
     return c;
 }
 
+// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): the per-stream miss EWMA folds here - the same
+// per-stream state (StreamTranscript) the acceptance calibration lives in, alpha 0.25 (one EWMA
+// family).  An unbound stream has nothing to fold; pool_ms_per_row is engine-level telemetry the
+// adapter records nowhere of its own (serve keeps the engine EWMA and the census readout).
+void NgramSuffixAdapter::note_window_telemetry(int64_t stream_id, double miss_rate, double) {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return;
+    it->second.miss_ewma = miss_rate_ewma_step(it->second.miss_ewma, miss_rate);
+}
+
+double NgramSuffixAdapter::stream_miss_ewma(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it == streams_.end() ? kMissEwmaPrior : it->second.miss_ewma;
+}
+
 int64_t NgramSuffixAdapter::stream_transcript_len(int64_t stream_id) const {
     auto it = streams_.find(stream_id);
     return it == streams_.end() ? 0 : (int64_t) it->second.tokens.size();

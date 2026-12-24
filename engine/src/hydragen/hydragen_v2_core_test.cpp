@@ -1671,6 +1671,216 @@ static void test_stagea3a_acceptance_ewma() {
        "without collapse, cold calibrated draft reports the prior / shipped reports 1.0f, folds in both");
 }
 
+// §v0.3.3 Stage A 3b: [stagea3b miss gate] - the S2-MoE lossless miss gate's pure-CPU half.  The
+// gate's contract is I2 first: the 9-argument specpilot_allocate overload at an all-1.0 scale must
+// reproduce the 8-argument (pre-3b) plan FIELD-FOR-FIELD, and the scheduler's default miss scale is
+// that all-1.0 posture - so a SpecPilot-off boot and a HG_SPECPILOT_MISS_GATE=0 boot plan bit-
+// identically to today's, which the fixture grades, not claims.  Then the inflation itself (dW_eff =
+// dW * dW_scale shrinks the inflated stream's k on the hand-computed C=2 case), the miss EWMA step
+// (alpha 0.25, the acceptance family's rate; cold prior 0.0 = the un-gated posture), the scale law,
+// the adapter folds (ngram + hybrid per-stream state; unbound streams stay at the prior), and the
+// base-adapter link safety (a drafter with no override still links: no-op fold, cold-prior read).
+static void test_stagea3b_miss_gate() {
+    using hydragen::SpecPilotPlan;
+    // (a) The constants: the gate's fixed ruling numbers.
+    CHECK(hydragen::kMissEwmaPrior == 0.0, "cold miss prior is not 0.0 (the un-gated posture)");
+    CHECK(hydragen::kSpecPilotMissThreshold > 0.0 && hydragen::kSpecPilotMissThreshold < 1.0,
+          "miss threshold outside (0,1)");
+    CHECK(hydragen::kSpecPilotMissScaleGain > 0.0 && hydragen::kSpecPilotMissCoolWindows > 0,
+          "miss scale gain / cooldown windows not positive");
+    // (b) The scale law: EWMA 0 scales at EXACTLY 1.0 (bit-identical plan), EWMA 1 at 1 + gain, and
+    // out-of-range input clamps to [0, 1].
+    CHECK(hydragen::specpilot_miss_scale(0.0) == 1.0, "cold scale is not exactly 1.0");
+    CHECK(hydragen::specpilot_miss_scale(1.0) == 1.0 + hydragen::kSpecPilotMissScaleGain,
+          "full-miss scale is not 1 + gain");
+    CHECK(hydragen::specpilot_miss_scale(0.5) == 1.0 + 0.5 * hydragen::kSpecPilotMissScaleGain,
+          "half-miss scale is not the linear ramp");
+    CHECK(hydragen::specpilot_miss_scale(-1.0) == 1.0 && hydragen::specpilot_miss_scale(2.0) == 1.0 + hydragen::kSpecPilotMissScaleGain,
+          "scale did not clamp out-of-range EWMAs");
+    // (c) The miss EWMA step: alpha 0.25 (one family with the acceptance EWMA), clamped observations.
+    CHECK(hydragen::miss_rate_ewma_step(0.0, 1.0) == 0.25, "first all-miss step is not 0.25");
+    CHECK(hydragen::miss_rate_ewma_step(0.25, 0.0) == 0.1875, "clean window did not decay the EWMA");
+    CHECK(hydragen::miss_rate_ewma_step(0.5, 2.0) == 0.625, "over-100 pct miss did not clamp to 1");
+    CHECK(hydragen::miss_rate_ewma_step(0.5, -1.0) == 0.375, "negative miss did not clamp to 0");
+    {   // Two consecutive all-miss windows cross the gate threshold; one does not.  This is the
+        // fixture's narrative for the serve-side clamp: a cold stream is never gated, a persistently
+        // missing stream is gated from its second bad window on.
+        const double m1 = hydragen::miss_rate_ewma_step(0.0, 1.0);
+        const double m2 = hydragen::miss_rate_ewma_step(m1, 1.0);
+        CHECK(m1 <= hydragen::kSpecPilotMissThreshold && m2 > hydragen::kSpecPilotMissThreshold,
+              "two all-miss windows did not straddle the gate threshold (%f, %f)", m1, m2);
+        CHECK(hydragen::specpilot_miss_scale(m2) > 1.0 + hydragen::kSpecPilotMissScaleGain * m1,
+              "scale did not rise with the EWMA");
+    }
+    {   // Convergence without collapse: sustained misses approach 1, sustained cleanliness approaches
+        // the prior from above without ever going below it.
+        double e = 0.0;
+        for (int i = 0; i < 60; ++i) e = hydragen::miss_rate_ewma_step(e, 1.0);
+        CHECK(e > 0.99, "all-miss EWMA did not converge toward 1");
+        e = hydragen::miss_rate_ewma_step(0.5, 0.0);
+        for (int i = 0; i < 60; ++i) e = hydragen::miss_rate_ewma_step(e, 0.0);
+        CHECK(e > 0.0 && e < 0.01, "clean EWMA did not converge toward 0 without collapsing");
+    }
+    // (d) I2, the binding clause: the 9-argument overload at an all-1.0 scale reproduces the 8-argument
+    // plan FIELD-FOR-FIELD (k, order, T, C, and the expected-double bit pattern) on the same input
+    // sets the §345 allocator fixture grades - including the D_launch and conf_floor arms.
+    {
+        const double W[9]  = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
+        const double Wm[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
+        const double ones[4] = {1.0, 1.0, 1.0, 1.0};
+        auto same = [](const SpecPilotPlan& a, const SpecPilotPlan& b) {
+            return a.C == b.C && a.T == b.T && a.expected == b.expected &&
+                   a.k[0] == b.k[0] && a.k[1] == b.k[1] && a.k[2] == b.k[2] && a.k[3] == b.k[3] &&
+                   a.order[0] == b.order[0] && a.order[1] == b.order[1] &&
+                   a.order[2] == b.order[2] && a.order[3] == b.order[3];
+        };
+        double p[4][7];
+        int avail[4], cap[4];
+        for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+        avail[0] = avail[1] = avail[2] = avail[3] = 8;
+        cap[0] = cap[1] = cap[2] = cap[3] = 4;
+        CHECK(same(hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0),
+                   hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0, ones)),
+              "all-1.0 scale changed the C=2 strong-draft plan");
+        CHECK(same(hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 0.0),
+                   hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 0.0, ones)),
+              "all-1.0 scale changed the C=4 D=0 plan");
+        CHECK(same(hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 50.0),
+                   hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 50.0, ones)),
+              "all-1.0 scale changed the C=4 D=50 plan");
+        for (int m = 0; m < 7; ++m) p[0][m] = 0.8;
+        CHECK(same(hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.9, 0.0),
+                   hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.9, 0.0, ones)),
+              "all-1.0 scale changed the conf_floor plan");
+        // The solo arm (C=1) through the scaled overload: the D term never applies at C=1, and the
+        // all-1.0 scale keeps the plan identical there too.
+        avail[0] = 6; cap[0] = 6;
+        CHECK(same(hydragen::specpilot_allocate(1, p, avail, cap, W, 8, 0.0, 50.0),
+                   hydragen::specpilot_allocate(1, p, avail, cap, W, 8, 0.0, 50.0, ones)),
+              "all-1.0 scale changed the C=1 plan");
+    }
+    // (e) The inflation itself, hand-computed on the §345 fixture's C=2 p=0.9 case (baseline grows to
+    // (3,3) T=6): inflating stream 1's marginal cost 3x stops its SECOND growth step (the step prices
+    // 0.9 > 2.9*18.6/32.2 = 1.675, false), so it stays at (2,1) T=3; inflating stream 0's 3x stops
+    // the FIRST growth (0.9 > 2*18.6/26 = 1.431, false), so everything stays disabled at (1,1) T=2.
+    // The inflated stream never grows more than the un-gated plan gave it - the gate can only take
+    // rows away, never add them (I1: scheduling only).
+    {
+        const double W[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
+        double p[4][7];
+        int avail[4], cap[4];
+        for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+        avail[0] = avail[1] = avail[2] = avail[3] = 8;
+        cap[0] = cap[1] = cap[2] = cap[3] = 4;
+        const SpecPilotPlan base = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(base.k[0] == 3 && base.k[1] == 3 && base.T == 6, "baseline drifted from (3,3) T=6");
+        const double s1[4] = {1.0, 3.0, 1.0, 1.0};
+        const SpecPilotPlan g1 = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0, s1);
+        CHECK(g1.k[0] == 2 && g1.k[1] == 1 && g1.T == 3,
+              "3x-inflated stream 1 did not stop at (2,1) T=3 (got k=%d,%d T=%d)", g1.k[0], g1.k[1], g1.T);
+        CHECK(g1.k[1] <= base.k[1], "the inflated stream grew MORE than the un-gated plan");
+        const double s0[4] = {3.0, 1.0, 1.0, 1.0};
+        const SpecPilotPlan g0 = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0, s0);
+        CHECK(g0.k[0] == 1 && g0.k[1] == 1 && g0.T == 2,
+              "3x-inflated stream 0 did not disable the window (got k=%d,%d T=%d)", g0.k[0], g0.k[1], g0.T);
+        CHECK(g0.k[0] <= base.k[0], "the inflated stream grew MORE than the un-gated plan (stream 0)");
+        const double sa[4] = {3.0, 3.0, 3.0, 3.0};
+        const SpecPilotPlan ga = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0, sa);
+        CHECK(ga.k[0] == 1 && ga.k[1] == 1 && ga.T == 2,
+              "both streams 3x-inflated did not disable the window (got k=%d,%d T=%d)", ga.k[0], ga.k[1], ga.T);
+    }
+    // (f) The scheduler wires the scale through: the default plan_multi is bit-identical to the 8-
+    // argument allocator on the W_multi seed, and after set_miss_scale it equals the 9-argument
+    // allocator with that scale - the serve path and this fixture grade the same wiring.
+    {
+        const double Wm[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
+        double p[4][7];
+        int avail[4], cap[4];
+        for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+        avail[0] = avail[1] = avail[2] = avail[3] = 8;
+        cap[0] = cap[1] = cap[2] = cap[3] = 4;
+        hydragen::SpecPilotScheduler sp(8, 0.0f);
+        const SpecPilotPlan def = sp.plan_multi(2, p, avail, cap);
+        const SpecPilotPlan ref = hydragen::specpilot_allocate(2, p, avail, cap, Wm, 8, 0.0, 0.0);
+        CHECK(def.C == ref.C && def.T == ref.T && def.expected == ref.expected &&
+              def.k[0] == ref.k[0] && def.k[1] == ref.k[1] && def.k[2] == ref.k[2] && def.k[3] == ref.k[3] &&
+              def.order[0] == ref.order[0] && def.order[1] == ref.order[1] &&
+              def.order[2] == ref.order[2] && def.order[3] == ref.order[3],
+              "default plan_multi is not the un-scaled plan (kill-switch arm broken)");
+        const double s[4] = {1.0, 3.0, 1.0, 1.0};
+        sp.set_miss_scale(s);
+        const SpecPilotPlan sch = sp.plan_multi(2, p, avail, cap);
+        const SpecPilotPlan ref2 = hydragen::specpilot_allocate(2, p, avail, cap, Wm, 8, 0.0, 0.0, s);
+        CHECK(sch.C == ref2.C && sch.T == ref2.T && sch.expected == ref2.expected &&
+              sch.k[0] == ref2.k[0] && sch.k[1] == ref2.k[1] && sch.k[2] == ref2.k[2] && sch.k[3] == ref2.k[3] &&
+              sch.order[0] == ref2.order[0] && sch.order[1] == ref2.order[1] &&
+              sch.order[2] == ref2.order[2] && sch.order[3] == ref2.order[3],
+              "scaled plan_multi does not equal the 9-argument allocator with that scale");
+        CHECK(sch.k[1] <= def.k[1], "the scaled scheduler gave the inflated stream MORE rows");
+    }
+    // (g) The adapter folds: a bound stream's miss EWMA starts at the cold prior, folds at alpha 0.25
+    // per window, and an unbound stream reads the prior (the gate never arms without evidence).  The
+    // fold is posture-independent bookkeeping (the 3a-d law): it happens with the SpecPilot flag off
+    // too; only serve's gate reads the EWMA.
+    {
+        hydragen::NgramSuffixAdapter ng(2, 8, 5, 1024);
+        std::string err;
+        CHECK(ng.open(err), "ngram open: %s", err.c_str());
+        CHECK(ng.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "cold bound stream is not at the prior");
+        CHECK(ng.stream_miss_ewma(42) == hydragen::kMissEwmaPrior, "unbound stream is not at the prior");
+        ng.note_window_telemetry(42, 1.0, 3.0);   // unbound: nothing to fold, no crash
+        CHECK(ng.bind_stream(0, err), "ngram bind: %s", err.c_str());
+        CHECK(ng.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "bind did not start the EWMA at the prior");
+        ng.note_window_telemetry(0, 1.0, 3.0);
+        CHECK(ng.stream_miss_ewma(0) == 0.25, "first all-miss fold is not 0.25");
+        ng.note_window_telemetry(0, 1.0, 3.0);
+        CHECK(ng.stream_miss_ewma(0) == 0.4375, "second all-miss fold is not 0.4375");
+        CHECK(hydragen::specpilot_miss_scale(ng.stream_miss_ewma(0)) > 1.0,
+              "a twice-missing stream did not scale above 1.0");
+        ng.note_window_telemetry(0, 0.0, 3.0);
+        CHECK(ng.stream_miss_ewma(0) == 0.75 * 0.4375, "clean window did not decay the EWMA");
+    }
+    {   // The hybrid folds into its OWN per-stream state (the tier attribution's home), same law.
+        hydragen::DrafterOpenConfig cfg;   // the shipped posture: the fold is bookkeeping either way.
+        hydragen::HybridDrafterAdapter hy;
+        std::string err;
+        CHECK(hy.open(cfg, err), "hybrid open: %s", err.c_str());
+        CHECK(hy.bind_stream(0, err), "hybrid bind: %s", err.c_str());
+        CHECK(hy.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "hybrid cold stream is not at the prior");
+        hy.note_window_telemetry(0, 0.5, 1.0);
+        CHECK(hy.stream_miss_ewma(0) == 0.125, "hybrid first fold is not 0.125");
+        hy.note_window_telemetry(7, 1.0, 1.0);   // unbound: nothing to fold
+        CHECK(hy.stream_miss_ewma(7) == hydragen::kMissEwmaPrior, "hybrid unbound stream is not at the prior");
+    }
+    // (h) Base-adapter link safety: a drafter with NO override still links (every pre-3b adapter -
+    // dflash2 included - keeps compiling against the new virtuals): the base fold is a no-op and the
+    // base read returns the cold prior, so the gate never arms on such a drafter and its plans stay
+    // bit-identical to the un-gated posture.
+    {
+        struct NullDrafter final : hydragen::IDrafterAdapter {
+            const char* name() const override { return "null"; }
+            hydragen::TapSpec taps() const override { return hydragen::TapSpec{}; }
+            bool open(const hydragen::DrafterOpenConfig&, std::string&) override { return true; }
+            bool bind_stream(int64_t, std::string&) override { return true; }
+            void unbind_stream(int64_t) override {}
+            bool draft_launch(int64_t, const hydragen::DraftLaunchInput&, std::string&) override { return true; }
+            int64_t draft_finish(int64_t, int32_t*, float*, int64_t, std::string&) override { return 0; }
+            void on_commit_rollback(int64_t, int64_t, int64_t, const int32_t*, int64_t, int64_t, int) override {}
+            hydragen::SpecCensus census() const override { return hydragen::SpecCensus{}; }
+        };
+        NullDrafter nd;
+        nd.note_window_telemetry(7, 0.9, 1.0);   // base no-op: no state, no crash
+        CHECK(nd.stream_miss_ewma(7) == hydragen::kMissEwmaPrior,
+              "base miss EWMA is not the cold prior (link-safe gate arming broken)");
+        CHECK(hydragen::specpilot_miss_scale(nd.stream_miss_ewma(7)) == 1.0,
+              "a base drafter's scale is not exactly 1.0");
+    }
+    OK("stagea3b miss gate: all-1.0 scale == the 8-arg plan field-for-field (C=1..4, D and conf_floor "
+       "arms), 3x inflation stops the inflated stream's growth (hand-computed (2,1)/T=3 and (1,1)/T=2), "
+       "scheduler default = un-scaled / scaled wiring equals the overload, miss EWMA alpha 0.25 + "
+       "clamps + two-window threshold straddle, ngram/hybrid folds, base no-op link-safe at prior 0.0");
+}
+
 // §352 M2-A: [state_io] unit arm (Gate 1).  Grades the shipped StateIOService/HostPagePool classes
 // directly: HostPagePool inline dedup + true-LRU eviction + guard pinning; the disk v2 tier's atomic
 // write/read with strict 1-byte-corruption rejection and unlink; HG_STATE_IO=0 inertness; and a
@@ -9103,6 +9313,7 @@ int unit_tests() {
     test_m5a2_pingpong_math();
     test_stagea3a_ring_mapper();      // v0.3.3 Stage A 3a-c: the dynamic LRU ring mapper (pure CPU)
     test_stagea3a_acceptance_ewma();  // v0.3.3 Stage A 3a-d: the acceptance calibration (pure CPU)
+    test_stagea3b_miss_gate();        // v0.3.3 Stage A 3b: the S2-MoE lossless miss gate (pure CPU)
     test_state_io_service();
     test_basin_kv();
     test_m9b_basin_dedup();          // M9-B B1 (HG_M9B_BASIN_DEDUP): content-addressed refcounted host slots

@@ -66,6 +66,14 @@ public:
     bool acceptance_calibrated() const { return calib_on_; }
     double acceptance_ewma() const { return accept_ewma_; }
 
+    /// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): folds one window's miss-rate observation into
+    /// the stream's miss EWMA (the IDrafterAdapter hook; same per-stream state the acceptance
+    /// calibration lives in - plain member, no per-window allocation).  Pure host bookkeeping in both
+    /// postures; only serve's gate (SpecPilot on AND HG_SPECPILOT_MISS_GATE not =0) reads the EWMA.
+    void note_window_telemetry(int64_t stream_id, double miss_rate, double pool_ms_per_row) override;
+    /// The stream's folded miss EWMA (kMissEwmaPrior for an unbound stream).  Read BEFORE unbind.
+    double stream_miss_ewma(int64_t stream_id) const override;
+
 private:
     struct StreamTranscript {
         std::vector<int32_t> tokens;
@@ -73,6 +81,9 @@ private:
         std::vector<int32_t> staged_ids;
         std::vector<float> staged_probs;
         int64_t last_match_len = 0;
+        // §v0.3.3 Stage A 3b: the stream's expert-tier miss EWMA (cold prior = the un-gated posture).
+        // Dies with the transcript at unbind_stream, the same law as the tier counters it mirrors.
+        double miss_ewma = kMissEwmaPrior;
     };
 
     void append_at(StreamTranscript& st, const int32_t* toks, int64_t count, int64_t pos0);

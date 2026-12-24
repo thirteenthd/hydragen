@@ -65,6 +65,48 @@ struct SpecCensus {
     int64_t hybrid_neural_rounds = 0; ///< M11-C: hybrid rounds served by secondary neural tier
 };
 
+// ------------------------------------------------------------------ S2-MoE lossless miss gate (v0.3.3 Stage A 3b)
+//
+// The expert tier's per-stream miss rate is the one signal the planner cannot see: W[9] prices a
+// row by the MEASURED window cost, but a stream whose routed experts keep missing the tier pays a
+// future marginal row the table has not seen yet (the CPU pool computes more of it).  The miss gate
+// folds that rate into a per-stream EWMA (host-side counters only - CompositionHook::stream_expert_stats
+// and Stats::ms_pool, zero GPU sync, zero VRAM), inflates the stream's marginal row cost in
+// specpilot_allocate (dW_eff = dW * dW_scale), clamps the window's cap_rows, and cools the stream's
+// extension for a few windows.  It modulates draft length & scheduling ONLY (I1): verification,
+// sampling and the tap path are untouched, and every scale of 1.0 reproduces the un-gated plan
+// bit-identically (I2 - dW * 1.0 == dW exactly in IEEE-754).
+
+/// The cold prior for a stream's miss EWMA: 0.0 - the un-gated posture (scale exactly 1.0) holds
+/// until the stream's own miss evidence arrives.  Unlike the acceptance prior (0.5, which had to
+/// displace an unearned certainty), 0.0 keeps a cold stream out of the gate by construction.
+inline constexpr double kMissEwmaPrior = 0.0;
+
+/// One EWMA step (alpha 0.25 - the acceptance EWMA's rate, §348: ONE EWMA family, no second one) of
+/// a stream's per-window miss rate (delta miss / delta look over the window).  The observation is
+/// clamped to [0, 1]; a window that observed nothing is never folded (the caller skips it).
+inline double miss_rate_ewma_step(double ewma, double miss_rate) {
+    const double obs = std::min(1.0, std::max(0.0, miss_rate));
+    return 0.75 * ewma + 0.25 * obs;
+}
+
+/// The miss-gate constants (the Architect's ruling, fixed here so the unit suite grades the same
+/// numbers serve arms the gate with): a stream is gated once its miss EWMA EXCEEDS the threshold,
+/// its marginal row cost scales at 1 + gain * miss_ewma, and its extension is cooled for
+/// kSpecPilotMissCoolWindows windows per high-miss event.
+inline constexpr double kSpecPilotMissThreshold = 0.35;
+inline constexpr double kSpecPilotMissScaleGain = 2.0;
+inline constexpr int kSpecPilotMissCoolWindows = 4;
+
+/// The miss gate's per-stream marginal-cost scale from a stream's miss EWMA: a cold/clean stream
+/// (EWMA 0) scales at EXACTLY 1.0 - the un-gated plan, bit-identically - and a fully-missing stream
+/// (EWMA 1) pays 1 + kSpecPilotMissScaleGain times the marginal row cost.  Out-of-range input
+/// clamps to [0, 1].
+inline double specpilot_miss_scale(double miss_ewma) {
+    const double m = std::min(1.0, std::max(0.0, miss_ewma));
+    return 1.0 + kSpecPilotMissScaleGain * m;
+}
+
 /// Open-time configuration passed from serve (or tests) into IDrafterAdapter::open().
 /// CUDA-free: target embed/head pointers are passed opaquely when taps().needs_vocab_taps is true.
 struct DrafterOpenConfig {
@@ -132,6 +174,22 @@ public:
         (void) pos0; (void) err; (void) ring;
         return true;
     }
+
+    /// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): feed one finished window's expert-tier
+    /// telemetry for `stream_id` - the stream's miss rate over the window (delta miss / delta look,
+    /// [0, 1], from CompositionHook::stream_expert_stats read BEFORE unbind_stream) and the
+    /// engine-level CPU-pool ms-per-row EWMA sample (Stats::ms_pool over the window's rows).  Base =
+    /// virtual no-op so every adapter stays link-safe; the adapters that carry the acceptance-
+    /// calibration state (ngram / hybrid) fold the per-stream miss EWMA here.  Pure host bookkeeping:
+    /// 0 B VRAM, 0 extra GPU sync, no plan or sampling effect of its own.
+    virtual void note_window_telemetry(int64_t stream_id, double miss_rate, double pool_ms_per_row) {
+        (void) stream_id; (void) miss_rate; (void) pool_ms_per_row;
+    }
+
+    /// The stream's folded miss EWMA (kMissEwmaPrior for a cold or unbound stream: the gate never
+    /// arms on a stream with no miss evidence).  Read BEFORE unbind_stream, the same law as
+    /// CompositionHook::stream_expert_stats; the base returns the cold prior (link-safe no-op).
+    virtual double stream_miss_ewma(int64_t stream_id) const { (void) stream_id; return kMissEwmaPrior; }
 
     /// Multi-stream ring management (no-ops for stateless / unbounded per-stream drafters).
     virtual void set_multi_mode(bool multi) { (void) multi; }
@@ -221,10 +279,15 @@ inline double specpilot_sreq(int C, const double W[9], double D_launch) {
     return (double) C * (dW + (C > 1 ? D_launch : 0.0)) / W[C];
 }
 
-/// Greedy marginal-utility allocation over C streams (1..4).
+/// Greedy marginal-utility allocation over C streams (1..4), with the optional per-stream
+/// marginal-cost scale `dW_scale` (the S2-MoE lossless miss gate, v0.3.3 Stage A 3b): the growth
+/// test prices stream i's step at dW_eff = dW * dW_scale[i].  An all-1.0 scale reproduces the
+/// un-scaled plan BIT-IDENTICALLY (dW * 1.0 == dW exactly in IEEE-754, and the D_launch term is
+/// never scaled), which is the shipped posture - the unit suite grades that identity, not a claim.
 inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int avail[4],
                                         const int cap_in[4], const double W[9],
-                                        int T_cap, double conf_floor, double D_launch) {
+                                        int T_cap, double conf_floor, double D_launch,
+                                        const double dW_scale[4]) {
     SpecPilotPlan pl;
     pl.C = C;
     int cap[4];
@@ -254,7 +317,10 @@ inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int a
         const double w0 = W[pl.T] > 0.0 ? W[pl.T] : 1.0;
         const double dW = std::max(5.0, W[pl.T + 1] - W[pl.T]);
         const bool first_draft = (pl.k[best] == 1);
-        const double add = dW + (first_draft && C > 1 ? D_launch : 0.0);
+        // §v0.3.3 Stage A 3b: the miss gate inflates the marginal row cost of the stream this step
+        // grows (dW_eff = dW * dW_scale[best]); the D_launch term is never scaled, and an all-1.0
+        // scale leaves `add` bit-identical to the un-scaled law.
+        const double add = dW * dW_scale[best] + (first_draft && C > 1 ? D_launch : 0.0);
         const double W_tot = w0 + (C > 1 ? (double) ndraft * D_launch : 0.0);
         if (!(bestS > pl.expected * add / W_tot && bestS >= conf_floor)) break;
         pl.k[best]++;
@@ -270,6 +336,16 @@ inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int a
             pl.order[b - 1] = y; pl.order[b] = x;
         }
     return pl;
+}
+
+/// Greedy marginal-utility allocation over C streams (1..4) - the un-scaled posture (the signature
+/// every pre-3b call site and unit test uses).  Delegates to the scaled overload with an all-1.0
+/// scale: bit-identical plans by the law above, one allocator body, no drift.
+inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int avail[4],
+                                        const int cap_in[4], const double W[9],
+                                        int T_cap, double conf_floor, double D_launch) {
+    static constexpr double kNoScale[4] = {1.0, 1.0, 1.0, 1.0};
+    return specpilot_allocate(C, p, avail, cap_in, W, T_cap, conf_floor, D_launch, kNoScale);
 }
 
 // ------------------------------------------------------------------ ISpecScheduler
@@ -423,12 +499,24 @@ public:
                              const int cap_rows[4]) override {
         const int T_cap = std::min(max_t_, 8);
         const double conf_floor = draft_conf_ > 0.0f ? (double) draft_conf_ : 0.0;
-        return specpilot_allocate(C, p, avail_rows, cap_rows, W_multi_, T_cap, conf_floor, D_multi_);
+        // §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale.  The default is all
+        // 1.0 - bit-identical to the un-scaled plan - and serve rewrites the array every multi
+        // window only when the gate is armed (SpecPilot on AND HG_SPECPILOT_MISS_GATE not =0).
+        return specpilot_allocate(C, p, avail_rows, cap_rows, W_multi_, T_cap, conf_floor, D_multi_,
+                                  miss_scale_);
     }
 
     double sreq(int C) const override {
         return specpilot_sreq(C, C <= 1 ? W_solo_ : W_multi_, C <= 1 ? D_solo_ : D_multi_);
     }
+
+    /// §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale for plan_multi.  All-1.0
+    /// (the default, and every value until serve arms the gate) reproduces the un-scaled plan
+    /// bit-identically; serve rewrites all four entries every multi window when the gate is armed.
+    void set_miss_scale(const double s[4]) {
+        for (int i = 0; i < 4; ++i) miss_scale_[i] = s[i];
+    }
+    const double* miss_scale() const { return miss_scale_; }
 
     void note_window(int conc_class, int rows, double ms_window) override {
         specpilot_note_window(conc_class <= 1 ? W_solo_ : W_multi_, rows, ms_window);
@@ -458,6 +546,9 @@ private:
     double W_multi_[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
     double D_solo_ = 0.0;
     double D_multi_ = 0.0;
+    // §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale (all-1.0 = the un-gated,
+    // bit-identical posture until serve arms the gate and rewrites it every multi window).
+    double miss_scale_[4] = {1.0, 1.0, 1.0, 1.0};
     int64_t rounds_ = 0, proposed_ = 0, accepted_ = 0;
     double ms_total_ = 0.0;
 };
