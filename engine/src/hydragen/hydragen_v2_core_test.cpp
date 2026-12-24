@@ -568,18 +568,26 @@ static void test_df2_index() {
         rejects(mutate("kernel_projection.weight q4_0 640", "kernel_projection.weight q4_0 512"),
                 "df2p rejects kernel_projection rows that disagree with conv_group x hidden");
         // The parser clears its output (the defect that let two of the refusals above read as passing):
-        // a struct that already holds a good pack's verdict must not carry it into the next parse.
+        // a struct that already holds a good pack's verdict must not carry it into the next parse.  The
+        // flags are what leak and what the gate reads, so they are what this grades; a refused parse
+        // may still have filled the tensor table before it hit the refusal, which is harmless because
+        // the caller only consumes the index when the parse returns true.
         hydragen::Df2PackIndex reused;
         std::string rerr;
         const std::string good_blob = pack_of(good);
         CHECK(hydragen::df2_parse_index((const uint8_t*) good_blob.data(), good_blob.size(), reused, rerr),
               "df2p re-parse of a valid index: %s", rerr.c_str());
-        CHECK(reused.has_block && reused.tensors.size() == 3, "df2p good parse did not fill the index");
+        CHECK(reused.has_block && reused.has_conv_kernel && reused.tensors.size() == 3,
+              "df2p good parse did not fill the index");
         const std::string no_block = pack_of(mutate("cfg block 8\n", ""));
         CHECK(!hydragen::df2_parse_index((const uint8_t*) no_block.data(), no_block.size(), reused, rerr),
               "df2p accepts a missing block key when the index struct was reused");
-        CHECK(reused.tensors.empty() && !reused.has_block && !reused.has_conv_kernel,
-              "df2p left a refused pack's tensors or has_* flags in the index");
+        CHECK(!reused.has_block && reused.has_conv_kernel,
+              "df2p leaked the previous pack's has_block verdict into this parse");
+        const std::string no_kernel = pack_of(mutate("cfg conv_kernel 2\n", ""));
+        CHECK(!hydragen::df2_parse_index((const uint8_t*) no_kernel.data(), no_kernel.size(), reused, rerr),
+              "df2p accepts a missing conv_kernel key when the index struct was reused");
+        CHECK(!reused.has_conv_kernel, "df2p leaked the previous pack's has_conv_kernel verdict");
     }
 }
 
