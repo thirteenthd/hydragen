@@ -2658,6 +2658,11 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     }
     E.hook.unbind_stream(r.id);
     if (E.draft_on && E.drafter) E.drafter->unbind_stream(r.id);
+    // §v0.3.3 Stage A 3a-c (msg_42b92f7f199f): the ring mapper must forget a finished slot as well.  In a
+    // steady-state C = 2..3 rolling wave E.sp_multi stays true, so the mode-flip reset() never fires, and a
+    // dead slot left in the mapper is the LRU's stalest hold - the next assign() would evict a LIVE
+    // stream's ring instead of the dead slot's and hand a running stream a ring another stream still owns.
+    if (E.specpilot) E.sp_rings.release(r.id);
     // §358 (b): sealed pages go back THROUGH the radix, never via bare release_page.  The bare release left
     // every sealed key filed against a slot that was still mapped (refcount 0, cached) - and the next
     // conversation's alloc_page recycled exactly those slots for its own bytes.  The previous conversation's
@@ -4674,9 +4679,10 @@ bool run_window(Engine& E) {
         // The pool mode follows the live width: one decoding stream rides the solo ring (ring 0, the
         // M4-3A geometry, byte-identical posture); two to four ride their own rings and share one T
         // budget.  A mode flip drains the overlap round, bumps every ring epoch (O(1), no GPU work) and
-        // re-arms every turn.  (§v0.3.3 Stage A 3a amends this block: under SpecPilot the solo re-entry
-        // is disabled, the multi band is capped at sp_max_c, and the multi rings come from E.sp_rings -
-        // see the comments inside the branch below.)
+        // re-arms every turn.  (§v0.3.3 Stage A 3a amends this block, as re-ruled by msg_f617ff109b2f:
+        // the multi band is capped at sp_max_c, the multi rings come from E.sp_rings, and the legacy
+        // M4-2b conc_max <= 1 bar is dropped under SpecPilot so a stream that came back down to C = 1
+        // re-enters plan_solo() - see the comments inside the branch below.)
         if (E.specpilot && E.drafter) {
             // §v0.3.3 Stage A 3a-a: SpecPilot plans the band C = 2..sp_max_c (ping-pong owns C above the
             // ceiling), so the flip and the engage below are both capped at sp_max_c.

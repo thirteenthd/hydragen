@@ -72,6 +72,10 @@ public:
 
     bool bind_stream(int64_t stream_id, std::string& err) override;
     void unbind_stream(int64_t stream_id) override;
+    // §v0.3.3 Stage A 3b (msg_42b92f7f199f, ruling iii): per-stream miss telemetry for the standalone
+    // --drafter dflash2 arm, so the SpecPilot miss gate never reads a silent cold prior here.
+    void note_window_telemetry(int64_t stream_id, double miss_rate, double pool_ms_per_row) override;
+    double stream_miss_ewma(int64_t stream_id) const override;
 
     bool begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int ring = 0) override;
 

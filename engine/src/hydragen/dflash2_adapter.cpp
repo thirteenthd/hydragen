@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace hydragen {
@@ -158,7 +159,11 @@ bool validate_dflash2_taps(const std::vector<int>& pack_taps,
 
 struct Dflash2Adapter::Impl {
     Dflash2Drafter drafter;
-    std::unordered_set<int64_t> streams;
+    // §v0.3.3 Stage A 3b (msg_42b92f7f199f, ruling iii): the bound-stream set becomes a per-stream miss
+    // EWMA map.  Standalone --drafter dflash2 with --specpilot is an R3 live arm, and a drafter that
+    // answers stream_miss_ewma() with the cold prior would let the gate read 0.0 forever and never
+    // throttle a stream whose experts are missing.  Same prior and alpha as the ngram and hybrid folds.
+    std::unordered_map<int64_t, double> streams;
 };
 
 Dflash2Adapter::Dflash2Adapter() : impl_(std::make_unique<Impl>()) {}
@@ -180,6 +185,9 @@ TapSpec Dflash2Adapter::taps() const {
 }
 
 bool Dflash2Adapter::open(const DrafterOpenConfig& cfg, std::string& err) {
+    // open() is this adapter's session boundary (IDrafterAdapter has no close()), so a re-open starts with
+    // no per-stream telemetry instead of carrying the previous pack's EWMAs into the new one.
+    impl_->streams.clear();
     if (cfg.model_path.empty()) {
         err = "dflash2 adapter: --draft-model <DF2P pack> is required";
         return false;
@@ -268,12 +276,26 @@ bool Dflash2Adapter::open(const DrafterOpenConfig& cfg, std::string& err) {
 }
 
 bool Dflash2Adapter::bind_stream(int64_t stream_id, std::string&) {
-    impl_->streams.insert(stream_id);
+    impl_->streams.try_emplace(stream_id, kMissEwmaPrior);   // a re-bind keeps a live stream's EWMA
     return true;
 }
 
 void Dflash2Adapter::unbind_stream(int64_t stream_id) {
     impl_->streams.erase(stream_id);
+}
+
+// §v0.3.3 Stage A 3b (ruling iii): the miss-EWMA fold for the standalone dflash2 arm.  The engine folds
+// every window's tier counters through here; pool_ms_per_row stays engine-level telemetry (serve keeps
+// that EWMA and the census readout), so the adapter stores only the per-stream miss rate.
+void Dflash2Adapter::note_window_telemetry(int64_t stream_id, double miss_rate, double) {
+    auto it = impl_->streams.find(stream_id);
+    if (it == impl_->streams.end()) return;
+    it->second = miss_rate_ewma_step(it->second, miss_rate);
+}
+
+double Dflash2Adapter::stream_miss_ewma(int64_t stream_id) const {
+    auto it = impl_->streams.find(stream_id);
+    return it == impl_->streams.end() ? kMissEwmaPrior : it->second;
 }
 
 bool Dflash2Adapter::begin_turn(int64_t, const int32_t* prompt_tokens, int64_t n_tokens, int ring) {

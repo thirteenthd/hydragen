@@ -1873,10 +1873,29 @@ static void test_stagea3b_miss_gate() {
         hy.note_window_telemetry(7, 1.0, 1.0);   // unbound: nothing to fold
         CHECK(hy.stream_miss_ewma(7) == hydragen::kMissEwmaPrior, "hybrid unbound stream is not at the prior");
     }
-    // (h) Base-adapter link safety: a drafter with NO override still links (every pre-3b adapter -
-    // dflash2 included - keeps compiling against the new virtuals): the base fold is a no-op and the
+    {   // Ruling (iii) (msg_42b92f7f199f): standalone --drafter dflash2 with --specpilot is an R3 live arm,
+        // so it folds too - it must not answer the cold prior for a stream that is actually bound, or the
+        // gate reads 0.0 forever on that arm.  No pack is opened: the fold is host bookkeeping on the
+        // bound-stream map, which is exactly what the gate reads.
+        hydragen::Dflash2Adapter df;
+        std::string err;
+        CHECK(df.bind_stream(0, err), "dflash2 bind: %s", err.c_str());
+        CHECK(df.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "dflash2 cold stream is not at the prior");
+        df.note_window_telemetry(0, 1.0, 1.0);
+        CHECK(df.stream_miss_ewma(0) == 0.25, "dflash2 first all-miss fold is not 0.25");
+        df.note_window_telemetry(0, 1.0, 1.0);
+        CHECK(df.stream_miss_ewma(0) == 0.4375, "dflash2 second all-miss fold is not 0.4375");
+        CHECK(hydragen::specpilot_miss_scale(df.stream_miss_ewma(0)) > 1.0,
+              "dflash2 miss scale does not arm above the threshold");
+        df.unbind_stream(0);
+        CHECK(df.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "dflash2 unbind did not drop the EWMA");
+        df.note_window_telemetry(0, 1.0, 1.0);   // unbound: nothing to fold, no crash
+        CHECK(df.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "dflash2 fold landed on an unbound stream");
+    }
+    // (h) Base-adapter link safety: a drafter with NO override still links (the NullDrafter stands in for
+    // any adapter that does not override the two telemetry virtuals): the base fold is a no-op and the
     // base read returns the cold prior, so the gate never arms on such a drafter and its plans stay
-    // bit-identical to the un-gated posture.
+    // bit-identical to the un-gated posture.  dflash2 no longer belongs to that class (ruling iii).
     {
         struct NullDrafter final : hydragen::IDrafterAdapter {
             const char* name() const override { return "null"; }
