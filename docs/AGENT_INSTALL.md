@@ -86,8 +86,10 @@ The four canonical presets (exact slugs the installers accept; the legacy tier a
 - `qwen4-35b-a3b-ud-iq3_xxs` — *recommended fast start*: direct 2-shard `--gguf` from
   `unsloth/Qwen4-35B-A3B-GGUF`, zero pack build, no external tokenizer (the `qwen4` tokenizer is read
   from the GGUF). The published GGUF carries an embedded MTP (`nextn`) block; with `--drafter auto`
-  (the installer default) and no DFlash2 pack under `<model-dir>/dflash2/`, the engine resolves
-  drafting to the zero-VRAM ngram leg.
+  (the installer default) and no DFlash2 pack under `<model-dir>/dflash2/`, the engine pairs that MTP
+  block with the ngram drafter and runs the pair as `hybrid`: the `mtp` leg proposes candidate
+  continuations from the model's own next block, the ngram leg covers the rest, and neither needs an
+  extra download or an extra model in VRAM.
 - `qwen3.8-flash-next-iq3_xxs` — 100B-class routed-expert MoE, pack layout: `hf download` of the
   published shards plus `engine/tools/iq_pack.py` to build the pack (both run automatically under
   `--download-models` / `-DownloadModels`); an optional DFlash2 `.pack` under `<model-dir>/dflash2/`
@@ -108,6 +110,11 @@ hand):**
   `HG_HOST_EXPERT_PIN_MIB` in `hydragen.json`'s `"env"` block (clamped to 8192–24576 MiB; a 32 GB host
   pins 16384 MiB).
 - 64 GB+ hosts keep the default full host-RAM expert arena (no `HG_HOST_EXPERT_MODE` key).
+- MTP drafting residency (`HG_MTP_EXPERTS_VRAM`, engine default `auto`, and the installer does not
+  write this key): on cards with less than 20480 MiB of total VRAM the MTP experts stay in host RAM,
+  which is what keeps drafting free on a 12 GB card. At 20480 MiB or more they move into VRAM only
+  when at least 1 GiB would still be free after them. Set `1` or `0` to force either side; `auto`
+  follows the card.
 
 **Windows WDDM notes (large-RAM hosts, `>= 96–128 GB`):**
 

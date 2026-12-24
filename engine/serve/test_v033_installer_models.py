@@ -268,6 +268,13 @@ class AgentInstallPlaybookTests(unittest.TestCase):
             self.assertIn(preset, doc, f"AGENT_INSTALL.md must name the {preset} preset")
         for token in ("--dry-run", "-DryRun", "/health", "/v1/models", "--expert-profile"):
             self.assertIn(token, doc, f"AGENT_INSTALL.md must mention {token!r}")
+        # Stage B (v0.3.3): the doc must describe the drafting posture that actually ships - the
+        # hybrid pairing of the GGUF's embedded MTP block with ngram, and the residency switch -
+        # and must not keep the pre-Stage-B ngram-only fallback sentence.
+        for token in ("`mtp`", "`hybrid`", "HG_MTP_EXPERTS_VRAM", "20480 MiB"):
+            self.assertIn(token, doc, f"AGENT_INSTALL.md must name {token!r} (Stage B drafting)")
+        self.assertNotIn("zero-VRAM ngram leg", doc,
+                         "AGENT_INSTALL.md still claims the pre-Stage-B ngram-only fallback")
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("docs/AGENT_INSTALL.md", readme, "README.md must link docs/AGENT_INSTALL.md")
 
