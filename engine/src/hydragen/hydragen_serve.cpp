@@ -4963,6 +4963,14 @@ bool run_window(Engine& E) {
                 }
                 E.sp_rings.reset();
             } else {
+            // §v0.3.3 Stage A 3a-b (msg_f617ff109b2f), literal clause: the solo feed needs a window that
+            // really holds ONE stream.  A window can hold several streams while the planner declines multi
+            // for it (row budget, band, plan_multi returning 0); feeding that window's last group at ring 0
+            // would hand a stream that is not solo a solo transcript, which is the aliasing the ruling's
+            // one_slot clause exists to prevent.  Same computation as the SpecPilot-off branch below.
+            bool sp_one_slot = true;
+            for (size_t q = 1; q < wrows.size(); ++q)
+                if (wrows[q].stream_id != wrows[0].stream_id) { sp_one_slot = false; break; }
             while (fi < wrows.size()) {
                 size_t fj = fi;
                 while (fj < wrows.size() && wrows[fj].stream_id == wrows[fi].stream_id) ++fj;
@@ -4973,7 +4981,7 @@ bool run_window(Engine& E) {
                 // §v0.3.3 Stage A 3a-c: the multi ring comes from the mapper, never the slot id - the
                 // feed and the spec round must name the SAME ring for a stream.  A solo window has one
                 // stream, so it rides ring 0 and never enters the mapper.
-                const bool feed = E.sp_multi || fj == wrows.size();
+                const bool feed = E.sp_multi || sp_one_slot;
                 if (feed) {
                     const int ring = E.sp_multi ? E.sp_rings.assign(fr.id, E.sp_ring_round) : 0;
                     if (!fr.df_started) df_begin(E, fr, ring);
