@@ -5411,6 +5411,10 @@ int main(int argc, char** argv) {
         dcfg.native_embed = (void*) &E.mc.embed();
         dcfg.native_head = (const void*) &E.mc.head();
         dcfg.allow_neural_fallback = allow_neural_fallback;
+        // §v0.3.3 Stage B: the MTP adapter reads the target's OWN blk.<mtp>.* tensors, so it is the one
+        // drafter that gets the target shard list; every other drafter keeps the defaulted-empty
+        // vector (the dflash2/ngram/hybrid paths never read it - their boot stays byte-identical).
+        if (draft_req == "mtp") dcfg.target_shards = mc.native_shards;
         if (!E.drafter->open(dcfg, E.err)) {
             std::fprintf(stderr, "ERR drafter open (%s): %s\n", draft_req.c_str(), E.err.c_str());
             return 3;

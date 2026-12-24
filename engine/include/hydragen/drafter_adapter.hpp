@@ -121,6 +121,10 @@ struct DrafterOpenConfig {
     void* native_embed = nullptr;     ///< opaque strata::core::NativeEmbed* (optional)
     const void* native_head = nullptr;///< opaque const strata::core::NativeHead* (optional)
     bool allow_neural_fallback = false; ///< M11-C (--drafter auto): gracefully fall back to zero-VRAM ngram if neural pack is incompatible
+    // §v0.3.3 Stage B: the target model's GGUF shards, for the MTP adapter's direct backend (it reads
+    // the target's OWN blk.<mtp>.* tensors; cfg.model_path names a standalone pack instead).  Empty
+    // for every other drafter; the MTP adapter refuses when BOTH are empty.
+    std::vector<std::string> target_shards;
 };
 
 /// Per-round inputs for IDrafterAdapter::draft_launch().

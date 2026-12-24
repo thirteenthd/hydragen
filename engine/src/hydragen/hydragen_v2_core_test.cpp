@@ -16,6 +16,7 @@
 #include "hydragen/vram_pool.hpp"
 #include "hydragen/composition.hpp"
 #include "hydragen/drafter_adapter.hpp"
+#include "hydragen/mtp_adapter.hpp"  // §v0.3.3 Stage B: the clean-sheet MTP draft adapter ([mtp *] fixtures)
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/dflash2_adapter.hpp"
 #include "hydragen/ngram_suffix_adapter.hpp"
@@ -9335,6 +9336,408 @@ static void test_v032_state_io_live_stats() {
     OK("v0.3.2: StateIOService live RAM occupancy getters (disabled, spill, dedup, page/manifest LRU eviction, close()==0, 0 leaks) verified");
 }
 
+// ---------------------------------------------------------------- §v0.3.3 Stage B: the MTP adapter
+//
+// Five CPU-only fixtures for the clean-sheet MTP draft adapter (mtp_adapter.hpp/.cpp).  The synthetic
+// geometry is the MEASURED Qwen4-35B-A3B MTP layer (blk.40.*): N=2048, FF=512, NE=256, K=8, HC=4,
+// hc_lr=256, head_dim=256, n_head=16, n_head_kv=2, n_rot=64 -> H = hc_dim() = 8192.  No fixture
+// opens a pack or touches CUDA: the residency law, the shape gate, the name map, the telemetry fold
+// and the registry/geometry arms all grade the shipped pure code.
+
+static hydragen::MtpGeometry mtp_fixture_geometry() {
+    hydragen::MtpGeometry g;
+    g.n_embd = 2048;
+    g.n_ff = 512;
+    g.n_expert = 256;
+    g.k_expert = 8;
+    g.hc = 4;
+    g.hc_lr = 256;
+    g.head_dim = 256;
+    g.n_head = 16;
+    g.n_head_kv = 2;
+    g.n_rot = 64;
+    return g;
+}
+
+static const hydragen::MtpGateIssue* mtp_find_issue(const std::vector<hydragen::MtpGateIssue>& issues,
+                                                    const std::string& tensor) {
+    for (const auto& i : issues)
+        if (i.tensor == tensor) return &i;
+    return nullptr;
+}
+
+// (1) The corrected residency law (msg_f0c3b9882199): HG_MTP_EXPERTS_VRAM auto|1|0, the 20480 MiB
+// floor (STRICT), the 1 GiB headroom, each term converted exactly once.
+static void test_mtp_residency() {
+    using hydragen::MtpExpertsResidency;
+    using hydragen::MtpResidencyMode;
+    const uint64_t mib = hydragen::kMibBytes;
+    const uint64_t gib = hydragen::kGibBytes;
+    // (a) the constants: the law's two terms, at their own units.
+    CHECK(hydragen::kMtpResidencyAutoFloorMiB == 20480, "the auto floor is not 20480 MiB");
+    CHECK(hydragen::kMtpResidencyHeadroomBytes == 1ull * gib, "the headroom is not 1 GiB");
+    // (b) the parse arms: auto (and the empty default) | 1 | 0, nothing else.
+    {
+        MtpResidencyMode m = MtpResidencyMode::ForceVram;  // a displaced value proves the parse wrote
+        CHECK(hydragen::mtp_residency_mode_parse("auto", m) && m == MtpResidencyMode::Auto, "\"auto\" did not parse");
+        CHECK(hydragen::mtp_residency_mode_parse("", m) && m == MtpResidencyMode::Auto, "empty did not read as auto");
+        CHECK(hydragen::mtp_residency_mode_parse("1", m) && m == MtpResidencyMode::ForceVram, "\"1\" did not force VRAM");
+        CHECK(hydragen::mtp_residency_mode_parse("0", m) && m == MtpResidencyMode::ForceHost, "\"0\" did not force host");
+        CHECK(!hydragen::mtp_residency_mode_parse("AUTO", m), "\"AUTO\" must not parse (the value is case-exact)");
+        CHECK(!hydragen::mtp_residency_mode_parse("2", m), "\"2\" must not parse");
+        CHECK(!hydragen::mtp_residency_mode_parse("true", m), "\"true\" must not parse");
+        CHECK(!hydragen::mtp_residency_mode_parse(" auto", m), "\" auto\" must not parse");
+    }
+    // (c) the forced modes ignore the card state entirely.
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::ForceVram, 0, 0, 0) == MtpExpertsResidency::Vram,
+          "force VRAM on a dead card must still answer VRAM");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::ForceHost, 1000000, 1024ull * gib, 0) ==
+              MtpExpertsResidency::Host,
+          "force host with abundant free VRAM must still answer host");
+    // (d) the auto ladder: the ms01 arm first - a 12 GB card keeps 100% of its trunk ExpertCache.
+    const uint64_t e432 = 432ull * mib;  // backend 1's native-Q4_K form at the measured geometry
+    const uint64_t e675 = 675ull * mib;  // the Flash-Next pack's experts.bin
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 12288, (17ull * gib) / 2, e432) ==
+              MtpExpertsResidency::Host,
+          "ms01 arm: 12288 MiB card with 8.5 GiB free must stay host (under the floor)");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 12288, 100ull * gib, e675) ==
+              MtpExpertsResidency::Host,
+          "abundant free VRAM must not lift a card under the floor");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 16384, 100ull * gib, e675) ==
+              MtpExpertsResidency::Host,
+          "16384 MiB is still under the floor");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 20479, 1000ull * gib, 0) ==
+              MtpExpertsResidency::Host,
+          "20479 MiB is under the floor (the comparison is strict)");
+    // (e) the boundary: at the floor, VRAM needs free >= expert + 1 GiB, to the byte.
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 20480, e432 + gib, e432) ==
+              MtpExpertsResidency::Vram,
+          "exactly expert + 1 GiB free at the floor must take VRAM (>= holds)");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 20480, e432 + gib - 1, e432) ==
+              MtpExpertsResidency::Host,
+          "one byte short of the headroom must stay host");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 20480, e675 + gib, e675) ==
+              MtpExpertsResidency::Vram,
+          "the Flash-Next 675 MiB reproduction at the floor must take VRAM");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 24576, e432 + gib + mib, e432) ==
+              MtpExpertsResidency::Vram,
+          "24576 MiB with the headroom covered must take VRAM");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 24576, e432 + gib - 1, e432) ==
+              MtpExpertsResidency::Host,
+          "24576 MiB one byte short must stay host");
+    OK("mtp residency: auto|1|0 parse (case-exact, empty=auto), forced modes ignore the card, the 20480 MiB "
+       "floor is strict (12288/16384/20479 host), the 1 GiB headroom holds to the byte at the floor "
+       "(432 and 675 MiB arms), above it VRAM iff covered");
+}
+
+// (2) The blk.40.* fail-closed gate: the measured 30-name table (26 required + 4 indexer skips) is
+// accepted; every corruption refuses BY NAME with the expected shape.
+static void test_mtp_gate() {
+    const hydragen::MtpGeometry g = mtp_fixture_geometry();
+    const std::string p = "blk.40.";
+    const auto table = hydragen::mtp_gate_table(g, p);
+    const auto skipped = hydragen::mtp_gate_skipped(p);
+    CHECK(table.size() == 26, "the gate table is not 26 tensors (%zu)", table.size());
+    CHECK(skipped.size() == 4, "the skip list is not 4 indexer tensors (%zu)", skipped.size());
+    // The measured table: the 26 required at their geometry-derived shapes + the 4 indexer tensors
+    // (shapes present, never graded - the indexer is skipped with a logged line).
+    auto full_views = [&]() {
+        std::vector<hydragen::MtpTensorView> views;
+        for (const auto& [name, shape] : table) views.push_back({name, shape, 18 /*IQ3_XXS*/});
+        views.push_back({p + "indexer.k_norm.weight", {128}, 0});
+        views.push_back({p + "indexer.k_proj.weight", {2048, 128}, 30});
+        views.push_back({p + "indexer.q_norm.weight", {128}, 0});
+        views.push_back({p + "indexer.q_proj.weight", {2048, 512}, 30});
+        return views;
+    };
+    {
+        std::vector<std::string> skip_out;
+        std::vector<hydragen::MtpGateIssue> issues;
+        const auto views = full_views();
+        CHECK(hydragen::mtp_gate_check(g, p, views, skip_out, issues),
+              "the 30-name table must be accepted (%zu issues)", issues.size());
+        CHECK(skip_out.size() == 4 && issues.empty(), "the indexer skips were not all collected");
+    }
+    // Each refusal names the tensor and carries both shapes.  One corruption -> exactly one issue.
+    auto refuse = [&](const std::vector<hydragen::MtpTensorView>& views, const std::string& want,
+                      const char* why) {
+        std::vector<std::string> skip_out;
+        std::vector<hydragen::MtpGateIssue> issues;
+        CHECK(!hydragen::mtp_gate_check(g, p, views, skip_out, issues), why);
+        CHECK(issues.size() == 1, "%s: expected exactly one issue (%zu)", why, issues.size());
+        const auto* i = mtp_find_issue(issues, want);
+        CHECK(i != nullptr, "%s: the issue does not name %s", why, want.c_str());
+        if (i) CHECK(!i->expected.empty() && !i->got.empty(), "%s: the issue lacks a shape pair", why);
+    };
+    {   // (a) a missing required tensor: nextn.eh_proj.weight.
+        auto views = full_views();
+        views.erase(std::remove_if(views.begin(), views.end(),
+                                   [&](const hydragen::MtpTensorView& t) { return t.name == p + "nextn.eh_proj.weight"; }),
+                    views.end());
+        refuse(views, p + "nextn.eh_proj.weight", "a missing nextn.eh_proj.weight must refuse");
+    }
+    {   // (b) hc_attn_down_inject with 256 columns instead of LR+HC = 260.
+        auto views = full_views();
+        for (auto& t : views)
+            if (t.name == p + "hc_attn_down_inject.weight") t.shape = {8192, 256};
+        refuse(views, p + "hc_attn_down_inject.weight", "a 256-column hc_attn_down_inject must refuse");
+    }
+    {   // (c) attn_q at n_head*head_dim columns instead of 2*n_head*head_dim.
+        auto views = full_views();
+        for (auto& t : views)
+            if (t.name == p + "attn_q.weight") t.shape = {2048, 16 * 256};
+        refuse(views, p + "attn_q.weight", "an attn_q at n_head*head_dim must refuse");
+    }
+    {   // (d) ffn_gate_exps as a 2-D tensor instead of the 3-D {N, FF, NE}.
+        auto views = full_views();
+        for (auto& t : views)
+            if (t.name == p + "ffn_gate_exps.weight") t.shape = {2048, 512};
+        refuse(views, p + "ffn_gate_exps.weight", "a 2-D ffn_gate_exps must refuse");
+    }
+    {   // (e) nextn.hnorm at N instead of hc_dim.
+        auto views = full_views();
+        for (auto& t : views)
+            if (t.name == p + "nextn.hnorm.weight") t.shape = {2048};
+        refuse(views, p + "nextn.hnorm.weight", "an hnorm at N instead of hc_dim must refuse");
+    }
+    {   // (f) an unknown tensor and (g) a duplicate both refuse by name.
+        auto views = full_views();
+        views.push_back({p + "bogus.weight", {1}, 0});
+        refuse(views, p + "bogus.weight", "an unknown tensor must refuse");
+        auto views2 = full_views();
+        views2.push_back({p + "attn_q.weight", {2048, 8192}, 18});
+        refuse(views2, p + "attn_q.weight", "a duplicate tensor must refuse");
+    }
+    OK("mtp gate: the measured 30-name blk.40.* table (26 required + 4 indexer skips) accepted; a missing "
+       "eh_proj, a 256-column down_inject, an n_head*head_dim attn_q, a 2-D ffn_gate_exps, an hnorm at N, "
+       "an unknown tensor and a duplicate each refuse BY NAME with both shapes");
+}
+
+// (5) The written-down Qwen4 <-> dense-contract name map: 29 rows (26 dense-contract rows from 23
+// sources - eh_proj and the two down_inject tensors split into two rows each - plus the 3 blob rows),
+// enforced against the gate table, and a renamed source refuses by name at the gate.
+static void test_mtp_name_map() {
+    const hydragen::MtpGeometry g = mtp_fixture_geometry();
+    const std::string p = "blk.40.";
+    const int64_t N = 2048, FF = 512, NE = 256, HC = 4, LR = 256, H = 8192;
+    const auto map = hydragen::mtp_name_map(g, p);
+    // (a) the map's shape: 29 rows, 26 unique sources (= the gate table's 26), 26 dense destinations,
+    // 3 blob rows with no dense name.
+    CHECK(map.size() == 29, "the name map is not 29 rows (%zu)", map.size());
+    std::map<std::string, int> srcs, dests;
+    size_t blob_rows = 0;
+    for (const auto& r : map) {
+        srcs[r.source] += 1;
+        if (r.kind == "blob") {
+            blob_rows += 1;
+            CHECK(r.dense.empty(), "a blob row must carry no dense name (%s)", r.source.c_str());
+        } else {
+            CHECK(!r.dense.empty(), "a dense row must carry a dense name (%s)", r.source.c_str());
+            dests[r.dense] += 1;
+        }
+    }
+    CHECK(blob_rows == 3, "the blob rows are not 3 (%zu)", blob_rows);
+    CHECK(srcs.size() == 26, "the map's sources are not the 26 gate-table tensors (%zu)", srcs.size());
+    CHECK(dests.size() == 26, "the dense destinations are not 26 (%zu)", dests.size());
+    // (b) the destinations are EXACTLY the 26 dense-contract names, each once - written down here
+    // independently of the adapter, so the fixture grades the map against the contract, not a copy.
+    const char* contract[] = {
+        "pre_fc_norm_embedding.weight",        "pre_fc_norm_hidden.weight",
+        "self_attn.q_norm.weight",             "self_attn.k_norm.weight",
+        "attn_hyper_connection.hc_norm.weight", "mlp_hyper_connection.hc_norm.weight",
+        "hyper_connection_mixer.hc_norm.weight", "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.input_mix_weight_up.weight", "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.input_mix_weight_down.weight", "mlp_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",  "hyper_connection_mixer.input_mix_weight_down.weight",
+        "hyper_connection_mixer.input_mix_weight_up.weight", "mlp.gate.weight",
+        "mlp.shared_expert_gate.weight",       "fc_embedding.weight",
+        "fc_hidden.weight",                    "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",             "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",             "mlp.shared_expert.gate_proj.weight",
+        "mlp.shared_expert.up_proj.weight",    "mlp.shared_expert.down_proj.weight"};
+    for (const char* c : contract) {
+        const auto it = dests.find(c);
+        CHECK(it != dests.end() && it->second == 1, "contract name %s is missing or duplicated", c);
+    }
+    // (c) the split law: eh_proj -> fc_embedding + fc_hidden (both {N,N} q8_0); each down_inject ->
+    // an input_mix_weight_down {LR,H} + a block_inject {HC,H}, both bf16.
+    auto row = [&](const std::string& source, const std::string& part) -> const hydragen::MtpNameMapRow* {
+        for (const auto& r : map)
+            if (r.source == source && r.part == part) return &r;
+        return nullptr;
+    };
+    const auto* eh_e = row(p + "nextn.eh_proj.weight", "embedding");
+    const auto* eh_h = row(p + "nextn.eh_proj.weight", "hidden");
+    CHECK(eh_e && eh_h, "nextn.eh_proj.weight must carry an embedding and a hidden row");
+    if (eh_e && eh_h) {
+        CHECK(eh_e->dense == "fc_embedding.weight" && eh_e->rows == N && eh_e->cols == N && eh_e->kind == "q8_0",
+              "the eh_proj embedding row is wrong (%s %lldx%lld %s)", eh_e->dense.c_str(), (long long) eh_e->rows,
+              (long long) eh_e->cols, eh_e->kind.c_str());
+        CHECK(eh_h->dense == "fc_hidden.weight" && eh_h->rows == N && eh_h->cols == N && eh_h->kind == "q8_0",
+              "the eh_proj hidden row is wrong (%s %lldx%lld %s)", eh_h->dense.c_str(), (long long) eh_h->rows,
+              (long long) eh_h->cols, eh_h->kind.c_str());
+    }
+    for (const auto& di : {std::pair<std::string, std::string>{p + "hc_attn_down_inject.weight", "attn_hyper_connection"},
+                                               {p + "hc_ffn_down_inject.weight", "mlp_hyper_connection"}}) {
+        const auto* d = row(di.first, "down");
+        const auto* i = row(di.first, "inject");
+        CHECK(d && i, "%s must carry a down and an inject row", di.first.c_str());
+        if (!d || !i) continue;
+        CHECK(d->dense == di.second + ".input_mix_weight_down.weight" && d->rows == LR && d->cols == H &&
+                  d->kind == "bf16",
+              "%s down row is wrong (%s %lldx%lld %s)", di.first.c_str(), d->dense.c_str(), (long long) d->rows,
+              (long long) d->cols, d->kind.c_str());
+        CHECK(i->dense == di.second + ".block_inject_weight.weight" && i->rows == HC && i->cols == H &&
+                  i->kind == "bf16",
+              "%s inject row is wrong (%s %lldx%lld %s)", di.first.c_str(), i->dense.c_str(), (long long) i->rows,
+              (long long) i->cols, i->kind.c_str());
+    }
+    // (d) the blob law: the three ffn_*_exps rows carry the GGUF dims and no dense name.
+    const auto* bg = row(p + "ffn_gate_exps.weight", "gate");
+    const auto* bu = row(p + "ffn_up_exps.weight", "up");
+    const auto* bd = row(p + "ffn_down_exps.weight", "down");
+    CHECK(bg && bu && bd, "the three blob rows are missing");
+    if (bg && bu && bd) {
+        CHECK(bg->rows == N && bg->cols == FF && bu->rows == N && bu->cols == FF && bd->rows == FF && bd->cols == N,
+              "the blob rows' GGUF dims are wrong");
+    }
+    // (e) the shipped map enforces against the gate table - with the real prefix and prefix-free
+    // (the relation check is shape-only).
+    {
+        std::vector<hydragen::MtpGateIssue> issues;
+        CHECK(hydragen::mtp_name_map_check(g, p, issues), "the name map does not enforce (%zu issues)",
+              issues.size());
+    }
+    {
+        std::vector<hydragen::MtpGateIssue> issues;
+        CHECK(hydragen::mtp_name_map_check(g, "", issues), "the prefix-free name map check failed (%zu issues)",
+              issues.size());
+    }
+    // (f) a renamed source refuses BY NAME at the gate: the map's source IS the gate table's name, so
+    // a file that renamed attn_q.weight loses the required tensor and gains an unknown one.
+    {
+        auto views = std::vector<hydragen::MtpTensorView>();
+        for (const auto& [name, shape] : hydragen::mtp_gate_table(g, p)) {
+            if (name == p + "attn_q.weight")
+                views.push_back({p + "q_proj.weight", shape, 18});  // the rename
+            else
+                views.push_back({name, shape, 18});
+        }
+        std::vector<std::string> skip_out;
+        std::vector<hydragen::MtpGateIssue> issues;
+        CHECK(!hydragen::mtp_gate_check(g, p, views, skip_out, issues), "a renamed attn_q must refuse");
+        CHECK(mtp_find_issue(issues, p + "attn_q.weight") != nullptr, "the refusal does not name the lost attn_q");
+        CHECK(mtp_find_issue(issues, p + "q_proj.weight") != nullptr, "the refusal does not name the unknown rename");
+    }
+    OK("mtp name map: 29 rows (26 dense rows from 23 sources - eh_proj and both down_inject tensors "
+       "split in two - plus 3 blob rows), destinations are exactly the 26 contract names each once, "
+       "the split/blob laws hold, mtp_name_map_check enforces prefix-free, a renamed source refuses by name");
+}
+
+// (3) The dflash2 telemetry law WITHOUT a pack opened: the prior arms on bind, the fold steps with
+// miss_rate_ewma_step, the gate straddle at 0.35, unbound streams are no-ops at the prior.
+static void test_mtp_telemetry() {
+    hydragen::MtpAdapter ad;  // never opened: no pack, no CUDA - telemetry must still work
+    std::string err;
+    CHECK(ad.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "an unbound stream must read the prior");
+    CHECK(ad.bind_stream(0, err), "bind without open must succeed: %s", err.c_str());
+    CHECK(ad.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "bind must arm the cold prior");
+    ad.note_window_telemetry(0, 1.0, 0.0);
+    CHECK(ad.stream_miss_ewma(0) == 0.25, "the first all-miss window must fold to 0.25 (got %f)",
+          ad.stream_miss_ewma(0));
+    ad.note_window_telemetry(0, 1.0, 0.0);
+    const double e2 = ad.stream_miss_ewma(0);
+    CHECK(e2 == 0.4375, "the second all-miss window must fold to 0.4375 (got %f)", e2);
+    // The gate straddle: the first window stays under the 0.35 threshold, the second crosses it, and
+    // the marginal-cost scale rises with the EWMA (cold stays EXACTLY 1.0 - the un-gated plan).
+    CHECK(0.25 <= hydragen::kSpecPilotMissThreshold && e2 > hydragen::kSpecPilotMissThreshold,
+          "two all-miss windows did not straddle the gate threshold");
+    CHECK(hydragen::specpilot_miss_scale(e2) > 1.0 && hydragen::specpilot_miss_scale(0.0) == 1.0,
+          "the miss-gate scale did not follow the EWMA");
+    // A re-bind keeps the live EWMA (the try_emplace law: a re-bind never displaces).
+    CHECK(ad.bind_stream(0, err), "re-bind must succeed: %s", err.c_str());
+    CHECK(ad.stream_miss_ewma(0) == 0.4375, "re-bind displaced the live EWMA");
+    // Unbound streams: the fold is a no-op and the read stays at the prior.
+    ad.note_window_telemetry(7, 1.0, 0.0);
+    CHECK(ad.stream_miss_ewma(7) == hydragen::kMissEwmaPrior, "an unbound stream's fold must be a no-op");
+    // Unbind erases: the stream is back to the cold prior.
+    ad.unbind_stream(0);
+    CHECK(ad.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "unbind must erase the stream's EWMA");
+    OK("mtp telemetry (no pack opened): prior on bind, 0.25 then 0.4375 folds (straddling the 0.35 gate), "
+       "scale 1.0 cold, re-bind keeps the EWMA, unbound folds are no-ops, unbind erases");
+}
+
+// (4) The registry arm and the geometry derivation on the synthetic Qwen4 geometry.
+static void test_mtp_registry_geometry() {
+    // (a) register_builtin_drafters() registers "mtp"; it creates cleanly and its pre-open taps are
+    // CPU-safe (no layer named, no CUDA).
+    hydragen::register_builtin_drafters();
+    CHECK(hydragen::DrafterRegistry::instance().has("mtp"), "register_builtin_drafters did not register \"mtp\"");
+    auto ad = hydragen::DrafterRegistry::instance().create("mtp");
+    CHECK(ad != nullptr, "create(\"mtp\") returned null");
+    if (ad) {
+        CHECK(std::string(ad->name()) == "mtp", "the created adapter's name is not \"mtp\"");
+        const auto ts = ad->taps();
+        CHECK(ts.hidden_states && ts.needs_vocab_taps, "pre-open taps must still ask for the trunk taps");
+        CHECK(ts.max_draft_tokens == 7, "the draft ceiling is not 7");
+        CHECK(ts.layers.empty(), "pre-open taps must not name a trunk layer");
+    }
+    // (b) the derivation on the synthetic geometry: every field lands, H = hc * N.
+    auto synth = []() {
+        hydragen::RuntimeGeometry rg;
+        rg.n_layers = 4;
+        rg.n_mtp_layers = 1;
+        rg.n_embd = 2048;
+        rg.n_ff = 512;
+        rg.n_ff_shared = 512;
+        rg.n_expert = 256;
+        rg.n_expert_used = 8;
+        rg.hc = 4;
+        rg.hc_lr = 256;
+        rg.head_dim = 256;
+        rg.n_head = 16;
+        rg.n_head_kv = 2;
+        rg.n_rot = 64;
+        return rg;
+    };
+    {
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(hydragen::mtp_geometry_from_runtime(synth(), g, err), "the synthetic Qwen4 geometry refused: %s",
+              err.c_str());
+        CHECK(g.n_embd == 2048 && g.n_ff == 512 && g.n_expert == 256 && g.k_expert == 8 && g.hc == 4 &&
+                  g.hc_lr == 256 && g.head_dim == 256 && g.n_head == 16 && g.n_head_kv == 2 && g.n_rot == 64 &&
+                  g.hc_dim() == 8192,
+              "the derived geometry is wrong (N=%lld H=%lld)", (long long) g.n_embd, (long long) g.hc_dim());
+    }
+    {   // head_dim 128 is the other native-rope-legal shape.
+        auto rg = synth();
+        rg.head_dim = 128;
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(hydragen::mtp_geometry_from_runtime(rg, g, err), "head_dim 128 must be accepted: %s", err.c_str());
+    }
+    // (c) the refusals: no MTP layer; n_head not a multiple of n_head_kv; n_rot != 64; head_dim
+    // outside {128, 256}; n_ff_shared != n_ff; a non-positive dimension.
+    auto refuses = [&](const char* what, void (*mutate)(hydragen::RuntimeGeometry&)) {
+        auto rg = synth();
+        mutate(rg);
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(!hydragen::mtp_geometry_from_runtime(rg, g, err), what);
+        CHECK(!err.empty(), "%s: the refusal must carry a reason", what);
+    };
+    refuses("n_mtp_layers = 0 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_mtp_layers = 0; });
+    refuses("n_head 15 over n_head_kv 2 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_head = 15; });
+    refuses("n_rot 32 must refuse (the native rope needs 64)", [](hydragen::RuntimeGeometry& rg) { rg.n_rot = 32; });
+    refuses("head_dim 512 must refuse (outside {128, 256})", [](hydragen::RuntimeGeometry& rg) { rg.head_dim = 512; });
+    refuses("n_ff_shared 256 != n_ff 512 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_ff_shared = 256; });
+    refuses("n_embd 0 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_embd = 0; });
+    OK("mtp registry + geometry: \"mtp\" registered and creates with CPU-safe pre-open taps; the synthetic "
+       "Qwen4 geometry derives N=2048/FF=512/NE=256/K=8/HC=4/LR=256/HD=256/NH=16/NKV=2/n_rot=64/H=8192; "
+       "head_dim 128 accepted; no-MTP-layer, head multiple, n_rot, head_dim, FF-shared and zero-dim refuse");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -9385,6 +9788,11 @@ int unit_tests() {
     test_v030_hybrid_and_basinkv();
     test_v031_qwen4_direct_gguf();
     test_v032_state_io_live_stats();
+    test_mtp_residency();          // v0.3.3 Stage B: the corrected MTP residency law (pure CPU)
+    test_mtp_gate();               // v0.3.3 Stage B: the blk.40.* fail-closed shape gate (pure CPU)
+    test_mtp_name_map();           // v0.3.3 Stage B: the written-down Qwen4 <-> dense-contract name map
+    test_mtp_telemetry();          // v0.3.3 Stage B: the dflash2 telemetry law, no pack opened
+    test_mtp_registry_geometry();  // v0.3.3 Stage B: the registry arm + geometry derivation
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

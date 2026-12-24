@@ -139,6 +139,12 @@ inline bool hg_specpilot_on() { return hg_env_bool("HG_SPECPILOT", false); }
 // grade the same predicate.
 inline bool hg_specpilot_miss_gate() { return hg_env_bool("HG_SPECPILOT_MISS_GATE", true); }
 
+// §v0.3.3 Stage B: the MTP adapter's routed-expert residency posture - "auto" (default: host when
+// the card's free VRAM does not cover the routed bytes plus a 1 GiB headroom), "1" (force VRAM),
+// "0" (force host).  Declared HERE so the unit suite and the adapter grade the same predicate
+// (the mtp_adapter.hpp residency law reads this value at open()).
+inline std::string hg_mtp_experts_vram() { return hg_env_str("HG_MTP_EXPERTS_VRAM", "auto"); }
+
 // ------------------------------------------------------------------ M9-B (B1-B3, v0.2.0 default ON)
 // The M9-B BasinKV levers, shipped DEFAULT ON for v0.2.0 after Phase 3 / Option A verification (18.2x-35.8x
 // D2H reduction, 3.99x active-spill host RAM, 99.96 pct >24K warm reuse, 0.00000 top-5 logit parity across B1/B2/B3).

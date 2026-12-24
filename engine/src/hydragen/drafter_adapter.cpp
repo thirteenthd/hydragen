@@ -2,6 +2,7 @@
 #include "hydragen/drafter_adapter.hpp"
 #include "hydragen/dflash2_adapter.hpp"
 #include "hydragen/hybrid_drafter_adapter.hpp"
+#include "hydragen/mtp_adapter.hpp"
 #include "hydragen/ngram_suffix_adapter.hpp"
 
 #include <cctype>
@@ -57,6 +58,7 @@ void register_builtin_drafters() {
         register_dflash2_drafter();
         register_ngram_suffix_drafter();
         register_hybrid_drafter();
+        register_mtp_drafter();
     });
 }
 
