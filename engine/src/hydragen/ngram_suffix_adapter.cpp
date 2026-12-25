@@ -29,6 +29,10 @@ bool NgramSuffixAdapter::open(const DrafterOpenConfig& cfg, std::string&) {
     if (cfg.max_draft > 0) {
         max_draft_ = (int) std::max<int64_t>(1, std::min<int64_t>(7, cfg.max_draft));
     }
+    // v0.3.3 Stage A 3a-d: the acceptance calibration arms with the SpecPilot posture (the flag serve
+    // passes at open).  With SpecPilot off the adapter keeps reporting 1.0f exactly as shipped.
+    calib_on_ = cfg.multi_mode_support;
+    accept_ewma_ = kAcceptancePrior;
     open_ = true;
     return true;
 }
@@ -243,7 +247,9 @@ bool NgramSuffixAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput&
                         else break;
                     }
                     st.staged_ids.push_back(tok);
-                    st.staged_probs.push_back(1.0f);
+                    // v0.3.3 Stage A 3a-d: the calibrated adapter reports its observed-acceptance EWMA
+                    // instead of the unearned 1.0f; SpecPilot-off keeps the shipped certainty.
+                    st.staged_probs.push_back(calib_on_ ? (float) accept_ewma_ : 1.0f);
                 }
                 st.last_match_len = (int64_t) n;
                 matched = true;
@@ -277,6 +283,10 @@ void NgramSuffixAdapter::on_commit_rollback(int64_t stream_id, int64_t proposed,
                                             int64_t pos_first_emitted, int) {
     proposed_ += proposed;
     accepted_ += accepted;
+    // v0.3.3 Stage A 3a-d: fold this round's observed acceptance into the EWMA.  A round that offered
+    // nothing observes nothing (the hybrid's tier-2/3 bookkeeping commits pass proposed == 0).  Folded
+    // in both postures; only the reported probability is gated on the SpecPilot posture.
+    accept_ewma_ = acceptance_ewma_step(accept_ewma_, proposed, accepted);
     auto it = streams_.find(stream_id);
     if (it == streams_.end()) return;
     it->second.staged_ids.clear();
@@ -303,6 +313,21 @@ SpecCensus NgramSuffixAdapter::census() const {
     c.hidden_dim = 0;
     c.vocab_head_active = false;
     return c;
+}
+
+// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): the per-stream miss EWMA folds here - the same
+// per-stream state (StreamTranscript) the acceptance calibration lives in, alpha 0.25 (one EWMA
+// family).  An unbound stream has nothing to fold; pool_ms_per_row is engine-level telemetry the
+// adapter records nowhere of its own (serve keeps the engine EWMA and the census readout).
+void NgramSuffixAdapter::note_window_telemetry(int64_t stream_id, double miss_rate, double) {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return;
+    it->second.miss_ewma = miss_rate_ewma_step(it->second.miss_ewma, miss_rate);
+}
+
+double NgramSuffixAdapter::stream_miss_ewma(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it == streams_.end() ? kMissEwmaPrior : it->second.miss_ewma;
 }
 
 int64_t NgramSuffixAdapter::stream_transcript_len(int64_t stream_id) const {

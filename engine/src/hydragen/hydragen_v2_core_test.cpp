@@ -16,6 +16,7 @@
 #include "hydragen/vram_pool.hpp"
 #include "hydragen/composition.hpp"
 #include "hydragen/drafter_adapter.hpp"
+#include "hydragen/mtp_adapter.hpp"  // §v0.3.3 Stage B: the clean-sheet MTP draft adapter ([mtp *] fixtures)
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/dflash2_adapter.hpp"
 #include "hydragen/ngram_suffix_adapter.hpp"
@@ -90,6 +91,10 @@ int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
 int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
+bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base,
+                               int64_t& pre_last, bool& feed_dirty, std::vector<int32_t>& transcript);
+bool mtp_unit_set_ring_state(int64_t stream_id, int64_t ring_last, int64_t ring_valid, int64_t pre_base,
+                             int64_t pre_last, bool feed_dirty);
 }  // namespace hydragen
 
 namespace {
@@ -498,9 +503,10 @@ static void test_df2_index() {
     const std::string good =
         "cfg hidden 2560\ncfg layers 5\ncfg heads 32\ncfg kv_heads 8\ncfg head_dim 128\ncfg inter 7680\n"
         "cfg window 2048\ncfg rope_theta 10000000\ncfg eps 1e-6\ncfg rank 256\ncfg mask_token 248077\n"
-        "cfg vocab 248320\ncfg taps 5,15,25,35,45\n"
+        "cfg vocab 248320\ncfg taps 5,15,25,35,45\ncfg conv_group 16\ncfg conv_kernel 2\ncfg block 8\n"
         "t layers.0.attn.q_proj.weight q4_0 4096 2560 0 5242880\n"
-        "t norm.weight f32 2560 1 5242880 10240\n";
+        "t layers.0.attention_conv.kernel_projection.weight q4_0 640 2560 5242880 921600\n"
+        "t norm.weight f32 2560 1 6164480 10240\n";
     {
         const std::string blob = pack_of(good);
         hydragen::Df2PackIndex idx;
@@ -511,7 +517,11 @@ static void test_df2_index() {
               idx.I == 7680 && idx.window == 2048 && idx.rank == 256 && idx.mask_token == 248077 &&
               idx.vocab == 248320, "df2p cfg scalars");
         CHECK(idx.taps.size() == 5 && idx.taps[0] == 5 && idx.taps[4] == 45, "df2p taps");
-        CHECK(idx.tensors.size() == 2 && idx.data_bytes == 5242880 + 10240, "df2p tensor table");
+        CHECK(idx.conv_kernel == 2 && idx.block == 8 && idx.group == 16, "df2p conv keys present");
+        // The conv scratch law: 4 * (N / conv_group) and half of it, which is the shipped pack's
+        // kernel_projection row width (640 x 2560 at conv_group 16).
+        CHECK(idx.dyn_stride == 640 && idx.dyn_half == 320, "df2p derived conv row (4 * N / conv_group)");
+        CHECK(idx.tensors.size() == 3 && idx.data_bytes == 6164480 + 10240, "df2p tensor table");
         CHECK(idx.find("norm.weight") != nullptr && idx.find("nope") == nullptr, "df2p find");
     }
     {   // the rejections: wrong magic, wrong version, a shape this drafter was not written for
@@ -534,6 +544,55 @@ static void test_df2_index() {
         const std::string trunc = pack_of(good);
         CHECK(!hydragen::df2_parse_index((const uint8_t*) trunc.data(), 8, idx, err),
               "df2p rejects a pack shorter than its header");
+    }
+    {   // the family gate's named refusals (v0.3.3 Stage A, Rulings 1 and 2)
+        std::string err;
+        auto rejects = [&](const std::string& index, const char* what) {
+            const std::string blob = pack_of(index);
+            hydragen::Df2PackIndex idx;   // fresh per case: a reused index would mask a missing key
+            CHECK(!hydragen::df2_parse_index((const uint8_t*) blob.data(), blob.size(), idx, err), "%s", what);
+        };
+        // A copy of the valid index with one key rewritten (empty `repl` deletes the key).
+        auto mutate = [&](const std::string& needle, const std::string& repl) {
+            std::string s = good;
+            const std::string::size_type p = s.find(needle);
+            CHECK(p != std::string::npos, "fixture can find %s to rewrite it", needle.c_str());
+            return s.replace(p, needle.size(), repl);
+        };
+        // Ruling 1: conv_kernel and block are required, not defaulted.
+        rejects(mutate("cfg conv_kernel 2\n", ""), "df2p rejects an index with no conv_kernel key");
+        rejects(mutate("cfg block 8\n", ""), "df2p rejects an index with no block key");
+        rejects(mutate("cfg conv_kernel 2", "cfg conv_kernel 3"), "df2p rejects conv_kernel other than 2");
+        rejects(mutate("cfg block 8", "cfg block 16"), "df2p rejects block other than kRows");
+        // Ruling 2: a tap layer cannot be listed twice.
+        rejects(mutate("cfg taps 5,15,25,35,45", "cfg taps 5,15,25,35,35"),
+                "df2p rejects a repeated tap layer");
+        // The conv row law: the group must divide N, and the pack's own kernel_projection must match the row.
+        rejects(mutate("cfg conv_group 16", "cfg conv_group 7"),
+                "df2p rejects a conv_group that does not divide the hidden");
+        rejects(mutate("kernel_projection.weight q4_0 640", "kernel_projection.weight q4_0 512"),
+                "df2p rejects kernel_projection rows that disagree with conv_group x hidden");
+        // The parser clears its output (the defect that let two of the refusals above read as passing):
+        // a struct that already holds a good pack's verdict must not carry it into the next parse.  The
+        // flags are what leak and what the gate reads, so they are what this grades; a refused parse
+        // may still have filled the tensor table before it hit the refusal, which is harmless because
+        // the caller only consumes the index when the parse returns true.
+        hydragen::Df2PackIndex reused;
+        std::string rerr;
+        const std::string good_blob = pack_of(good);
+        CHECK(hydragen::df2_parse_index((const uint8_t*) good_blob.data(), good_blob.size(), reused, rerr),
+              "df2p re-parse of a valid index: %s", rerr.c_str());
+        CHECK(reused.has_block && reused.has_conv_kernel && reused.tensors.size() == 3,
+              "df2p good parse did not fill the index");
+        const std::string no_block = pack_of(mutate("cfg block 8\n", ""));
+        CHECK(!hydragen::df2_parse_index((const uint8_t*) no_block.data(), no_block.size(), reused, rerr),
+              "df2p accepts a missing block key when the index struct was reused");
+        CHECK(!reused.has_block && reused.has_conv_kernel,
+              "df2p leaked the previous pack's has_block verdict into this parse");
+        const std::string no_kernel = pack_of(mutate("cfg conv_kernel 2\n", ""));
+        CHECK(!hydragen::df2_parse_index((const uint8_t*) no_kernel.data(), no_kernel.size(), reused, rerr),
+              "df2p accepts a missing conv_kernel key when the index struct was reused");
+        CHECK(!reused.has_conv_kernel, "df2p leaked the previous pack's has_conv_kernel verdict");
     }
 }
 
@@ -1224,9 +1283,9 @@ static void test_m6_hg_env() {
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=0 disables F5");
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.3.1): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.3.3): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.2", "HYDRAGEN_VERSION is the v0.3.2 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.3", "HYDRAGEN_VERSION is the v0.3.3 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -1468,6 +1527,403 @@ static void test_m5a2_pingpong_math() {
     CHECK(!bare.residency_async_pending(), "an unopened hook reports a pending async residency batch");
     OK("m5a2 pingpong math: split C4..C8 = 2+2/3+2/3+3/4+3/4+4, min_t 4 never splits C1..C3, C9 refuses, "
        "unopened hook graph_ready false at every width");
+}
+
+// §v0.3.3 Stage A 3a-c: [stagea3a ring mapper] - the dynamic LRU-by-round ring mapper that replaces the
+// ring = slot id binding.  Pure CPU (no GPU, no engine state, ring count a constructor parameter):
+// distinctness while live streams stay at or under the pool size, slot-id independence, idempotent
+// re-assignment, LRU reuse of a released ring, recency eviction of a held ring, the pool-size clamp,
+// and reset.
+static void test_stagea3a_ring_mapper() {
+    using hydragen::DrafterRingMapper;
+    // (a) Distinctness + slot-id independence: four streams with slot ids 10..13 - PAST the 4-ring
+    // pool, the exact case the old ring = r.id binding could not serve - get four distinct rings,
+    // all inside the pool.  First-come first-served hands out 0,1,2,3 (ties by smallest index).
+    DrafterRingMapper m(4);
+    CHECK(m.n_rings() == 4, "mapper pool size is not 4");
+    int rings[4];
+    bool distinct = true, in_pool = true;
+    for (int i = 0; i < 4; ++i) {
+        rings[i] = m.assign(10 + i, 1);
+        if (rings[i] < 0 || rings[i] >= 4) in_pool = false;
+        for (int j = 0; j < i; ++j) if (rings[j] == rings[i]) distinct = false;
+        CHECK(m.ring_of(10 + i) == rings[i], "stream %d does not hold its ring", 10 + i);
+    }
+    CHECK(distinct, "four live streams share rings at or under the pool size");
+    CHECK(in_pool, "mapper handed out a ring outside [0, n_rings)");
+    CHECK(rings[0] == 0 && rings[1] == 1 && rings[2] == 2 && rings[3] == 3,
+          "first-come assignment is not 0,1,2,3");
+    // (b) Idempotent re-assignment: the same round and a later round both keep the held ring.
+    for (int i = 0; i < 4; ++i) {
+        CHECK(m.assign(10 + i, 1) == rings[i], "same-round re-assign moved stream %d", 10 + i);
+        CHECK(m.assign(10 + i, 7) == rings[i], "later-round re-assign moved stream %d", 10 + i);
+    }
+    // (c) LRU reuse of a released ring: stream 12 releases ring 2; a new stream takes it - a
+    // released ring ages to the front of the queue and always beats a held one.
+    m.release(12);
+    CHECK(m.ring_of(12) == -1, "released stream still holds a ring");
+    CHECK(m.assign(20, 8) == 2, "new stream did not take the released ring 2");
+    CHECK(m.ring_of(20) == 2, "stream 20 does not hold ring 2");
+    // (d) Recency eviction: the pool is full (10/11/20/13 on rings 0/1/2/3, last use 7/7/8/7); a
+    // fifth stream evicts the least-recently-used held ring - ring 0, stream 10.
+    CHECK(m.assign(21, 9) == 0, "fifth stream did not take the LRU ring 0");
+    CHECK(m.ring_of(10) == -1, "evicted stream 10 still holds its ring");
+    CHECK(m.ring_of(21) == 0, "stream 21 does not hold ring 0");
+    // (e) Pool-size parameterization: a 2-ring pool holds two streams and evicts the older on the third.
+    DrafterRingMapper m2(2);
+    CHECK(m2.n_rings() == 2, "2-ring mapper did not keep its size");
+    CHECK(m2.assign(0, 1) == 0 && m2.assign(1, 1) == 1, "2-ring first assigns are not 0,1");
+    CHECK(m2.assign(2, 2) == 0, "third stream did not evict the LRU ring of the 2-ring pool");
+    CHECK(m2.ring_of(0) == -1 && m2.ring_of(2) == 0 && m2.ring_of(1) == 1,
+          "2-ring eviction left the wrong holds");
+    // (f) The clamp: a zero ring count is refused up to one ring, never a divide-by-zero or an
+    // out-of-pool ring.
+    DrafterRingMapper m3(0);
+    CHECK(m3.n_rings() == 1, "zero-ring mapper did not clamp to one ring");
+    CHECK(m3.assign(7, 1) == 0, "1-ring mapper did not hand out ring 0");
+    CHECK(m3.assign(8, 2) == 0 && m3.ring_of(7) == -1, "1-ring mapper did not evict on the second stream");
+    // (g) Release of a stream that holds nothing is a no-op, and reset() re-arms every hold.
+    m.release(999);
+    CHECK(m.ring_of(999) == -1, "releasing an unheld stream invented a hold");
+    m.reset();
+    CHECK(m.ring_of(10) == -1 && m.ring_of(13) == -1 && m.ring_of(20) == -1 && m.ring_of(21) == -1,
+          "reset left holds behind");
+    CHECK(m.assign(30, 50) == 0 && m.assign(31, 50) == 1 && m.assign(32, 50) == 2 && m.assign(33, 50) == 3,
+          "reset did not re-arm the pool for distinct assignment");
+    OK("stagea3a ring mapper: 4 live streams distinct in-pool at slot ids 10..13, re-assign idempotent, "
+       "released ring reused first, LRU ring evicted on the fifth stream, 2/1-ring pools clamp, reset re-arms");
+}
+
+// §v0.3.3 Stage A 3a-d: [stagea3a acceptance ewma] - the empirical acceptance calibration that
+// replaces the unearned 1.0f staged-draft probabilities.  Pure CPU: the neutral prior, the no-op
+// round, the step math and its clamps, convergence without collapse, and the adapter postures -
+// a cold SpecPilot-posture adapter reports the prior on its first draft while the shipped posture
+// still reports 1.0f exactly as before (the EWMA folds in both; only the reported prob is gated).
+static void test_stagea3a_acceptance_ewma() {
+    using hydragen::acceptance_ewma_step;
+    using hydragen::kAcceptancePrior;
+    // (a) The neutral prior: the maximally uncertain rate in [0, 1].  0 would freeze every plan at
+    // the anchor row until the first observation lands; 1.0 is the unearned certainty this replaces.
+    CHECK(kAcceptancePrior == 0.5, "prior is not 0.5");
+    // (b) A round that offered nothing observes nothing.
+    CHECK(acceptance_ewma_step(0.5, 0, 0) == 0.5, "empty round moved the EWMA");
+    CHECK(acceptance_ewma_step(0.3, -1, 0) == 0.3, "negative-proposed round moved the EWMA");
+    // (c) The step math at alpha 0.25 (the §348 admission EWMA's rate); all-exact doubles here.
+    CHECK(acceptance_ewma_step(0.5, 4, 4) == 0.625, "all-accept step is not 0.75*0.5 + 0.25*1");
+    CHECK(acceptance_ewma_step(0.5, 4, 0) == 0.375, "all-reject step is not 0.75*0.5 + 0.25*0");
+    CHECK(acceptance_ewma_step(0.5, 2, 1) == 0.5, "half-accept step moved the EWMA off 0.5");
+    CHECK(acceptance_ewma_step(0.5, 3, 1) > 0.45 && acceptance_ewma_step(0.5, 3, 1) < 0.47,
+          "one-of-three step is not near 0.458");
+    CHECK(acceptance_ewma_step(0.5, 4, 1, 1.0) == 0.25, "alpha 1 did not take the observation exactly");
+    // (d) The clamps: an observation outside [0, 1] clamps to the edge.
+    CHECK(acceptance_ewma_step(0.5, 2, 5, 1.0) == 1.0, "over-accept did not clamp to 1");
+    CHECK(acceptance_ewma_step(0.5, 2, -1, 1.0) == 0.0, "negative-accept did not clamp to 0");
+    // (e) Convergence without collapse: sustained rounds drive the EWMA to the observed rate, and
+    // an all-rejecting adapter approaches 0 geometrically but never reaches it - one bad streak must
+    // not freeze drafting forever.
+    double e = kAcceptancePrior;
+    for (int i = 0; i < 60; ++i) e = acceptance_ewma_step(e, 4, 4);
+    CHECK(e > 0.99, "all-accept EWMA did not converge toward 1");
+    e = kAcceptancePrior;
+    for (int i = 0; i < 60; ++i) e = acceptance_ewma_step(e, 4, 0);
+    CHECK(e > 0.0 && e < 0.01, "all-reject EWMA did not converge toward 0 without collapsing");
+    // (f) The calibrated posture: opened with the SpecPilot flag, a COLD adapter reports the prior
+    // (not the shipped 1.0f) on its first draft, and one all-accept round moves the EWMA to 0.625.
+    {
+        hydragen::DrafterOpenConfig cfg;
+        cfg.multi_mode_support = true;
+        hydragen::NgramSuffixAdapter ng(2, 8, 5, 1024);
+        std::string err;
+        CHECK(ng.open(cfg, err), "ngram open (calibrated): %s", err.c_str());
+        CHECK(ng.acceptance_calibrated(), "SpecPilot posture did not arm the calibration");
+        CHECK(ng.acceptance_ewma() == kAcceptancePrior, "cold calibrated EWMA is not the prior");
+        CHECK(ng.bind_stream(0, err), "ngram bind: %s", err.c_str());
+        const std::vector<int32_t> p1 = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+        CHECK(!ng.begin_turn(0, p1.data(), (int64_t) p1.size()), "cold turn must not adopt");
+        hydragen::DraftLaunchInput in{};
+        in.pos0 = 9; in.anchor_token = 30; in.max_draft = 4;
+        CHECK(ng.draft_launch(0, in, err), "ngram launch: %s", err.c_str());
+        int32_t out_ids[8] = {}; float out_probs[8] = {};
+        const int64_t got = ng.draft_finish(0, out_ids, out_probs, 8, err);
+        CHECK(got == 4 && out_ids[0] == 40 && out_ids[1] == 50 && out_ids[2] == 60 && out_ids[3] == 70,
+              "ngram draft drifted under calibration: %lld", (long long) got);
+        CHECK(out_probs[0] == (float) kAcceptancePrior && out_probs[3] == (float) kAcceptancePrior,
+              "cold calibrated draft reports %f, want the prior", out_probs[0]);
+        ng.on_commit_rollback(0, 4, 4, nullptr, 0, 0, 0);
+        CHECK(ng.acceptance_ewma() == 0.625, "all-accept fold did not move the EWMA to 0.625");
+    }
+    // (g) The shipped posture: SpecPilot off, the same cold draft still reports 1.0f exactly as
+    // shipped (I2), the calibration flag stays false, and the EWMA folds anyway (pure bookkeeping).
+    {
+        hydragen::DrafterOpenConfig cfg;   // multi_mode_support = false: the shipped posture.
+        hydragen::NgramSuffixAdapter ng(2, 8, 5, 1024);
+        std::string err;
+        CHECK(ng.open(cfg, err), "ngram open (shipped): %s", err.c_str());
+        CHECK(!ng.acceptance_calibrated(), "shipped posture armed the calibration");
+        CHECK(ng.bind_stream(0, err), "ngram bind: %s", err.c_str());
+        const std::vector<int32_t> p1 = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+        ng.begin_turn(0, p1.data(), (int64_t) p1.size());
+        hydragen::DraftLaunchInput in{};
+        in.pos0 = 9; in.anchor_token = 30; in.max_draft = 4;
+        ng.draft_launch(0, in, err);
+        int32_t out_ids[8] = {}; float out_probs[8] = {};
+        ng.draft_finish(0, out_ids, out_probs, 8, err);
+        CHECK(out_probs[0] == 1.0f && out_probs[3] == 1.0f,
+              "shipped draft does not report 1.0f: %f", out_probs[0]);
+        ng.on_commit_rollback(0, 4, 0, nullptr, 0, 0, 0);
+        CHECK(ng.acceptance_ewma() == 0.375, "shipped posture did not fold the EWMA");
+        CHECK(!ng.acceptance_calibrated(), "folding armed the calibration");
+    }
+    // (h) The hybrid arms per-tier EWMAs at the prior with the posture, and a pure-ngram round
+    // (no neural tier, no tier offer) folds the sub-adapter's EWMA, never the tier EWMAs.
+    {
+        hydragen::DrafterOpenConfig cfg;
+        cfg.multi_mode_support = true;
+        hydragen::HybridDrafterAdapter hy;
+        std::string err;
+        CHECK(hy.open(cfg, err), "hybrid open: %s", err.c_str());
+        CHECK(!hy.neural_active(), "pure-ngram hybrid armed a neural tier");
+        CHECK(hy.acceptance_calibrated(), "hybrid calibration did not arm with the posture");
+        CHECK(hy.acceptance_ewma_t1() == kAcceptancePrior && hy.acceptance_ewma_t2() == kAcceptancePrior,
+              "hybrid tier EWMAs did not start at the prior");
+        CHECK(hy.bind_stream(0, err), "hybrid bind: %s", err.c_str());
+        const std::vector<int32_t> p1 = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+        hy.begin_turn(0, p1.data(), (int64_t) p1.size());
+        hy.on_commit_rollback(0, 4, 4, nullptr, 0, 0, 0);
+        CHECK(hy.acceptance_ewma_t1() == kAcceptancePrior && hy.acceptance_ewma_t2() == kAcceptancePrior,
+              "a pure round folded a tier EWMA");
+    }
+    OK("stagea3a acceptance ewma: prior 0.5, no-op rounds, exact step math + clamps, convergence "
+       "without collapse, cold calibrated draft reports the prior / shipped reports 1.0f, folds in both");
+}
+
+// §v0.3.3 Stage A 3b: [stagea3b miss gate] - the S2-MoE lossless miss gate's pure-CPU half.  The
+// gate's contract is I2 first: the 9-argument specpilot_allocate overload at an all-1.0 scale must
+// reproduce the 8-argument (pre-3b) plan FIELD-FOR-FIELD, and the scheduler's default miss scale is
+// that all-1.0 posture - so a SpecPilot-off boot and a HG_SPECPILOT_MISS_GATE=0 boot plan bit-
+// identically to today's, which the fixture grades, not claims.  Then the inflation itself (dW_eff =
+// dW * dW_scale shrinks the inflated stream's k on the hand-computed C=2 case), the miss EWMA step
+// (alpha 0.25, the acceptance family's rate; cold prior 0.0 = the un-gated posture), the scale law,
+// the adapter folds (ngram + hybrid per-stream state; unbound streams stay at the prior), and the
+// base-adapter link safety (a drafter with no override still links: no-op fold, cold-prior read).
+static void test_stagea3b_miss_gate() {
+    using hydragen::SpecPilotPlan;
+    // (a) The constants: the gate's fixed ruling numbers.
+    CHECK(hydragen::kMissEwmaPrior == 0.0, "cold miss prior is not 0.0 (the un-gated posture)");
+    CHECK(hydragen::kSpecPilotMissThreshold > 0.0 && hydragen::kSpecPilotMissThreshold < 1.0,
+          "miss threshold outside (0,1)");
+    CHECK(hydragen::kSpecPilotMissScaleGain > 0.0 && hydragen::kSpecPilotMissCoolWindows > 0,
+          "miss scale gain / cooldown windows not positive");
+    // (b) The scale law: EWMA 0 scales at EXACTLY 1.0 (bit-identical plan), EWMA 1 at 1 + gain, and
+    // out-of-range input clamps to [0, 1].
+    CHECK(hydragen::specpilot_miss_scale(0.0) == 1.0, "cold scale is not exactly 1.0");
+    CHECK(hydragen::specpilot_miss_scale(1.0) == 1.0 + hydragen::kSpecPilotMissScaleGain,
+          "full-miss scale is not 1 + gain");
+    CHECK(hydragen::specpilot_miss_scale(0.5) == 1.0 + 0.5 * hydragen::kSpecPilotMissScaleGain,
+          "half-miss scale is not the linear ramp");
+    CHECK(hydragen::specpilot_miss_scale(-1.0) == 1.0 && hydragen::specpilot_miss_scale(2.0) == 1.0 + hydragen::kSpecPilotMissScaleGain,
+          "scale did not clamp out-of-range EWMAs");
+    // (c) The miss EWMA step: alpha 0.25 (one family with the acceptance EWMA), clamped observations.
+    CHECK(hydragen::miss_rate_ewma_step(0.0, 1.0) == 0.25, "first all-miss step is not 0.25");
+    CHECK(hydragen::miss_rate_ewma_step(0.25, 0.0) == 0.1875, "clean window did not decay the EWMA");
+    CHECK(hydragen::miss_rate_ewma_step(0.5, 2.0) == 0.625, "over-100 pct miss did not clamp to 1");
+    CHECK(hydragen::miss_rate_ewma_step(0.5, -1.0) == 0.375, "negative miss did not clamp to 0");
+    {   // Two consecutive all-miss windows cross the gate threshold; one does not.  This is the
+        // fixture's narrative for the serve-side clamp: a cold stream is never gated, a persistently
+        // missing stream is gated from its second bad window on.
+        const double m1 = hydragen::miss_rate_ewma_step(0.0, 1.0);
+        const double m2 = hydragen::miss_rate_ewma_step(m1, 1.0);
+        CHECK(m1 <= hydragen::kSpecPilotMissThreshold && m2 > hydragen::kSpecPilotMissThreshold,
+              "two all-miss windows did not straddle the gate threshold (%f, %f)", m1, m2);
+        CHECK(hydragen::specpilot_miss_scale(m2) > 1.0 + hydragen::kSpecPilotMissScaleGain * m1,
+              "scale did not rise with the EWMA");
+    }
+    {   // Convergence without collapse: sustained misses approach 1, sustained cleanliness approaches
+        // the prior from above without ever going below it.
+        double e = 0.0;
+        for (int i = 0; i < 60; ++i) e = hydragen::miss_rate_ewma_step(e, 1.0);
+        CHECK(e > 0.99, "all-miss EWMA did not converge toward 1");
+        e = hydragen::miss_rate_ewma_step(0.5, 0.0);
+        for (int i = 0; i < 60; ++i) e = hydragen::miss_rate_ewma_step(e, 0.0);
+        CHECK(e > 0.0 && e < 0.01, "clean EWMA did not converge toward 0 without collapsing");
+    }
+    // (d) I2, the binding clause: the 9-argument overload at an all-1.0 scale reproduces the 8-argument
+    // plan FIELD-FOR-FIELD (k, order, T, C, and the expected-double bit pattern) on the same input
+    // sets the §345 allocator fixture grades - including the D_launch and conf_floor arms.
+    {
+        const double W[9]  = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
+        const double Wm[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
+        const double ones[4] = {1.0, 1.0, 1.0, 1.0};
+        auto same = [](const SpecPilotPlan& a, const SpecPilotPlan& b) {
+            return a.C == b.C && a.T == b.T && a.expected == b.expected &&
+                   a.k[0] == b.k[0] && a.k[1] == b.k[1] && a.k[2] == b.k[2] && a.k[3] == b.k[3] &&
+                   a.order[0] == b.order[0] && a.order[1] == b.order[1] &&
+                   a.order[2] == b.order[2] && a.order[3] == b.order[3];
+        };
+        double p[4][7];
+        int avail[4], cap[4];
+        for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+        avail[0] = avail[1] = avail[2] = avail[3] = 8;
+        cap[0] = cap[1] = cap[2] = cap[3] = 4;
+        CHECK(same(hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0),
+                   hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0, ones)),
+              "all-1.0 scale changed the C=2 strong-draft plan");
+        CHECK(same(hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 0.0),
+                   hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 0.0, ones)),
+              "all-1.0 scale changed the C=4 D=0 plan");
+        CHECK(same(hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 50.0),
+                   hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 50.0, ones)),
+              "all-1.0 scale changed the C=4 D=50 plan");
+        for (int m = 0; m < 7; ++m) p[0][m] = 0.8;
+        CHECK(same(hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.9, 0.0),
+                   hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.9, 0.0, ones)),
+              "all-1.0 scale changed the conf_floor plan");
+        // The solo arm (C=1) through the scaled overload: the D term never applies at C=1, and the
+        // all-1.0 scale keeps the plan identical there too.
+        avail[0] = 6; cap[0] = 6;
+        CHECK(same(hydragen::specpilot_allocate(1, p, avail, cap, W, 8, 0.0, 50.0),
+                   hydragen::specpilot_allocate(1, p, avail, cap, W, 8, 0.0, 50.0, ones)),
+              "all-1.0 scale changed the C=1 plan");
+    }
+    // (e) The inflation itself, hand-computed on the §345 fixture's C=2 p=0.9 case (baseline grows to
+    // (3,3) T=6): inflating stream 1's marginal cost 3x stops its SECOND growth step (the step prices
+    // 0.9 > 2.9*18.6/32.2 = 1.675, false), so it stays at (2,1) T=3; inflating stream 0's 3x stops
+    // the FIRST growth (0.9 > 2*18.6/26 = 1.431, false), so everything stays disabled at (1,1) T=2.
+    // The inflated stream never grows more than the un-gated plan gave it - the gate can only take
+    // rows away, never add them (I1: scheduling only).
+    {
+        const double W[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
+        double p[4][7];
+        int avail[4], cap[4];
+        for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+        avail[0] = avail[1] = avail[2] = avail[3] = 8;
+        cap[0] = cap[1] = cap[2] = cap[3] = 4;
+        const SpecPilotPlan base = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(base.k[0] == 3 && base.k[1] == 3 && base.T == 6, "baseline drifted from (3,3) T=6");
+        const double s1[4] = {1.0, 3.0, 1.0, 1.0};
+        const SpecPilotPlan g1 = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0, s1);
+        CHECK(g1.k[0] == 2 && g1.k[1] == 1 && g1.T == 3,
+              "3x-inflated stream 1 did not stop at (2,1) T=3 (got k=%d,%d T=%d)", g1.k[0], g1.k[1], g1.T);
+        CHECK(g1.k[1] <= base.k[1], "the inflated stream grew MORE than the un-gated plan");
+        const double s0[4] = {3.0, 1.0, 1.0, 1.0};
+        const SpecPilotPlan g0 = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0, s0);
+        CHECK(g0.k[0] == 1 && g0.k[1] == 1 && g0.T == 2,
+              "3x-inflated stream 0 did not disable the window (got k=%d,%d T=%d)", g0.k[0], g0.k[1], g0.T);
+        CHECK(g0.k[0] <= base.k[0], "the inflated stream grew MORE than the un-gated plan (stream 0)");
+        const double sa[4] = {3.0, 3.0, 3.0, 3.0};
+        const SpecPilotPlan ga = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0, sa);
+        CHECK(ga.k[0] == 1 && ga.k[1] == 1 && ga.T == 2,
+              "both streams 3x-inflated did not disable the window (got k=%d,%d T=%d)", ga.k[0], ga.k[1], ga.T);
+    }
+    // (f) The scheduler wires the scale through: the default plan_multi is bit-identical to the 8-
+    // argument allocator on the W_multi seed, and after set_miss_scale it equals the 9-argument
+    // allocator with that scale - the serve path and this fixture grade the same wiring.
+    {
+        const double Wm[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
+        double p[4][7];
+        int avail[4], cap[4];
+        for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+        avail[0] = avail[1] = avail[2] = avail[3] = 8;
+        cap[0] = cap[1] = cap[2] = cap[3] = 4;
+        hydragen::SpecPilotScheduler sp(8, 0.0f);
+        const SpecPilotPlan def = sp.plan_multi(2, p, avail, cap);
+        const SpecPilotPlan ref = hydragen::specpilot_allocate(2, p, avail, cap, Wm, 8, 0.0, 0.0);
+        CHECK(def.C == ref.C && def.T == ref.T && def.expected == ref.expected &&
+              def.k[0] == ref.k[0] && def.k[1] == ref.k[1] && def.k[2] == ref.k[2] && def.k[3] == ref.k[3] &&
+              def.order[0] == ref.order[0] && def.order[1] == ref.order[1] &&
+              def.order[2] == ref.order[2] && def.order[3] == ref.order[3],
+              "default plan_multi is not the un-scaled plan (kill-switch arm broken)");
+        const double s[4] = {1.0, 3.0, 1.0, 1.0};
+        sp.set_miss_scale(s);
+        const SpecPilotPlan sch = sp.plan_multi(2, p, avail, cap);
+        const SpecPilotPlan ref2 = hydragen::specpilot_allocate(2, p, avail, cap, Wm, 8, 0.0, 0.0, s);
+        CHECK(sch.C == ref2.C && sch.T == ref2.T && sch.expected == ref2.expected &&
+              sch.k[0] == ref2.k[0] && sch.k[1] == ref2.k[1] && sch.k[2] == ref2.k[2] && sch.k[3] == ref2.k[3] &&
+              sch.order[0] == ref2.order[0] && sch.order[1] == ref2.order[1] &&
+              sch.order[2] == ref2.order[2] && sch.order[3] == ref2.order[3],
+              "scaled plan_multi does not equal the 9-argument allocator with that scale");
+        CHECK(sch.k[1] <= def.k[1], "the scaled scheduler gave the inflated stream MORE rows");
+    }
+    // (g) The adapter folds: a bound stream's miss EWMA starts at the cold prior, folds at alpha 0.25
+    // per window, and an unbound stream reads the prior (the gate never arms without evidence).  The
+    // fold is posture-independent bookkeeping (the 3a-d law): it happens with the SpecPilot flag off
+    // too; only serve's gate reads the EWMA.
+    {
+        hydragen::NgramSuffixAdapter ng(2, 8, 5, 1024);
+        std::string err;
+        CHECK(ng.open(err), "ngram open: %s", err.c_str());
+        CHECK(ng.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "cold bound stream is not at the prior");
+        CHECK(ng.stream_miss_ewma(42) == hydragen::kMissEwmaPrior, "unbound stream is not at the prior");
+        ng.note_window_telemetry(42, 1.0, 3.0);   // unbound: nothing to fold, no crash
+        CHECK(ng.bind_stream(0, err), "ngram bind: %s", err.c_str());
+        CHECK(ng.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "bind did not start the EWMA at the prior");
+        ng.note_window_telemetry(0, 1.0, 3.0);
+        CHECK(ng.stream_miss_ewma(0) == 0.25, "first all-miss fold is not 0.25");
+        ng.note_window_telemetry(0, 1.0, 3.0);
+        CHECK(ng.stream_miss_ewma(0) == 0.4375, "second all-miss fold is not 0.4375");
+        CHECK(hydragen::specpilot_miss_scale(ng.stream_miss_ewma(0)) > 1.0,
+              "a twice-missing stream did not scale above 1.0");
+        ng.note_window_telemetry(0, 0.0, 3.0);
+        CHECK(ng.stream_miss_ewma(0) == 0.75 * 0.4375, "clean window did not decay the EWMA");
+    }
+    {   // The hybrid folds into its OWN per-stream state (the tier attribution's home), same law.
+        hydragen::DrafterOpenConfig cfg;   // the shipped posture: the fold is bookkeeping either way.
+        hydragen::HybridDrafterAdapter hy;
+        std::string err;
+        CHECK(hy.open(cfg, err), "hybrid open: %s", err.c_str());
+        CHECK(hy.bind_stream(0, err), "hybrid bind: %s", err.c_str());
+        CHECK(hy.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "hybrid cold stream is not at the prior");
+        hy.note_window_telemetry(0, 0.5, 1.0);
+        CHECK(hy.stream_miss_ewma(0) == 0.125, "hybrid first fold is not 0.125");
+        hy.note_window_telemetry(7, 1.0, 1.0);   // unbound: nothing to fold
+        CHECK(hy.stream_miss_ewma(7) == hydragen::kMissEwmaPrior, "hybrid unbound stream is not at the prior");
+    }
+    {   // Ruling (iii) (msg_42b92f7f199f): standalone --drafter dflash2 with --specpilot is an R3 live arm,
+        // so it folds too - it must not answer the cold prior for a stream that is actually bound, or the
+        // gate reads 0.0 forever on that arm.  No pack is opened: the fold is host bookkeeping on the
+        // bound-stream map, which is exactly what the gate reads.
+        hydragen::Dflash2Adapter df;
+        std::string err;
+        CHECK(df.bind_stream(0, err), "dflash2 bind: %s", err.c_str());
+        CHECK(df.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "dflash2 cold stream is not at the prior");
+        df.note_window_telemetry(0, 1.0, 1.0);
+        CHECK(df.stream_miss_ewma(0) == 0.25, "dflash2 first all-miss fold is not 0.25");
+        df.note_window_telemetry(0, 1.0, 1.0);
+        CHECK(df.stream_miss_ewma(0) == 0.4375, "dflash2 second all-miss fold is not 0.4375");
+        CHECK(hydragen::specpilot_miss_scale(df.stream_miss_ewma(0)) > 1.0,
+              "dflash2 miss scale does not arm above the threshold");
+        df.unbind_stream(0);
+        CHECK(df.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "dflash2 unbind did not drop the EWMA");
+        df.note_window_telemetry(0, 1.0, 1.0);   // unbound: nothing to fold, no crash
+        CHECK(df.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "dflash2 fold landed on an unbound stream");
+    }
+    // (h) Base-adapter link safety: a drafter with NO override still links (the NullDrafter stands in for
+    // any adapter that does not override the two telemetry virtuals): the base fold is a no-op and the
+    // base read returns the cold prior, so the gate never arms on such a drafter and its plans stay
+    // bit-identical to the un-gated posture.  dflash2 no longer belongs to that class (ruling iii).
+    {
+        struct NullDrafter final : hydragen::IDrafterAdapter {
+            const char* name() const override { return "null"; }
+            hydragen::TapSpec taps() const override { return hydragen::TapSpec{}; }
+            bool open(const hydragen::DrafterOpenConfig&, std::string&) override { return true; }
+            bool bind_stream(int64_t, std::string&) override { return true; }
+            void unbind_stream(int64_t) override {}
+            bool draft_launch(int64_t, const hydragen::DraftLaunchInput&, std::string&) override { return true; }
+            int64_t draft_finish(int64_t, int32_t*, float*, int64_t, std::string&) override { return 0; }
+            void on_commit_rollback(int64_t, int64_t, int64_t, const int32_t*, int64_t, int64_t, int) override {}
+            hydragen::SpecCensus census() const override { return hydragen::SpecCensus{}; }
+        };
+        NullDrafter nd;
+        nd.note_window_telemetry(7, 0.9, 1.0);   // base no-op: no state, no crash
+        CHECK(nd.stream_miss_ewma(7) == hydragen::kMissEwmaPrior,
+              "base miss EWMA is not the cold prior (link-safe gate arming broken)");
+        CHECK(hydragen::specpilot_miss_scale(nd.stream_miss_ewma(7)) == 1.0,
+              "a base drafter's scale is not exactly 1.0");
+    }
+    OK("stagea3b miss gate: all-1.0 scale == the 8-arg plan field-for-field (C=1..4, D and conf_floor "
+       "arms), 3x inflation stops the inflated stream's growth (hand-computed (2,1)/T=3 and (1,1)/T=2), "
+       "scheduler default = un-scaled / scaled wiring equals the overload, miss EWMA alpha 0.25 + "
+       "clamps + two-window threshold straddle, ngram/hybrid folds, base no-op link-safe at prior 0.0");
 }
 
 // §352 M2-A: [state_io] unit arm (Gate 1).  Grades the shipped StateIOService/HostPagePool classes
@@ -5678,6 +6134,10 @@ static void test_m11_spec_adapter() {
                 "cfg hidden 2560\ncfg layers 1\ncfg heads 32\ncfg kv_heads 8\ncfg head_dim 128\ncfg inter 7680\n"
                 "cfg window 2048\ncfg rope_theta 10000000\ncfg eps 1e-6\ncfg rank 256\ncfg mask_token 248077\n"
                 "cfg vocab 248320\ncfg taps 5,15,25,35,45\n"
+                // Ruling 1 (msg_43c89c18b06d) made conv_kernel and block required keys, so this
+                // synthetic index must carry the family's real geometry (conv_group 16, two-tap
+                // conv, block == kRows) to reach the geometry-refusal path the CHECK grades.
+                "cfg conv_group 16\ncfg conv_kernel 2\ncfg block 8\n"
                 "t norm.weight f32 2560 1 0 10240\n";
             uint32_t hdr[3];
             std::memcpy(hdr, "DF2P", 4); hdr[1] = 1; hdr[2] = (uint32_t) idx.size();
@@ -8880,9 +9340,859 @@ static void test_v032_state_io_live_stats() {
     OK("v0.3.2: StateIOService live RAM occupancy getters (disabled, spill, dedup, page/manifest LRU eviction, close()==0, 0 leaks) verified");
 }
 
+// ---------------------------------------------------------------- §v0.3.3 Stage B: the MTP adapter
+//
+// Six CPU-only fixtures for the clean-sheet MTP draft adapter (mtp_adapter.hpp/.cpp).  The synthetic
+// geometry is the MEASURED Qwen4-35B-A3B MTP layer (blk.40.*): N=2048, FF=512, NE=256, K=8, HC=4,
+// hc_lr=256, head_dim=256, n_head=16, n_head_kv=2, n_rot=64 -> H = hc_dim() = 8192.  No fixture
+// opens a pack or touches CUDA: the residency law, the shape gate, the name map, the telemetry fold,
+// the registry/geometry, the kernel-shape and the reseed arms all grade the shipped pure code.
+
+static hydragen::MtpGeometry mtp_fixture_geometry() {
+    hydragen::MtpGeometry g;
+    g.n_embd = 2048;
+    g.n_ff = 512;
+    g.n_expert = 256;
+    g.k_expert = 8;
+    g.hc = 4;
+    g.hc_lr = 256;
+    g.head_dim = 256;
+    g.n_head = 16;
+    g.n_head_kv = 2;
+    g.n_rot = 64;
+    return g;
+}
+
+static const hydragen::MtpGateIssue* mtp_find_issue(const std::vector<hydragen::MtpGateIssue>& issues,
+                                                    const std::string& tensor) {
+    for (const auto& i : issues)
+        if (i.tensor == tensor) return &i;
+    return nullptr;
+}
+
+// (1) The corrected residency law (msg_f0c3b9882199): HG_MTP_EXPERTS_VRAM auto|1|0, the 20480 MiB
+// floor (STRICT), the 1 GiB headroom, each term converted exactly once.
+static void test_mtp_residency() {
+    using hydragen::MtpExpertsResidency;
+    using hydragen::MtpResidencyMode;
+    const uint64_t mib = hydragen::kMibBytes;
+    const uint64_t gib = hydragen::kGibBytes;
+    // (a) the constants: the law's two terms, at their own units.
+    CHECK(hydragen::kMtpResidencyAutoFloorMiB == 20480, "the auto floor is not 20480 MiB");
+    CHECK(hydragen::kMtpResidencyHeadroomBytes == 1ull * gib, "the headroom is not 1 GiB");
+    // (b) the parse arms: auto (and the empty default) | 1 | 0, nothing else.
+    {
+        MtpResidencyMode m = MtpResidencyMode::ForceVram;  // a displaced value proves the parse wrote
+        CHECK(hydragen::mtp_residency_mode_parse("auto", m) && m == MtpResidencyMode::Auto, "\"auto\" did not parse");
+        CHECK(hydragen::mtp_residency_mode_parse("", m) && m == MtpResidencyMode::Auto, "empty did not read as auto");
+        CHECK(hydragen::mtp_residency_mode_parse("1", m) && m == MtpResidencyMode::ForceVram, "\"1\" did not force VRAM");
+        CHECK(hydragen::mtp_residency_mode_parse("0", m) && m == MtpResidencyMode::ForceHost, "\"0\" did not force host");
+        CHECK(!hydragen::mtp_residency_mode_parse("AUTO", m), "\"AUTO\" must not parse (the value is case-exact)");
+        CHECK(!hydragen::mtp_residency_mode_parse("2", m), "\"2\" must not parse");
+        CHECK(!hydragen::mtp_residency_mode_parse("true", m), "\"true\" must not parse");
+        CHECK(!hydragen::mtp_residency_mode_parse(" auto", m), "\" auto\" must not parse");
+    }
+    // (c) the forced modes ignore the card state entirely.
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::ForceVram, 0, 0, 0) == MtpExpertsResidency::Vram,
+          "force VRAM on a dead card must still answer VRAM");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::ForceHost, 1000000, 1024ull * gib, 0) ==
+              MtpExpertsResidency::Host,
+          "force host with abundant free VRAM must still answer host");
+    // (d) the auto ladder: the ms01 arm first - a 12 GB card keeps 100% of its trunk ExpertCache.
+    const uint64_t e432 = 432ull * mib;  // backend 1's native-Q4_K form at the measured geometry
+    const uint64_t e675 = 675ull * mib;  // the Flash-Next pack's experts.bin
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 12288, (17ull * gib) / 2, e432) ==
+              MtpExpertsResidency::Host,
+          "ms01 arm: 12288 MiB card with 8.5 GiB free must stay host (under the floor)");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 12288, 100ull * gib, e675) ==
+              MtpExpertsResidency::Host,
+          "abundant free VRAM must not lift a card under the floor");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 16384, 100ull * gib, e675) ==
+              MtpExpertsResidency::Host,
+          "16384 MiB is still under the floor");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 20479, 1000ull * gib, 0) ==
+              MtpExpertsResidency::Host,
+          "20479 MiB is under the floor (the comparison is strict)");
+    // (e) the boundary: at the floor, VRAM needs free >= expert + 1 GiB, to the byte.
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 20480, e432 + gib, e432) ==
+              MtpExpertsResidency::Vram,
+          "exactly expert + 1 GiB free at the floor must take VRAM (>= holds)");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 20480, e432 + gib - 1, e432) ==
+              MtpExpertsResidency::Host,
+          "one byte short of the headroom must stay host");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 20480, e675 + gib, e675) ==
+              MtpExpertsResidency::Vram,
+          "the Flash-Next 675 MiB reproduction at the floor must take VRAM");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 24576, e432 + gib + mib, e432) ==
+              MtpExpertsResidency::Vram,
+          "24576 MiB with the headroom covered must take VRAM");
+    CHECK(hydragen::mtp_residency_decide(MtpResidencyMode::Auto, 24576, e432 + gib - 1, e432) ==
+              MtpExpertsResidency::Host,
+          "24576 MiB one byte short must stay host");
+    OK("mtp residency: auto|1|0 parse (case-exact, empty=auto), forced modes ignore the card, the 20480 MiB "
+       "floor is strict (12288/16384/20479 host), the 1 GiB headroom holds to the byte at the floor "
+       "(432 and 675 MiB arms), above it VRAM iff covered");
+}
+
+// (2) The blk.40.* fail-closed gate: the measured 30-name table (26 required + 4 indexer skips) is
+// accepted; every corruption refuses BY NAME with the expected shape.
+static void test_mtp_gate() {
+    const hydragen::MtpGeometry g = mtp_fixture_geometry();
+    const std::string p = "blk.40.";
+    const auto table = hydragen::mtp_gate_table(g, p);
+    const auto skipped = hydragen::mtp_gate_skipped(p);
+    CHECK(table.size() == 26, "the gate table is not 26 tensors (%zu)", table.size());
+    CHECK(skipped.size() == 4, "the skip list is not 4 indexer tensors (%zu)", skipped.size());
+    // The measured table: the 26 required at their geometry-derived shapes + the 4 indexer tensors
+    // (shapes present, never graded - the indexer is skipped with a logged line).
+    auto full_views = [&]() {
+        std::vector<hydragen::MtpTensorView> views;
+        for (const auto& [name, shape] : table) views.push_back({name, shape, 18 /*IQ3_XXS*/});
+        views.push_back({p + "indexer.k_norm.weight", {128}, 0});
+        views.push_back({p + "indexer.k_proj.weight", {2048, 128}, 30});
+        views.push_back({p + "indexer.q_norm.weight", {128}, 0});
+        views.push_back({p + "indexer.q_proj.weight", {2048, 512}, 30});
+        return views;
+    };
+    {
+        std::vector<std::string> skip_out;
+        std::vector<hydragen::MtpGateIssue> issues;
+        const auto views = full_views();
+        CHECK(hydragen::mtp_gate_check(g, p, views, skip_out, issues),
+              "the 30-name table must be accepted (%zu issues)", issues.size());
+        CHECK(skip_out.size() == 4 && issues.empty(), "the indexer skips were not all collected");
+    }
+    // Each refusal names the tensor and carries both shapes.  One corruption -> exactly one issue.
+    auto refuse = [&](const std::vector<hydragen::MtpTensorView>& views, const std::string& want,
+                      const char* why) {
+        std::vector<std::string> skip_out;
+        std::vector<hydragen::MtpGateIssue> issues;
+        CHECK(!hydragen::mtp_gate_check(g, p, views, skip_out, issues), why);
+        CHECK(issues.size() == 1, "%s: expected exactly one issue (%zu)", why, issues.size());
+        const auto* i = mtp_find_issue(issues, want);
+        CHECK(i != nullptr, "%s: the issue does not name %s", why, want.c_str());
+        if (i) CHECK(!i->expected.empty() && !i->got.empty(), "%s: the issue lacks a shape pair", why);
+    };
+    {   // (a) a missing required tensor: nextn.eh_proj.weight.
+        auto views = full_views();
+        views.erase(std::remove_if(views.begin(), views.end(),
+                                   [&](const hydragen::MtpTensorView& t) { return t.name == p + "nextn.eh_proj.weight"; }),
+                    views.end());
+        refuse(views, p + "nextn.eh_proj.weight", "a missing nextn.eh_proj.weight must refuse");
+    }
+    {   // (b) hc_attn_down_inject with 256 columns instead of LR+HC = 260.
+        auto views = full_views();
+        for (auto& t : views)
+            if (t.name == p + "hc_attn_down_inject.weight") t.shape = {8192, 256};
+        refuse(views, p + "hc_attn_down_inject.weight", "a 256-column hc_attn_down_inject must refuse");
+    }
+    {   // (c) attn_q at n_head*head_dim columns instead of 2*n_head*head_dim.
+        auto views = full_views();
+        for (auto& t : views)
+            if (t.name == p + "attn_q.weight") t.shape = {2048, 16 * 256};
+        refuse(views, p + "attn_q.weight", "an attn_q at n_head*head_dim must refuse");
+    }
+    {   // (d) ffn_gate_exps as a 2-D tensor instead of the 3-D {N, FF, NE}.
+        auto views = full_views();
+        for (auto& t : views)
+            if (t.name == p + "ffn_gate_exps.weight") t.shape = {2048, 512};
+        refuse(views, p + "ffn_gate_exps.weight", "a 2-D ffn_gate_exps must refuse");
+    }
+    {   // (e) nextn.hnorm at N instead of hc_dim.
+        auto views = full_views();
+        for (auto& t : views)
+            if (t.name == p + "nextn.hnorm.weight") t.shape = {2048};
+        refuse(views, p + "nextn.hnorm.weight", "an hnorm at N instead of hc_dim must refuse");
+    }
+    {   // (f) an unknown tensor and (g) a duplicate both refuse by name.
+        auto views = full_views();
+        views.push_back({p + "bogus.weight", {1}, 0});
+        refuse(views, p + "bogus.weight", "an unknown tensor must refuse");
+        auto views2 = full_views();
+        views2.push_back({p + "attn_q.weight", {2048, 8192}, 18});
+        refuse(views2, p + "attn_q.weight", "a duplicate tensor must refuse");
+    }
+    OK("mtp gate: the measured 30-name blk.40.* table (26 required + 4 indexer skips) accepted; a missing "
+       "eh_proj, a 256-column down_inject, an n_head*head_dim attn_q, a 2-D ffn_gate_exps, an hnorm at N, "
+       "an unknown tensor and a duplicate each refuse BY NAME with both shapes");
+}
+
+// (5) The written-down Qwen4 <-> dense-contract name map: 29 rows (26 dense-contract rows from 23
+// sources - eh_proj and the two down_inject tensors split into two rows each - plus the 3 blob rows),
+// enforced against the gate table, and a renamed source refuses by name at the gate.
+static void test_mtp_name_map() {
+    const hydragen::MtpGeometry g = mtp_fixture_geometry();
+    const std::string p = "blk.40.";
+    const int64_t N = 2048, FF = 512, NE = 256, HC = 4, LR = 256, H = 8192;
+    const auto map = hydragen::mtp_name_map(g, p);
+    // (a) the map's shape: 29 rows, 26 unique sources (= the gate table's 26), 26 dense destinations,
+    // 3 blob rows with no dense name.
+    CHECK(map.size() == 29, "the name map is not 29 rows (%zu)", map.size());
+    std::map<std::string, int> srcs, dests;
+    size_t blob_rows = 0;
+    for (const auto& r : map) {
+        srcs[r.source] += 1;
+        if (r.kind == "blob") {
+            blob_rows += 1;
+            CHECK(r.dense.empty(), "a blob row must carry no dense name (%s)", r.source.c_str());
+        } else {
+            CHECK(!r.dense.empty(), "a dense row must carry a dense name (%s)", r.source.c_str());
+            dests[r.dense] += 1;
+        }
+    }
+    CHECK(blob_rows == 3, "the blob rows are not 3 (%zu)", blob_rows);
+    CHECK(srcs.size() == 26, "the map's sources are not the 26 gate-table tensors (%zu)", srcs.size());
+    CHECK(dests.size() == 26, "the dense destinations are not 26 (%zu)", dests.size());
+    // (b) the destinations are EXACTLY the 26 dense-contract names, each once - written down here
+    // independently of the adapter, so the fixture grades the map against the contract, not a copy.
+    const char* contract[] = {
+        "pre_fc_norm_embedding.weight",        "pre_fc_norm_hidden.weight",
+        "self_attn.q_norm.weight",             "self_attn.k_norm.weight",
+        "attn_hyper_connection.hc_norm.weight", "mlp_hyper_connection.hc_norm.weight",
+        "hyper_connection_mixer.hc_norm.weight", "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.input_mix_weight_up.weight", "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.input_mix_weight_down.weight", "mlp_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",  "hyper_connection_mixer.input_mix_weight_down.weight",
+        "hyper_connection_mixer.input_mix_weight_up.weight", "mlp.gate.weight",
+        "mlp.shared_expert_gate.weight",       "fc_embedding.weight",
+        "fc_hidden.weight",                    "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",             "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",             "mlp.shared_expert.gate_proj.weight",
+        "mlp.shared_expert.up_proj.weight",    "mlp.shared_expert.down_proj.weight"};
+    for (const char* c : contract) {
+        const auto it = dests.find(c);
+        CHECK(it != dests.end() && it->second == 1, "contract name %s is missing or duplicated", c);
+    }
+    // (c) the split law: eh_proj -> fc_embedding + fc_hidden (both {N,N} q8_0); each down_inject ->
+    // an input_mix_weight_down {LR,H} + a block_inject {HC,H}, both bf16.
+    auto row = [&](const std::string& source, const std::string& part) -> const hydragen::MtpNameMapRow* {
+        for (const auto& r : map)
+            if (r.source == source && r.part == part) return &r;
+        return nullptr;
+    };
+    const auto* eh_e = row(p + "nextn.eh_proj.weight", "embedding");
+    const auto* eh_h = row(p + "nextn.eh_proj.weight", "hidden");
+    CHECK(eh_e && eh_h, "nextn.eh_proj.weight must carry an embedding and a hidden row");
+    if (eh_e && eh_h) {
+        CHECK(eh_e->dense == "fc_embedding.weight" && eh_e->rows == N && eh_e->cols == N && eh_e->kind == "q8_0",
+              "the eh_proj embedding row is wrong (%s %lldx%lld %s)", eh_e->dense.c_str(), (long long) eh_e->rows,
+              (long long) eh_e->cols, eh_e->kind.c_str());
+        CHECK(eh_h->dense == "fc_hidden.weight" && eh_h->rows == N && eh_h->cols == N && eh_h->kind == "q8_0",
+              "the eh_proj hidden row is wrong (%s %lldx%lld %s)", eh_h->dense.c_str(), (long long) eh_h->rows,
+              (long long) eh_h->cols, eh_h->kind.c_str());
+    }
+    for (const auto& di : {std::pair<std::string, std::string>{p + "hc_attn_down_inject.weight", "attn_hyper_connection"},
+                                               {p + "hc_ffn_down_inject.weight", "mlp_hyper_connection"}}) {
+        const auto* d = row(di.first, "down");
+        const auto* i = row(di.first, "inject");
+        CHECK(d && i, "%s must carry a down and an inject row", di.first.c_str());
+        if (!d || !i) continue;
+        CHECK(d->dense == di.second + ".input_mix_weight_down.weight" && d->rows == LR && d->cols == H &&
+                  d->kind == "bf16",
+              "%s down row is wrong (%s %lldx%lld %s)", di.first.c_str(), d->dense.c_str(), (long long) d->rows,
+              (long long) d->cols, d->kind.c_str());
+        CHECK(i->dense == di.second + ".block_inject_weight.weight" && i->rows == HC && i->cols == H &&
+                  i->kind == "bf16",
+              "%s inject row is wrong (%s %lldx%lld %s)", di.first.c_str(), i->dense.c_str(), (long long) i->rows,
+              (long long) i->cols, i->kind.c_str());
+    }
+    // (d) the blob law: the three ffn_*_exps rows carry the GGUF dims and no dense name.
+    const auto* bg = row(p + "ffn_gate_exps.weight", "gate");
+    const auto* bu = row(p + "ffn_up_exps.weight", "up");
+    const auto* bd = row(p + "ffn_down_exps.weight", "down");
+    CHECK(bg && bu && bd, "the three blob rows are missing");
+    if (bg && bu && bd) {
+        CHECK(bg->rows == N && bg->cols == FF && bu->rows == N && bu->cols == FF && bd->rows == FF && bd->cols == N,
+              "the blob rows' GGUF dims are wrong");
+    }
+    // (e) the shipped map enforces against the gate table - with the real prefix and prefix-free
+    // (the relation check is shape-only).
+    {
+        std::vector<hydragen::MtpGateIssue> issues;
+        CHECK(hydragen::mtp_name_map_check(g, p, issues), "the name map does not enforce (%zu issues)",
+              issues.size());
+    }
+    {
+        std::vector<hydragen::MtpGateIssue> issues;
+        CHECK(hydragen::mtp_name_map_check(g, "", issues), "the prefix-free name map check failed (%zu issues)",
+              issues.size());
+    }
+    // (f) a renamed source refuses BY NAME at the gate: the map's source IS the gate table's name, so
+    // a file that renamed attn_q.weight loses the required tensor and gains an unknown one.
+    {
+        auto views = std::vector<hydragen::MtpTensorView>();
+        for (const auto& [name, shape] : hydragen::mtp_gate_table(g, p)) {
+            if (name == p + "attn_q.weight")
+                views.push_back({p + "q_proj.weight", shape, 18});  // the rename
+            else
+                views.push_back({name, shape, 18});
+        }
+        std::vector<std::string> skip_out;
+        std::vector<hydragen::MtpGateIssue> issues;
+        CHECK(!hydragen::mtp_gate_check(g, p, views, skip_out, issues), "a renamed attn_q must refuse");
+        CHECK(mtp_find_issue(issues, p + "attn_q.weight") != nullptr, "the refusal does not name the lost attn_q");
+        CHECK(mtp_find_issue(issues, p + "q_proj.weight") != nullptr, "the refusal does not name the unknown rename");
+    }
+    OK("mtp name map: 29 rows (26 dense rows from 23 sources - eh_proj and both down_inject tensors "
+       "split in two - plus 3 blob rows), destinations are exactly the 26 contract names each once, "
+       "the split/blob laws hold, mtp_name_map_check enforces prefix-free, a renamed source refuses by name");
+}
+
+// (3) The dflash2 telemetry law WITHOUT a pack opened: the prior arms on bind, the fold steps with
+// miss_rate_ewma_step, the gate straddle at 0.35, unbound streams are no-ops at the prior.
+static void test_mtp_telemetry() {
+    hydragen::MtpAdapter ad;  // never opened: no pack, no CUDA - telemetry must still work
+    std::string err;
+    CHECK(ad.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "an unbound stream must read the prior");
+    CHECK(ad.bind_stream(0, err), "bind without open must succeed: %s", err.c_str());
+    CHECK(ad.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "bind must arm the cold prior");
+    ad.note_window_telemetry(0, 1.0, 0.0);
+    CHECK(ad.stream_miss_ewma(0) == 0.25, "the first all-miss window must fold to 0.25 (got %f)",
+          ad.stream_miss_ewma(0));
+    ad.note_window_telemetry(0, 1.0, 0.0);
+    const double e2 = ad.stream_miss_ewma(0);
+    CHECK(e2 == 0.4375, "the second all-miss window must fold to 0.4375 (got %f)", e2);
+    // The gate straddle: the first window stays under the 0.35 threshold, the second crosses it, and
+    // the marginal-cost scale rises with the EWMA (cold stays EXACTLY 1.0 - the un-gated plan).
+    CHECK(0.25 <= hydragen::kSpecPilotMissThreshold && e2 > hydragen::kSpecPilotMissThreshold,
+          "two all-miss windows did not straddle the gate threshold");
+    CHECK(hydragen::specpilot_miss_scale(e2) > 1.0 && hydragen::specpilot_miss_scale(0.0) == 1.0,
+          "the miss-gate scale did not follow the EWMA");
+    // A re-bind keeps the live EWMA (the try_emplace law: a re-bind never displaces).
+    CHECK(ad.bind_stream(0, err), "re-bind must succeed: %s", err.c_str());
+    CHECK(ad.stream_miss_ewma(0) == 0.4375, "re-bind displaced the live EWMA");
+    // Unbound streams: the fold is a no-op and the read stays at the prior.
+    ad.note_window_telemetry(7, 1.0, 0.0);
+    CHECK(ad.stream_miss_ewma(7) == hydragen::kMissEwmaPrior, "an unbound stream's fold must be a no-op");
+    // Unbind erases: the stream is back to the cold prior.
+    ad.unbind_stream(0);
+    CHECK(ad.stream_miss_ewma(0) == hydragen::kMissEwmaPrior, "unbind must erase the stream's EWMA");
+    OK("mtp telemetry (no pack opened): prior on bind, 0.25 then 0.4375 folds (straddling the 0.35 gate), "
+       "scale 1.0 cold, re-bind keeps the EWMA, unbound folds are no-ops, unbind erases");
+}
+
+// (4) The registry arm and the geometry derivation on the synthetic Qwen4 geometry.
+static void test_mtp_registry_geometry() {
+    // (a) register_builtin_drafters() registers "mtp"; it creates cleanly and its pre-open taps are
+    // CPU-safe (no layer named, no CUDA).
+    hydragen::register_builtin_drafters();
+    CHECK(hydragen::DrafterRegistry::instance().has("mtp"), "register_builtin_drafters did not register \"mtp\"");
+    auto ad = hydragen::DrafterRegistry::instance().create("mtp");
+    CHECK(ad != nullptr, "create(\"mtp\") returned null");
+    if (ad) {
+        CHECK(std::string(ad->name()) == "mtp", "the created adapter's name is not \"mtp\"");
+        const auto ts = ad->taps();
+        CHECK(ts.hidden_states && ts.needs_vocab_taps, "pre-open taps must still ask for the trunk taps");
+        CHECK(ts.max_draft_tokens == 7, "the draft ceiling is not 7");
+        CHECK(ts.layers.empty(), "pre-open taps must not name a trunk layer");
+    }
+    // (b) the derivation on the synthetic geometry: every field lands, H = hc * N.
+    auto synth = []() {
+        hydragen::RuntimeGeometry rg;
+        rg.n_layers = 4;
+        rg.n_mtp_layers = 1;
+        rg.n_embd = 2048;
+        rg.n_ff = 512;
+        rg.n_ff_shared = 512;
+        rg.n_expert = 256;
+        rg.n_expert_used = 8;
+        rg.hc = 4;
+        rg.hc_lr = 256;
+        rg.head_dim = 256;
+        rg.n_head = 16;
+        rg.n_head_kv = 2;
+        rg.n_rot = 64;
+        return rg;
+    };
+    {
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(hydragen::mtp_geometry_from_runtime(synth(), g, err), "the synthetic Qwen4 geometry refused: %s",
+              err.c_str());
+        CHECK(g.n_embd == 2048 && g.n_ff == 512 && g.n_expert == 256 && g.k_expert == 8 && g.hc == 4 &&
+                  g.hc_lr == 256 && g.head_dim == 256 && g.n_head == 16 && g.n_head_kv == 2 && g.n_rot == 64 &&
+                  g.hc_dim() == 8192,
+              "the derived geometry is wrong (N=%lld H=%lld)", (long long) g.n_embd, (long long) g.hc_dim());
+    }
+    {   // head_dim 128 is the other native-rope-legal shape.
+        auto rg = synth();
+        rg.head_dim = 128;
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(hydragen::mtp_geometry_from_runtime(rg, g, err), "head_dim 128 must be accepted: %s", err.c_str());
+    }
+    // (c) the refusals: no MTP layer; n_head not a multiple of n_head_kv; n_rot != 64; head_dim
+    // outside {128, 256}; n_ff_shared != n_ff; a non-positive dimension.
+    auto refuses = [&](const char* what, void (*mutate)(hydragen::RuntimeGeometry&)) {
+        auto rg = synth();
+        mutate(rg);
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(!hydragen::mtp_geometry_from_runtime(rg, g, err), what);
+        CHECK(!err.empty(), "%s: the refusal must carry a reason", what);
+    };
+    refuses("n_mtp_layers = 0 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_mtp_layers = 0; });
+    refuses("n_head 15 over n_head_kv 2 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_head = 15; });
+    refuses("n_rot 32 must refuse (the native rope needs 64)", [](hydragen::RuntimeGeometry& rg) { rg.n_rot = 32; });
+    refuses("head_dim 512 must refuse (outside {128, 256})", [](hydragen::RuntimeGeometry& rg) { rg.head_dim = 512; });
+    refuses("n_ff_shared 256 != n_ff 512 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_ff_shared = 256; });
+    refuses("n_embd 0 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_embd = 0; });
+    OK("mtp registry + geometry: \"mtp\" registered and creates with CPU-safe pre-open taps; the synthetic "
+       "Qwen4 geometry derives N=2048/FF=512/NE=256/K=8/HC=4/LR=256/HD=256/NH=16/NKV=2/n_rot=64/H=8192; "
+       "head_dim 128 accepted; no-MTP-layer, head multiple, n_rot, head_dim, FF-shared and zero-dim refuse");
+}
+
+// (6) The kernel-shape law and the invalidate re-seed - the guard for the 0.3.3 MTP-arm regression:
+// the QsaShapes the draft layer hands the shipped QSA kernel family must be a COMPLETE geometry.  The
+// MTP layer runs no indexer (its four blk.40.indexer.* tensors are skipped), but kv_append_step
+// validates its geometry and refuses a half-set-up QsaShapes - "qsa: kv_append: geometry is not set
+// up" - which is how the arm died on its first decode step in 0.3.3 (every request 503).  The CHECK
+// groups below are validate()'s own predicates (qsa.cu), applied to the shipped mtp_kernel_shapes
+// output for BOTH an indexer-bearing and an indexer-less target: the pre-fix construction zeroed
+// idx_dim/idx_n_head and set idx_block 1, failing the first and the n_rot groups here.  The re-seed
+// half grades mtp_reset_stream_context - the empty-state sequence invalidate_stream/invalidate_all
+// and begin_turn's no-LCP path share, so an invalidated stream re-seeds its ring from empty (the
+// ring_last < 0 branch) instead of tripping ring_advance's gap refusal after a draft-mode flip.
+static void test_mtp_kernel_shapes_and_reseed() {
+    // The measured Qwen4-35B-A3B target: the MTP layer's geometry (mtp_fixture_geometry) plus the
+    // target's declared indexer geometry - the same 4/128/4/2048 the gate fixture's skipped
+    // blk.40.indexer.* tensors carry (k_proj {2048,128}, q_proj {2048,512} = 4 x 128) and the
+    // selection budget the dense-ring law quotes (idx_top_k 2048 on the measured artifact).
+    auto rg = []() {
+        hydragen::RuntimeGeometry r;
+        r.n_layers = 40;   // block_count 41 with the MTP layer at blk.40: the trunk is blk.0..blk.39
+        r.n_mtp_layers = 1;
+        r.n_embd = 2048;
+        r.n_ff = 512;
+        r.n_ff_shared = 512;
+        r.n_expert = 256;
+        r.n_expert_used = 8;
+        r.hc = 4;
+        r.hc_lr = 256;
+        r.head_dim = 256;
+        r.n_head = 16;
+        r.n_head_kv = 2;
+        r.n_rot = 64;
+        r.has_indexer = true;
+        r.idx_q_heads = 4;
+        r.idx_dim = 128;
+        r.idx_block = 4;
+        r.idx_top_k = 2048;
+        return r;
+    }();
+    hydragen::MtpGeometry g;
+    std::string err;
+    CHECK(hydragen::mtp_geometry_from_runtime(rg, g, err), "the synthetic target refused: %s", err.c_str());
+    const strata::kernels::QsaShapes s = hydragen::mtp_kernel_shapes(rg, g);
+    // The attention half is the layer's own; the indexer half is the target's; the ring keeps its constants.
+    CHECK(s.n_head == 16 && s.n_head_kv == 2 && s.head_dim == 256 && s.n_rot == 64,
+          "the kernel shapes lost the layer's attention geometry (NH=%lld NKV=%lld HD=%lld n_rot=%lld)",
+          (long long) s.n_head, (long long) s.n_head_kv, (long long) s.head_dim, (long long) s.n_rot);
+    CHECK(s.idx_n_head == rg.idx_q_heads && s.idx_dim == rg.idx_dim && s.idx_block == rg.idx_block,
+          "the kernel shapes' idx_* are not the target's declared indexer geometry (%lld/%lld/%lld)",
+          (long long) s.idx_n_head, (long long) s.idx_dim, (long long) s.idx_block);
+    CHECK(s.idx_top_k == hydragen::kMtpAttnWindow,
+          "idx_top_k is not the layer's selection window (%lld vs %lld)", (long long) s.idx_top_k,
+          (long long) hydragen::kMtpAttnWindow);
+    CHECK(s.page_size == 1 && s.idx_pool_f16 == 0, "the dense ring's page_size 1 / no f16 pool broke");
+    // validate()'s predicates (qsa.cu) on the shipped shapes - the property that broke.
+    CHECK(s.n_head > 0 && s.n_head_kv > 0 && s.head_dim > 0 && s.idx_dim > 0 && s.idx_n_head > 0 &&
+              s.idx_block >= 2 && s.page_size >= 1,
+          "the kernel shapes must clear validate()'s positivity (the 0.3.3 first-decode-step failure)");
+    CHECK(s.n_head % s.n_head_kv == 0, "n_head must be a multiple of n_head_kv");
+    CHECK(s.head_dim % 4 == 0, "head_dim must be a multiple of 4 (the gather copies uint2)");
+    CHECK(s.n_rot > 0 && s.n_rot % 2 == 0 && s.n_rot <= s.head_dim && s.n_rot <= s.idx_dim,
+          "n_rot must be even and <= head_dim and idx_dim");
+    CHECK(s.idx_n_head <= 32, "idx_n_head must be <= 32 (one warp per indexer head)");
+    // The indexer-LESS trunk: the target declares no indexer (every idx_* field zero).  The geometry
+    // gate never inspects has_indexer or any idx_* field, so it still accepts this target - which is
+    // precisely why the helper, not the gate, has to repair the fields: the sentinels must carry the
+    // geometry (idx_n_head 1, idx_dim the layer's head_dim (>= n_rot), idx_block 4) and validate()'s
+    // predicates must still hold.
+    auto rg2 = rg;
+    rg2.has_indexer = false;
+    rg2.idx_q_heads = 0;
+    rg2.idx_dim = 0;
+    rg2.idx_block = 0;
+    rg2.idx_top_k = 0;
+    hydragen::MtpGeometry g2;
+    std::string err2;
+    CHECK(hydragen::mtp_geometry_from_runtime(rg2, g2, err2),
+          "the indexer-less target must still pass the geometry gate: %s", err2.c_str());
+    const strata::kernels::QsaShapes s2 = hydragen::mtp_kernel_shapes(rg2, g2);
+    CHECK(s2.idx_n_head == 1 && s2.idx_dim == 256 && s2.idx_block == 4 &&
+              s2.idx_top_k == hydragen::kMtpAttnWindow,
+          "the indexer-less sentinel law broke (%lld/%lld/%lld/%lld)", (long long) s2.idx_n_head,
+          (long long) s2.idx_dim, (long long) s2.idx_block, (long long) s2.idx_top_k);
+    CHECK(s2.n_head > 0 && s2.n_head_kv > 0 && s2.head_dim > 0 && s2.idx_dim > 0 && s2.idx_n_head > 0 &&
+              s2.idx_block >= 2 && s2.page_size >= 1 && s2.n_head % s2.n_head_kv == 0 && s2.head_dim % 4 == 0 &&
+              s2.n_rot > 0 && s2.n_rot % 2 == 0 && s2.n_rot <= s2.head_dim && s2.n_rot <= s2.idx_dim &&
+              s2.idx_n_head <= 32,
+          "the indexer-less kernel shapes must clear every validate() predicate too");
+    // The re-seed: prime every bookkeeping field dirty, reset, and require the empty state - the
+    // sequence both invalidate overrides and begin_turn's no-LCP path run.
+    int64_t ring_last = 500, ring_valid = 64, pre_base = 400, pre_last = 460;
+    bool feed_dirty = true;
+    std::vector<int32_t> transcript = {7, 8, 9};
+    hydragen::mtp_reset_stream_context(ring_last, ring_valid, pre_base, pre_last, feed_dirty, transcript);
+    CHECK(ring_last == -1 && ring_valid == 0 && pre_base == -1 && pre_last == -1 && !feed_dirty &&
+              transcript.empty(),
+          "the re-seed did not return the bookkeeping to the empty state");
+    // The overrides' no-open safety: an unopened adapter (no pack, no CUDA) survives both calls and
+    // counts nothing (the dflash2 guard).
+    hydragen::MtpAdapter ad;
+    CHECK(ad.bind_stream(3, err), "bind without open must succeed: %s", err.c_str());
+    ad.invalidate_stream(3);
+    ad.invalidate_all();
+    CHECK(ad.census().ring_invalidations == 0, "an unopened adapter must not count invalidations");
+    OK("mtp kernel shapes + reseed: the layer's attention geometry + the target's indexer geometry "
+       "(4/128/4) or the sentinels (1/256/4) reach the kernel family complete for BOTH an indexer-bearing "
+       "and an indexer-less target - every validate() predicate holds (the 0.3.3 zeroed-idx regression's "
+       "guard), idx_top_k is the selection window, page_size stays the ring's 1, no f16 pool, the re-seed "
+       "empties the ring bookkeeping and the transcript, unopened invalidate calls are no-ops");
+}
+
+// (4) §v0.3.3 Stage B 4b: the hybrid's neural-member choice - the pure function grades the WHOLE
+// decision table without a GPU (the same table HybridDrafterAdapter::open consults at boot):
+// precedence 1 (an injected drafter or an armed model path) stays dflash2 byte-identically; precedence
+// 2 (an MTP-layer model with the registry's "mtp" arm) takes mtp; everything else is ngram only.
+static void test_hybrid_neural_choice() {
+    using hydragen::HybridNeuralMember;
+    // (a) precedence 1: whatever the model or the registry say, an injected neural drafter or an armed
+    //     DF2P model path keeps the dflash2 member - the M11-C pairing never regresses to MTP.
+    CHECK(hydragen::hybrid_neural_choice(true, false, 1, true) == HybridNeuralMember::kDflash2,
+          "an injected neural drafter must stay dflash2 even with MTP available");
+    CHECK(hydragen::hybrid_neural_choice(true, false, 0, false) == HybridNeuralMember::kDflash2,
+          "an injected drafter with no MTP layer and no registry arm must still stay dflash2");
+    CHECK(hydragen::hybrid_neural_choice(false, true, 1, true) == HybridNeuralMember::kDflash2,
+          "an armed model path must stay dflash2 even with MTP available");
+    CHECK(hydragen::hybrid_neural_choice(false, true, 0, false) == HybridNeuralMember::kDflash2,
+          "an armed model path is dflash2 on its own");
+    // (b) precedence 2: nothing DF2P-armed, the model reports an MTP layer AND the registry carries it.
+    CHECK(hydragen::hybrid_neural_choice(false, false, 1, true) == HybridNeuralMember::kMtp,
+          "n_mtp_layers > 0 with the registry arm must take mtp");
+    CHECK(hydragen::hybrid_neural_choice(false, false, 8, true) == HybridNeuralMember::kMtp,
+          "any positive MTP layer count takes mtp");
+    // (c) precedence 3: nothing armed - and both failure modes of precedence 2 land on ngram only.
+    CHECK(hydragen::hybrid_neural_choice(false, false, 0, true) == HybridNeuralMember::kNone,
+          "no MTP layer must stay ngram only");
+    CHECK(hydragen::hybrid_neural_choice(false, false, 1, false) == HybridNeuralMember::kNone,
+          "an MTP layer without the registry arm must stay ngram only");
+    CHECK(hydragen::hybrid_neural_choice(false, false, 0, false) == HybridNeuralMember::kNone,
+          "nothing armed is ngram only");
+    OK("hybrid neural choice: injected/model-path stays dflash2 (both precedence-1 arms, whatever the "
+       "model/registry say), n_mtp_layers > 0 + registry mtp takes mtp, everything else ngram only");
+}
+
+// (7) §v0.3.3 Stage B Round 3: the STRATA_IDX_POOL_F16 ordering law.  qsa_real_shapes() reads that
+// env var through a function-local static - the FIRST caller wins, process-wide, forever (qsa.hpp).
+// CompositionHook::open sets it (composition.cpp) before it asks for any QSA shape, and the serve
+// opens the draft BEFORE the hook, so at drafter-open time the env var is still unset: if
+// mtp_kernel_shapes() reached qsa_real_shapes() there, that call would latch the static to 0, the
+// hook's own setenv would come too late, and the hook would then refuse the indexer pool ("the
+// indexer pool did not come up FP16" - the live-arm failure one gate past the 0.3.3 geometry fix).
+// The arm pins the law: unset the env var, run the adapter's shape helper, set the env var back to
+// "1", then ask qsa_real_shapes() and require idx_pool_f16 == 1 - the helper must have left the
+// static UNLATCHED, so THIS arm's post-setenv call is the one that latches it to 1.  It runs FIRST
+// in the suite on purpose: test_v021_f4_f5 below also calls qsa_real_shapes(), and the static is
+// first-call-wins - graded after that fixture, this arm would read the already-latched value and
+// pass vacuously.  Red-before-green: against the pre-fix helper (which builds its base from
+// qsa_real_shapes()) the CHECK reads the latched 0 and fails; against the fixed helper it passes.
+static void test_mtp_pool_latch_order() {
+    unsetenv("STRATA_IDX_POOL_F16");
+    auto rg = []() {
+        hydragen::RuntimeGeometry r;
+        r.n_layers = 40;   // block_count 41 with the MTP layer at blk.40: the trunk is blk.0..blk.39
+        r.n_mtp_layers = 1;
+        r.n_embd = 2048;
+        r.n_ff = 512;
+        r.n_ff_shared = 512;
+        r.n_expert = 256;
+        r.n_expert_used = 8;
+        r.hc = 4;
+        r.hc_lr = 256;
+        r.head_dim = 256;
+        r.n_head = 16;
+        r.n_head_kv = 2;
+        r.n_rot = 64;
+        r.has_indexer = true;
+        r.idx_q_heads = 4;
+        r.idx_dim = 128;
+        r.idx_block = 4;
+        r.idx_top_k = 2048;
+        return r;
+    }();
+    hydragen::MtpGeometry g;
+    std::string err;
+    CHECK(hydragen::mtp_geometry_from_runtime(rg, g, err), "the synthetic target refused: %s", err.c_str());
+    // The call IS the test: with the env var unset, a qsa_real_shapes() base inside the helper would
+    // latch the process-wide static to 0 here, and the post-setenv read below would keep reading 0.
+    hydragen::mtp_kernel_shapes(rg, g);
+    setenv("STRATA_IDX_POOL_F16", "1", 1);
+    const strata::kernels::QsaShapes sh = strata::kernels::qsa_real_shapes();
+    CHECK(sh.idx_pool_f16 == 1,
+          "the MTP adapter latched the STRATA_IDX_POOL_F16 static while the env var was unset: "
+          "qsa_real_shapes() reads idx_pool_f16=%lld after the env was set back to 1 (the draft opens "
+          "before CompositionHook::open's setenv - the hook would then refuse the indexer pool)",
+          (long long) sh.idx_pool_f16);
+    OK("mtp pool-latch order: mtp_kernel_shapes never reaches qsa_real_shapes() at drafter-open time - "
+       "the static is unlatched after the helper, and this arm's post-setenv call latches idx_pool_f16 to 1");
+}
+
+// (8) §v0.3.3 Stage B Round 3 (Architect addendum, zero-occurrence guard): the adapter must contain ZERO
+// occurrences of the real-shape reader's symbol - in code AND in comments - so no future edit can
+// silently reintroduce the early call that latches the STRATA_IDX_POOL_F16 static before
+// CompositionHook::open sets it (the hazard the [mtp pool-latch order] arm above pins behaviorally).
+// The scan reads the two source files themselves and counts the literal token per line.  It matches
+// the BARE identifier - the strictest form; a call-form-only match (identifier + open paren) would let
+// the symbol reappear in prose unchallenged.  That is why the adapter's hazard comment was reworded to
+// describe the reader without naming it: a guard that fails on its own tree gets deleted by the next
+// person who meets it, so the shipped tree must pass it.  Red-before-green: against the pre-reword
+// adapter the count was 2 (both occurrences in the comment); the reword brought it to 0.  The binary
+// always runs in-tree - __FILE__ is the compiler's absolute path to this file, and the bounded upward
+// walks below find the sources from there; an unlocatable or unreadable source is a hard CHECK fail,
+// never a vacuous pass.
+static void test_mtp_no_early_qsa_call() {
+    const std::string tok = "qsa_real_shapes";
+    const std::filesystem::path here = std::filesystem::absolute(__FILE__).parent_path();
+    std::filesystem::path cpp, hpp;
+    for (std::filesystem::path p = here; p.has_relative_path(); p = p.parent_path()) {
+        if (std::filesystem::exists(p / "mtp_adapter.cpp")) { cpp = p / "mtp_adapter.cpp"; break; }
+    }
+    for (std::filesystem::path p = here; p.has_relative_path(); p = p.parent_path()) {
+        if (std::filesystem::exists(p / "include" / "hydragen" / "mtp_adapter.hpp")) {
+            hpp = p / "include" / "hydragen" / "mtp_adapter.hpp";
+            break;
+        }
+    }
+    CHECK(!cpp.empty() && !hpp.empty(),
+          "the in-tree source scan could not locate mtp_adapter.cpp and include/hydragen/mtp_adapter.hpp "
+          "walking up from %s - the unit run must happen against an in-tree build",
+          here.string().c_str());
+    if (cpp.empty() || hpp.empty()) return;
+    int64_t total = 0;
+    const auto scan = [&](const std::filesystem::path& f) {
+        std::ifstream in(f);
+        CHECK(in.good(), "the symbol scan cannot open %s", f.string().c_str());
+        std::string line;
+        while (std::getline(in, line))
+            for (size_t at = line.find(tok); at != std::string::npos; at = line.find(tok, at + tok.size()))
+                ++total;
+    };
+    scan(cpp);
+    scan(hpp);
+    CHECK(total == 0,
+          "mtp_adapter.cpp/.hpp contain %lld occurrence(s) of the forbidden real-shape-reader symbol: at "
+          "drafter-open time that call latches the STRATA_IDX_POOL_F16 static before "
+          "CompositionHook::open's setenv and the hook then refuses the indexer pool (see the "
+          "[mtp pool-latch order] arm) - remove it from code AND comments",
+          (long long) total);
+    OK("mtp no-early-qsa-call: zero occurrences of the forbidden symbol in mtp_adapter.cpp and "
+       "mtp_adapter.hpp, code and comments alike - the latch hazard cannot be reintroduced silently");
+}
+
+// (9) §v0.3.3 Stage B Round 5 (Defect 1 guard): bind_stream then unbind_stream must tear down cleanly
+// with cudaGetLastError() == cudaSuccess.  pre_taps is carved from st.arena (registered in arena.ptrs);
+// an explicit cudaFree(pre_taps) before arena.release() double-frees it and leaves cudaErrorInvalidValue.
+static hydragen::RuntimeGeometry mtp_round5_synthetic_geom() {
+    hydragen::RuntimeGeometry r;
+    r.n_layers = 2;
+    r.n_mtp_layers = 1;
+    r.n_embd = 64;
+    r.n_ff = 64;
+    r.n_ff_shared = 64;
+    r.n_expert = 4;
+    r.n_expert_used = 2;
+    r.hc = 4;
+    r.hc_lr = 16;
+    r.head_dim = 128;
+    r.n_head = 4;
+    r.n_head_kv = 2;
+    r.n_rot = 64;
+    r.vocab_size = 128;
+    r.has_indexer = true;
+    r.idx_q_heads = 2;
+    r.idx_dim = 128;
+    r.idx_block = 4;
+    r.idx_top_k = hydragen::kMtpAttnWindow;
+    return r;
+}
+
+static void test_mtp_stream_double_free() {
+    const int f0 = g_failures;
+    const hydragen::RuntimeGeometry rg = mtp_round5_synthetic_geom();
+    hydragen::DrafterOpenConfig cfg;
+    cfg.geometry = &rg;
+    cfg.model_path = "__hydragen_mtp_unit_synthetic__";
+    cfg.device = 0;
+    std::string err;
+    hydragen::MtpAdapter ad;
+    CHECK(ad.open(cfg, err), "synthetic MtpAdapter open failed: %s", err.c_str());
+    CHECK(ad.bind_stream(0, err), "synthetic MtpAdapter bind_stream failed: %s", err.c_str());
+    (void) cudaGetLastError();
+    ad.unbind_stream(0);
+    const cudaError_t e = cudaGetLastError();
+    CHECK(e == cudaSuccess,
+          "unbind_stream left sticky CUDA error %s (%d) after teardown (double cudaFree of arena-owned pre_taps)",
+          cudaGetErrorString(e), (int) e);
+    if (g_failures == f0) {
+        OK("mtp stream double-free guard: bind_stream + unbind_stream teardown leaves cudaSuccess");
+    }
+}
+
+// (10) §v0.3.3 Stage B Round 5 (Defects 2a-d & 3 guard): multi-round MtpAdapter transcript and ring
+// continuity through HybridDrafterAdapter:
+//   begin_turn(259) -> round 1 (pos0=258, n_new=1, anchor=P=259) -> on_commit_rollback(260..261) ->
+//   verify transcript covers P=259 and committed 260..261 BEFORE round 2 ->
+//   round 2 at pos0=259 with Tier-1 ngram skip (n_new=3, anchor=262) ->
+//   round 3 at pos0=262 (n_new=1, anchor=263) + begin_turn LCP clamp/reset checks.
+static void test_mtp_transcript_and_ring_continuity() {
+    const int f0 = g_failures;
+    const hydragen::RuntimeGeometry rg = mtp_round5_synthetic_geom();
+    hydragen::DrafterOpenConfig cfg;
+    cfg.geometry = &rg;
+    cfg.model_path = "__hydragen_mtp_unit_synthetic__";
+    cfg.device = 0;
+    cfg.allow_neural_fallback = false;
+    std::string err;
+
+    void* dev_tap = nullptr;
+    const size_t tap_bytes = 4 * (size_t) rg.n_embd * sizeof(float);
+    CHECK(cudaMalloc(&dev_tap, tap_bytes) == cudaSuccess, "dummy dev_tap cudaMalloc failed");
+    CHECK(cudaMemset(dev_tap, 0, tap_bytes) == cudaSuccess, "dummy dev_tap cudaMemset failed");
+
+    hydragen::HybridDrafterAdapter hy(std::make_unique<hydragen::MtpAdapter>(), 8, 8);
+    CHECK(hy.open(cfg, err), "hybrid+mtp open failed: %s", err.c_str());
+    CHECK(hy.bind_stream(0, err), "hybrid+mtp bind_stream failed: %s", err.c_str());
+
+    // Build a 259-token prompt (cells 0..258). Embed a 10-token pattern {500..509} at [100..109]
+    // followed by continuation {901, 902, 903, 904}; repeat the first 6 tokens {500..505} at
+    // [253..258] so:
+    //   - round 1 (anchor=506 at 259) reaches match_len=7 (< 8) -> neural draft_launch runs
+    //   - after committing {507, 508} at 260..261, round 2 (anchor=509 at 262) reaches match_len=10
+    //     (>= 8) -> Tier-1 ngram fast-skip runs!
+    std::vector<int32_t> prompt(259);
+    for (int i = 0; i < 259; ++i) prompt[(size_t) i] = 1000 + i;
+    for (int i = 0; i < 10; ++i) prompt[(size_t) (100 + i)] = 500 + i;
+    prompt[110] = 901;
+    prompt[111] = 902;
+    prompt[112] = 903;
+    prompt[113] = 904;
+    for (int i = 0; i < 6; ++i) prompt[(size_t) (253 + i)] = 500 + i;
+
+    int64_t rl = -99, rv = -99, pb = -99, pl = -99;
+    bool dirty = false;
+    std::vector<int32_t> tr;
+    std::vector<float> host_tap((size_t) rg.n_embd, 0.0f);
+
+    // Step 1: begin_turn (lcp == 0) must populate st.transcript[0..258].
+    CHECK(!hy.begin_turn(0, prompt.data(), (int64_t) prompt.size()), "initial begin_turn must report reset");
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after begin_turn");
+    CHECK(tr.size() == 259 && tr[258] == prompt[258],
+          "Defect 2a: begin_turn(lcp==0) did not populate transcript[0..258] (size=%zu)", tr.size());
+
+    // Seed prefill tap for cell 258 so round 1 has contiguous context when starting at pos0=258.
+    CHECK(hy.on_prefill_taps(0, prompt.data() + 258, 1, 258, host_tap.data(), err),
+          "on_prefill_taps(258) failed: %s", err.c_str());
+
+    // Step 2: Round 1 at pos0=258, n_new=1, anchor=506 (cell P=259).
+    hydragen::DraftLaunchInput in1;
+    in1.pos0 = 258;
+    in1.n_new = 1;
+    in1.anchor_token = 506;  // cell P=259
+    in1.dev_tap_row = dev_tap;
+    in1.max_draft = 4;
+    CHECK(hy.draft_launch(0, in1, err), "round 1 draft_launch failed: %s", err.c_str());
+    CHECK(hy.neural_rounds() == 1, "round 1 must take neural path (got neural=%lld ngram=%lld)",
+          (long long) hy.neural_rounds(), (long long) hy.ngram_rounds());
+    int32_t out_ids[8] = {};
+    CHECK(hy.draft_finish(0, out_ids, nullptr, 8, err) >= 0, "round 1 draft_finish failed: %s", err.c_str());
+
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after round 1");
+    CHECK(tr.size() >= 260 && tr[259] == 506,
+          "Defect 2b: round 1 draft_launch did not write anchor_token at transcript[259] (size=%zu)", tr.size());
+    CHECK(rl == 258,
+          "Defect 3: round 1 draft_launch left ring_last=%lld instead of rewinding speculative tail to P-1=258",
+          (long long) rl);
+
+    // Step 3: on_commit_rollback commits {507, 508} at pos_first_emitted=260..261.
+    const int32_t emitted_r1[2] = {507, 508};
+    hy.on_commit_rollback(0, 4, 1, emitted_r1, 2, 260);
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after commit");
+    CHECK(tr.size() >= 262 && tr[259] == 506 && tr[260] == 507 && tr[261] == 508,
+          "Defect 2b/2c: transcript must cover P=259 and committed 260..261 before round 2 (size=%zu)",
+          tr.size());
+
+    // Step 4: Round 2 at pos0=259 with Tier-1 ngram skip (n_new=3, anchor=509 at P=262).
+    const int64_t ctx_before_t1 = hy.census().ctx_rows;
+    hydragen::DraftLaunchInput in2;
+    in2.pos0 = 259;
+    in2.n_new = 3;
+    in2.anchor_token = 509;  // cell P2=262 (never written yet); completes 10-token match -> Tier-1 skip
+    in2.dev_tap_row = dev_tap;
+    in2.max_draft = 4;
+    CHECK(hy.draft_launch(0, in2, err), "round 2 (Tier-1 skip) draft_launch failed: %s", err.c_str());
+    CHECK(hy.ngram_rounds() == 1, "round 2 must trigger Tier-1 ngram fast-skip (got ngram=%lld)",
+          (long long) hy.ngram_rounds());
+    CHECK(hy.draft_finish(0, out_ids, nullptr, 8, err) >= 2, "round 2 draft_finish failed: %s", err.c_str());
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after round 2");
+    CHECK(tr.size() >= 263 && tr[262] == 509,
+          "Defect 2d: Tier-1 fast-skip did not forward anchor_token 509 at cell 262 (size=%zu)", tr.size());
+    CHECK(hy.census().ctx_rows == ctx_before_t1 + in2.n_new,
+          "Defect 2d: mtp_feed_taps counted null-tap anchor forward in ctx_rows (got %lld, expected %lld)",
+          (long long) hy.census().ctx_rows, (long long) (ctx_before_t1 + in2.n_new));
+
+    // Step 5: Round 3 at pos0=262, n_new=1, anchor=888 (non-repeating -> neural runs; reads transcript[262]
+    // written by Tier-1 and seeds [259..261] from pre_taps since round 1 rewound ring_last to 258).
+    hydragen::DraftLaunchInput in3;
+    in3.pos0 = 262;
+    in3.n_new = 1;
+    in3.anchor_token = 888;  // cell P3=263
+    in3.dev_tap_row = dev_tap;
+    in3.max_draft = 4;
+    CHECK(hy.draft_launch(0, in3, err), "round 3 draft_launch failed: %s", err.c_str());
+    CHECK(hy.neural_rounds() == 2, "round 3 must run neural path (got neural=%lld)",
+          (long long) hy.neural_rounds());
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after round 3");
+    CHECK(tr.size() >= 264 && tr[263] == 888,
+          "Defect 2b: round 3 draft_launch did not write anchor_token at transcript[263] (size=%zu)", tr.size());
+    CHECK(rl == 262,
+          "Defect 3: round 3 draft_launch left ring_last=%lld instead of P3-1=262", (long long) rl);
+
+    // Step 6: begin_turn LCP clamp (ring covers 0..262 -> ring_last=262 >= lcp=120, ring_lo=0 <= 119 ->
+    // clamp to ring_last=119, ring_valid=120) and reset (lcp=50 < ring_lo=213 -> reset).
+    CHECK(hydragen::mtp_unit_set_ring_state(0, 262, 263, 0, 262, false), "set_ring_state for lcp clamp failed");
+    std::vector<int32_t> prompt_lcp(prompt.begin(), prompt.begin() + 200);
+    prompt_lcp[120] = 4242;  // lcp = 120
+    CHECK(hy.begin_turn(0, prompt_lcp.data(), (int64_t) prompt_lcp.size()),
+          "begin_turn(lcp=120) must adopt clamped ring");
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after lcp clamp");
+    CHECK(rl == 119 && rv == 120 && tr.size() == 200 && tr[120] == 4242,
+          "Defect 2a: begin_turn(lcp=120) clamp failed (ring_last=%lld ring_valid=%lld size=%zu tr[120]=%d)",
+          (long long) rl, (long long) rv, tr.size(), tr.size() > 120 ? tr[120] : -1);
+
+    CHECK(hydragen::mtp_unit_set_ring_state(0, 262, 50, 250, 262, true), "set_ring_state failed");
+    std::vector<int32_t> prompt_reset(prompt.begin(), prompt.begin() + 100);
+    prompt_reset[50] = 9999;  // lcp = 50; ring_lo = 262 - 50 + 1 = 213 -> must reset
+    CHECK(!hy.begin_turn(0, prompt_reset.data(), (int64_t) prompt_reset.size()),
+          "begin_turn(lcp-1 < ring_lo) must reset ring");
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after lcp reset");
+    CHECK(rl == -1 && rv == 0 && tr.size() == 100 && tr[50] == 9999,
+          "Defect 2a: begin_turn(lcp-1 < ring_lo) reset failed (ring_last=%lld ring_valid=%lld size=%zu)",
+          (long long) rl, (long long) rv, tr.size());
+
+    cudaFree(dev_tap);
+    if (g_failures == f0) {
+        OK("mtp transcript + ring continuity: begin_turn (lcp==0, clamp, reset), round 1 anchor + rewind, "
+           "on_commit_rollback, round 2 Tier-1 skip anchor forward without ctx_rows inflation, round 3 all PASS");
+    }
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
+    test_mtp_pool_latch_order();   // v0.3.3 Stage B Round 3: FIRST - the qsa_real_shapes() env static is first-call-wins
+    test_mtp_no_early_qsa_call();  // v0.3.3 Stage B Round 3 addendum: the zero-occurrence symbol scan (order-free)
     test_geometry();
     test_pool();
     test_range_map();
@@ -8900,6 +10210,9 @@ int unit_tests() {
     test_m6_hg_env();
     test_m5a_borrow_posture();
     test_m5a2_pingpong_math();
+    test_stagea3a_ring_mapper();      // v0.3.3 Stage A 3a-c: the dynamic LRU ring mapper (pure CPU)
+    test_stagea3a_acceptance_ewma();  // v0.3.3 Stage A 3a-d: the acceptance calibration (pure CPU)
+    test_stagea3b_miss_gate();        // v0.3.3 Stage A 3b: the S2-MoE lossless miss gate (pure CPU)
     test_state_io_service();
     test_basin_kv();
     test_m9b_basin_dedup();          // M9-B B1 (HG_M9B_BASIN_DEDUP): content-addressed refcounted host slots
@@ -8927,6 +10240,15 @@ int unit_tests() {
     test_v030_hybrid_and_basinkv();
     test_v031_qwen4_direct_gguf();
     test_v032_state_io_live_stats();
+    test_mtp_residency();          // v0.3.3 Stage B: the corrected MTP residency law (pure CPU)
+    test_mtp_gate();               // v0.3.3 Stage B: the blk.40.* fail-closed shape gate (pure CPU)
+    test_mtp_name_map();           // v0.3.3 Stage B: the written-down Qwen4 <-> dense-contract name map
+    test_mtp_telemetry();          // v0.3.3 Stage B: the dflash2 telemetry law, no pack opened
+    test_mtp_registry_geometry();  // v0.3.3 Stage B: the registry arm + geometry derivation
+    test_mtp_kernel_shapes_and_reseed();  // v0.3.3 Stage B: the kernel-shape law + the invalidate re-seed
+    test_hybrid_neural_choice();   // v0.3.3 Stage B 4b: the hybrid's neural-member choice (pure CPU)
+    test_mtp_stream_double_free();  // v0.3.3 Stage B Round 5: Defect 1 double cudaFree guard
+    test_mtp_transcript_and_ring_continuity();  // v0.3.3 Stage B Round 5: Defects 2a-d & 3 guard
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -16026,6 +17348,15 @@ int main(int argc, char** argv) {
     if (cudaSetDevice(0) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
     std::printf("gdn-state=%s\n", g_gdn_bf16 ? "bf16" : "fp32");
     if (mode == "--unit") return unit_tests();
+    if (mode == "--mtp-pool-latch") {   // v0.3.3 Stage B Round 3: the ordering-law arm in its OWN process.
+        // The suite has no single-fixture filter, and the arm is only meaningful in a process where
+        // qsa_real_shapes() has not already been called (the env static is first-call-wins), so it is
+        // graded here alone, printing the standard unit verdict.  unit_tests() also runs it first.
+        std::printf("== hydragen_v2_core unit (mtp pool-latch arm) ==\n");
+        test_mtp_pool_latch_order();
+        std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
+        return g_failures ? 1 : 0;
+    }
     if (mode == "--gate1") return gate1();
     if (mode == "--gate2") return gate2();
     if (mode == "--gate4") return gate4();
@@ -16061,7 +17392,7 @@ int main(int argc, char** argv) {
                               hits, m5a_topk, true, m5a_shared_streams);
     }
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
-                "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
+                "[--expert-profile FILE] --unit | --mtp-pool-latch | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
                 "--spec-verify-probe FILES [--spec-k K] [--spec-plan 1,2,...] "
                 "[--spec-score c2a|c2b4|c2b8] | --tap-probe FILES "

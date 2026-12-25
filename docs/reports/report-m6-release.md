@@ -1,7 +1,7 @@
-# M6 v0.1.0 release certification — ms01 Stage 3 (§466 fix chain)
+# M6 v0.1.0 release certification — the Linux RTX 3080 Ti 12 GB test host Stage 3 (§466 fix chain)
 
 Worker: 5c68a580 (Henson fix-worker), dispatch ctx_02d40fba3f7d, task task_9cd76c4688aa.
-Rig: modelserver01.chung.lan, RTX 3080 Ti, driver 595.112.07, boot-id
+Rig: the Linux RTX 3080 Ti 12 GB test host, RTX 3080 Ti, driver 595.112.07, boot-id
 046119cf-12b5-4912-9f93-91eb5e55cd34 (unchanged across every launch; per-launch CLAMP
 line power.limit=260.00W gpu-management=active in every arm log).
 Branch: feat/m6-v010-release-357. Candidate: 493165ca760c2043ee08c881968da61ab6378230.
@@ -17,7 +17,7 @@ Branch: feat/m6-v010-release-357. Candidate: 493165ca760c2043ee08c881968da61ab63
 - a7ce4fac — first push of this worker's fix; commit message carried literal
   backslash-u escape sequences (shell quoting slip). Amended to 493165ca with real
   characters, `--force-with-lease` on the tip only (~4 min window, nothing based on
-  it, ms01 had not fetched). Disclosed to Coordination in msg_894ed1fb045f.
+  it, the Linux RTX 3080 Ti 12 GB test host had not fetched). Disclosed to Coordination in msg_894ed1fb045f.
 - 493165ca760c2043ee08c881968da61ab6378230 — [Engine] §466 FIX GO, the certified
   candidate: 75 insertions / 9 deletions, single file
   engine/src/hydragen/hydragen_v2_serve.cpp.
@@ -76,10 +76,10 @@ GPU test exes are NOT guarded by STRATA_BUILD_TESTS — strata_gpu_engine.cmake:
 guards on STRATA_ENABLE_CUDA only) and died on setenv/__atomic_load_n in test TUs —
 no release target affected; dir wiped and rebuilt with the canonical scoped line.
 
-## 4. Stopped-worker zombie on ms01 (invalidated verdicts)
+## 4. Stopped-worker zombie on the Linux RTX 3080 Ti 12 GB test host (invalidated verdicts)
 
-Coordination ruling stated the duplicate dispatch "never touched ms01". False: at
-22:47Z this worker found its chain RUNNING on ms01 — 21:53Z rebuild of
+Coordination ruling stated the duplicate dispatch "never touched the Linux RTX 3080 Ti 12 GB test host". False: at
+22:47Z this worker found its chain RUNNING on the Linux RTX 3080 Ti 12 GB test host — 21:53Z rebuild of
 /var/tmp/hydragen-m6b at 2b0b8b01 (serve md5 12b91a5ecdef75dc87301a5e6b326e20),
 21:59-22:18Z all five B3 arms + board (`DONE-M6B-BOARD` PASS) on that deviant
 binary, 22:43Z a B1-FAST+unit+parity chain that took bench.lock (holder
@@ -90,7 +90,7 @@ start times, all 466 logs, binary md5s); PIDs 1167046 1168911 1168914 1739500
 are NOT certification (wrong source; never this worker's). Escalated msg_3b5856fa4506.
 MD5S.txt carries an INVALIDATED line for 12b91a5e.
 
-## 5. ms01 rebuild + append-only md5 re-bank (§464 build line kept)
+## 5. the Linux RTX 3080 Ti 12 GB test host rebuild + append-only md5 re-bank (§464 build line kept)
 
 CAND /var/tmp/hydragen-m6b checked out to 493165ca (clean), reconfigured with the
 §464 line verbatim (`-DSTRATA_BUILD_TESTS=ON`, all other flags byte-identical;
@@ -211,6 +211,6 @@ attempt1-gate1-labels-missing/ kept exactly as archived.
   found` (venv-local ninja) — rerun with absolute path; cmake-rc/ninja-rc echo in
   the script is cosmetic-broken (`$CMAKE-RC` expands empty) — rc verified from logs
   instead (cmake `-- strata tests: ON`, ninja 72/72 zero FAILED).
-- gaps330.py absent on ms01 -> G4 gap columns N/A; clocks.min.sm unqueryable ->
+- gaps330.py absent on the Linux RTX 3080 Ti 12 GB test host -> G4 gap columns N/A; clocks.min.sm unqueryable ->
   clamp proof is POWER/CLOCK + gpu-management.service + 260.00 W (per §462).
 - fe0012dc absent from ~/hydragen-sync180 (Coordination's ff-sync step prerequisite).

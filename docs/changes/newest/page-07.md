@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§433 → §409`)
+> Entries on this page: **25** (`§434 → §410`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-434 label=§434 -->
+<a id="entry-434"></a>
+## §434 — M5-B (§356) THIRD POWER EVENT on ms01, this time UNDER Posture-3 (210 W / 1200-1500 / boost=0 verified active at launch by driver gate POSTURE3-OK)
+
+combined CPU+GPU transient-draw mitigation did NOT prevent the drop; §433 pre-registered escalation to Option (c) TRIGGERED - banked partial Step 3a + res-tail verbatim telemetry + harness gap, worker HOLD, boarded for Option (c) ratification
+
+DOWN CONFIRMED (worker + signature identical to prior events): DNS->.181 correct, no ARP entry, port 22 dead, gateway + agentserver01 answer. Recovery law COMPLETED before the run: boot-id re-pinned 6e5b7c1e, stale lock cleared with disclosure (holder g356-probe3a mtime 17:01:31Z), git fsck DAMAGE 0, driver 595.112.07 pkg==/proc, frozen core_test 284ac164 confirmed intact, boot-db384d69 partial Step 3a logs sha256-relocated to frozen-step3a-partial-433/ (SHA256MANIFEST + RELOCATION-433).
+STEP 3a PARTIAL (frozen 284ac164, driver md5 7ab40c92530cfc99b985fbde9da20445, pid 3035): pp2x2 capture-once DONE, pinned replays base, l3, res-tail, res-all COMPLETED; drop around/after res-all, before `both` and before u4 capture; no DONE sentinel. Full logs for base/l3/res-all + trace dumps are ON DISK (/var/tmp survives power-up) - salvageable if the box ever returns, NOT touched per power law.
+RES-TAIL VERBATIM (only arm captured before drop, Posture-3): wall_ms 19633.1 per_step 68.1705 decode_tok_s 58.6764; ms_exec 1401.07 pub_wait 1007.96 pool 15656.05 upload 138.51 combine 120.83; observed_hit_rate 59.6381 pct (329775/223185) live_slots 3744; res_epochs 297 swaps 22226 copy_mib 39039.7 plan_rejects 0 seated 1149 evicted 21077 adapt_law 1; hints 295 victims_protected 42349 bonus_promoted 7799; l3_prefetched_blobs 0; oracle_route_match 1.0000 pin_over 0. NO base arm captured this run => no kill-bar ratio computable.
+HARNESS GAP DISCLOSED (bank for any future resume): per-layer census prints layer_hit overall 0.0000 / tail_L42_47 0.0000 on the replay-only path even though observed_hit_rate is non-zero (59.64 pct) - hit_rate_L42_47 is NOT populated in replay-only mode; hit_rate_all available via observed_hit_rate.
+WORKER RECOMMENDATION + §433 PRE-REGISTERED PATH: three drops this contract (two under 260/1650, one under Posture-3 at reduced draw) => rig not reliable enough for the 288-window preview + n=3 confirmation. Option (c): bank Phase-1 (Gate 1 PASS, Gate 2A PASS, Gate 2B PASS on frozen §431 evidence - mechanism proven, oracle pin non-vacuous, treatment counters engaged; throughput upper bound NEVER measured) and advance to Stage M6 (v0.1.0 release cut). Step 3a recorded INCOMPLETE, no kill-bar ratio. Boarded Architect for ratification; owner decision on rig hardware (PSU swap/test) is owner-side. Worker HOLD, zero rig contact. Counter 284.
+
+<!-- entry:end -->
 
 ---
 
@@ -322,17 +338,5 @@ NO RETROACTIVE PASS: Round-2 FAIL record stands verbatim; Round-3 must earn fres
 
 ---
 
-<!-- entry:start id=entry-409 label=§409 -->
-<a id="entry-409"></a>
-## §409 — M2-C (§355) Round-2 G4 frozen set complete + armed
-
-g355_clauses.py §408 bars deployed md5 35f945d57790d008bc8bda02606f757c (§406e version f1191757 kept a-w as .406; changes exactly per §408 incl new binding non-reclaimable saving clause >=12,288 and disclosed-not-bound cold main-slug PRIME; py_compile OK), binaries frozen per §407 (serve 9ea01a43 / core_test c9f31ff0 at f5c997af, no rebuild), paired armA-ctl + armB-hybrid PIN_MIB=24576 running under R1 quiesce + bench.lock; worker's disclosed sanity arithmetic at spot values shows all six bars passing with thin margins (explicitly NOT a gate measurement)
-
-Round-2 binding md5 set: clauses 35f945d5, g4-launch e7bd67ca, run 0e4955c2, mkcfg 93fa8fb3, quiesce 024729ce, binaries per §407. Counter 259.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

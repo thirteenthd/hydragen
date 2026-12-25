@@ -34,7 +34,7 @@ if(STRATA_ENABLE_CUDA)
       # therefore composes natively in engine/src/hydragen/composition.cpp against the allowed strata_kernels
       # closure, with verify.cpp read-only as documentation, never linked or patched.  No core composition source
       # from src/core/ enters this target; the composition lives entirely under engine/.
-foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp residency_service.cpp drafter_adapter.cpp dflash2_drafter.cpp dflash2_adapter.cpp ngram_suffix_adapter.cpp hybrid_drafter_adapter.cpp lora_adapter.cpp lora_kernels.cu v2_kernels.cu pf_ffn.cu pf_ple_batch.cu qwen4_exp_adapter.cpp qwen35_moe_adapter.cpp)
+foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp residency_service.cpp drafter_adapter.cpp dflash2_drafter.cpp dflash2_adapter.cpp mtp_adapter.cpp ngram_suffix_adapter.cpp hybrid_drafter_adapter.cpp lora_adapter.cpp lora_kernels.cu v2_kernels.cu pf_ffn.cu pf_ple_batch.cu qwen4_exp_adapter.cpp qwen35_moe_adapter.cpp)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/${_hg_extra}")
       list(APPEND HYDRAGEN_V2_SOURCES src/hydragen/${_hg_extra})
     endif()
@@ -71,6 +71,15 @@ foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.
     add_executable(hydragen_serve src/hydragen/hydragen_serve.cpp)
     target_include_directories(hydragen_serve PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(hydragen_serve PRIVATE hydragen_v2_core strata_artifact ${_strata_gpu_runtime_target})
+    if(UNIX AND NOT APPLE)
+      # Relocatable runtime library search path: RUNPATH "$ORIGIN;$ORIGIN/lib".
+      # Leave BUILD_WITH_INSTALL_RPATH unset so dev/source builds keep toolkit paths appended;
+      # release package builds pass -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON.
+      set_target_properties(hydragen_serve PROPERTIES
+        BUILD_RPATH "$ORIGIN;$ORIGIN/lib"
+        INSTALL_RPATH "$ORIGIN;$ORIGIN/lib")
+      target_link_options(hydragen_serve PRIVATE -Wl,--enable-new-dtags)
+    endif()
   endif()
 
   # The standalone test + microbench binary (§306 M0).  GPU runs are taken by hand under ~/g9/bench.lock, so

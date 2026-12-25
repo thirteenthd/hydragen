@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace hydragen {
@@ -45,6 +46,15 @@ bool vocab_file_fits_target(const std::string& path, int64_t vocab_size) {
     }
     std::fclose(f);
     return ok && count > 0;
+}
+
+std::string tap_list_str(const std::vector<int64_t>& v) {
+    std::string s;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) s += ",";
+        s += std::to_string(v[i]);
+    }
+    return s.empty() ? "(none)" : s;
 }
 
 }  // namespace
@@ -121,9 +131,39 @@ bool validate_dflash2_geometry(const RuntimeGeometry& rg,
     return true;
 }
 
+// CONTRACT GUARD (v0.3.3 Stage A task 2b): at the adapter's call site taps() builds engine_taps FROM the pack's
+// idx_.taps, so the equality below can never fail there - it guards the TapSpec contract, and the range test
+// duplicates validate_dflash2_geometry's tap-range test but stays because trunk_layers comes in directly.  The
+// check that catches a pack built for a different tap set is df2_parse_index's: fc.weight's columns must equal the
+// pack's own taps.size() * N (see dflash2_drafter.cpp).
+bool validate_dflash2_taps(const std::vector<int>& pack_taps,
+                           const std::vector<int64_t>& engine_taps,
+                           int64_t trunk_layers,
+                           std::string& err) {
+    const std::vector<int64_t> pack64(pack_taps.begin(), pack_taps.end());
+    if (pack64 != engine_taps) {
+        err = "dflash2 adapter: the pack's taps {" + tap_list_str(pack64) +
+              "} do not match the tap layers the engine captures {" + tap_list_str(engine_taps) + "} (TapSpec::layers)";
+        return false;
+    }
+    for (size_t i = 0; i < engine_taps.size(); ++i) {
+        if (engine_taps[i] < 0 || engine_taps[i] >= trunk_layers) {
+            err = "dflash2 adapter: tap layer " + std::to_string(engine_taps[i]) + " (pack taps {" + tap_list_str(pack64) +
+                  ", engine taps {" + tap_list_str(engine_taps) + "}) is out of range for trunk n_layers=" +
+                  std::to_string(trunk_layers);
+            return false;
+        }
+    }
+    return true;
+}
+
 struct Dflash2Adapter::Impl {
     Dflash2Drafter drafter;
-    std::unordered_set<int64_t> streams;
+    // §v0.3.3 Stage A 3b (msg_42b92f7f199f, ruling iii): the bound-stream set becomes a per-stream miss
+    // EWMA map.  Standalone --drafter dflash2 with --specpilot is an R3 live arm, and a drafter that
+    // answers stream_miss_ewma() with the cold prior would let the gate read 0.0 forever and never
+    // throttle a stream whose experts are missing.  Same prior and alpha as the ngram and hybrid folds.
+    std::unordered_map<int64_t, double> streams;
 };
 
 Dflash2Adapter::Dflash2Adapter() : impl_(std::make_unique<Impl>()) {}
@@ -145,6 +185,9 @@ TapSpec Dflash2Adapter::taps() const {
 }
 
 bool Dflash2Adapter::open(const DrafterOpenConfig& cfg, std::string& err) {
+    // open() is this adapter's session boundary (IDrafterAdapter has no close()), so a re-open starts with
+    // no per-stream telemetry instead of carrying the previous pack's EWMAs into the new one.
+    impl_->streams.clear();
     if (cfg.model_path.empty()) {
         err = "dflash2 adapter: --draft-model <DF2P pack> is required";
         return false;
@@ -217,16 +260,42 @@ bool Dflash2Adapter::open(const DrafterOpenConfig& cfg, std::string& err) {
     if (!impl_->drafter.prepare(err)) return false;
     if (cfg.multi_mode_support && !impl_->drafter.prepare_multi(err)) return false;
     open_ = true;
+    // I3 (v0.3.3 Stage A) boot validation of the taps: the pack's taps (the DF2P index's `taps`) must be exactly
+    // the tap layers the engine actually captures - TapSpec::layers, the list serve hands to
+    // CompositionHook::enable_taps - and every tap must be below the trunk layer count the model reports.  Taken
+    // through taps() so the check covers the adapter's whole contract, not the drafter's private copy.  A mismatch
+    // is a hard boot failure; the message names both the pack's taps and the engine's taps.
+    {
+        const TapSpec ts = taps();
+        if (!validate_dflash2_taps(impl_->drafter.tap_layers(), ts.layers, cfg.geometry->n_layers, err)) {
+            open_ = false;
+            return false;
+        }
+    }
     return true;
 }
 
 bool Dflash2Adapter::bind_stream(int64_t stream_id, std::string&) {
-    impl_->streams.insert(stream_id);
+    impl_->streams.try_emplace(stream_id, kMissEwmaPrior);   // a re-bind keeps a live stream's EWMA
     return true;
 }
 
 void Dflash2Adapter::unbind_stream(int64_t stream_id) {
     impl_->streams.erase(stream_id);
+}
+
+// §v0.3.3 Stage A 3b (ruling iii): the miss-EWMA fold for the standalone dflash2 arm.  The engine folds
+// every window's tier counters through here; pool_ms_per_row stays engine-level telemetry (serve keeps
+// that EWMA and the census readout), so the adapter stores only the per-stream miss rate.
+void Dflash2Adapter::note_window_telemetry(int64_t stream_id, double miss_rate, double) {
+    auto it = impl_->streams.find(stream_id);
+    if (it == impl_->streams.end()) return;
+    it->second = miss_rate_ewma_step(it->second, miss_rate);
+}
+
+double Dflash2Adapter::stream_miss_ewma(int64_t stream_id) const {
+    auto it = impl_->streams.find(stream_id);
+    return it == impl_->streams.end() ? kMissEwmaPrior : it->second;
 }
 
 bool Dflash2Adapter::begin_turn(int64_t, const int32_t* prompt_tokens, int64_t n_tokens, int ring) {

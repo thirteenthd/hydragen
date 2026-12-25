@@ -20,6 +20,31 @@
 
 namespace hydragen {
 
+// ------------------------------------------------------------------ §v0.3.3 Stage B 4b: the hybrid's
+// neural member - a pure, header-inline decision so the whole table is gradeable without a GPU (the
+// [hybrid neural choice] unit arm) and serve's boot line names the SAME pairing open() engages.
+
+/// Which neural member a HybridDrafterAdapter arms beside its zero-VRAM n-gram tier.
+enum class HybridNeuralMember {
+    kNone = 0,     ///< zero-VRAM ngram only: nothing armed, or the neural member refused at boot
+    kDflash2 = 1,  ///< Dflash2Adapter (the M11-C secondary: an injected drafter or --draft-model)
+    kMtp = 2,      ///< MtpAdapter (the target model's own blk.<mtp>.* layer)
+};
+
+/// The pairing decision, in the task's precedence order:
+///   1. a DF2P pack is armed (model_path non-empty) or a neural drafter was injected -> stay dflash2,
+///      byte-identically (the exact fallback message texts included);
+///   2. else the model reports an MTP layer (n_mtp_layers > 0) AND the registry carries "mtp" -> mtp;
+///   3. else ngram only.
+/// Pure: no registry, no CUDA, no engine state - the caller reads the two facts (geometry, registry)
+/// and passes them in.
+inline HybridNeuralMember hybrid_neural_choice(bool neural_injected, bool model_path_set,
+                                               int64_t n_mtp_layers, bool mtp_registered) {
+    if (neural_injected || model_path_set) return HybridNeuralMember::kDflash2;
+    if (n_mtp_layers > 0 && mtp_registered) return HybridNeuralMember::kMtp;
+    return HybridNeuralMember::kNone;
+}
+
 /// Tiered HybridDrafterAdapter (M11-C): tries zero-cost CPU NgramSuffixAdapter first on each round;
 /// falls through to the secondary neural drafter (DFlash2) when no strong n-gram match (>= min_match_len)
 /// exists, while keeping both adapters' transcripts and context rings synchronized across every round.
@@ -63,6 +88,10 @@ public:
     uint64_t vram_bytes() const override;
     const char* head_mode() const override;
     SpecCensus census() const override;
+    /// §v0.3.3 Stage B 4b: forwards to the active neural member (the MTP adapter answers; dflash2 and
+    /// the not-present default do not), so the serve census reports the MTP residency even when the
+    /// MTP tier is the hybrid's neural member rather than the standalone drafter.
+    MtpCensusFacts mtp_census() const override;
 
     /// Inspection helpers for serve banner and unit tests.
     bool neural_active() const { return neural_active_; }
@@ -72,6 +101,23 @@ public:
     int64_t ngram_rounds() const { return ngram_rounds_; }
     int64_t neural_rounds() const { return neural_rounds_; }
 
+    /// v0.3.3 Stage A 3a-d: the per-tier empirical acceptance calibration.  The hybrid reports the
+    /// n-gram tiers' observed-acceptance EWMAs (Tier 1 fast skip / Tier 2 consensus) instead of 1.0f
+    /// when it was opened with the SpecPilot posture (DrafterOpenConfig::multi_mode_support).
+    bool acceptance_calibrated() const { return calib_on_; }
+    double acceptance_ewma_t1() const { return accept_ewma_t1_; }
+    double acceptance_ewma_t2() const { return accept_ewma_t2_; }
+
+    /// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): folds one window's miss-rate observation into
+    /// the stream's miss EWMA (the IDrafterAdapter hook; the hybrid's own per-stream state, mirroring
+    /// the per-tier acceptance EWMAs - plain member, no per-window allocation).  Pure host
+    /// bookkeeping in both postures; only serve's gate (SpecPilot on AND HG_SPECPILOT_MISS_GATE not
+    /// =0) reads the EWMA.  The fold is independent of which tier staged the round: the miss rate is
+    /// the expert tier's, not the drafter's.
+    void note_window_telemetry(int64_t stream_id, double miss_rate, double pool_ms_per_row) override;
+    /// The stream's folded miss EWMA (kMissEwmaPrior for an unbound stream).  Read BEFORE unbind.
+    double stream_miss_ewma(int64_t stream_id) const override;
+
 private:
     enum class RoundSource : uint8_t { kNone = 0, kNgram = 1, kNeural = 2, kConsensus = 3 };
 
@@ -79,6 +125,13 @@ private:
         RoundSource source = RoundSource::kNone;
         std::vector<int32_t> ngram_ids;
         std::vector<float> ngram_probs;
+        // v0.3.3 Stage A 3a-d: which n-gram tier staged this round's drafts (1 = Tier-1 fast skip,
+        // 2 = Tier-2 consensus, 0 = pure ngram / none), so on_commit_rollback can attribute the
+        // verifier's accept/reject to the right per-tier EWMA.
+        uint8_t offer_tier = 0;
+        // §v0.3.3 Stage A 3b: the stream's expert-tier miss EWMA (cold prior = the un-gated posture).
+        // Dies with the state at unbind_stream, the same law as the tier counters it mirrors.
+        double miss_ewma = kMissEwmaPrior;
     };
 
     NgramSuffixAdapter ngram_;
@@ -97,6 +150,15 @@ private:
     int64_t neural_rounds_ = 0;
     int64_t proposed_total_ = 0;
     int64_t accepted_total_ = 0;
+    // v0.3.3 Stage A 3a-d: per-tier empirical acceptance calibration, gated on the SpecPilot posture at
+    // open (DrafterOpenConfig::multi_mode_support).  Off: the two n-gram tier sites keep reporting 1.0f
+    // exactly as shipped.  On: Tier 1 (fast skip) and Tier 2 (consensus) carry their own observed-
+    // acceptance EWMA, folded in on_commit_rollback from the rounds whose n-gram drafts the verifier
+    // actually saw (a Tier-2 disagreement commits the neural drafts and observes nothing here).  The
+    // pure-ngram path observes through the sub-adapter's own EWMA.  Folded in both postures.
+    bool calib_on_ = false;
+    double accept_ewma_t1_ = kAcceptancePrior;
+    double accept_ewma_t2_ = kAcceptancePrior;
 };
 
 /// Registers "hybrid" with DrafterRegistry::instance().

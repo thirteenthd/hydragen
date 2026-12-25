@@ -3,7 +3,7 @@
 Branch `feat/spec-verify-taps-m4a`, cut from `origin/hydragen-v2` @ `c16e246b`.
 Head at measurement: `3cc442d1` — final post-ruling binaries `coretest=e94e4cd59666e7c4d7121d249b86c4f9`,
 `serve=011d8dedeff96277d92ac6e35c03b084`. Earlier legs in this packet carry their own head and md5 inline.
-Measurement host `modelserver01.chung.lan` (RTX 3080 Ti, sm_86). Candidate tree `/var/tmp/hydragen-m4a`,
+Measurement host `the Linux RTX 3080 Ti 12 GB test host` (RTX 3080 Ti, sm_86). Candidate tree `/var/tmp/hydragen-m4a`,
 control tree `/var/tmp/hydragen-m4actl` @ `c16e246b`. Logs `/var/tmp/m4a-logs/`, harness `/var/tmp/m4a-scripts/`.
 
 Files touched — exactly the four authorized, nothing else:
@@ -827,5 +827,5 @@ that came back `0.000e+00 / 0 bits`.
    `--max-new 8`, not one stream with `--max-new 32`, or no T=8 window forms and the clause cannot be scored.
 5. Adjudication landed: gate 4 scored PASS (zero-GPU census + repeat arm 21/21), and Coordination merged the
    branch into `hydragen-v2` at `fd6bded3` (--no-ff), pruned `feat/spec-verify-taps-m4a`, and ff-synced the
-   ms01 acceptance tree. Ledger §342 CLOSED at 144ce96b.
+   Linux RTX 3080 Ti 12 GB test host acceptance tree. Ledger §342 CLOSED at 144ce96b.
 

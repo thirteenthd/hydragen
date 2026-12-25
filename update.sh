@@ -10,8 +10,9 @@
 #
 # Usage:
 #   ./update.sh
-#   ./update.sh --tag v0.2.2
+#   ./update.sh --tag v0.3.3
 #   ./update.sh --main --no-restart
+#   ./update.sh --reconfigure
 #   ./update.sh --dry-run
 set -euo pipefail
 
@@ -25,6 +26,15 @@ FORCE_REBUILD=0
 NO_RESTART=0
 DRY_RUN=0
 SKIP_FETCH=0
+RECONFIGURE=0
+BUILD_FROM_SOURCE=0
+PREBUILT_URL="${HYDRAGEN_RELEASE_BASE_URL:-${HYDRAGEN_PREBUILT_URL:-}}"
+CONFIG_PATH=""
+MODEL_ARG=""
+GGUF_ARG=""
+EXPERT_PROFILE_ARG=""
+MODEL_DIR_ARG=""
+GPU_ARG=""
 
 usage() {
   cat <<'EOF'
@@ -32,10 +42,20 @@ HydraGen in-place updater (Linux)
 
 Options:
   --main              Update to origin/main instead of latest v* release tag
-  --tag vX.Y.Z        Update to a specific release tag
+  --tag vX.Y.Z        Update to a specific release tag (default: newest v* tag)
+  --build-from-source Skip prebuilt release download and compile from source
+  --prebuilt-url URL  Base URL containing prebuilt asset and SHA256SUMS.txt (supports file://;
+                      also honors HYDRAGEN_RELEASE_BASE_URL / HYDRAGEN_PREBUILT_URL)
+  --reconfigure       Re-run engine/tools/configure.py against the installed tree (no rebuild)
+  --config PATH       Config JSON path for --reconfigure (default: <repo>/hydragen.json)
+  --model SLUG        Optional model id override for --reconfigure (switches model and args)
+  --gguf PATH         Optional GGUF path override for --reconfigure
+  --expert-profile P  Optional STRP profile path for --reconfigure (validated)
+  --model-dir DIR     Optional model dir override for --reconfigure --model
+  --gpu INDEX         Optional GPU index override for --reconfigure
   --force-rebuild     Rebuild hydragen_serve even if HEAD already matches target
-  --no-restart        Do not restart hydragen.service after building
-  --dry-run           Print resolved target, build plan, and restart plan without mutating disk
+  --no-restart        Do not restart hydragen.service after building/reconfiguring
+  --dry-run           Print resolved target, prebuilt/build plan, and restart plan without mutating disk
   -h, --help          Show this help
 EOF
 }
@@ -44,6 +64,15 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --main) USE_MAIN=1; shift ;;
     --tag) TARGET_TAG="${2:?--tag requires a tag name}"; shift 2 ;;
+    --build-from-source) BUILD_FROM_SOURCE=1; shift ;;
+    --prebuilt-url) PREBUILT_URL="${2:?--prebuilt-url requires a URL}"; shift 2 ;;
+    --reconfigure) RECONFIGURE=1; shift ;;
+    --config) CONFIG_PATH="${2:?--config requires a file path}"; shift 2 ;;
+    --model) MODEL_ARG="${2:?--model requires a preset slug}"; shift 2 ;;
+    --gguf) GGUF_ARG="${2:?--gguf requires a GGUF path}"; shift 2 ;;
+    --expert-profile) EXPERT_PROFILE_ARG="${2:?--expert-profile requires a path}"; shift 2 ;;
+    --model-dir) MODEL_DIR_ARG="${2:?--model-dir requires a directory}"; shift 2 ;;
+    --gpu) GPU_ARG="${2:?--gpu requires an integer index}"; shift 2 ;;
     --force-rebuild) FORCE_REBUILD=1; shift ;;
     --no-restart) NO_RESTART=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -53,9 +82,50 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -n "$CONFIG_PATH" ] || CONFIG_PATH="$REPO_DIR/hydragen.json"
+case "$CONFIG_PATH" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) CONFIG_PATH="$REPO_DIR/$CONFIG_PATH" ;; esac
+
 if [ "$USE_MAIN" -eq 1 ] && [ -n "$TARGET_TAG" ]; then
   echo "update.sh: --main and --tag are mutually exclusive" >&2
   exit 2
+fi
+
+# ------------------------------------------------------------------ --reconfigure (no rebuild)
+if [ "$RECONFIGURE" -eq 1 ]; then
+  CFG_PY=""
+  if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+    CFG_PY="$REPO_DIR/.venv/bin/python"
+  else
+    for c in python3 python; do
+      if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys' >/dev/null 2>&1; then
+        CFG_PY="$c"; break
+      fi
+    done
+  fi
+  [ -n "$CFG_PY" ] || { echo "update.sh: python3 not found; cannot run engine/tools/configure.py" >&2; exit 1; }
+  CFG_SCRIPT="engine/tools/configure.py"
+  CFG_CONFIG_ARG="$CONFIG_PATH"
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$CFG_PY" in
+      *.exe|*.EXE) CFG_CONFIG_ARG="$(cygpath -m "$CONFIG_PATH")" ;;
+    esac
+  fi
+  CFG_CMD=("$CFG_PY" "$CFG_SCRIPT" --config "$CFG_CONFIG_ARG")
+  [ -n "$MODEL_ARG" ] && CFG_CMD+=(--model "$MODEL_ARG")
+  [ -n "$GGUF_ARG" ] && CFG_CMD+=(--gguf "$GGUF_ARG")
+  [ -n "$EXPERT_PROFILE_ARG" ] && CFG_CMD+=(--expert-profile "$EXPERT_PROFILE_ARG")
+  [ -n "$MODEL_DIR_ARG" ] && CFG_CMD+=(--model-dir "$MODEL_DIR_ARG")
+  [ -n "$GPU_ARG" ] && CFG_CMD+=(--gpu "$GPU_ARG")
+  [ "$DRY_RUN" -eq 1 ] && CFG_CMD+=(--dry-run)
+  echo "update.sh: Reconfiguring $CONFIG_PATH (no rebuild) ..."
+  "${CFG_CMD[@]}"
+  if [ "$DRY_RUN" -eq 0 ] && [ "$NO_RESTART" -eq 0 ] && \
+     command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet hydragen.service 2>/dev/null; then
+    echo "update.sh: Restarting hydragen.service to apply updated config ..."
+    systemctl --user restart hydragen.service
+  fi
+  echo "update.sh: Reconfigure complete."
+  exit 0
 fi
 
 # ------------------------------------------------------------------ safety: dirty tracked files
@@ -102,6 +172,160 @@ CUR_SHA="$(git rev-parse HEAD)"
 SHORT_SHA="$(git rev-parse --short "$TARGET_SHA")"
 BUILD_DIR="$REPO_DIR/build-release"
 BIN="$BUILD_DIR/hydragen_serve"
+PREBUILT_ASSET="hydragen-linux-cuda-x86_64.tar.gz"
+EFFECTIVE_PREBUILT_URL="$PREBUILT_URL"
+if [ -z "$EFFECTIVE_PREBUILT_URL" ] && [ "$TARGET_KIND" = "tag" ]; then
+  EFFECTIVE_PREBUILT_URL="https://github.com/thirteenthd/hydragen/releases/download/${TARGET_REF}"
+fi
+EFFECTIVE_PREBUILT_URL="${EFFECTIVE_PREBUILT_URL%/}"
+
+try_update_prebuilt() {
+  local pybin="$1"
+  local tmpdir archive manifest expected actual stage prev floor_val glibc_msg
+  if [ "$TARGET_KIND" != "tag" ]; then
+    echo "update.sh: target kind is '$TARGET_KIND'; using source build."
+    return 1
+  fi
+  if [ "$BUILD_FROM_SOURCE" -eq 1 ]; then
+    echo "update.sh: --build-from-source set; skipping prebuilt release download."
+    return 1
+  fi
+  tmpdir="$(mktemp -d 2>/dev/null || mktemp -d -t hydragen-update-prebuilt)"
+  archive="$tmpdir/$PREBUILT_ASSET"
+  manifest="$tmpdir/SHA256SUMS.txt"
+  echo "update.sh: Checking prebuilt release asset: ${EFFECTIVE_PREBUILT_URL}/${PREBUILT_ASSET} -> ${BUILD_DIR}"
+  if ! "$pybin" - "$EFFECTIVE_PREBUILT_URL" "$PREBUILT_ASSET" "$archive" "$manifest" <<'PYEOF'
+import sys, urllib.request, urllib.error
+
+base, asset, archive_path, manifest_path = sys.argv[1:5]
+
+def _is_not_found(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 404
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, FileNotFoundError)
+    return False
+
+try:
+    urllib.request.urlretrieve(f"{base}/{asset}", archive_path)
+except (urllib.error.URLError, OSError) as exc:
+    print(f"update.sh: prebuilt asset unavailable ({exc}); falling back to source build.", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    urllib.request.urlretrieve(f"{base}/SHA256SUMS.txt", manifest_path)
+except (urllib.error.URLError, OSError) as exc:
+    if not _is_not_found(exc):
+        print(f"update.sh: SHA256SUMS.txt download failed ({exc}); falling back to source build.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        urllib.request.urlretrieve(f"{base}/SHA256SUMS", manifest_path)
+    except (urllib.error.URLError, OSError) as exc2:
+        print(f"update.sh: neither SHA256SUMS.txt nor SHA256SUMS available ({exc2}); falling back to source build.", file=sys.stderr)
+        sys.exit(1)
+PYEOF
+  then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  expected="$(awk -v name="$PREBUILT_ASSET" '{f=$2; sub(/^\*/, "", f); if (f == name || f ~ ("/" name "$")) {print tolower($1); exit}}' "$manifest" 2>/dev/null || true)"
+  if [ -z "$expected" ]; then
+    echo "update.sh: checksum manifest missing entry for $PREBUILT_ASSET; falling back to source build." >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  actual="$("$pybin" - "$archive" <<'PYEOF'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+print(h.hexdigest().lower())
+PYEOF
+)"
+  if [ "$actual" != "$expected" ]; then
+    echo "update.sh: SHA-256 mismatch for $PREBUILT_ASSET (expected $expected, got $actual); falling back to source build." >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  mkdir -p "$tmpdir/extract"
+  if ! tar -xzf "$archive" -C "$tmpdir/extract"; then
+    echo "update.sh: failed to extract $PREBUILT_ASSET; falling back to source build." >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  stage="${BUILD_DIR}.new"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  "$pybin" - "$tmpdir/extract" "$stage" <<'PYEOF'
+import shutil, sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+entries = [p for p in src.iterdir()]
+if len(entries) == 1 and entries[0].is_dir() and entries[0].name not in ("bin", "lib"):
+    src = entries[0]
+
+for item in src.iterdir():
+    if item.is_dir() and item.name in ("bin", "lib"):
+        for sub in item.iterdir():
+            target = dst / sub.name
+            if target.exists():
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            if sub.is_dir():
+                shutil.copytree(sub, target)
+            else:
+                shutil.copy2(sub, target)
+    else:
+        target = dst / item.name
+        if item.is_dir():
+            shutil.copytree(item, target)
+        else:
+            shutil.copy2(item, target)
+PYEOF
+  rm -rf "$tmpdir"
+
+  if [ ! -f "$stage/hydragen_serve" ]; then
+    echo "update.sh: prebuilt archive did not contain hydragen_serve; falling back to source build." >&2
+    rm -rf "$stage"
+    return 1
+  fi
+  chmod +x "$stage/hydragen_serve"
+
+  if [ -f "$stage/GLIBC_FLOOR" ] && { [ "$(uname -s)" = "Linux" ] || [ -n "${HYDRAGEN_DETECT_GLIBC_VERSION:-}" ]; }; then
+    floor_val="$(tr -d '[:space:]' < "$stage/GLIBC_FLOOR")"
+    if ! glibc_msg="$("$pybin" engine/tools/configure.py --check-glibc-floor "$floor_val" 2>&1)"; then
+      echo "update.sh: $glibc_msg; falling back to source build." >&2
+      rm -rf "$stage"
+      return 1
+    fi
+    echo "update.sh: $glibc_msg"
+  fi
+
+  prev="${BUILD_DIR}.prev"
+  rm -rf "$prev"
+  if [ -d "$BUILD_DIR" ]; then
+    mv "$BUILD_DIR" "$prev"
+  fi
+  if ! mv "$stage" "$BUILD_DIR"; then
+    [ -d "$prev" ] && mv "$prev" "$BUILD_DIR"
+    rm -rf "$stage"
+    echo "update.sh: failed to swap prebuilt binary into $BUILD_DIR; falling back to source build." >&2
+    return 1
+  fi
+  rm -rf "$prev"
+  echo "update.sh: Installed verified prebuilt binary -> $BIN"
+  return 0
+}
 
 # ------------------------------------------------------------------ up-to-date short-circuit
 if [ "$CUR_SHA" = "$TARGET_SHA" ] && [ -x "$BIN" ] && [ "$FORCE_REBUILD" -eq 0 ]; then
@@ -181,6 +405,16 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "=== DRY RUN (no git checkout, no build, no service restart) ==="
   echo "Current HEAD: $CUR_SHA"
   echo "Target ref:   $TARGET_REF ($SHORT_SHA, kind=$TARGET_KIND)"
+  if [ "$TARGET_KIND" = "tag" ] && [ "$BUILD_FROM_SOURCE" -eq 0 ]; then
+    echo "Prebuilt release check:"
+    echo "  tag=$TARGET_REF asset=$PREBUILT_ASSET"
+    echo "  dest=$BUILD_DIR"
+    echo "  url=${EFFECTIVE_PREBUILT_URL}/${PREBUILT_ASSET}"
+    echo "  manifest=${EFFECTIVE_PREBUILT_URL}/SHA256SUMS.txt (fallback: SHA256SUMS on 404)"
+    echo "  fallback=source build (if download, SHA-256 verification, GLIBC_FLOOR, or extraction fails)"
+  else
+    echo "Prebuilt release check: skipped (kind=$TARGET_KIND, build_from_source=$BUILD_FROM_SOURCE)"
+  fi
   echo "CMake flags:  STRATA_WINDOW_MAX_T=$WINDOW_MAX_T CMAKE_CUDA_ARCHITECTURES=$ARCH"
   echo "CMake configure:"
   printf '  %q' "${CMAKE_CONFIGURE_CMD[@]}"; echo
@@ -217,17 +451,19 @@ if [ ! -x "$REPO_DIR/.venv/bin/python" ]; then
 fi
 "$REPO_DIR/.venv/bin/python" -m pip -q install \
   -r "$REPO_DIR/engine/requirements.txt" \
-  -r "$REPO_DIR/engine/requirements-monitor.txt" \
-  -r "$REPO_DIR/engine/requirements-build.txt"
+  -r "$REPO_DIR/engine/requirements-monitor.txt"
 
-# ------------------------------------------------------------------ build BEFORE service restart
-if [ ! -f "$CACHE_FILE" ] || [ -z "$CACHED_T" ] || [ "$FORCE_REBUILD" -eq 1 ]; then
-  [ -n "$CUDA" ] || { echo "update.sh: no nvcc found; set CUDA_HOME or install CUDA toolkit" >&2; exit 1; }
-  "${CMAKE_CONFIGURE_CMD[@]}"
+# ------------------------------------------------------------------ prebuilt-first (tag) or source build BEFORE service restart
+if ! try_update_prebuilt "$REPO_DIR/.venv/bin/python"; then
+  "$REPO_DIR/.venv/bin/python" -m pip -q install -r "$REPO_DIR/engine/requirements-build.txt"
+  if [ ! -f "$CACHE_FILE" ] || [ -z "$CACHED_T" ] || [ "$FORCE_REBUILD" -eq 1 ]; then
+    [ -n "$CUDA" ] || { echo "update.sh: no nvcc found; set CUDA_HOME or install CUDA toolkit" >&2; exit 1; }
+    "${CMAKE_CONFIGURE_CMD[@]}"
+  fi
+  "${CMAKE_BUILD_CMD[@]}"
+  [ -x "$BIN" ] || { echo "update.sh: build completed but $BIN is missing" >&2; exit 1; }
+  echo "update.sh: Built $BIN successfully."
 fi
-"${CMAKE_BUILD_CMD[@]}"
-[ -x "$BIN" ] || { echo "update.sh: build completed but $BIN is missing" >&2; exit 1; }
-echo "update.sh: Built $BIN successfully."
 
 # ------------------------------------------------------------------ atomic restart & /health gate
 if [ "$SVC_ACTIVE" -eq 1 ] && [ "$NO_RESTART" -eq 0 ]; then
@@ -247,11 +483,13 @@ with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
     if r.status == 200:
         d = json.loads(r.read())
         if d.get("loaded") is True:
-            print(d.get("engine") or d.get("version") or "unknown")
+            eng = d.get("engine") or d.get("version") or "unknown"
+            mdl = d.get("model") or ""
+            print(eng + ((" model=" + mdl) if mdl else ""))
 PYEOF
 )"
     if [ -n "$READY_ENGINE" ]; then
-      echo "update.sh: hydragen.service is LIVE (engine=$READY_ENGINE, port=$PORT)."
+      echo "update.sh: hydragen.service is LIVE ($READY_ENGINE, port=$PORT)."
       exit 0
     fi
     sleep 2

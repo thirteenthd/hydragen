@@ -1,4 +1,5 @@
-// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp) for Qwen3.8-Flash-Next.
+// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp): the Flash-Next geometry by
+// default (kDf2Kv / kDf2Gqa), the attention templated on <Kv, Gqa> so the Qwen4-35B-A3B drafter's <2, 8> runs beside it.
 //
 // The drafter's matrices run through the engine's multi-column MMVQ (native_q8_0_mmvq); what is here is everything between
 // them: the grouped dynamic 2-tap convolution, the per-head RMS norm + rotary rotation, the windowed non-causal attention over a
@@ -12,14 +13,30 @@
 namespace strata::kernels {
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
+constexpr int kDf2Kv = 8;              ///< K/V heads (the Flash-Next instantiation; the Qwen4-35B-A3B pack runs <Kv=2, Gqa=8>)
+constexpr int kDf2Gqa = 4;             ///< query heads per K/V head (the Flash-Next instantiation)
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
-constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
+constexpr int kDf2Window = 2048;       ///< the family's attention window: both shipped geometries use 2048, and the pack gate keeps window + 16 <= kRing
+constexpr int kDf2MaxChunks = (kDf2Window - 1 + kDf2Rows + kDf2Chunk - 1) / kDf2Chunk;   ///< 17 = ceil((2047 context keys + 8 block keys) / kDf2Chunk), derived from the window law
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
+
+/// The attention geometry a pack selects: `Kv` K/V heads, `Gqa` query heads per K/V head.  df2_attention dispatches on the
+/// parsed pack's (kv_heads, nh) pair to one of the compiled instantiations of the two attention kernels; the partials' layout
+/// derives from these.  Every attention block carries 4 query heads x kDf2Rows rows = 32 queries (the tile the kernels are
+/// written for), so a K/V head with Gqa > 4 splits over Gqa / 4 blocks and the partials hold Kv * (Gqa / 4) groups:
+/// part is [MaxChunks][Groups][32][130] floats.  MaxChunks is the window law above - the same 17 for every geometry the pack
+/// gate accepts, because the window never exceeds kDf2Window.
+template <int Kv = kDf2Kv, int Gqa = kDf2Gqa>
+struct Df2AttnGeom {
+    static_assert(Kv > 0 && Gqa > 0 && Gqa % 4 == 0, "DFlash2 attention: Kv and Gqa must be positive and Gqa a multiple of 4");
+    static constexpr int NH = Kv * Gqa;             ///< query heads: the attention output row is NH * HD wide
+    static constexpr int Splits = Gqa / 4;          ///< blocks per K/V head (4 query heads, 32 queries, each)
+    static constexpr int Groups = Kv * Splits;      ///< partial groups in `part`
+    static constexpr int MaxChunks = kDf2MaxChunks; ///< ceil((window - 1 + kDf2Rows) / kDf2Chunk) for window <= kDf2Window
+};
 
 /// out[b][c] = sum_{o < 2, b - o >= 0} (base[o][c] + dyn[b * dyn_stride + o * groups + c / group]) * x[(b - o) * H + c]  (+ resid[b][c] when
 /// resid != null; out may equal resid).  x is [rows][H]; base is [2][H]; `dyn` points at this convolution's [2][groups] slice of row 0.
@@ -39,12 +56,20 @@ void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int
 /// out[slot(r)][c] = in[r][c], slot as above (the value half of the ring write).
 void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod, int rows, int cols, void* stream);
 
-/// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
-/// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
+/// Attention of the block's 8 query rows (q: [8][NH][128], already normed and rotated) over the context ring (kring, vring:
+/// head-major [Kv][ring_slots][128]) and the block's own keys (kblk, vblk: [8][Kv][128]), for the geometry df2_attention_geometry
+/// selected (the default: the Flash-Next Kv=8, Gqa=4; the Qwen4-35B-A3B pack's Kv=2, Gqa=8 is the other compiled instantiation).
+/// Row i at position s + i sees context position j when
 /// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+/// on the device.  Partials in `part` ([MaxChunks][Kv * (Gqa / 4)][32][130] floats) are combined and the 8 output rows (NH * HD wide)
+/// written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+
+/// Select the compiled attention instantiation for a pack's head geometry before the first graph capture: (kv_heads, nh) must be
+/// one of the compiled pairs - (8, 32) the Flash-Next drafter, (2, 16) the published Qwen4-35B-A3B drafter.  Returns false and
+/// changes nothing when the pair has no compiled instantiation.
+bool df2_attention_geometry(int kv_heads, int nh);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):

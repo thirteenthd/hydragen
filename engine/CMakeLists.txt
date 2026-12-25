@@ -35,7 +35,7 @@ add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # M6 (§357): HydraGen's own release line. The v0.2.0 release cut carries its own version figure -
 # STRATA_VERSION stays 0.1.60 for the legacy Strata targets - and hydragen_serve.cpp prints
 # engine=<HYDRAGEN_VERSION> on the serve INFO line the wrapper parses.
-set(HYDRAGEN_VERSION "0.3.2")
+set(HYDRAGEN_VERSION "0.3.3")
 add_compile_definitions(HYDRAGEN_VERSION="${HYDRAGEN_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
@@ -919,6 +919,12 @@ if(STRATA_BUILD_TESTS)
     hip_prefill_fused_iq_q8gu hip_prefill_fused_iq_tq hip_prefill_fused_iq_tqh hip_prefill_fused_moe
     hip_prefill_fused_q36 hip_prefill_mmq_parity host_graph_launch_test hydragen_v2_core_unit
     iq_multi_parity iq_multi_parity_kq_nosub16 iq_multi_parity_kq_nov2k iq_multi_parity_kq_swiglu
+    # iq_parity and its fixture generator are registered only when configure finds a python3 with
+    # numpy (engine/cmake/strata_gpu_engine.cmake:741).  iq_parity_fixtures sits with the GPU arm it
+    # feeds, not with the CPU lists: ctest pulls a FIXTURES_SETUP test into any run that includes the
+    # test requiring it, so it appears in the -L gpu set regardless of its own label, and labelling it
+    # cpu would make Gate 1's gpu/cpu partition read one test as dual.
+    iq_parity iq_parity_fixtures
     kv_grow_refused_test kv_host_dma_parity kv_hybrid_parity kv_q4_parity
     kv_q8_parity kv_steps_parity kv_stream_parity kv_window_parity
     lm_kernels_parity mmvf_rows_parity mmvq_il_parity mmvq_il_parity_89table

@@ -2,7 +2,7 @@
 
 Worker: m3c (Orca task_2b7daef16ebf). Branch `feat/m3-batch-auto-bulk-guard-349`, cut at `8b2de81b`
 (the 348 closure merge). Spec: the 349 PRE-ARM banked VERBATIM on dev at `69b3b5ef` (counter 307).
-Everything below was produced by this worker on modelserver01 (RTX 3080 Ti 12288 MiB) unless a line
+Everything below was produced by this worker on the Linux RTX 3080 Ti 12 GB test host (RTX 3080 Ti 12288 MiB) unless a line
 says it is a banked number from an earlier round.
 
 ## 0. Branch state (disclosed per coordination `msg_188e4e440192`)
@@ -118,9 +118,9 @@ the test TU; the scored `hydragen_v2_core_test` is new (`d2d499b0…`, it did no
 
 ## 4. Harness chain (md5 src → dst; sources left banked, untouched)
 
-Cloners (in this packet's commit? no — kept on ms01/worker workspace): `clone349.py`, `clone349b.py`.
+Cloners (in this packet's commit? no — kept on the Linux RTX 3080 Ti 12 GB test host/worker workspace): `clone349.py`, `clone349b.py`.
 Both print the per-file replacement table and abort if a pattern is missing, so no clone can silently
-diverge. All clones are LF-normalized on ms01 (CRLF law).
+diverge. All clones are LF-normalized on the Linux RTX 3080 Ti 12 GB test host (CRLF law).
 
 | clone | src md5 | dst md5 | lines | changed |
 |---|---|---|---|---|
@@ -135,7 +135,7 @@ diverge. All clones are LF-normalized on ms01 (CRLF law).
 | `m3c_board3.sh` (from `m3c_board2.sh`) | `76051bea096e53dda23be2747c3a9f11` | `015af58a713050a1b26812d5c20da6ea` | 166→159 | — |
 | `m3c_build1.sh` (from `m3b_build1.sh`) | — | `f828fa5305cbc7ce65fdee944788330a` | 69 | — |
 | `m3c_gate1.sh` (from `m3b_gate1.sh`) | `7737 B source` | `ba3f18e39d2ff20f70acf6a0bd7a44af` | 135→~147 | — |
-| `test_overloaded_503.py` (from `/var/tmp/opt348`) | `691dec9d65206c2d27a9f3f329ee0efd` | `da10f69407c877729317ce5fd3eeee85` (local) / `e412b655f24489502deb92bb50720e5f` (ms01, LF-normalized) | 176 | 3 |
+| `test_overloaded_503.py` (from `/var/tmp/opt348`) | `691dec9d65206c2d27a9f3f329ee0efd` | `da10f69407c877729317ce5fd3eeee85` (local) / `e412b655f24489502deb92bb50720e5f` (the Linux RTX 3080 Ti 12 GB test host, LF-normalized) | 176 | 3 |
 | `m3c_clauses.py` | NEW (the 349 clause set; the 348 scorer scored the 348 clauses) | `3adda81639e58b55cb5f7bfcb738baca` | — | — |
 | `m3c_chain.sh` | NEW (sequencer, hard-stop on first FAIL) | `6ceeb7ef842f7a56122f4c2bf107f80d` | — | — |
 
@@ -157,8 +157,8 @@ edited.
    tree with `serve/` overlaid by the candidate tree's `engine/serve` at the gated tip, so
    `serve/server.py` md5 = `e520d44bb86087d0d8f1648f67e4fc23` = the repo deliverable. This is required
    (the 349 `--batch auto` plumbing lives in `server.py` and must be what runs) and it is a real
-   delta: the ms01-lineage clone and the repo file at `8b2de81b` differ by 198 diff lines — the clone
-   carries ms01-only code (`STRATA_YIELD_AFTER_S`, `slot_t_free`, `_recent_reads`, a BADM-status-2
+   delta: the Linux RTX 3080 Ti 12 GB test host-lineage clone and the repo file at `8b2de81b` differ by 198 diff lines — the clone
+   carries the Linux RTX 3080 Ti 12 GB test host-only code (`STRATA_YIELD_AFTER_S`, `slot_t_free`, `_recent_reads`, a BADM-status-2
    `ValueError`) and lacks the repo's §348 r6-C `ignore_eos` forwarding. The clone tree stays banked
    at `/var/tmp/m3b-serve`, untouched.
 2. **Gate 3 posture** is exactly the preamble's: `TIER_MIB=6394`, COALESCE off, admission knobs
@@ -175,7 +175,7 @@ edited.
    text leaves one open (C6/C8 "200 or structured 503" scored as `errs <= engine structured
    refusals`; `live_slots_min` = min over every `N/M live slots` line).
 
-## 5b. Harness additions made after the ms01 outage (Gate-1 clause gap closed)
+## 5b. Harness additions made after the Linux RTX 3080 Ti 12 GB test host outage (Gate-1 clause gap closed)
 
 Re-reading the 349 PRE-ARM text at `69b3b5ef` in full (after coordination `msg_cb9879d2e719`
 corrected one of my readings) surfaced binding clauses my harness did not yet score:
@@ -202,7 +202,7 @@ What changed, complete:
    the Service's engine object is unchanged after two refusals; the real `StrataEngine` reader raises
    `EngineOverloaded` (not `ValueError`) and keeps the same pid across two refusals (clause (b)).
    No GPU. A Windows-only `.bat` shim wraps the fake engine so the same assertions run on a
-   workstation; the scored ms01 run takes the POSIX shebang path.
+   workstation; the scored the Linux RTX 3080 Ti 12 GB test host run takes the POSIX shebang path.
 2. **`m3c_gate1.sh`** named change **N6**: runs that test under `~/hydragen-live-venv/bin/python3`
    against the repo `server.py`, logs `$L/testauto349.log`, prints `AUTO503TEST-RC`, the ok-line
    count, the test file's md5, and `AUTO503-CLAUSE: PASS|FAIL`; the verdict grep now fails on
@@ -218,12 +218,12 @@ What changed, complete:
    asserts `v2 serve admit: refused_bulk 0`. Comparator legs (the `8b2de81b` binary, which has no
    `refused_bulk` field) are emitted as SKIP with that reason, never as a pass.
    md5 `3adda81639e58b55cb5f7bfcb738baca` -> **`b857dae39fcc7c74db4b7d78b84c7090`**.
-4. **Pre-ms01 smoke run of the new test (disclosed as NOT the scored run):** on this Windows
+4. **Pre-the Linux RTX 3080 Ti 12 GB test host smoke run of the new test (disclosed as NOT the scored run):** on this Windows
    workstation against the repo `engine/serve/server.py` at the pushed tip, with the repo `engine/`
    on `PYTHONPATH` and `M3C_SERVE_ROOT` pointing at it: `Ran 9 tests ... OK` (RC=0), using the Hermes
    venv interpreter (3.11, has jinja2) because the standalone 3.14 lacks jinja2. The scored run is
-   the ms01 Gate-1 section under `~/hydragen-live-venv/bin/python3`. Local md5
-   `7e93cc06ecc287ea96ac6216aa49c48e`; the ms01 md5 after `sed -i 's/\r$//'` is printed into
+   the Linux RTX 3080 Ti 12 GB test host Gate-1 section under `<bench-output-dir>/hydragen-live-venv/bin/python3`. Local md5
+   `7e93cc06ecc287ea96ac6216aa49c48e`; the Linux RTX 3080 Ti 12 GB test host md5 after `sed -i 's/\r$//'` is printed into
    `gate1-status.txt` by N6.
 5. **Packet-integrity defect (mine, disclosed):** the appendix write in commit `650f2afc` used a
    paginated reader that returns line-numbered text, so every line of this file gained a `N|` prefix
@@ -231,7 +231,7 @@ What changed, complete:
    commit replaces the file with a clean rebuild from `a30a51cf` plus the §5/§5b/Appendix A content.
    No code, harness or gate artifact was affected - only this markdown file.
 
-## 5c. The ms01 outage, the crash evidence, and the recovery (all lines produced by this worker)
+## 5c. The Linux RTX 3080 Ti 12 GB test host outage, the crash evidence, and the recovery (all lines produced by this worker)
 
 Timeline of the crashed run (from the artifacts, which survived the power-cycle on `/var/tmp`):
 
@@ -293,12 +293,12 @@ d2d499b06d5f9a2dd436d3b656111d2c`, comparator serve `97f8e66980b29d2ce0a01042702
 core_test `8c3f4b5c666070b8d499429d60373af5`; trees at `9641c462` (cand) and `8b2de81b` (comparator).
 
 **New observation-only harness file.** `m3c_ramwatch.sh` (md5 `e35cc0f25939c08c5a33d8bfabaf8ede`,
-ms01 md5 identical) logs host free RAM, engine RSS/VSZ and GPU used-mem every 10 s to
+the Linux RTX 3080 Ti 12 GB test host md5 identical) logs host free RAM, engine RSS/VSZ and GPU used-mem every 10 s to
 `/var/tmp/m3c-logs/ramwatch.log`. It scores nothing, touches no gate script, and exists so that a
 second death leaves the RAM trajectory behind. Started alongside the chain at 19:18:36Z.
 
 **Second death and the pre-staged capture.** The full re-run (chain 19:18:38Z) reached the Gate-1
-clauses through `AUTO503-CLAUSE: PASS` — the new `test_batch_auto_349.py` passed 9/9 on ms01 under
+clauses through `AUTO503-CLAUSE: PASS` — the new `test_batch_auto_349.py` passed 9/9 on the Linux RTX 3080 Ti 12 GB test host under
 `~/hydragen-live-venv/bin/python3` — and the box went unreachable between ~19:52 and 19:57 UTC, up
 only 2 h 1 m between failures. Chain hard-stopped, nothing relaunched. The artifact pull is pre-staged
 as one observation-only script, `m3c_crashcap.sh` (md5 `561a60749e9725b06815ad875318f2da`, 2,328 B,
@@ -344,7 +344,7 @@ Gate 1 is the next run on a clean box.
 
 ## 5d. Crashcap run on boot 0 — the crash picture, banked (all lines produced by this worker)
 
-`m3c_crashcap.sh` (ms01 md5 `965e70b47201ccfc787c6a38830b6407`, identical to local) was run at
+`m3c_crashcap.sh` (the Linux RTX 3080 Ti 12 GB test host md5 `965e70b47201ccfc787c6a38830b6407`, identical to local) was run at
 20:24:56Z on the fresh boot, before anything was launched. Output:
 `/var/tmp/m3c-logs/crashcap-20261212T202456Z.txt`, md5 `0e64e1b5d0c3b92285683f6f5a3b3837`, 38,214 B.
 
@@ -409,8 +409,8 @@ a posture decision held by coordination and the Architect.
 
 ## 5e. R1 quiesce gate — prepared, NOT armed (coordination `msg_75cbc4da9c7e`)
 
-`m3c_chain_r1.sh` (local md5 == ms01 md5 `4327f262315182ee5e3f702711245730`, 5,524 B, `bash -n` OK)
-is the chain driver plus an R1 **quiesce gate** at every stage boundary. The armed driver on ms01 is
+`m3c_chain_r1.sh` (local md5 == the Linux RTX 3080 Ti 12 GB test host md5 `4327f262315182ee5e3f702711245730`, 5,524 B, `bash -n` OK)
+is the chain driver plus an R1 **quiesce gate** at every stage boundary. The armed driver on the Linux RTX 3080 Ti 12 GB test host is
 still the un-patched `m3c_chain.sh` md5 `6ceeb7ef842f7a56122f4c2bf107f80d` — nothing was installed,
 nothing was launched. Arming is a one-file install once the Architect rules.
 
@@ -468,7 +468,7 @@ its two arms. Worker additions beyond the spec, both named and overridable: `QUI
 breaker** — if `/var/tmp/m3c-logs/boot-id.txt` differs from the live boot id the gate returns 3, so a
 re-armed chain cannot walk past a reboot.
 
-**Wrapper diff = before → after md5s** (local md5 == ms01 md5 for every file; CRLF strip caused no
+**Wrapper diff = before → after md5s** (local md5 == the Linux RTX 3080 Ti 12 GB test host md5 for every file; CRLF strip caused no
 drift):
 
 | file | before (armed, still live) | after (staged, not armed) |
@@ -514,7 +514,7 @@ settling 5s` → `OK`, `GATE-RC=0`; breaker path with a faked prior boot id
 `BREAKER dryrun-breaker: boot-id changed prev=00000000-dead-beef-… now=aad5bb3d-71bb-45de-… - the box
 rebooted mid-chain; 1-strike breaker, no GPU arm may proceed` → `BREAKER-RC=3`, boot id then restored to
 `aad5bb3d-71bb-45de-ba0b-69bd61707492`. The per-leg Python call path is compile-verified under
-`~/hydragen-live-venv/bin/python3` (`PYCOMPILE-OK-ms01`) and delegates to the proven gate script; the
+`<bench-output-dir>/hydragen-live-venv/bin/python3` (`PYCOMPILE-OK-the Linux RTX 3080 Ti 12 GB test host`) and delegates to the proven gate script; the
 call itself has not been exercised because that would boot an engine before the bank.
 
 Merge note: the ruling restates the pre-authorized `--no-ff` merge. Nothing has been merged, pruned or
@@ -524,7 +524,7 @@ coordination's go-ahead in the bank-then-arm sequence.
 ## 5g. R1 armed — Gate 2 PASS, Gate 3 one binding FAIL, chain hard-stopped
 
 **Armed at `21:10:11Z`** after the bank (`81b6968f`, counter 309): the seven staged files were `mv`'d
-into place and the armed md5s re-read on ms01 equal the banked chain exactly (`e24bf31b / e96ede49 /
+into place and the armed md5s re-read on the Linux RTX 3080 Ti 12 GB test host equal the banked chain exactly (`e24bf31b / e96ede49 /
 68dfa128 / 58e76e3f / cca60a2d / 998d0f28 / ca5932e7`). Run-2 artifacts rotated, not deleted
 (`m3c-chain-status.txt.run2`, `parity-m3c.out.run2`). Same-binary md5s re-printed at launch
 (`53e6280e / d2d499b0 / 97f8e669 / 8c3f4b5c`).
@@ -634,7 +634,7 @@ My §5g static-site paragraph stays as a disclosure of what I read, explicitly m
   names three sites; `:2672` is untouched, minimal-diff, zero bar moves.
 
 **Test extension (ordered, both directions)** — `/var/tmp/opt349/test_batch_auto_349.py`, md5
-`7e93cc06ecc287ea96ac6216aa49c48e` → **`b3d7e716509dfab311bcb65b4cca39c7`** (local == ms01 after CRLF strip), 9 → 14
+`7e93cc06ecc287ea96ac6216aa49c48e` → **`b3d7e716509dfab311bcb65b4cca39c7`** (local == the Linux RTX 3080 Ti 12 GB test host after CRLF strip), 9 → 14
 units, new class `IgnoreEosStopToken` driving the real `Service` + `serve()` over HTTP against a mock engine that
 keeps decoding past the end-of-turn id (the shape of the calib arm: engine 505, wrapper 503):
 - `ignore_eos=True` and `ignore_eos=1`: runs past a mid-stream stop token to `max_tokens` (20/20, `finish=length`,
@@ -642,10 +642,10 @@ keeps decoding past the end-of-turn id (the shape of the calib arm: engine 505, 
 - absent, `False`, `0`: still terminates on the stop token (`finish=stop`, 11 of 20, the stop id kept in the reply
   exactly as shipped);
 - helper truthiness table against the §348 forward.
-Local run `Ran 14 tests ... OK`; ms01 run with `~/hydragen-live-venv/bin/python3` → `AUTO503TEST-RC=0`,
+Local run `Ran 14 tests ... OK`; the Linux RTX 3080 Ti 12 GB test host run with `<bench-output-dir>/hydragen-live-venv/bin/python3` → `AUTO503TEST-RC=0`,
 `Ran 14 tests in 2.173s`, `OK` (`/var/tmp/m3c-logs/testauto349-r2.log`). Zero GPU.
 
-**md5 chain and tree state (ms01, re-read after the change):**
+**md5 chain and tree state (the Linux RTX 3080 Ti 12 GB test host, re-read after the change):**
 - `engine/serve/server.py` `e520d44bb86087d0d8f1648f67e4fc23` → **`c68d2c5c553e97bd5fb53c5dad88606e`** (20 insertions,
   3 deletions); both `/var/tmp/hydragen-m3c/engine/serve/server.py` and the rig clone
   `/var/tmp/m3c-serve/serve/server.py` now read `c68d2c5c…`, `py_compile` PASS on both.
@@ -655,7 +655,7 @@ Local run `Ran 14 tests ... OK`; ms01 run with `~/hydragen-live-venv/bin/python3
   core_test `d2d499b06d5f9a2dd436d3b656111d2c`, ctl serve `97f8e66980b29d2ce0a01042702bc49e`, ctl core_test
   `8c3f4b5c666070b8d499429d60373af5`. Per the ruling, Gate 1 C++ and Gate 2 STAND without re-run.
 
-**Harness arming ordered by the same ruling (done, md5s re-read on ms01):**
+**Harness arming ordered by the same ruling (done, md5s re-read on the Linux RTX 3080 Ti 12 GB test host):**
 - ratified scorer fix armed: `m3c_clauses.py` `b857dae39fcc7c74db4b7d78b84c7090` → `6d22ec43a6a2537396a32cbafa3f9cd2`
   (the `logs/parity-m3c.json` path fix), then a **slug-only** edit for the fresh arms →
   **`be5ed23956a1342b49e773d890444e6a`** (one line, `:94`; clauses, thresholds and bars untouched).
@@ -668,7 +668,7 @@ Local run `Ran 14 tests ... OK`; ms01 run with `~/hydragen-live-venv/bin/python3
   `m3c_gate1.sh 68dfa128…`, `m3c_parity2.py 58e76e3f…`, `m3c_board1.sh cca60a2d…`, `m3c_board3.sh ca5932e7…`.
   `bash -n` on the three shell drivers and `py_compile` on the scorer: `SYNTAX-OK`.
 
-State at this commit: ms01 idle on boot 0 (`aad5bb3d-71bb-45de-ba0b-69bd61707492`), lock free, zero engines,
+State at this commit: the Linux RTX 3080 Ti 12 GB test host idle on boot 0 (`aad5bb3d-71bb-45de-ba0b-69bd61707492`), lock free, zero engines,
 ramwatch pid 4071 live, boot-id breaker still armed. Nothing re-armed or launched: the Gate 3 re-run waits for
 coordination's bank of these md5s (bank-then-arm).
 
@@ -733,7 +733,7 @@ record `finish_reason` from the non-streaming response body, so classifying a sh
 boot log. A one-field addition (`finish_reason` into the row) would make future fill clause failures
 self-explanatory; it changes no clause and no bar, so it waits for a ruling.
 
-State: **hard-stopped, Gate 4 not armed.** ms01 idle on boot 0 (`aad5bb3d…` unchanged), lock free, zero
+State: **hard-stopped, Gate 4 not armed.** the Linux RTX 3080 Ti 12 GB test host idle on boot 0 (`aad5bb3d…` unchanged), lock free, zero
 engines, GPU 9 MiB / 0 % / 35.26 W, ramwatch pid 4071 live, breaker not tripped. Nothing merged, pruned or
 ff-synced.
 
@@ -745,7 +745,7 @@ The S3 ruling landed at dev `fe3260b7` (ledger 355, counter 313): option (b) app
 Two harness changes, both armed before Gate 4 as ordered:
 
 1. `m3c_flood.py` one-field edit (`e449fdb47cd5782b7a4a631a9da78011 → 6edc8fa63be5967aa5a923cb09f5874e`,
-   local md5 == ms01 md5 after CRLF strip): inside the HTTP-200 branch,
+   local md5 == the Linux RTX 3080 Ti 12 GB test host md5 after CRLF strip): inside the HTTP-200 branch,
    `rec["finish_reason"] = (out.get("choices") or [{}])[0].get("finish_reason")`, with an
    `except` that sets `finish_reason_unparsed` instead of raising. Diagnostic only — no clause and no
    bar reads the field, and the summary block is untouched. The field cannot itself carry the
@@ -872,7 +872,7 @@ structured-refusal count should come from the engine's `v2 serve admit:` census 
   count becomes `refused_vram + refused_bulk` read from the census. `diff` prints two hunk headers
   only because the `ok =` line and the `emit(` line are byte-identical in both files. The excuse
   predicate, the status-shape and 503/429 mapping clauses, and `common_integrity` (0 OOM / restarts /
-  400 / leaks) are untouched; S3 scope unchanged. `py_compile` OK on ms01.
+  400 / leaks) are untouched; S3 scope unchanged. `py_compile` OK on the Linux RTX 3080 Ti 12 GB test host.
 * both files sit in `/var/tmp/m3c-logs/r1/`. Board scorer paths were **not** swapped:
   `m3c_board1.sh:210` and `m3c_board3.sh:157` still call `m3c_clauses_s3.py`.
 
@@ -982,7 +982,7 @@ own `urlopen(req, timeout=900)` cannot fire when the engine never answers.
 (182 gate3 pair → `g349r3-p3-calib`/`g349r3-p3-q429`, 212 gate4a → `g349r2-auto-scale`, 273 gate4c →
 `g349r2-coal`). No clause, bar, helper or threshold moves.
 
-**Staged re-gate set** — all in `/var/tmp/m3c-logs/r1/`, ms01 md5s identical to local after the CRLF
+**Staged re-gate set** — all in `/var/tmp/m3c-logs/r1/`, the Linux RTX 3080 Ti 12 GB test host md5s identical to local after the CRLF
 strip, `bash -n` / `py_compile` clean; **nothing swapped into the live paths**, which still read
 `m3c_run.sh 84b1debf…`, `m3c_board1.sh 4814ddc1…`, `m3c_board2.sh fefa0f93…`, `m3c_board3.sh 2dcb3650…`
 and call `m3c_clauses_s3.py`:
@@ -1015,7 +1015,7 @@ Coordination ARM GO `msg_095e2e4c8cc9` (bank of §5m at ledger 363, counter 321)
 re-gate under R1 and approved the per-arm timeout budgets exactly as disclosed (900 s calib/q429/coal,
 1800 s auto-scale, 3600 s flood payload). Nothing below ran before that message.
 
-**The swap (00:35:48Z).** `m3c_swap_r2.sh` (local == ms01 `bdce9dea73841f64e0c9eb539a977c16`) aborts
+**The swap (00:35:48Z).** `m3c_swap_r2.sh` (local == the Linux RTX 3080 Ti 12 GB test host `bdce9dea73841f64e0c9eb539a977c16`) aborts
 before any write if the boot id moved, any `hydragen_v2_*` process or runner is live, `bench.lock` is
 held, ramwatch is dead, or a staged md5 differs from the banked disclosure. It then copies every live
 artifact to `.pre-r3` (bank-don't-delete; nothing deleted) and installs the staged set. Live md5s
@@ -1111,7 +1111,7 @@ quiesce gate crossed (`pre-gate1`, `gate1-graph`, `gate1-ctl`, `pre-gate2`, `pre
 hard-stop, kept by the `.pre-r3` rotation and the append-mode status file). Box after the chain:
 GPU `9 MiB, 0 %, 34.88 W`, `MemAvailable 60512 MiB`, `bench.lock` ABSENT, zero runners.
 
-**Artifact md5s (ms01).** `m3c-chain-status.txt cc360c765dad5c904ae15b793e8e54af`,
+**Artifact md5s (the Linux RTX 3080 Ti 12 GB test host).** `m3c-chain-status.txt cc360c765dad5c904ae15b793e8e54af`,
 `clauses-m3c-chain-final.txt 358f802901a347d11e6a69cb4b305441` (97 lines, 0 failing),
 `g349r2-coal-agfix.out e5e2f5d906501c7cdd3bc44faefea3c0`,
 `g349r2-auto-scale-agfix.out 35c79a09a867b9abe8f5978d2880269b`,
@@ -1161,7 +1161,7 @@ payload-conditionality hypothesis.
    it). Never fired in the re-gate.
 5. **Harness scorer path bug of mine**: `m3c_clauses.py` looked for `parity-m3c.json` in `O/` while
    the driver writes `O/logs/`. Fixed in the `b857dae3 → 6d22ec43 → be5ed239` lineage.
-6. **Two ms01 instant power-offs** during the campaign (16:24:27Z and 19:49:21Z, no NVRM/Xid, no
+6. **Two the Linux RTX 3080 Ti 12 GB test host instant power-offs** during the campaign (16:24:27Z and 19:49:21Z, no NVRM/Xid, no
    journal `-p err`, no pstore). Boarded and accepted as electrical instant power removal with the
    349 code path cleared; the R1 quiesce gate (`m3c_quiesce.sh e24bf31b…`) plus ramwatch plus the
    boot-id 1-strike breaker is the adopted mitigation. R2 (`-pl` cap) REJECTED and not applied; R3
@@ -1181,15 +1181,15 @@ payload-conditionality hypothesis.
 
 Nothing open on the 349 implementation: all four gates PASS on the pushed branch tip and the packet is
 final. Awaiting the coordination bank of this closure and the **merge GO**, after which: `--no-ff`
-merge into `hydragen-v2`, prune `feat/m3-batch-auto-bulk-guard-349` local + origin, ff-sync ms01
+merge into `hydragen-v2`, prune `feat/m3-batch-auto-bulk-guard-349` local + origin, ff-sync the Linux RTX 3080 Ti 12 GB test host
 `~/hydragen-sync180`. Named follow-ups carried in §7 (the `server.py:2672` `EOS_IDS` site, hoisting
 the two BCO predicates into `hydragen_v2_core` so the unit guard tests the shipped code rather than a
 copy, and the #606 repeat-guard payload conditionality) are separate issues, not 349 scope.
 
-## Appendix A. `/var/tmp/opt349/test_batch_auto_349.py` (source; local md5 b3d7e716509dfab311bcb65b4cca39c7, ms01 identical)
+## Appendix A. `/var/tmp/opt349/test_batch_auto_349.py` (source; local md5 b3d7e716509dfab311bcb65b4cca39c7, the Linux RTX 3080 Ti 12 GB test host identical)
 
 The banked Gate-1 units (a) and (b), carried here so the packet is self-contained. The file
-lives in `/var/tmp/opt349` on ms01; its md5 after CRLF strip is printed into
+lives in `/var/tmp/opt349` on the Linux RTX 3080 Ti 12 GB test host; its md5 after CRLF strip is printed into
 `gate1-status.txt` by named change N6.
 
 ```python
@@ -1236,7 +1236,7 @@ def _try_unlink(path):
 def fake_engine_exe(src):
     """A runnable fake engine.  POSIX: the shebang script itself.  Windows: a .bat shim that runs
     the same source through the running interpreter (CreateProcess cannot exec a bare .py).  The
-    ms01 run - the scored one - takes the POSIX path; the shim only lets the same assertions run
+    Linux RTX 3080 Ti 12 GB test host run - the scored one - takes the POSIX path; the shim only lets the same assertions run
     on a Windows workstation."""
     script = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
     script.write(src)
@@ -1462,7 +1462,7 @@ def _try_unlink(path):
 def fake_engine_exe(src):
     """A runnable fake engine.  POSIX: the shebang script itself.  Windows: a .bat shim that runs
     the same source through the running interpreter (CreateProcess cannot exec a bare .py).  The
-    ms01 run - the scored one - takes the POSIX path; the shim only lets the same assertions run
+    Linux RTX 3080 Ti 12 GB test host run - the scored one - takes the POSIX path; the shim only lets the same assertions run
     on a Windows workstation."""
     script = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
     script.write(src)

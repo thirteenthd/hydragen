@@ -377,6 +377,125 @@ console.log('NODE_RENDER_OK');
         self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
         self.assertIn("NODE_RENDER_OK", res.stdout)
 
+    def test_app_js_u7_u8_experts_fallback_and_hydragen_speculation(self):
+        """U7 + U8 (v0.3.3): the Experts in VRAM cells fall back to the configured cache size when a boot
+        reports 0 slots (no --expert-profile), keeping the old wording when there is no cache at all; the
+        Speculation row renders the HydraGen drafter (draft_mode/drafting_note/spec_pilot) with the live
+        draft counters, the legacy Strata fields staying the fallback.  The two Monitor cells are inline in
+        renderMonitor, so they are pinned as source; the About rows run in node against the real app.js."""
+        js = (Path(__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        # U7: the VRAM card and the Experts in VRAM row fall back to the configured size only when a cache exists
+        self.assertIn(": cacheBytes > 0 ? `${gb(cacheBytes)} GB`", js)
+        self.assertIn(": (eng.expert_cache_mib || 0) > 0 ? `${gb((eng.expert_cache_mib || 0) * 1048576)} GB` : null],", js)
+        # U8: the HydraGen arm and the live counters ride the same display; the legacy fields stay the fallback
+        self.assertIn("speculationText(eng, totals)", js)
+        self.assertIn("eng.draft_mode != null", js)
+        self.assertIn("totals.drafts_offered", js)
+        self.assertIn("totals.drafts_accepted", js)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        app_js = Path(__file__).parent / "web" / "app.js"
+        chk = subprocess.run([node, "--check", str(app_js)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        driver = r"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const els = {};
+const makeEl = () => ({
+  hidden: false, textContent: '', innerHTML: '', style: {}, dataset: {},
+  classList: { add() {}, remove() {}, toggle() {} },
+  setAttribute() {}, appendChild() {}, append() {}, replaceChildren() {},
+  querySelector: () => makeEl(), querySelectorAll: () => [],
+});
+const $ = (id) => (els[id] || (els[id] = makeEl()));
+const factsLog = {};
+const facts = (el, rows) => {
+  const id = Object.keys(els).find((k) => els[k] === el) || 'unknown';
+  factsLog[id] = rows.filter(([, v]) => v != null);
+};
+const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? '–' : Number(n).toLocaleString('en-US', {maximumFractionDigits: d, minimumFractionDigits: d}));
+const gb = (b, d = 1) => (b == null ? '–' : fmt(b / 1073741824, d));
+const extractFn = (name) => {
+  const re = new RegExp(`function ${name}\\([^)]*\\)\\s*\\{`);
+  const m = re.exec(src);
+  if (!m) throw new Error('missing ' + name);
+  let i = m.index + m[0].length, depth = 1;
+  while (i < src.length && depth > 0) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') depth--;
+    i++;
+  }
+  return src.slice(m.index, i);
+};
+const sandbox = { $, facts, fmt, gb, Date, Math, Number, Object, Array, String, location: {origin: 'http://127.0.0.1'} };
+vm.createContext(sandbox);
+for (const fn of ['projectionText', 'speculationText', 'renderAbout']) {
+  vm.runInContext(extractFn(fn), sandbox);
+}
+
+// 1. HydraGen boot without --expert-profile (U7): 0 slots reported, cache configured and resident.
+//    A running hybrid drafter with live counters (U8).
+sandbox.renderAbout(
+  {draft_mode: 'hybrid', drafting_note: 'Drafting: Hybrid', spec_pilot: 0,
+   expert_cache_mib: 6144, expert_slots: 0, model: 'q4', kv: 'q4_0'},
+  {}, {},
+  {drafts_accepted: 45, drafts_offered: 68},
+);
+const rows = Object.fromEntries(factsLog['facts-engine']);
+if (rows['Experts in VRAM'] !== '6.0 GB') throw new Error('U7 experts fallback: ' + rows['Experts in VRAM']);
+if (rows['Speculation'] !== 'Drafting: Hybrid · SpecPilot off · 45 / 68 drafts accepted/offered') {
+  throw new Error('U8 speculation: ' + rows['Speculation']);
+}
+
+// 2. The same server once the engine reports its live slots: the count comes back, the size beside it.
+//    Counters that never moved stay quiet (no bare "0 / 0").
+sandbox.renderAbout(
+  {draft_mode: 'ngram', drafting_note: 'Drafting: ngram', spec_pilot: 0,
+   expert_cache_mib: 6144, expert_slots: 4105},
+  {}, {}, {drafts_accepted: 0, drafts_offered: 0},
+);
+const rows2 = Object.fromEntries(factsLog['facts-engine']);
+if (rows2['Experts in VRAM'] !== '4,105 (6.0 GB)') throw new Error('slots row: ' + rows2['Experts in VRAM']);
+if (rows2['Speculation'] !== 'Drafting: ngram · SpecPilot off') throw new Error('quiet counters: ' + rows2['Speculation']);
+
+// 3. Legacy Strata server: the MTP fields stay the fallback, no HydraGen keys present.
+sandbox.renderAbout({spec: 6, mtp_max: 8, lookup: 1, expert_slots: 100, expert_cache_mib: 1024}, {}, {},
+                    {drafts_accepted: 12, drafts_offered: 20});
+const rows3 = Object.fromEntries(factsLog['facts-engine']);
+if (rows3['Speculation'] !== 'MTP drafts up to 7 tokens, prompt lookup on · 12 / 20 drafts accepted/offered') {
+  throw new Error('legacy speculation: ' + rows3['Speculation']);
+}
+if (rows3['Experts in VRAM'] !== '100 (1.0 GB)') throw new Error('legacy experts: ' + rows3['Experts in VRAM']);
+
+// 4. No cache at all and no drafter: both rows stay hidden, exactly as before (the old wording is kept).
+sandbox.renderAbout({}, {}, {}, {drafts_accepted: 0, drafts_offered: 0});
+const rows4 = Object.fromEntries(factsLog['facts-engine']);
+if ('Experts in VRAM' in rows4) throw new Error('no-cache experts row must stay hidden');
+if ('Speculation' in rows4) throw new Error('no-drafter speculation row must stay hidden');
+
+// 5. §v0.3.3 Stage B 4b: an active MTP drafter - the engine names it "mtp" in INFO draft_mode, the
+//    shipped server mapping renders drafting_note "Drafting: mtp", and the Speculation cell shows it
+//    as-is: no app.js change was needed for the MTP state.
+sandbox.renderAbout(
+  {draft_mode: 'mtp', drafting_note: 'Drafting: mtp', spec_pilot: 0,
+   expert_cache_mib: 6144, expert_slots: 0, model: 'q4', kv: 'q4_0'},
+  {}, {},
+  {drafts_accepted: 12, drafts_offered: 20},
+);
+const rows5 = Object.fromEntries(factsLog['facts-engine']);
+if (rows5['Speculation'] !== 'Drafting: mtp · SpecPilot off · 12 / 20 drafts accepted/offered') {
+  throw new Error('mtp speculation: ' + rows5['Speculation']);
+}
+console.log('U7U8_DOM_OK');
+"""
+        res = subprocess.run([node, "-e", driver, str(app_js)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+        self.assertIn("U7U8_DOM_OK", res.stdout)
+
     def test_u4_concurrency_dynamic_slot_tiles_and_css(self):
         css = (Path(__file__).parent / "web" / "app.css").read_text(encoding="utf-8")
         self.assertIn(".slots-bars-grid[hidden]", css)

@@ -52,6 +52,18 @@ struct Df2PackIndex {
     };
     int N = 0, L = 0, NH = 0, NKV = 0, HD = 0, I = 0, window = 0;
     int group = 64, rank = 0, mask_token = 0;
+    // The family law's two fixed counts (v0.3.3 Stage A): the conv is two-tap and the block is Dflash2Drafter::kRows
+    // (== kDf2Rows) rows.  Both are REQUIRED in the index (Ruling 1, msg_43c89c18b06d): df2_parse_index refuses a pack
+    // that omits either one by name, because dflash2_pack.py has always emitted both and the shipped pack carries both,
+    // so a missing key means a hand-edited or foreign index rather than an old pack.
+    int conv_kernel = 0, block = 0;
+    bool has_conv_kernel = false, has_block = false;
+    // The conv scratch geometry, derived once at parse time from the pack's own conv_group (Ruling: the drafter's
+    // dyn_ row must equal kernel_projection.weight's output width, which is 4 * (N / conv_group) rows - 640/320 for
+    // Flash-Next at conv_group 16, 512/256 for Qwen4-35B-A3B, and exact for any accepted group).  Every consumer
+    // reads these instead of re-deriving N / 4, so the gemm's write stride and the conv kernels' read stride cannot
+    // drift apart.
+    int dyn_stride = 0, dyn_half = 0;
     float theta = 1e7f, eps = 1e-6f;
     int64_t vocab = 0;
     std::vector<int> taps;
@@ -63,8 +75,13 @@ struct Df2PackIndex {
     }
 };
 
-/// Parse a DF2P v1 index (the first 12 + index_len bytes of the pack).  Validates the shapes the v2
-/// drafter was written for (32 q heads, 8 kv heads, head_dim 128, rank 256, hidden 2560, L <= 8).
+/// Parse a DF2P v1 index (the first 12 + index_len bytes of the pack).  Validates the accepted DFlash2 family
+/// (v0.3.3 Stage A): hidden N a positive multiple of 512 up to 3072, inter I a positive multiple of 512,
+/// GQA = NH / NKV in {4, 8}, head_dim 128, rank 256, L <= 8, window + 16 <= kRing, the pack's conv_group
+/// against the derived scratch row (dyn_stride = N / 4, half = N / 8), the family law's fixed counts (conv_kernel
+/// == 2, block == kDf2Rows; a pack leaving either out takes the law's value), a non-empty tap list whose
+/// taps.size() * N fits the int range the kernels' tap_n uses, and fc.weight's column count against that tap row
+/// width.  A rejection names the offending field.
 bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, std::string& err);
 
 /// The drafter.  Lifetime: construct, load(pack), bind_native(model.embed(), model.head()) (or

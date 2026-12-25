@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§408 → §384`)
+> Entries on this page: **25** (`§409 → §385`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-409 label=§409 -->
+<a id="entry-409"></a>
+## §409 — M2-C (§355) Round-2 G4 frozen set complete + armed
+
+g355_clauses.py §408 bars deployed md5 35f945d57790d008bc8bda02606f757c (§406e version f1191757 kept a-w as .406; changes exactly per §408 incl new binding non-reclaimable saving clause >=12,288 and disclosed-not-bound cold main-slug PRIME; py_compile OK), binaries frozen per §407 (serve 9ea01a43 / core_test c9f31ff0 at f5c997af, no rebuild), paired armA-ctl + armB-hybrid PIN_MIB=24576 running under R1 quiesce + bench.lock; worker's disclosed sanity arithmetic at spot values shows all six bars passing with thin margins (explicitly NOT a gate measurement)
+
+Round-2 binding md5 set: clauses 35f945d5, g4-launch e7bd67ca, run 0e4955c2, mkcfg 93fa8fb3, quiesce 024729ce, binaries per §407. Counter 259.
+
+<!-- entry:end -->
 
 ---
 
@@ -378,21 +390,5 @@ ROUND-4 ORDER: bank ruling pre-ARM (this entry); worker applies 3-file in-set pa
 
 ---
 
-<!-- entry:start id=entry-384-2 label=§384 -->
-<a id="entry-384-2"></a>
-## §384 — 353 Round-3 board
-
-58/61, needle fix LANDED (peak_vram_kv_mib=210 vs 450, 12/12 legs); C4 trio FAIL again with the decisive finding - bench arms spill ZERO, trio measures the opt-in switch's HOST=true kernel tax on idle-feature streams
-
-ROUND-3 FULL VERDICT SET on pair 3150e938/fbcfd56b at 0a9cd4b0: Gate 1 PASS 08:19:59Z, Gate 3 core PASS 08:24:31Z, buildctl PASS 08:32:25Z (fresh comparator, Option 2 anchor per §383), Gate 2 PARITY PASS 09:28:42Z (fresh comparator 0a8c134f/54bf7a39 reproduces 8c14097c925655ef pinned and 5994c3dc0af604fc unset byte-identically ctl==cand0==cand1; shipped posture ctl_full==cand_full==c9f9a30bb8b8a3aa; the 9 moved native_mmvq kernels changed no output bit - Option 2 closed empirically), board 09:40:08-10:02:12Z DONE-M2B-BOARD-FAIL 61 lines 3 failing. No power death: board ran full on boot 42ceeb65; watcher logged 3 unreachable ssh polls during first arm boot then recovered (ssh timeouts under load, not reboot).
-FAILING SET verbatim: armB-bk C4-dec-paired 78.2 vs >= 0.97*ctl 81.3 = 78.9; C4-fleet-paired 73.3 vs >= 76.3-1.5 = 74.8; C4-wall-paired 111.7 vs <= 107.4+2.5 = 109.9. PASSING includes the §380 fix proof: armA-needle basinkv-peak-vram-450 peak_vram_kv_mib=210 (pre_kv_mib=852 disclosed) and needle-12-of-12 with 128k leg FOUND 123,082 tokens, pages_spilled=10330, expert_slots=3792 at tier 6394.
-KEY FINDING (worker, verbatim census): armB-bk basinkv on=1 streams_spilled=0 pages_spilled=0 bytes_d2h_mib=0.0 peak_vram_kv_mib=0.0 - the wave 1,4 bench at tier 6394 never crosses spill_after=24576, so the trio compares bk vs ctl with the feature IDLE; the only live difference is the HOST=true decode instantiation wired when BASINKV=1. Paired history bk/ctl dec: r8 77.0/80.8 (0.9530 FAIL), r9 spot 78.5/79.9 (0.9825 PASS), r10 78.2/81.3 (0.9619 FAIL). bk sits 77.0-78.5 across three runs; ctl itself swings 79.9-81.3 (1.8 pct). The 0.97 bar sits inside ctl's own spread; the trio cleared it exactly once (r9 spot, one measurement counted twice per §382).
-DECISION POINTS banked unexecuted: (A) gate-shape change (paired n=2 medians / widened band / residency-matched protocol) - scoring change, Architect-only, and per §382 naive n=2 does not sample trio variance; (B) make the bench arm cross spill_after so the clause exercises spill - frozen-config change, ruling required; (C) treat as engine regression - rejected: the spilling arm passed every BasinKV clause including the 450 MiB bar; (D Coordination proposal) remove the tax at the source: wire host_k_q/v_q/scales into attn_pools ONLY for streams that actually spill (lazy wiring in bulk_prefill.cpp attn_pools lambda / serve, both in the authorized 13-file set), so never-spilling streams run the byte-identical HOST=false instantiation and the C4 trio becomes a true zero-delta while the needle arm still exercises HOST=true.
-MECHANICS: board driver f7c5219d9c05807c... after named B8 (B3 false-stop: moved-count 61 entries vs manifest 55 files; assert fixed to manifest-vs-files, completeness stays on g353r1-left=0; false-stop archived 5/5, no bench load spent). r10_chain.sh final 12a7131d597f854dd7fa5726a457f33e (C10 fresh comparator md5s + C11/C11b log-only toolchain stamp: nvcc cuda_13.1.r13.1, ld 2.46, gcc 15.2.0, binutils 2.46-3ubuntu2.2 - hazard record corrected: box was on .1 since 2026-11-27, unattended-upgrades moved .1 -> .2 at 07:21:25Z, the dated variable for linker byte movement; nvcc unchanged so the 9 kernel sections stay ptxas variability). r14_resume.sh 99d53a1d1c00e175052a7ee87043ee23 (R1-R4: standing-record asserts replace re-runs; gate3core/buildctl sentinels must stay put for the frozen launcher; lock released before launcher which takes its own). Evidence: archive-r14-parity-pass-20261215T093619Z 22/22, archive-r10-board-fail-20261215T100435Z 65/65, archive-r10-board-falsestop-20261215T094002Z 5/5.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

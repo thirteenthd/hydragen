@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§509 → §484`)
+> Entries on this page: **25** (`§510 → §485`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-510 label=§510 -->
+<a id="entry-510"></a>
+## §510 — M7-Cert ARM 1a FAIL
+
+C=4 batched decode nondeterministic run-to-run on b112777f even with RES_ASYNC=0 + swaps=0 + spec=0 + adapt-async=0 + thinking suppressed; C=1 byte-deterministic; ARM 2/3 frozen pending new-to-M7 control + synchronized-dispatch discriminator
+
+Worker ctx_046fc20311d1 (follow-up of ctx_1a68517334d7, terminal structworker_f03ad15e) ran ARM 1a with full ceremony; clause table 6 PASS / 4 FAIL. Knobs all proven in force (RES_ASYNC=0, --residency-swaps 0, FAST_COMBINE=1, PINGPONG=1, thinking suppression preflight content_len=325 finish=stop reasoning_len=0). FAILURES: cross-leg identity 13 diffs (r1s1 269v277 etc); self-reproduction r1==r2 FAILS within BOTH legs (hit1 3/4 slots, hit0 4/4). DIAGNOSTICS (NEW, disclosed): C=1 control r1==r2 BYTE-IDENTICAL (340/340 chars, pt 482, ct 56) -> engine deterministic at C=1; C=4 with --spec 0 AND --adapt-async 0 STILL r1!=r2 all 4 slots (336v353, 259v267, 285v291, 262v260) -> not spec/adaptive; prompt_tokens identical across rounds/legs (482/318/263/228) -> inputs match, divergence is C>1 batched generation. COORD ANALYSIS: no certified gate ever required C=4 byte self-reproduction (G2 banks C=1 sequential; G3.4/flood measured refusals/throughput) so pre-existence on v0.1.1 is live hypothesis; two discriminators asked of Architect: (1) same C=4 probe on f9fc8156 (~5 min) - if also r1!=r2, M7 exonerated, substrate property; (2) barrier-synchronized simultaneous dispatch C=4 - if r1==r2 then, nondeterminism = arrival-timing batch composition (batch-shape-dependent FP, §431 class via different trigger) and ARM 1a bar was mis-specified; if still fails, genuine engine nondeterminism at C>1 (atomics/reduction order over batch rows) and M7-Cert halts for engine investigation. ARM 2/3 stay FROZEN (coord position: kill-bar numbers from a nondeterministic batched path are uninterpretable). 1-strike stop correct; zero rebuild/edits; m9s f9fc8156 + M7 b112777f both md5-intact; host clean, lock free. Evidence /var/tmp/m7-logs/live3/ (arm1a-report.md, arm1a-leg{-A,B}-hit*.json, arm1a-clauses.txt, diag-c1-hit1.json, diag-c4-spec0-adapt0-hit1.json). Counter 359.
+
+<!-- entry:end -->
 
 ---
 
@@ -291,17 +303,5 @@ Worker ctx_6d5046ccbeb5 reported flood arm FAILED (connection refused, HEALTH-RC
 
 ---
 
-<!-- entry:start id=entry-484 label=§484 -->
-<a id="entry-484"></a>
-## §484 — M9-S BOARD MID-FLIGHT (worker ctx_7b0a834ba1f7 done, runner detached)
-
-lane rebased 1990dbe1 (merge-base d12098f8, PR #7 watchdog carried); waves 1+4 GREEN on post-bump binary b983e664; remaining arms running; two disclosures banked
-
-Green so far: boot chunk 7168 + context 131072 + INFO engine=0.1.1; both legs 0 refused/0 leaks/0 overloaded/0 admission-fails; fixed C=4 leg meets G4 bars (PRIME prefill_tps 2003.5 >= 1911.7, fleet 78.5 >= 74.0, dec 84.1 >= 78.0, canary 5/5, refused_bulk 0). Natural-EOS C=4 arm informational (dec 50.0 fill 0.90). Harness /var/tmp/opt365 g365-* re-pointed at m9s tree, g365_run.sh md5 54965d11b41d758ba8f6dc68d8875e7d unchanged since worker exit (coord re-verified); payloads byte-identical; md5 lineage in /var/tmp/m9s-logs/MD5S.txt. DISCLOSURE 1: legacy v0a-v3 control boot crashes with the m9s binary; worker set control=self, vs-yardstick formal acceptance skipped. No §472/§480 bar is control-relative (all absolute, scored by clauses.py) - control leg treated as obsolete yardstick, flagged to Architect for the review verdict. DISCLOSURE 2: /var/tmp/m2b-logs/boot-id.txt was stale (42ceeb65) while live boot = 046119cf = breaker constant (uptime since Dec 17 16:44, NO power event); file re-pinned to live id by coord; clamp 260.00 W + gpu-management active re-verified. Remaining arms G3.1-G3.4 + G4 needle/flood executing detached (flood booted 18:25:54Z); watcher proc_31781c617f8e on runner exit; clauses scored vs §472/§480 bars before any report/merge/tag. Counter 334.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

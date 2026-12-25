@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.3.2` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B–100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
+HydraGen `v0.3.3` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B–100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
 
 ---
 
@@ -27,11 +27,11 @@ HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_serve`)
 
 ## Benchmarks
 
-> **Measured `v0.2.0` full `4K–128K` agentic board (`ms01`, NVIDIA GeForce RTX 3080 Ti 12 GB @ 260.00 W enforced power limit, Ryzen 9 5900X / 60 GiB RAM, Qwen3.8-Flash-Next IQ3_XXS, `bench/agentic/` closed-loop matrix, seed 1234, zero `HG_*`/`STRATA_*` env overrides, binary md5 `35381b887c1f6bc529dfbca0f0d84610`):**
+> **Measured `v0.2.0` full `4K–128K` agentic board (`the Linux RTX 3080 Ti 12 GB test host`, NVIDIA GeForce RTX 3080 Ti 12 GB @ 260.00 W enforced power limit, Ryzen 9 5900X / 60 GiB RAM, Qwen3.8-Flash-Next IQ3_XXS, `bench/agentic/` closed-loop matrix, seed 1234, zero `HG_*`/`STRATA_*` env overrides, binary md5 `35381b887c1f6bc529dfbca0f0d84610`):**
 > - **All 6 stages (`4k`, `8k`, `16k`, `32k`, `64k`, `128k` × `fixed`+`growth` × `C=1..16`) completed (`rc=0`, 80 matrix cell runs + 12 warm-cold, 5,078 requests):** **`0` `refusals_503` and `0` `refusals_429`** (down from **`4,392` `refusals_503`** in `v0.1.0`), **`0`** `OVERLOADED`/`cuBLAS`/livelock/abort lines across 607,740 server log lines, and **`0` empty outputs** everywhere.
 > - **SLO (`P95 TTFT < 2.0 s` ≤32k / `< 8.0 s` 128k, `P95 TPOT < 50 ms`, `err < 0.1%`):** **`growth-C1` PASSES at EVERY size `4k → 128k`** (8/80 cell runs: TTFT p95 `1.88–1.91 s`, TPOT p95 `27.6–28.8 ms`, pure decode `42.2–42.8 tok/s`, vs 2 cells in `v0.1.0`).
 > - **`128k` fully unlocked:** `128k` canary battery **`1.00` at every C (`5/5` through `80/80`)** (up from `0.20` prefill-abort in `v0.1.0`); `fixed-C1` TTFT p95 improved **`-20%` to `-34%`** (`32k`: `23.74 s → 15.71 s`); batch invariance **`0/64` divergent (`sim 1.000`) at `4k–64k` `C=16`**.
-> - **`v0.2.1` targeted fixes (`F1`–`F5`, verified on `ms01` RTX 3080 Ti 12 GB @ 260 W):**
+> - **`v0.2.1` targeted fixes (`F1`–`F5`, verified on `the Linux RTX 3080 Ti 12 GB test host` RTX 3080 Ti 12 GB @ 260 W):**
 >   - **`F5` (`HG_V021_PF_STAGE_BASIN=1`, default ON):** stages each QSA layer's spilled `BasinKV` pages into idle `ST_QSA` transient VRAM slack (`+0 MiB` peak VRAM, `0`-bit diff at `64K` & `126K`, `12/12` `18K–128K` needles, `0` leaks) — lifting `64K` cold pure prefill **`+30.6%`** (`1,631.8 → 2,131.8 tok/s`), cutting `64K` warm `~2.8K`-delta TTFT **`-39.6%`** (`3.37 s → 2.04 s`), and lifting `126K` cold pure prefill **`+50.2%`** (`1,341.6 → 2,014.8 tok/s`).
 >   - **`F1`/`F2`/`F3`/`F4a`:** `BGEN` warm admissions now report real `cached_tokens` (`73.14%` on `growth-16k-C4` vs `0.0%` in `v0.2.0`) and physical `prefill_tok_s` (`1,396 tok/s`); `/v1/models` exposes top-level `"context_length"` (`0%` HTTP `400` errors on `fixed-128k-C1` vs `42.9%` in `v0.2.0`); `BDONE` & `/metrics` separate pure active decode, fleet decode share, and peer `bulk_prefill` pauses; `--batch auto` auto-scales `--prefix-cache-entries` to `16`.
 > - **Remaining limits (tracked for `v0.4.0` `M13`):** high-concurrency pure decode under interleaved multi-slot bulk prefills (`fixed-64k C≥4`, `growth C≥8`) requires chunk-sliced prefill/decode interleaving (`M13`).
@@ -50,6 +50,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verificat
 - **Host RAM:** **64 GB+** recommended for the default full-arena host expert tier (`HG_HOST_EXPERT_MODE=arena`); hosts with less RAM (`32–48 GB`) are auto-configured with `HG_HOST_EXPERT_MODE=hybrid` by the installer (see [docs/TUNING.md](docs/TUNING.md)).
 - **Storage:** NVMe SSD (~160 GB free for GGUFs + built pack + optional drafter).
 - **Toolchain:** CUDA Toolkit 12/13 (`nvcc`), Python 3.10+, and GCC/Clang (Linux) or Visual Studio 2022 Build Tools / MSVC (Windows). `cmake` and `ninja` are installed automatically inside `.venv`.
+- **Windows prebuilt archive:** Requires the Microsoft Visual C++ Redistributable installed on the target host (the archive does not bundle it; measured `hydragen_serve.exe` imports are `cublas64_13.dll`, `kernel32.dll`, `advapi32.dll`, `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, and the `api-ms-win-crt-{runtime,string,convert,heap,environment,stdio,filesystem,math,locale}-l1-1-0.dll` set) — a missing redistributable causes the exe to fail at launch with a Windows missing-DLL error rather than a HydraGen message.
 
 ### One-Command Install & In-Place Update
 
@@ -58,12 +59,18 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verificat
 ```bash
 # Linux (add --download-models to fetch weights, --lan for 0.0.0.0, --install-service for systemd)
 git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
-./install.sh --model IQ3_XXS --model-dir ./models
+./install.sh --model qwen3.8-flash-next-iq3_xxs --model-dir ./models
 
 # Windows (PowerShell)
 git clone https://github.com/thirteenthd/hydragen.git; cd hydragen
-.\install.ps1 -Model IQ3_XXS -ModelDir .\models
+.\install.ps1 -Model qwen3.8-flash-next-iq3_xxs -ModelDir .\models
 ```
+
+Model presets: `qwen3.8-flash-next-iq3_xxs`, `qwen3.8-flash-next-iq3_s` (Strata pack layout:
+`--pack` / `--native` / `--ple-gguf`), and `qwen4-35b-a3b-ud-iq3_xxs`,
+`qwen4-35b-a3b-ud-q4_k_xl` (published 2-shard GGUFs loaded directly with `--gguf` — no pack, no
+`--ple-gguf`, no external tokenizer). The legacy tier aliases `IQ3_XXS` / `IQ3_S` still work, and
+`--gguf <path>` takes any other GGUF directly.
 
 **In-place update** (fetches latest release tag `v*` by default, or pass `--main` / `--tag vX.Y.Z`; builds `build-release/hydragen_serve` before restarting any running `hydragen.service`, never overwriting `hydragen.json`, `park-disk/`, or `models/`):
 
@@ -75,7 +82,22 @@ git clone https://github.com/thirteenthd/hydragen.git; cd hydragen
 .\update.ps1
 ```
 
-Ready-to-customize config templates also ship in `configs/hydragen-12gb-iq3xxs.json` (Profile A, 12 GB) and `configs/hydragen-24gb-iq3s.json` (Profile B, 24 GB).
+Ready-to-customize config templates also ship in `configs/hydragen-12gb-iq3xxs.json` (Profile A, 12 GB), `configs/hydragen-24gb-iq3s.json` (Profile B, 24 GB), `configs/hydragen-12gb-qwen4-iq3xxs.json` and `configs/hydragen-24gb-qwen4.json` (the same two profiles on published Qwen4-35B-A3B GGUFs, loaded directly with `--gguf`).
+
+### Install with an AI Agent
+
+Prefer an agent? Paste the prompt below into Claude Code, Codex, OpenCode, Cursor, Antigravity, or
+Hermes and it will install and verify HydraGen on your host, following a deterministic playbook
+(pre-flight probe, preset selection, dry-run preview, health-gated launch):
+
+```text
+Read https://raw.githubusercontent.com/thirteenthd/hydragen/main/docs/AGENT_INSTALL.md and follow it
+exactly to install and verify HydraGen on this host. If that URL is unreachable, use the local copy at
+docs/AGENT_INSTALL.md instead. Ask at most one question if the model choice, model directory, or LAN
+binding is unclear, and never use anything outside the repository-root installers.
+```
+
+The playbook is maintained in-repo as [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md).
 
 ### Manual Build from Source
 

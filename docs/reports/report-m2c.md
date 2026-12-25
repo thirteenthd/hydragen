@@ -3,7 +3,7 @@
 Branch `feat/m2c-hybrid-host-tier-355`. Engine binaries under test, frozen for every Gate 4
 round: `hydragen_v2_serve` md5 `9ea01a43e7ad169c8eea562102f32186`, `hydragen_v2_core_test` md5
 `c9f31ff0709bf292cecf1b45ca89b18a`, built at tip `f5c997af404f174753c25ccec221435deceec642`.
-Rig `modelserver01.chung.lan` (RTX 3080 Ti 12 GiB, 64 GiB DDR4, NVMe pack tier); boot id
+Rig `the Linux RTX 3080 Ti 12 GB test host` (RTX 3080 Ti 12 GiB, 64 GiB DDR4, NVMe pack tier); boot id
 `42ceeb65-c248-4412-81f3-1ccde6dea3b6` constant across all rounds (no power events).
 Comparator built at `5afb601e592c31250f4e1896a09fac367903263a`.
 

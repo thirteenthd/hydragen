@@ -33,7 +33,7 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 | `HG_M9B_BASIN_CKPT` | `1` | Hybrid VRAM+host prefix checkpointing past 24K (prices only hot VRAM pages against `--prefix-cache-tokens`, unlocking >99% warm reuse to 128K). Set `=0` to disable. |
 | `HG_M9B_BASIN_HYBRID_RESTORE` | `1` | Direct `BasinKV` ↔ `StateIOService` host/disk spill and hybrid hot-VRAM + host-arena restore across evictions and `--park` cold boots. Set `=0` to disable. |
 | `HG_V021_PF_STAGE_BASIN` | `1` | Single-layer `BasinKV` H2D staging into idle `ST_QSA` transient VRAM slack during `bulk_prefill` (`+30.6%` 64K / `+50.2%` 126K cold prefill, `-39.6%` 64K warm TTFT, `+0 MiB` VRAM, bit-exact). Set `=0` to restore un-staged PCIe reads. |
-| `HG_HOST_EXPERT_MODE` | `arena` | Full host-RAM expert arena. Set `hybrid` to cap pinned RAM via `HG_HOST_EXPERT_PIN_MIB` and stream cold experts via mmap. |
+| `HG_HOST_EXPERT_MODE` | `arena` | Full host-RAM expert arena. `hybrid` caps pinned RAM via `HG_HOST_EXPERT_PIN_MIB` and streams cold experts via mmap; `mmap` streams experts from the mapped model file with zero pinned RAM and no `HG_HOST_EXPERT_PIN_MIB`. The `v0.3.3` configurator auto-selects `mmap` below 24576 MiB of host RAM and keeps `hybrid` at or above 24576 MiB for both the 35B and 100B tiers (Host-RAM Expert Tier Auto-Selection Law below). |
 | `HG_SPECPILOT` | `0` | Opt-in SpecPilot speculative controller (OFF by default). |
 | `--pool-affinity` / `HG_POOL_AFFINITY` | `auto` | P-core placement on hybrid CPUs (e.g., Intel 12th–14th gen); identical to `all` on uniform CPUs (e.g., AMD Ryzen). |
 | `--threads` / `HG_POOL_THREADS` | `auto` (`0`) | Resolves to `max(1, p_cores - 1)` on hybrid CPUs under `auto`/`p-cores`, or `11` on uniform CPUs. |
@@ -86,6 +86,15 @@ Switch the host expert tier from full `arena` to `hybrid` (pinned-hot complement
 
 - Cuts anonymous host RAM usage per serve process dramatically (~15–16 GiB non-reclaimable savings vs full arena on IQ3_XXS) while keeping bit-exact outputs (`0.000e+00` max diff).
 - Tune `HG_HOST_EXPERT_PIN_MIB` to leave comfortable headroom for OS page cache, `StateIOService`, and `BasinKV`.
+
+### Host-RAM Expert Tier Auto-Selection Law (`v0.3.3`)
+
+The configurator (`install.sh` / `install.ps1`) picks the host expert tier from the detected host RAM. The law is the same for the 35B tier (`Qwen4-35B-A3B`) and the 100B-class tier (`Qwen3.8-Flash-Next`):
+
+- **Host RAM below 24576 MiB:** the configurator auto-selects `HG_HOST_EXPERT_MODE=mmap`. The `mmap` tier reads the experts from the mapped model file with zero pinned RAM, and no `HG_HOST_EXPERT_PIN_MIB` is set — there is no pinned complement to cap.
+- **Host RAM at or above 24576 MiB:** the configurator keeps `HG_HOST_EXPERT_MODE=hybrid` (pinned-hot complement + mmap-cold tail) for both the 35B and 100B tiers.
+
+An explicit `HG_HOST_EXPERT_MODE` in `hydragen.json`'s `"env"` block overrides the configurator's pick (precedence: CLI flag > `HG_*` env > shipped default, as above).
 
 ---
 

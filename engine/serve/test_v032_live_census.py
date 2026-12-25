@@ -188,6 +188,58 @@ class LiveCensusScraperTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_mtp_active_info_keys_reach_the_metrics_engine_block(self):
+        """§v0.3.3 Stage B 4b: with an active MTP drafter the engine's INFO line names it (draft_mode=mtp)
+        and carries the residency keys with it; /metrics spreads them into the engine block and the
+        hydragen posture block reports the resolved draft_mode.  The shipped server.py mapping turns the
+        same draft_mode into drafting=mtp / drafting_note "Drafting: mtp" (graded end-to-end by
+        test_v033_stageb_hybrid_mtp's fake-engine arm); no server.py or app.js change was needed."""
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "hydragen-serve.log"
+            log.write_text(BOOT_LOG_V032, encoding="utf-8")
+
+            tok = ByteTokenizer()
+            engine = MockEngine(tok, "Hello.", max_context=131072)
+            engine.log_path = str(log)
+            engine.log_start = 0
+            engine.info = {
+                "engine": "0.3.3",
+                "batch_auto": 1,
+                "pingpong": 1,
+                "state_io": 1,
+                "basinkv": 1,
+                "host_experts": "arena",
+                "coalesce_prefill": 4,
+                "draft_mode": "mtp",
+                "spec_pilot": 0,
+                # The residency keys the engine rides in the same INFO line when MTP is active.
+                "mtp_active": 1,
+                "mtp_backend": "gguf",
+                "mtp_experts": "host",
+                "mtp_total_vram_mib": 24576,
+                "mtp_free_mib": 8192,
+                "mtp_experts_mib": 432,
+            }
+
+            svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+            httpd = serve(svc, port=0)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
+                    m = json.loads(r.read())
+                eng = m["engine"]
+                self.assertEqual(eng["draft_mode"], "mtp")
+                self.assertEqual(eng["mtp_active"], 1)
+                self.assertEqual(eng["mtp_backend"], "gguf")
+                self.assertEqual(eng["mtp_experts"], "host")
+                self.assertEqual(eng["mtp_total_vram_mib"], 24576)
+                self.assertEqual(eng["mtp_free_mib"], 8192)
+                self.assertEqual(eng["mtp_experts_mib"], 432)
+                self.assertEqual(m["hydragen"]["posture"]["draft_mode"], "mtp")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
     def test_state_io_off_uses_pinned_kv_plus_ckpt_ram_bytes(self):
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "sio_off.log"
@@ -226,12 +278,28 @@ class LiveCensusScraperTests(unittest.TestCase):
             "conversations %lld ckpt_ram_bytes %lld pinned_kv_bytes %lld",
             "host_pages_live=%lld host_bytes_live=%lld ram_manifests_live=%lld",
             "ram_manifest_bytes_live=%lld",
-            '#define HYDRAGEN_VERSION "0.3.2"',
+            '#define HYDRAGEN_VERSION "0.3.3"',
         ):
             self.assertIn(token, serve_cpp, token)
         cm = (engine_dir / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('set(HYDRAGEN_VERSION "0.3.2")', cm)
+        self.assertIn('set(HYDRAGEN_VERSION "0.3.3")', cm)
         self.assertIn("project(strata VERSION 0.1.60", cm)
+
+    def test_engine_source_expert_census_reports_the_live_tier_u7(self):
+        """U7 (v0.3.3): the boot banner, the INFO line and the geometry line report the live tier's slot count
+        (E.mc.expert_slots_live()), which is populated with or without --expert-profile.  expert_tier_filled()
+        reads the profile fill, so a Qwen4-35B-A3B boot - which cannot take the shipped profile, read_expert_profile
+        refusing the artifact mismatch - reported 0 experts and left the Monitor's "Experts in VRAM" cell blank
+        even though the expert cache was configured and resident.  The census/telemetry sites must not regress."""
+        engine_dir = Path(__file__).resolve().parents[1]
+        serve_cpp = (engine_dir / "src" / "hydragen" / "hydragen_serve.cpp").read_text(encoding="utf-8")
+        # the boot banner ("expert cache N slots")
+        self.assertIn('std::fprintf(stderr, "expert cache %lld slots\\n", (long long) E.mc.expert_slots_live());',
+                      serve_cpp)
+        # the INFO line (stdout, the protocol pipe) and the geometry line (stderr) both feed expert_slots=
+        self.assertEqual(serve_cpp.count("(long long) E.mc.expert_slots_live(),"), 2)
+        self.assertIn("expert_slots=%lld", serve_cpp)   # the INFO key the wrapper parses is unchanged
+        self.assertNotIn("E.mc.expert_tier_filled()", serve_cpp)
 
     def test_dom_render_live_conv_cache_bars_and_eviction(self):
         node = shutil.which("node")

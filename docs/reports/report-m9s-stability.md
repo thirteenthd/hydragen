@@ -1,7 +1,7 @@
 # M9-S (§365) v0.1.1 Stability Validation — G1–G4 Board
 
 Branch `feat/v020-stability-m9s-365`, tip `1990dbe1` (merge-base `d12098f8`, PR #7 canary-hang watchdog carried);
-measurement rig `modelserver01.chung.lan`, tree `/var/tmp/hydragen-m9s`, gated build
+measurement rig `the Linux RTX 3080 Ti 12 GB test host`, tree `/var/tmp/hydragen-m9s`, gated build
 `/var/tmp/hydragen-m9s/build-m9s-tests`, logs `/var/tmp/m9s-logs` + `/var/tmp/opt365`. Boot id
 `046119cf-12b5-4912-9f93-91eb5e55cd34` — unchanged since dispatch (uptime since Dec 17 16:44, NO reboot, NO power
 event), pinned verbatim with dashes and re-verified before and after every arm. Engine **v0.1.1**: gated
@@ -23,9 +23,9 @@ The board was pre-registered verbatim before arming in §472 (OWNER GO e726) and
 Architect ruling (msg_c52d70a3a209) retired the `g365_run.sh` detached shell-runner chain after three sessions of
 collisions/orphans and a wedged box (§492, §493), and assigned the remaining board to ONE foreground single-process
 Python driver with a process-group lifetime lock, strict sequential arms, per-arm ceremony/quiesce/lock, and a
-1-strike infra breaker that reassigns live ms01 validation to `bot:Tester`.
+1-strike infra breaker that reassigns live the Linux RTX 3080 Ti 12 GB test host validation to `bot:Tester`.
 
-§495 recorded ms01 self-recovering without reboot (reclaim storm cleared, boot-id unchanged, ceremony green) and
+§495 recorded the Linux RTX 3080 Ti 12 GB test host self-recovering without reboot (reclaim storm cleared, boot-id unchanged, ceremony green) and
 dispatched the Python-driver worker `ctx_a6b7f3e156aa`. §496 recorded that worker's results: **G3.1 PASS** and
 **G3.2 68k repro PASS**, then the **1-strike breaker fired** — the worker's 600 s tool call closed the ssh/stdout
 pipe at 20:20:44Z, the driver raised `BrokenPipeError` in `log()` before writing its verdict, and its finally-teardown
@@ -36,7 +36,7 @@ growth-32k-C4, G3.4 closed-loop, G4-flood** — was reassigned to `bot:Tester` w
 that reassignment's outcome.**
 
 Certified arms — G1, G2, waves 1+4, needle fix-leg 12/12, G3.1, G3.2 68k repro — **STAND and were NOT re-run**
-(§494/§496: do not re-burn ms01). They are carried verbatim in §2. The three new arms are in §3.
+(§494/§496: do not re-burn the Linux RTX 3080 Ti 12 GB test host). They are carried verbatim in §2. The three new arms are in §3.
 
 ## 2. Certified arms — carried verbatim (not re-run this session)
 
@@ -206,7 +206,7 @@ VRAM-floor refusal storm is gone at C=4 (G3.4 zero 503s, zero permanent latch, c
 load with structured 503s and zero null-status (G4-flood).
 
 Per §476/§480 the v0.1.1 tag chain is: strict zero-fail + Architect review → merge-window law → `--no-ff` into main →
-annotated tag v0.1.1 on the merge commit → ff-sync ms01 → prune `feat/v020-stability-m9s-365` → m7 rebase. **This
+annotated tag v0.1.1 on the merge commit → ff-sync the Linux RTX 3080 Ti 12 GB test host → prune `feat/v020-stability-m9s-365` → m7 rebase. **This
 packet does not execute any of those steps.** HOLD until the Architect reviews and opens the merge window.
 
 *Executed by Tester (bot:tester) under Architect ruling §494/§496 reassignment; robust driver
@@ -228,7 +228,7 @@ Fix commit `4f87526eb6ccbbaf53ffad1adc68f1ef7cd6c743` on `feat/v020-stability-m9
   reports `slots_cached_mapped == 1` / `slots_cached_unmapped == 0`, `leaks == 0`. Pre-fix it fails
   on (a) and (c); with only one fix it fails on the other assertion.
 
-Gated rebuild (ms01 `/var/tmp/hydragen-m9s` @ `4f87526e`, build-m9s-tests, tests ON), MD5S.txt appended:
+Gated rebuild (the Linux RTX 3080 Ti 12 GB test host `/var/tmp/hydragen-m9s` @ `4f87526e`, build-m9s-tests, tests ON), MD5S.txt appended:
 - `hydragen_v2_serve` `f9fc81560afe7aa9523dd5e92fc89cf8` (was `b983e664a3921bc616d30ed2259aca91`)
 - `hydragen_v2_core_test` `650882777ad71b5148644e444f94df1a` (was `6db39877055cd3aaff304c04a0b3981e`)
 
@@ -252,7 +252,7 @@ The new binary does not reproduce the banks: pin (STRATA_ROUTE_PRIOR=0.8) sha256
 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae (unset). Self-reproduction
 r1==r2 PASS on all four legs; n_T=128, prompts_done=4, 0 errors, 0 NaN, posture PASS on every
 leg — the token streams themselves differ, deterministically. Causality: the only serve-code delta
-between b983e664 and f9fc8156 is the §498 paged_kv hunks (ms01 tree clean, ff 581bdeec..4f87526e
+between b983e664 and f9fc8156 is the §498 paged_kv hunks (the Linux RTX 3080 Ti 12 GB test host tree clean, ff 581bdeec..4f87526e
 = the two files); the pre-fix `/var/tmp/m9s-logs/g365-parity.out` on b983e664 with the same
 script/config produced exactly the two banks. Diff of the new x_pin-r1 T lines against the pre-fix
 T lines (`/var/tmp/m6b-logs/logs/x_pin-r1.out`, sha256_T 8c14097c… == the bank, so token-identical):
@@ -287,7 +287,7 @@ G2 ruling).
 Architect ruling §500 (msg_ca87233d0ce8), banked after the §498 G2 hard stop: the §498 G2 FAIL was
 harness ARMJSON drift, not engine behavior — the fix build `f9fc8156` is fine. This is the FINAL
 board addendum: the disclosed harness restoration, the G2 re-run, the G3.1/G3.2 smoke on the fix
-build, and the Card 5 disposition. All runs 2026-12-18 22:51–23:03 UTC on ms01; boot-id
+build, and the Card 5 disposition. All runs 2026-12-18 22:51–23:03 UTC on the Linux RTX 3080 Ti 12 GB test host; boot-id
 `046119cf-12b5-4912-9f93-91eb5e55cd34` pinned verbatim throughout; clamp 260.00 W + gpu-management
 active (`-pl`/`-lgc` never used); no rebuild; control=self; per-arm bench.lock + quiesce + clamp
 proof + chat-probe/PID/md5 pre-flight + killpg teardown, zero-PID + port-8181-closed between arms.

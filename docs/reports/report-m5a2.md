@@ -4,7 +4,7 @@ Branch `feat/m5a2-pingpong-serve-351`, chain `d0b52fdd` (implementation) → `28
 `784a634e` + `d8b6e4f0` (print-atomicity repairs, probe-side only). Scored binaries identical across
 every Gate 4 arm of all three rounds: `hydragen_v2_serve` md5 `e4903460168377e19e1ad83699ba93c4`,
 `hydragen_v2_core_test` md5 `9c52d4629c8a843be975560ea791dbf9`. Ledger anchors §377–§386
-(dev `v0.0.3-pipeline-rewrite`). Rig: `modelserver01.chung.lan`, RTX 3080 Ti 12 GB, 24-core 5900X,
+(dev `v0.0.3-pipeline-rewrite`). Rig: `the Linux RTX 3080 Ti 12 GB test host`, RTX 3080 Ti 12 GB, 24-core 5900X,
 260 W + 1650 MHz clamp held for every arm, R1 quiesce + boot-id breaker (`aad5bb3d-71bb-45de-ba0b-69bd61707492`)
 before every engine launch.
 
@@ -178,7 +178,7 @@ clear 85.0**.
   (`graph_b_captures ≥ 2`) is evidenced only on the scale arm — paired arms each capture once
   (`graph_b_captures 1`, `capture_serial 1`).
 
-## 7. Record index (ms01 `/var/tmp/opt351` + `/var/tmp/m5a2-logs`)
+## 7. Record index (the Linux RTX 3080 Ti 12 GB test host `/var/tmp/opt351` + `/var/tmp/m5a2-logs`)
 
 Round 1 engine logs: ctl `3cdb6745881c30fb39c5141bab652859`, pp `4156fda59df5823b89435257ba899c83`,
 pp-scale `d2bc7cb7206e5f1776f3198e093da141`, pp-draft `07211b6a5fc05c998f68ed6dc921bb44`; bench outs

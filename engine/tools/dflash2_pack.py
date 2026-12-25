@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Pack the incoai DFlash2 drafter for Qwen3.8-Flash-Next (safetensors) into the engine's runtime file.
+"""Pack a published DFlash2 drafter checkpoint (incoai Qwen3.8-Flash-Next, incoai Qwen4-35B-A3B) safetensors into the engine's runtime file.
 
-    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
+    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector] [--source <repo-or-checkpoint>]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
+
+`cfg source` records the checkpoint's provenance: the config's own "source" key when it names one (none of the published
+DFlash2 checkpoints does), else --source, else the Flash-Next default the shipped pack's index line carries.  `rope_theta` is read from
+rope_parameters.rope_theta when the config has the table, from the top level when it stores it there, and refused by name when it has
+neither.  Tensor names resolve to the pack's names as published (every DFlash2 checkpoint ships them flat) and, failing that, behind the
+'model.' prefix a checkpoint saved from the inner module carries.
 
 Format (little endian): "DF2P", u32 version (1), u32 index_len, a text index (padded with spaces so the data starts on a 4096 multiple), then
 the tensors, each 256-byte aligned at its offset (from the end of the index).  Index lines: "cfg <key> <value>", "t <name> <dtype> <rows>
@@ -58,13 +64,26 @@ class SafeTensors:
         return np.frombuffer(data, dtype=np.uint16).reshape(shape).copy()
 
 
+def resolve_name(f, name):
+    """-> the checkpoint's tensor name for this pack tensor (v0.3.3 Stage A task 2b).  Every published DFlash2
+    checkpoint - incoai/Qwen3.8-Flash-Next-DFlash2, incoai/Qwen4-35B-A3B-DFlash2 and the RadixArk/Qwen4-35B-A3B-Dflash2
+    it is fine-tuned from - ships the pack's own flat names (verified against the safetensors headers), so the name hits
+    as it stands; the one other layout, a checkpoint saved from the inner module, carries them behind a 'model.' prefix,
+    tried here so both land on the pack's names.  A name missing from both is an error naming both candidates."""
+    if name in f.header:
+        return name
+    if "model." + name in f.header:
+        return "model." + name
+    raise KeyError("%s (or model.%s) is not in the checkpoint" % (name, name))
+
+
 def load_tensor(f, name):
     """-> float32 ndarray (bf16 tensors are widened exactly)"""
-    return f.get_float32(name)
+    return f.get_float32(resolve_name(f, name))
 
 
 def raw_bf16(f, name):
-    return np.ascontiguousarray(f.get_bf16_bits(name))
+    return np.ascontiguousarray(f.get_bf16_bits(resolve_name(f, name)))
 
 
 def quant_q8_0(w):
@@ -99,12 +118,25 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
+def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, source=None):
     """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     dc = cfg["dflash_config"]
     f = SafeTensors(st_path)
+    # rope_theta (v0.3.3 Stage A task 2b): the Flash-Next config carries it under rope_parameters; a checkpoint that
+    # stores it at the top level (no rope_parameters table) falls back to that; a config with neither is refused by
+    # name instead of raising KeyError from the table read.
+    rp = cfg.get("rope_parameters")
+    theta = rp.get("rope_theta") if isinstance(rp, dict) else None
+    if theta is None:
+        theta = cfg.get("rope_theta")
+    if theta is None:
+        raise ValueError("config.json names no rope_theta (neither rope_parameters.rope_theta nor a top-level rope_theta)")
+    # cfg source (v0.3.3 Stage A task 2b): the checkpoint config's own "source" key wins when it names one (none of
+    # the published DFlash2 checkpoints does), then --source, then the Flash-Next default the shipped pack's index
+    # line carries - so re-packing Flash-Next without the flag is unchanged.
+    src = str(cfg.get("source") or dc.get("source") or source or "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744")
     tensors = []
     blobs = []
 
@@ -148,10 +180,10 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
 
     meta = {
         "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
-        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
+        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": theta,
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
-        "vocab": cfg["vocab_size"], "source": "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
+        "vocab": cfg["vocab_size"], "source": src,
     }
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
@@ -259,10 +291,28 @@ def main():
         convert_selector_q4(sys.argv[2], sys.argv[3])
         return
     flags = ("--q4_0", "--q4_0-selector")
-    args = [a for a in sys.argv[1:] if a not in flags]
-    if len(args) < 3:
+    argv = sys.argv[1:]
+    source, positional = None, []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--source":                      # v0.3.3 Stage A task 2b: --source <repo-or-checkpoint> (or --source=<...>)
+            if i + 1 >= len(argv):
+                sys.exit("--source needs a <repo-or-checkpoint> value")
+            source = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--source="):
+            source = a[len("--source="):]
+            i += 1
+            continue
+        if a not in flags:
+            positional.append(a)
+        i += 1
+    if len(positional) < 3:
         sys.exit(__doc__)
-    pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:], q4_selector="--q4_0-selector" in sys.argv[1:])
+    pack(*positional[:3], source=source,
+         q4="--q4_0" in argv or "--q4_0-selector" in argv, q4_selector="--q4_0-selector" in argv)
 
 
 if __name__ == "__main__":

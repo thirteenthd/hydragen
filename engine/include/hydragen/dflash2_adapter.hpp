@@ -41,6 +41,23 @@ bool validate_dflash2_geometry(const RuntimeGeometry& rg,
                                const std::vector<int>& tap_layers,
                                std::string& err);
 
+/// I3 (v0.3.3 Stage A) boot validation of the pack's taps: `pack_taps` (the DF2P index's `taps`) must be exactly
+/// the tap layers the engine actually captures - `engine_taps`, the TapSpec::layers list serve hands to
+/// CompositionHook::enable_taps - and every tap must be below the trunk layer count `trunk_layers` the model
+/// reports.  A mismatch is a hard boot failure; the message names both the pack's taps and the engine's taps.
+///
+/// CONTRACT GUARD ONLY (v0.3.3 Stage A task 2b): Dflash2Adapter::taps() builds its TapSpec::layers list FROM the
+/// drafter's own idx_.taps, so at the adapter's call site `pack_taps` and `engine_taps` are the same list and the
+/// equality comparison can never fail - it guards the TapSpec contract (a future taps() that stopped deriving from
+/// the pack would trip it), not the pack.  The range test duplicates validate_dflash2_geometry's tap-range test but
+/// stays because this function takes trunk_layers directly.  The check that actually catches a pack built for a
+/// different tap set is in df2_parse_index: fc.weight's column count must equal the pack's own taps.size() * N
+/// (the tap-concat projection's width), and the tap count is bounded there too.
+bool validate_dflash2_taps(const std::vector<int>& pack_taps,
+                           const std::vector<int64_t>& engine_taps,
+                           int64_t trunk_layers,
+                           std::string& err);
+
 /// IDrafterAdapter implementation wrapping Dflash2Drafter (M11-A2).
 class Dflash2Adapter final : public IDrafterAdapter {
 public:
@@ -55,6 +72,10 @@ public:
 
     bool bind_stream(int64_t stream_id, std::string& err) override;
     void unbind_stream(int64_t stream_id) override;
+    // §v0.3.3 Stage A 3b (msg_42b92f7f199f, ruling iii): per-stream miss telemetry for the standalone
+    // --drafter dflash2 arm, so the SpecPilot miss gate never reads a silent cold prior here.
+    void note_window_telemetry(int64_t stream_id, double miss_rate, double pool_ms_per_row) override;
+    double stream_miss_ewma(int64_t stream_id) const override;
 
     bool begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int ring = 0) override;
 

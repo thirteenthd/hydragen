@@ -2,7 +2,7 @@
 
 Branch `feat/tail-and-async-res-336c2`, tip `7d6d263b` (engine tip `2ff0b109`; the two commits after it are
 docs-only). Control `dc5b2a0e` = `origin/hydragen-v2`. Board run 2026-12-09T10:51:09Z → 11:05:12Z on
-modelserver01 (RTX 3060 Ti, 12 GiB).
+the Linux RTX 3080 Ti 12 GB test host (RTX 3060 Ti, 12 GiB).
 
 ## 0. Verdict
 

@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hydragen {
@@ -64,6 +65,63 @@ struct SpecCensus {
     int64_t hybrid_neural_rounds = 0; ///< M11-C: hybrid rounds served by secondary neural tier
 };
 
+/// §v0.3.3 Stage B 4b: the MTP residency facts the serve census and the Monitor report.  A virtual on
+/// IDrafterAdapter with a not-present default, so every drafter that is not the MTP (or does not carry
+/// an MTP neural member) keeps the defaulted answer and the default boot/census surfaces stay
+/// byte-identical.  The numbers are the RESOLVED values at the adapter's open() decision - the same
+/// figures the adapter's own residency banner prints - repeated here so one reader (the serve census
+/// line, the INFO protocol line) can report them without re-querying the card.
+struct MtpCensusFacts {
+    bool present = false;         ///< true when an MTP drafter is the active neural member
+    const char* backend = "";     ///< "gguf" (the target's own blk.<mtp>.* tensors) | "rt" (Flash-Next rt-dir)
+    const char* residency = "";   ///< "host" | "vram" (the routed-expert tier's resolved residency)
+    int64_t total_vram_mib = 0;   ///< the card's total VRAM in MiB at the residency decision
+    int64_t free_mib = 0;         ///< the card's free VRAM in MiB at the residency decision
+    int64_t experts_mib = 0;      ///< the routed-expert tier as allocated, in MiB
+};
+
+// ------------------------------------------------------------------ S2-MoE lossless miss gate (v0.3.3 Stage A 3b)
+//
+// The expert tier's per-stream miss rate is the one signal the planner cannot see: W[9] prices a
+// row by the MEASURED window cost, but a stream whose routed experts keep missing the tier pays a
+// future marginal row the table has not seen yet (the CPU pool computes more of it).  The miss gate
+// folds that rate into a per-stream EWMA (host-side counters only - CompositionHook::stream_expert_stats
+// and Stats::ms_pool, zero GPU sync, zero VRAM), inflates the stream's marginal row cost in
+// specpilot_allocate (dW_eff = dW * dW_scale), clamps the window's cap_rows, and cools the stream's
+// extension for a few windows.  It modulates draft length & scheduling ONLY (I1): verification,
+// sampling and the tap path are untouched, and every scale of 1.0 reproduces the un-gated plan
+// bit-identically (I2 - dW * 1.0 == dW exactly in IEEE-754).
+
+/// The cold prior for a stream's miss EWMA: 0.0 - the un-gated posture (scale exactly 1.0) holds
+/// until the stream's own miss evidence arrives.  Unlike the acceptance prior (0.5, which had to
+/// displace an unearned certainty), 0.0 keeps a cold stream out of the gate by construction.
+inline constexpr double kMissEwmaPrior = 0.0;
+
+/// One EWMA step (alpha 0.25 - the acceptance EWMA's rate, §348: ONE EWMA family, no second one) of
+/// a stream's per-window miss rate (delta miss / delta look over the window).  The observation is
+/// clamped to [0, 1]; a window that observed nothing is never folded (the caller skips it).
+inline double miss_rate_ewma_step(double ewma, double miss_rate) {
+    const double obs = std::min(1.0, std::max(0.0, miss_rate));
+    return 0.75 * ewma + 0.25 * obs;
+}
+
+/// The miss-gate constants (the Architect's ruling, fixed here so the unit suite grades the same
+/// numbers serve arms the gate with): a stream is gated once its miss EWMA EXCEEDS the threshold,
+/// its marginal row cost scales at 1 + gain * miss_ewma, and its extension is cooled for
+/// kSpecPilotMissCoolWindows windows per high-miss event.
+inline constexpr double kSpecPilotMissThreshold = 0.35;
+inline constexpr double kSpecPilotMissScaleGain = 2.0;
+inline constexpr int kSpecPilotMissCoolWindows = 4;
+
+/// The miss gate's per-stream marginal-cost scale from a stream's miss EWMA: a cold/clean stream
+/// (EWMA 0) scales at EXACTLY 1.0 - the un-gated plan, bit-identically - and a fully-missing stream
+/// (EWMA 1) pays 1 + kSpecPilotMissScaleGain times the marginal row cost.  Out-of-range input
+/// clamps to [0, 1].
+inline double specpilot_miss_scale(double miss_ewma) {
+    const double m = std::min(1.0, std::max(0.0, miss_ewma));
+    return 1.0 + kSpecPilotMissScaleGain * m;
+}
+
 /// Open-time configuration passed from serve (or tests) into IDrafterAdapter::open().
 /// CUDA-free: target embed/head pointers are passed opaquely when taps().needs_vocab_taps is true.
 struct DrafterOpenConfig {
@@ -78,6 +136,10 @@ struct DrafterOpenConfig {
     void* native_embed = nullptr;     ///< opaque strata::core::NativeEmbed* (optional)
     const void* native_head = nullptr;///< opaque const strata::core::NativeHead* (optional)
     bool allow_neural_fallback = false; ///< M11-C (--drafter auto): gracefully fall back to zero-VRAM ngram if neural pack is incompatible
+    // §v0.3.3 Stage B: the target model's GGUF shards, for the MTP adapter's direct backend (it reads
+    // the target's OWN blk.<mtp>.* tensors; cfg.model_path names a standalone pack instead).  Empty
+    // for every other drafter; the MTP adapter refuses when BOTH are empty.
+    std::vector<std::string> target_shards;
 };
 
 /// Per-round inputs for IDrafterAdapter::draft_launch().
@@ -132,6 +194,22 @@ public:
         return true;
     }
 
+    /// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): feed one finished window's expert-tier
+    /// telemetry for `stream_id` - the stream's miss rate over the window (delta miss / delta look,
+    /// [0, 1], from CompositionHook::stream_expert_stats read BEFORE unbind_stream) and the
+    /// engine-level CPU-pool ms-per-row EWMA sample (Stats::ms_pool over the window's rows).  Base =
+    /// virtual no-op so every adapter stays link-safe; the adapters that carry the acceptance-
+    /// calibration state (ngram / hybrid) fold the per-stream miss EWMA here.  Pure host bookkeeping:
+    /// 0 B VRAM, 0 extra GPU sync, no plan or sampling effect of its own.
+    virtual void note_window_telemetry(int64_t stream_id, double miss_rate, double pool_ms_per_row) {
+        (void) stream_id; (void) miss_rate; (void) pool_ms_per_row;
+    }
+
+    /// The stream's folded miss EWMA (kMissEwmaPrior for a cold or unbound stream: the gate never
+    /// arms on a stream with no miss evidence).  Read BEFORE unbind_stream, the same law as
+    /// CompositionHook::stream_expert_stats; the base returns the cold prior (link-safe no-op).
+    virtual double stream_miss_ewma(int64_t stream_id) const { (void) stream_id; return kMissEwmaPrior; }
+
     /// Multi-stream ring management (no-ops for stateless / unbounded per-stream drafters).
     virtual void set_multi_mode(bool multi) { (void) multi; }
     virtual void set_ring_owner(int ring, int64_t stream_id) { (void) ring; (void) stream_id; }
@@ -160,6 +238,12 @@ public:
     virtual uint64_t vram_bytes() const { return 0; }
     virtual const char* head_mode() const { return "none"; }
     virtual SpecCensus census() const = 0;
+
+    /// §v0.3.3 Stage B 4b: the MTP residency facts for the serve census / Monitor (see MtpCensusFacts).
+    /// Virtual with a not-present default so every adapter that is not the MTP stays link-safe and its
+    /// census surface unchanged; MtpAdapter overrides it, and HybridDrafterAdapter forwards to its
+    /// active neural member.
+    virtual MtpCensusFacts mtp_census() const { return MtpCensusFacts{}; }
 };
 
 // ------------------------------------------------------------------ DrafterRegistry
@@ -220,10 +304,15 @@ inline double specpilot_sreq(int C, const double W[9], double D_launch) {
     return (double) C * (dW + (C > 1 ? D_launch : 0.0)) / W[C];
 }
 
-/// Greedy marginal-utility allocation over C streams (1..4).
+/// Greedy marginal-utility allocation over C streams (1..4), with the optional per-stream
+/// marginal-cost scale `dW_scale` (the S2-MoE lossless miss gate, v0.3.3 Stage A 3b): the growth
+/// test prices stream i's step at dW_eff = dW * dW_scale[i].  An all-1.0 scale reproduces the
+/// un-scaled plan BIT-IDENTICALLY (dW * 1.0 == dW exactly in IEEE-754, and the D_launch term is
+/// never scaled), which is the shipped posture - the unit suite grades that identity, not a claim.
 inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int avail[4],
                                         const int cap_in[4], const double W[9],
-                                        int T_cap, double conf_floor, double D_launch) {
+                                        int T_cap, double conf_floor, double D_launch,
+                                        const double dW_scale[4]) {
     SpecPilotPlan pl;
     pl.C = C;
     int cap[4];
@@ -253,7 +342,10 @@ inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int a
         const double w0 = W[pl.T] > 0.0 ? W[pl.T] : 1.0;
         const double dW = std::max(5.0, W[pl.T + 1] - W[pl.T]);
         const bool first_draft = (pl.k[best] == 1);
-        const double add = dW + (first_draft && C > 1 ? D_launch : 0.0);
+        // §v0.3.3 Stage A 3b: the miss gate inflates the marginal row cost of the stream this step
+        // grows (dW_eff = dW * dW_scale[best]); the D_launch term is never scaled, and an all-1.0
+        // scale leaves `add` bit-identical to the un-scaled law.
+        const double add = dW * dW_scale[best] + (first_draft && C > 1 ? D_launch : 0.0);
         const double W_tot = w0 + (C > 1 ? (double) ndraft * D_launch : 0.0);
         if (!(bestS > pl.expected * add / W_tot && bestS >= conf_floor)) break;
         pl.k[best]++;
@@ -269,6 +361,16 @@ inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int a
             pl.order[b - 1] = y; pl.order[b] = x;
         }
     return pl;
+}
+
+/// Greedy marginal-utility allocation over C streams (1..4) - the un-scaled posture (the signature
+/// every pre-3b call site and unit test uses).  Delegates to the scaled overload with an all-1.0
+/// scale: bit-identical plans by the law above, one allocator body, no drift.
+inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int avail[4],
+                                        const int cap_in[4], const double W[9],
+                                        int T_cap, double conf_floor, double D_launch) {
+    static constexpr double kNoScale[4] = {1.0, 1.0, 1.0, 1.0};
+    return specpilot_allocate(C, p, avail, cap_in, W, T_cap, conf_floor, D_launch, kNoScale);
 }
 
 // ------------------------------------------------------------------ ISpecScheduler
@@ -422,12 +524,24 @@ public:
                              const int cap_rows[4]) override {
         const int T_cap = std::min(max_t_, 8);
         const double conf_floor = draft_conf_ > 0.0f ? (double) draft_conf_ : 0.0;
-        return specpilot_allocate(C, p, avail_rows, cap_rows, W_multi_, T_cap, conf_floor, D_multi_);
+        // §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale.  The default is all
+        // 1.0 - bit-identical to the un-scaled plan - and serve rewrites the array every multi
+        // window only when the gate is armed (SpecPilot on AND HG_SPECPILOT_MISS_GATE not =0).
+        return specpilot_allocate(C, p, avail_rows, cap_rows, W_multi_, T_cap, conf_floor, D_multi_,
+                                  miss_scale_);
     }
 
     double sreq(int C) const override {
         return specpilot_sreq(C, C <= 1 ? W_solo_ : W_multi_, C <= 1 ? D_solo_ : D_multi_);
     }
+
+    /// §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale for plan_multi.  All-1.0
+    /// (the default, and every value until serve arms the gate) reproduces the un-scaled plan
+    /// bit-identically; serve rewrites all four entries every multi window when the gate is armed.
+    void set_miss_scale(const double s[4]) {
+        for (int i = 0; i < 4; ++i) miss_scale_[i] = s[i];
+    }
+    const double* miss_scale() const { return miss_scale_; }
 
     void note_window(int conc_class, int rows, double ms_window) override {
         specpilot_note_window(conc_class <= 1 ? W_solo_ : W_multi_, rows, ms_window);
@@ -457,8 +571,118 @@ private:
     double W_multi_[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
     double D_solo_ = 0.0;
     double D_multi_ = 0.0;
+    // §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale (all-1.0 = the un-gated,
+    // bit-identical posture until serve arms the gate and rewrites it every multi window).
+    double miss_scale_[4] = {1.0, 1.0, 1.0, 1.0};
     int64_t rounds_ = 0, proposed_ = 0, accepted_ = 0;
     double ms_total_ = 0.0;
+};
+
+// ------------------------------------------------------------------ acceptance calibration (v0.3.3 Stage A 3a-d)
+//
+// The n-gram tiers used to report every staged draft at probability 1.0f - a certainty the drafter has
+// never demonstrated.  The planner prices a growth step with the CUMULATIVE product of the reported
+// probabilities (specpilot_allocate), so 1.0f made every n-gram round look free.  These two pure
+// helpers replace that with an EWMA of the acceptance the adapter actually observed in
+// on_commit_rollback (drafts offered vs accepted).  Pure CPU, no engine state: the unit suite grades
+// them with no GPU.  The adapters gate the REPORTED probability on the SpecPilot posture they see at
+// open (DrafterOpenConfig::multi_mode_support); with SpecPilot off they keep reporting 1.0f exactly as
+// shipped, and the EWMA is folded either way (pure bookkeeping, zero behaviour change).
+
+/// The neutral prior for a cold adapter's acceptance EWMA: 0.5, the maximally uncertain rate in
+/// [0, 1].  It keeps a cold adapter out of both failure modes - 0 would freeze every plan at the
+/// anchor row until the first observation lands, 1.0 is the unearned certainty this replaces.
+inline constexpr double kAcceptancePrior = 0.5;
+
+/// One EWMA step (alpha 0.25, the §348 admission EWMA's rate) of the observed per-round acceptance
+/// accepted/proposed.  A round that offered nothing (proposed <= 0) observes nothing and returns the
+/// EWMA unchanged.  The observation is clamped to [0, 1], and the prior keeps the result strictly
+/// above 0: a cold or badly-rejecting adapter never collapses to "never draft again" on one sample.
+inline double acceptance_ewma_step(double ewma, int64_t proposed, int64_t accepted, double alpha = 0.25) {
+    if (proposed <= 0) return ewma;
+    const double obs = std::min(1.0, std::max(0.0, (double) accepted / (double) proposed));
+    return (1.0 - alpha) * ewma + alpha * obs;
+}
+
+// ------------------------------------------------------------------ DrafterRingMapper (v0.3.3 Stage A 3a-c)
+//
+// The serve used to bind a stream's drafter ring to its slot id (ring = r.id): with --batch auto's 16
+// slots against DFlash2's 4-ring pool that pinned streams to rings statically, and any active slot at
+// or past max_rings had no ring in the pool at all.  The mapper hands rings out LRU-by-round instead:
+// a live stream keeps the ring it holds, a stream without a ring takes the least-recently-used one,
+// and a ring held by a stream outside the window's live set is simply evicted - the drafter's ring
+// state is transcript-keyed and self-defending (begin_turn's LCP rule), so a reused ring needs no
+// cleanup here.  Pure CPU bookkeeping (no CUDA, no engine state), the ring count a constructor
+// parameter, so the unit suite grades it with no GPU.
+//
+// Contract: while the number of simultaneously live streams is <= n_rings, no two live streams share
+// a ring (serve asks for at most 4 at a time - the multi spec band - against a 4-ring pool).  A
+// released ring ages to the front of the LRU queue, so a free ring always beats a held one.
+struct DrafterRingMapper {
+    explicit DrafterRingMapper(int n_rings = 4) { configure(n_rings); }
+
+    void configure(int n_rings) {
+        n_rings_ = std::max(1, n_rings);
+        owner_.assign((size_t) n_rings_, -1);       // ring -> stream id holding it (-1: free)
+        last_use_.assign((size_t) n_rings_, -1);    // ring -> the round it was last handed out
+        held_.clear();                              // stream id -> its ring
+    }
+
+    /// Hand `stream_id` a ring for `round` (a monotonic window counter) and return it.  Idempotent:
+    /// re-asking for a stream that still holds its ring - within a round or a later one - returns the
+    /// same ring and refreshes its recency.
+    int assign(int64_t stream_id, int64_t round) {
+        const auto it = held_.find(stream_id);
+        if (it != held_.end()) {
+            const int ring = it->second;
+            if (ring >= 0 && ring < n_rings_ && owner_[(size_t) ring] == stream_id) {
+                last_use_[(size_t) ring] = round;
+                return ring;
+            }
+            held_.erase(it);   // defensive: a hold the owner vector no longer agrees with
+        }
+        // Least-recently-used ring: smallest last_use, ties by smallest index.  A ring still held by a
+        // stream outside this window's live set is simply evicted - that stream is no longer live.
+        int best = 0;
+        for (int r = 1; r < n_rings_; ++r)
+            if (last_use_[(size_t) r] < last_use_[(size_t) best]) best = r;
+        const int64_t prev = owner_[(size_t) best];
+        if (prev >= 0) held_.erase(prev);
+        owner_[(size_t) best] = stream_id;
+        held_[stream_id] = best;
+        last_use_[(size_t) best] = round;
+        return best;
+    }
+
+    /// Release a stream's hold; its ring becomes reusable and ages to the front of the LRU queue.
+    /// Pure bookkeeping - the drafter's ring state is transcript-keyed, so nothing on the device
+    /// needs to happen for a release.
+    void release(int64_t stream_id) {
+        const auto it = held_.find(stream_id);
+        if (it == held_.end()) return;
+        const int ring = it->second;
+        held_.erase(it);
+        if (ring >= 0 && ring < n_rings_ && owner_[(size_t) ring] == stream_id) {
+            owner_[(size_t) ring] = -1;
+            last_use_[(size_t) ring] = -1;
+        }
+    }
+
+    void reset() { configure(n_rings_); }
+
+    int n_rings() const { return n_rings_; }
+
+    /// The ring `stream_id` holds, or -1 (inspection: the census and the unit suite).
+    int ring_of(int64_t stream_id) const {
+        const auto it = held_.find(stream_id);
+        return it == held_.end() ? -1 : it->second;
+    }
+
+private:
+    int n_rings_ = 4;
+    std::vector<int64_t> owner_;
+    std::vector<int64_t> last_use_;
+    std::unordered_map<int64_t, int> held_;
 };
 
 }  // namespace hydragen

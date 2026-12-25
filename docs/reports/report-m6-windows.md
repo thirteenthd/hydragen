@@ -3,7 +3,7 @@
 Date: 2026-12-16 (UTC-7). Branch `feat/m6-v010-release-357`, worktree `C:/DevOps/HydraGen/m6`.
 Contract: `docs/CHANGES.md` §439 (counter 289), gate amended by §440 (coordinator ruling, dev tip `66beb46d`).
 Commits: `df0318b3` (portability shims) → `0df10fa2` (/W4 warning-clean pass) → `319b3003` (last three sites) → this report.
-Host: Windows 11, RTX 3090 SM86 (driver 621.40). STRICT OFFLINE LAW honored: zero contact with modelserver01.chung.lan.
+Host: Windows 11, RTX 3090 SM86 (driver 621.40). STRICT OFFLINE LAW honored: zero contact with the Linux RTX 3080 Ti 12 GB test host.
 
 ## 1. Gate as amended (§440)
 
@@ -205,7 +205,7 @@ box where the backend is idle.
 - Every C++ edit is either inside a `#ifdef _WIN32` / `#if defined(_WIN32)` block or a warning-only
   cross-platform narrowing/rename/cast with identical values — Linux codegen unaffected.
   `engine/CMakeLists.txt` change is `if(MSVC)`-gated; Linux flags byte-identical.
-- Python suites (contract interpreter `C:/Users/thirt/AppData/Local/Programs/Python/Python312/python`,
+- Python suites (contract interpreter `C:/<workspace>/AppData/Local/Programs/Python/Python312/python`,
   3.12.10 — the default 3.14.9 lacks `regex`), run from `engine/`:
   `serve.test_hg_env` Ran 6 tests OK; `serve.test_monitor` Ran 13 tests OK (4.581 s);
   `serve.test_prometheus` Ran 8 tests OK (2.173 s).
@@ -233,7 +233,7 @@ box where the backend is idle.
 Date: 2026-12-16 (UTC-7), same host/toolchain as above. Branch `feat/m6-v010-release-357`, worktree
 `C:/DevOps/HydraGen/m6`, base `13cf4f4a`. Contract: `docs/CHANGES.md` §443 (counter 293).
 Commits: `c00e3bce` (engine + Python + tests) → `1cd0d47d` (C4456 rename) → this report.
-Safety laws honored: zero ms01 contact; ZERO GPU load — no serve launch, no `--unit`, no captures, no
+Safety laws honored: zero the Linux RTX 3080 Ti 12 GB test host contact; ZERO GPU load — no serve launch, no `--unit`, no captures, no
 benchmarks; Strata on 127.0.0.1:8080 untouched (netstat verified before and during).
 
 ## 9. Changes (per §443)
@@ -314,7 +314,7 @@ Marker scan (static file read, no launch): `b"hydragen v2 serve"` occurs 10× in
 
 ## 11. W2-Py — PASS (zero regressions vs the 13cf4f4a control on this box)
 
-Interpreter `C:/Users/thirt/AppData/Local/Programs/Python/Python312/python.exe` (3.12.10), run from
+Interpreter `C:/<workspace>/AppData/Local/Programs/Python/Python312/python.exe` (3.12.10), run from
 `engine/`. New tests: `tests/terminal/test_drafting.py::TheHydraGenV2EnginePassesItsOwnFlags` 4/4 OK
 (v2 form read; `--draft dflash2 --draft-model --draft-vocab --spec 4 --draft-conf` preserved with no
 `--draft-fallback` injected on a fake binary containing `b"hydragen v2 serve"`; config-choice
@@ -386,7 +386,7 @@ identically at the control tip.
 # M6-Win3 (§446) — 24 GB+ demand-aware tier-keep auto-sizing + hybrid P-core pool affinity
 
 Engine commit `bccd6bf8dc84f346242caa11ce5cb812450cae33` on `feat/m6-v010-release-357` (parent
-`e5e90501`). Offline, zero ms01, zero GPU: the worker built and audited; the Architect runs the live
+`e5e90501`). Offline, zero the Linux RTX 3080 Ti 12 GB test host, zero GPU: the worker built and audited; the Architect runs the live
 `--unit` + RTX 3090 re-benchmark.
 
 ## 14. What changed
@@ -525,7 +525,7 @@ the exe above; the new test body is pure CPU (no model, no allocation) and safe 
     are `:734` (store + `detect_cpu_topology(true, affinity)`), `:337` Windows / `:517` Linux
     (`affinity == PoolAffinity::All || !topo.is_hybrid` — Auto takes the identical branch when
     `!is_hybrid`; the P-core sort inside is gated on `is_hybrid`), and `:798`
-    (`topo_.is_hybrid && affinity_ != All` — false on non-hybrid). ms01's Ryzen 9 7950X: same
+    (`topo_.is_hybrid && affinity_ != All` — false on non-hybrid). the Linux RTX 3080 Ti 12 GB test host's Ryzen 9 7950X: same
     topology, same worker cores, same count (`pool_threads` explicit anyway).
 (iv) Zero forbidden files: `git diff --name-only e5e90501..HEAD` = exactly the five authorized code
     files (+ this report); grep of the diff list against
@@ -551,7 +551,7 @@ the exe above; the new test body is pure CPU (no model, no allocation) and safe 
 
 # M6-Win4 (§449) — Hybrid 7-P-core auto pool sizing + `--threads` / `HG_POOL_THREADS`
 
-Engine commit `9eea55cb` on `feat/m6-v010-release-357` (parent `69204c61`). Offline, zero ms01, zero
+Engine commit `9eea55cb` on `feat/m6-v010-release-357` (parent `69204c61`). Offline, zero the Linux RTX 3080 Ti 12 GB test host, zero
 GPU: the worker built and audited; the Architect runs the live `--unit` + Tier-1 RTX 3090
 re-benchmark (§449).
 
@@ -661,7 +661,7 @@ against the exe above; the new test body is pure CPU and safe there.
     UNEDITED — `git diff --name-only 69204c61..HEAD` contains no `pool.cpp`):
     - serve default: `hc.pool_threads = 0` (auto).
     - `composition.cpp`: `v2_resolve_pool_threads(0, false, affinity)` — the helper's second line is
-      gated on `is_hybrid`, so any non-hybrid CPU (ms01's Ryzen 9 7950X) takes
+      gated on `is_hybrid`, so any non-hybrid CPU (the Linux RTX 3080 Ti 12 GB test host's Ryzen 9 7950X) takes
       `default_non_hybrid` = **11** under Auto, PCores or All (probe-graded).
     - `ExpertPool(11, ...)` then hits `pool.cpp:793` FIRST and returns it verbatim:
       ```
@@ -672,7 +672,7 @@ against the exe above; the new test body is pure CPU and safe there.
       Even the `:798` branch cannot fire on a non-hybrid CPU (gated on `topo_.is_hybrid`), and the
       Auto==All topology equivalence on non-hybrid CPUs (`pool.cpp:337` Windows / `:517` Linux,
       `affinity == All || !is_hybrid`) was proven in §18(iii) — `pool.cpp` bytes unchanged since.
-    - Net: ms01 builds the exact `ExpertPool(11, true, true, ...)` every certified stage §331-§358
+    - Net: the Linux RTX 3080 Ti 12 GB test host builds the exact `ExpertPool(11, true, true, ...)` every certified stage §331-§358
       built — same count, same pin/host_works, same topology branch.
 (ii) Scope: `git diff --name-only 69204c61..HEAD` = exactly the five authorized files
     (`composition.hpp`, `composition.cpp`, `hydragen_v2_serve.cpp`, `hydragen_v2_core_test.cpp`,

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +68,12 @@ bool mapped(size_t bytes, void** host, void** dev) {
 // ---- the index parser (unit-testable: no GPU, no real pack) ---------------------------------------------------------
 
 bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, std::string& err) {
+    // The parser FILLS the index, it does not decorate one: clear it first, so a caller that reuses the
+    // struct across packs (a retry, a re-open, a unit fixture probing several bad indexes in a row) can
+    // never see a previous pack's tensors or has_* flags leak into this verdict.  Without this reset a
+    // missing required key reads as present and a stale tensor row reads as the pack's own, which is
+    // exactly how two of the family gate's named refusals were proven to pass while never firing.
+    out = Df2PackIndex{};
     if (head_bytes < 12) { err = "df2p: the pack is shorter than its header"; return false; }
     uint32_t hdr[3];
     std::memcpy(hdr, head, 12);
@@ -94,6 +101,8 @@ bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, 
             else if (key == "rope_theta") out.theta = (float) std::atof(c);
             else if (key == "eps") out.eps = (float) std::atof(c);
             else if (key == "conv_group") out.group = std::atoi(c);
+            else if (key == "conv_kernel") { out.conv_kernel = std::atoi(c); out.has_conv_kernel = true; }
+            else if (key == "block") { out.block = std::atoi(c); out.has_block = true; }
             else if (key == "rank") out.rank = std::atoi(c);
             else if (key == "mask_token") out.mask_token = std::atoi(c);
             else if (key == "vocab") out.vocab = std::atoll(c);
@@ -109,12 +118,144 @@ bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, 
         }
     }
     if (out.tensors.empty()) { err = "df2p: the index holds no tensors"; return false; }
-    if (out.NH != 32 || out.NKV != 8 || out.HD != 128 || out.rank != 256 || out.N != 2560 || out.L > 8 ||
-        out.window + 16 > Dflash2Drafter::kRing) {
-        err = "df2p: the pack's shape is not the Flash-Next drafter this engine was written for";
+    // The accepted DFlash2 family (v0.3.3 Stage A): hidden N a positive multiple of 512 up to 3072, inter I a positive
+    // multiple of 512, GQA = NH / NKV in {4, 8}, head_dim 128, selector rank 256, L <= 8 layers, and the attention
+    // window inside the ring (window + 16 <= kRing).  Flash-Next (N=2560, NH=32, NKV=8, I=7680, window=2048) passes
+    // exactly as before; the published Qwen4-35B-A3B drafter (N=2048, NH=16, NKV=2, I=6144, window=2048) passes too.
+    // Every other shape is rejected naming the field and the value read, so a bad pack is diagnosable from the boot log.
+    if (out.N % 512 != 0 || out.N < 512 || out.N > 3072) {
+        err = "df2p: hidden N=" + std::to_string(out.N) + " is not a multiple of 512 in 512..3072";
+        return false;
+    }
+    if (out.I % 512 != 0 || out.I < 512) {
+        err = "df2p: inter I=" + std::to_string(out.I) + " is not a positive multiple of 512";
+        return false;
+    }
+    if (out.NKV <= 0 || out.NH <= 0 || out.NH % out.NKV != 0) {
+        err = "df2p: heads NH=" + std::to_string(out.NH) + " and kv_heads NKV=" + std::to_string(out.NKV) + " do not divide";
+        return false;
+    }
+    const int gqa = out.NH / out.NKV;
+    if (gqa != 4 && gqa != 8) {
+        err = "df2p: GQA = NH / NKV = " + std::to_string(gqa) + " (NH=" + std::to_string(out.NH) + ", NKV=" + std::to_string(out.NKV) +
+              ") is not 4 or 8";
+        return false;
+    }
+    if (out.HD != 128) {
+        err = "df2p: head_dim HD=" + std::to_string(out.HD) + " is not 128";
+        return false;
+    }
+    if (out.rank != 256) {
+        err = "df2p: selector rank=" + std::to_string(out.rank) + " is not 256";
+        return false;
+    }
+    if (out.L > 8) {
+        err = "df2p: layers L=" + std::to_string(out.L) + " exceeds 8";
+        return false;
+    }
+    if (out.window + 16 > Dflash2Drafter::kRing) {
+        err = "df2p: window=" + std::to_string(out.window) + " does not fit the ring (window + 16 <= " +
+              std::to_string(Dflash2Drafter::kRing) + ")";
         return false;
     }
     if (out.group <= 0) out.group = 64;
+    // The conv scratch law (Ruling, msg_43c89c18b06d): the drafter's dyn_ row must equal the output width of the
+    // pack's kernel_projection.weight, which is 4 * (N / conv_group) rows - measured on the shipped Flash-Next pack:
+    // layers.0.attention_conv.kernel_projection.weight is 640 x 2560 at conv_group 16, N 2560.  The conv kernels read
+    // two-tap halves of that row at [0, 2*groups) and [2*groups, 4*groups), so dyn_stride = 4 * groups and
+    // dyn_half = 2 * groups with groups = N / conv_group.  At conv_group 16 that is 640 / 320 for Flash-Next and
+    // 512 / 256 for Qwen4-35B-A3B (N 2048); deriving it from N / 4 instead would only be right by coincidence at
+    // conv_group 16 and would misalign every other group, so the group must divide N and the row must stay a
+    // multiple of the 16-wide quant block.
+    if (out.N % out.group != 0) {
+        err = "df2p: conv_group=" + std::to_string(out.group) + " does not divide hidden N=" + std::to_string(out.N);
+        return false;
+    }
+    const int conv_groups = out.N / out.group;
+    if ((4 * conv_groups) % 16 != 0) {
+        err = "df2p: conv_group=" + std::to_string(out.group) + " gives a conv row of 4 * (N / conv_group) = " +
+              std::to_string(4 * conv_groups) + ", not a multiple of the 16-wide quant block";
+        return false;
+    }
+    out.dyn_stride = 4 * conv_groups;
+    out.dyn_half = 2 * conv_groups;
+    // The pack's own projection must agree with that row: gemm({kernel_projection}, {dyn_}) writes rows the conv
+    // kernels then read at dyn_stride, so a pack carrying a different width is refused here rather than corrupting
+    // the convolution.
+    for (const char* ap : {"layers.0.attention_conv.kernel_projection.weight", "layers.0.mlp_conv.kernel_projection.weight"}) {
+        if (const auto* kp = out.find(ap)) {
+            if (kp->rows != out.dyn_stride) {
+                err = std::string("df2p: ") + ap + " has " + std::to_string(kp->rows) +
+                      " rows but conv_group=" + std::to_string(out.group) + " x hidden N=" + std::to_string(out.N) +
+                      " implies a dyn row of " + std::to_string(out.dyn_stride) + " (4 * N / conv_group)";
+                return false;
+            }
+        }
+    }
+    // The family law's two fixed counts, REQUIRED (Ruling 1): the dynamic convolution is two-tap (df2_conv sums
+    // o < 2; base_kernel and kernel_projection are laid out for it) and the block is the drafter's 8 rows
+    // (Dflash2Drafter::kRows == kDf2Rows; the graphs capture 1..8 rows and the meta layout is 8 wide).  A pack that
+    // omits either key is refused by name - dflash2_pack.py has always written both and the shipped pack carries
+    // both, so an index without them is hand-edited or foreign, not an old pack to be indulged.
+    if (!out.has_conv_kernel) {
+        err = "df2p: the index carries no conv_kernel key (the family's dynamic convolution is two-tap; a pack must state it)";
+        return false;
+    }
+    if (out.conv_kernel != 2) {
+        err = "df2p: conv_kernel=" + std::to_string(out.conv_kernel) + " is not 2 (the family's dynamic convolution is two-tap)";
+        return false;
+    }
+    if (!out.has_block) {
+        err = "df2p: the index carries no block key (the drafter captures Dflash2Drafter::kRows rows per block; a pack must state it)";
+        return false;
+    }
+    if (out.block != Dflash2Drafter::kRows) {
+        err = "df2p: block=" + std::to_string(out.block) + " is not " + std::to_string(Dflash2Drafter::kRows) +
+              " (the block's row count, kDf2Rows)";
+        return false;
+    }
+    // The tap bound (v0.3.3 Stage A task 2b): the tap list must be non-empty, and the tap row width taps.size() * N -
+    // the fc.weight gemm's n_in, and the int tap_n every consumer computes (record_context, context_run) - must fit
+    // the int range the accepted hidden is multiplied in, so an absurd count is refused at the gate and never reaches
+    // a kernel launch, where the wrapped int would make the quantizer read out of bounds.
+    if (out.taps.empty()) {
+        err = "df2p: the index lists no taps (the tap-concat projection needs at least one)";
+        return false;
+    }
+    // A repeated tap layer (v0.3.3 Stage A, Ruling 2): the engine captures one tap per layer and the tap-concat
+    // projection's width counts the list, so a duplicated entry would leave one captured slice unaccounted for and
+    // another read twice - refused here, naming the layer.
+    {
+        std::vector<int> sorted = out.taps;
+        std::sort(sorted.begin(), sorted.end());
+        for (size_t i = 1; i < sorted.size(); ++i) {
+            if (sorted[i] == sorted[i - 1]) {
+                err = "df2p: the tap list repeats layer " + std::to_string(sorted[i]) + " (taps " +
+                      std::to_string(out.taps.size()) + " entries; each tap must name one distinct trunk layer)";
+                return false;
+            }
+        }
+    }
+    const int64_t tap_row = (int64_t) out.taps.size() * (int64_t) out.N;
+    if (tap_row > (int64_t) INT_MAX) {
+        err = "df2p: taps count=" + std::to_string(out.taps.size()) + " x hidden N=" + std::to_string(out.N) +
+              " gives a tap row of " + std::to_string(tap_row) + " floats, past the int range the kernels' tap_n uses";
+        return false;
+    }
+    // The tap-concat projection's column count IS the tap row width: the shipped Flash-Next pack's fc.weight is
+    // 2560 x 12800 for 5 taps x N 2560, and record_context quantizes tap rows of taps.size() * N floats into the
+    // scratch alloc() sizes from that same number while the gemm reads n_in columns of it.  A pack built for a
+    // different tap set carries a different column count, and the disagreement would read past the quantized rows -
+    // so it is refused here, before any weight is uploaded, naming both numbers.  (A pack with no fc.weight at all
+    // is a different failure: the first round's gemm names the missing tensor.)
+    if (const auto* fc = out.find("fc.weight")) {
+        if (fc->cols != tap_row) {
+            err = "df2p: fc.weight has " + std::to_string(fc->cols) + " columns but the pack's taps list (" +
+                  std::to_string(out.taps.size()) + " taps x hidden N=" + std::to_string(out.N) + ") implies " +
+                  std::to_string(tap_row);
+            return false;
+        }
+    }
     out.data_bytes = total;
     return true;
 }
@@ -162,6 +303,15 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     if (hdr[2] > (64u << 20)) { err = "dflash2 drafter: the pack's index is absurdly large"; return false; }
     if (std::fread(index.data() + 12, 1, hdr[2], f) != hdr[2]) { err = "dflash2 drafter: the pack's index is cut short"; return false; }
     if (!df2_parse_index(index.data(), index.size(), idx_, err)) return false;
+    // The compiled attention instantiation for this pack's head geometry (v0.3.3 Stage A): Flash-Next's
+    // <Kv=8, Gqa=4> stays the default; the published Qwen4-35B-A3B drafter's <Kv=2, Gqa=8> is the other
+    // compiled pair.  A pack the family gate accepts but no instantiation covers fails here, before any VRAM.
+    if (!sk::df2_attention_geometry(idx_.NKV, idx_.NH)) {
+        err = "dflash2 drafter: the pack's attention geometry (heads NH=" + std::to_string(idx_.NH) + ", kv_heads NKV=" +
+              std::to_string(idx_.NKV) + ") has no compiled DFlash2 attention instantiation (compiled: NH=32/NKV=8 Flash-Next, " +
+              "NH=16/NKV=2 Qwen4)";
+        return false;
+    }
     const uint64_t total = idx_.data_bytes;
     const long data_off = 12 + (long) hdr[2];
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) {
@@ -228,19 +378,30 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return true;
     };
     const size_t B = kRows;
+    // The conv scratch geometry comes from the parsed index (dyn_stride = 4 * (N / conv_group), dyn_half =
+    // 2 * (N / conv_group) - Flash-Next 640 / 320, Qwen4-35B-A3B 512 / 256, both at conv_group 16).  df2_parse_index
+    // derived it once and checked it against the pack's own kernel_projection rows, so the gemm's write stride and
+    // the conv kernels' read stride are the same number by construction.
+    const int dyn_stride = idx_.dyn_stride;
+    // nt: the tap count every activation scratch is sized from (v0.3.3 Stage A task 2b).  The four planar-quantization
+    // buffers hold up to kRows rows of one tap row - nt * N values: record_context quantizes the tap rows of width
+    // taps.size() * N into xqc_/xdc_ and the fc.weight gemm reads n_in columns of them.  The literal 5 they carried
+    // was the Flash-Next pack's tap count; df2_parse_index accepts any tap count, so a pack with more than 5 taps
+    // wrote past the allocation.  Flash-Next's five taps give the identical sizes as before (5 * N * 8 + 4096 /
+    // 5 * N / 32 * 8 + 64); the block's xqp_/xdp_ take the same nt sizing and never need more than 8 * N of it.
     const int nt = (int) std::max<size_t>(idx_.taps.size(), 1);
     bool ok = dev(&d_meta_, 32) &&
               dev(&xq_, sk::native_q8_1_bytes(idx_.N, kRows) + 4096) &&
               dev(&xil_, sk::native_q8_1_il_bytes(idx_.N, kRows) + 4096) &&
-              dev(&xqp_, (size_t) 5 * idx_.N * 8 + 4096) && dev(&xdp_, (size_t) 5 * idx_.N / 32 * 8 + 64) &&
-              dev(&xqc_, (size_t) 5 * idx_.N * 8 + 4096) && dev(&xdc_, (size_t) 5 * idx_.N / 32 * 8 + 64) &&
+              dev(&xqp_, (size_t) nt * idx_.N * 8 + 4096) && dev(&xdp_, (size_t) nt * idx_.N / 32 * 8 + 64) &&
+              dev(&xqc_, (size_t) nt * idx_.N * 8 + 4096) && dev(&xdc_, (size_t) nt * idx_.N / 32 * 8 + 64) &&
               dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
               dev(&fcy_, B * idx_.N) && dev(&kc_, B * idx_.NKV * idx_.HD) && dev(&vc_, B * idx_.NKV * idx_.HD) &&
-              dev(&h_, B * idx_.N) && dev(&xn_, B * idx_.N) && dev(&dyn_, B * 640) &&
+              dev(&h_, B * idx_.N) && dev(&xn_, B * idx_.N) && dev(&dyn_, B * dyn_stride) &&
               dev(&q_, B * idx_.NH * idx_.HD) && dev(&qn_, B * idx_.NH * idx_.HD) &&
               dev(&k_, B * idx_.NKV * idx_.HD) && dev(&v_, B * idx_.NKV * idx_.HD) && dev(&kblk_, B * idx_.NKV * idx_.HD) &&
               dev(&o_, B * idx_.N) && dev(&gate_, B * idx_.I) && dev(&up_, B * idx_.I) && dev(&mlp_, B * idx_.N) &&
-              dev(&part_, (size_t) sk::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * idx_.N) &&
+              dev(&part_, (size_t) sk::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * idx_.N) &&   // 8: the most partial groups any compiled attention instantiation holds (Flash-Next Kv=8 x 1, Qwen4 Kv=2 x 2)
               dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * (size_t) idx_.rank) &&
               dev(&topscratch_, (size_t) kDrafts * sk::kDf2TopBlocks * sk::kDf2TopK * 2) &&
@@ -266,10 +427,10 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (cudaMalloc((void**) &tag_, (size_t) kRingPool * 8) != cudaSuccess) { err = "dflash2 drafter: ring tags"; return false; }
     vram_ += (uint64_t) kRingPool * 8;
     cudaMemset(tag_, 0xff, (size_t) kRingPool * 8);   // -1: no slot holds a context row yet
-    cudaMemset(xqp_, 0, (size_t) 5 * idx_.N * 8 + 4096);
-    cudaMemset(xdp_, 0, ((size_t) 5 * idx_.N / 32 * 8 + 64) * 4);
-    cudaMemset(xqc_, 0, (size_t) 5 * idx_.N * 8 + 4096);
-    cudaMemset(xdc_, 0, ((size_t) 5 * idx_.N / 32 * 8 + 64) * 4);
+    cudaMemset(xqp_, 0, (size_t) nt * idx_.N * 8 + 4096);
+    cudaMemset(xdp_, 0, ((size_t) nt * idx_.N / 32 * 8 + 64) * 4);
+    cudaMemset(xqc_, 0, (size_t) nt * idx_.N * 8 + 4096);
+    cudaMemset(xdc_, 0, ((size_t) nt * idx_.N / 32 * 8 + 64) * 4);
     for (int l = 0; l < idx_.L; ++l) {
         cudaMemset(kring_[l], 0, (size_t) kRingPool * idx_.NKV * idx_.HD * 4);
         cudaMemset(vring_[l], 0, (size_t) kRingPool * idx_.NKV * idx_.HD * 4);
@@ -449,6 +610,11 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
 bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, const RingGeom& g) {
     const int B = kRows, N = idx_.N, NH = idx_.NH, NKV = idx_.NKV, HD = idx_.HD, I = idx_.I;
     (void) HD;   // M6-Win: unused in this recorder (MSVC C4189); the geometry list stays whole
+    // The conv scratch geometry comes from the parsed index (dyn_stride = 4 * (N / conv_group), dyn_half =
+    // 2 * (N / conv_group) - Flash-Next 640 / 320, Qwen4-35B-A3B 512 / 256, both at conv_group 16): the attention /
+    // mlp conv dynamic projections write [B][dyn_stride] rows, the input convolution's two taps sit at
+    // [0, 2 * N / group) of each row and the residual convolution's at [dyn_half, dyn_half + 2 * N / group).
+    const int dyn_stride = idx_.dyn_stride, dyn_half = idx_.dyn_half;
     try {
         if (rope) sk::df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
         embed_(d_meta_ + 24, B, h_, cs);
@@ -459,7 +625,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             const std::string ap = p + "attention_conv.kernel_projection.weight";
             const std::string qp = p + "self_attn.q_proj.weight", kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({ap.c_str()}, {dyn_}, B, cs, xqp_, xdp_);
-            sk::df2_conv_quant(xn_, dyn_, 640, base_a, B, N, idx_.group, xqp_, xdp_, cs);
+            sk::df2_conv_quant(xn_, dyn_, dyn_stride, base_a, B, N, idx_.group, xqp_, xdp_, cs);
             gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, cs, xqp_, xdp_);
             sk::df2_norm_rope_qk(q_, k_, f32at(blob_, idx_, (p + "self_attn.q_norm.weight").c_str()),
                                  f32at(blob_, idx_, (p + "self_attn.k_norm.weight").c_str()), rt_blk_, qn_, kblk_,
@@ -467,20 +633,20 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // this layer's context keys are in the ring
             sk::df2_attention(qn_, kbase(l, g), vbase(l, g), kblk_, v_, d_meta_ + 17, g.slots, g.window, part_, xqp_, xdp_, cs, tagbase(g), d_meta_ + 18);
             gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
-            sk::df2_conv_rms_quant(o_, dyn_ + 320, 640, base_a + 2 * N, h_,
+            sk::df2_conv_rms_quant(o_, dyn_ + dyn_half, dyn_stride, base_a + 2 * N, h_,
                                    f32at(blob_, idx_, (p + "post_attention_layernorm.weight").c_str()), xn_,
                                    B, N, idx_.group, idx_.eps, xqp_, xdp_, cs);
             const float* base_m = f32at(blob_, idx_, (p + "mlp_conv.base_kernel").c_str());
             const std::string mp = p + "mlp_conv.kernel_projection.weight";
             const std::string gp = p + "mlp.gate_proj.weight", up = p + "mlp.up_proj.weight";
             gemm({mp.c_str()}, {dyn_}, B, cs, xqp_, xdp_);
-            sk::df2_conv_quant(xn_, dyn_, 640, base_m, B, N, idx_.group, xqp_, xdp_, cs);
+            sk::df2_conv_quant(xn_, dyn_, dyn_stride, base_m, B, N, idx_.group, xqp_, xdp_, cs);
             gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs, xqp_, xdp_);
             sk::df2_swiglu_quant(gate_, up_, B, I, xqp_, xdp_, cs);
             gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs, xqp_, xdp_);
             // the next layer's input norm; after the last layer the final norm -> fn_, the rows the head reads
             const std::string next_gamma = l + 1 < idx_.L ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
-            sk::df2_conv_rms_quant(mlp_, dyn_ + 320, 640, base_m + 2 * N, h_, f32at(blob_, idx_, next_gamma.c_str()),
+            sk::df2_conv_rms_quant(mlp_, dyn_ + dyn_half, dyn_stride, base_m + 2 * N, h_, f32at(blob_, idx_, next_gamma.c_str()),
                                    l + 1 < idx_.L ? xn_ : fn_, B, N, idx_.group, idx_.eps, xqp_, xdp_, cs);
         }
         // rows 1..7 are the drafts' rows: the head over them in the target's own format, top-16, the selector's walk

@@ -29,6 +29,11 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
     neural_rounds_ = 0;
     proposed_total_ = 0;
     accepted_total_ = 0;
+    // v0.3.3 Stage A 3a-d: the per-tier acceptance calibration arms with the SpecPilot posture (the
+    // flag serve passes at open); with SpecPilot off the tier sites keep reporting 1.0f as shipped.
+    calib_on_ = cfg.multi_mode_support;
+    accept_ewma_t1_ = kAcceptancePrior;
+    accept_ewma_t2_ = kAcceptancePrior;
 
     if (min_match_override_ > 0) {
         min_match_len_ = std::max<int64_t>(2, min_match_override_);
@@ -43,10 +48,21 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
 
     if (!ngram_.open(cfg, err)) return false;
 
-    const bool want_neural = neural_injected_ || !cfg.model_path.empty();
+    // §v0.3.3 Stage B 4b: the neural member comes from the one pure decision (hybrid_neural_choice,
+    // the header): a DF2P pack (cfg.model_path) or an injected drafter stays dflash2 byte-identically;
+    // else an MTP-layer model with the registry's "mtp" arm takes the MTP adapter; else ngram only.
+    // The registry is read here and now - the decision function stays pure.
+    const bool mtp_registered = DrafterRegistry::instance().has("mtp");
+    const int64_t n_mtp_layers = cfg.geometry ? cfg.geometry->n_mtp_layers : 0;
+    const HybridNeuralMember member =
+        hybrid_neural_choice(neural_injected_, !cfg.model_path.empty(), n_mtp_layers, mtp_registered);
+    // The member's registry name; dflash2's messages below stay byte-identical to the M11-C texts.
+    const char* member_name = (member == HybridNeuralMember::kMtp) ? "mtp" : "dflash2";
+
+    const bool want_neural = member != HybridNeuralMember::kNone;
     if (want_neural) {
         if (!neural_) {
-            neural_ = DrafterRegistry::instance().create("dflash2");
+            neural_ = DrafterRegistry::instance().create(member_name);
         }
         if (!neural_) {
             if (cfg.allow_neural_fallback) {
@@ -55,7 +71,7 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
                 std::fflush(stderr);
                 fell_back_to_ngram_ = true;
             } else {
-                err = "hybrid drafter: secondary 'dflash2' drafter is not registered";
+                err = std::string("hybrid drafter: secondary '") + member_name + "' drafter is not registered";
                 return false;
             }
         } else {
@@ -75,6 +91,14 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
             }
         }
     }
+
+    // §v0.3.3 Stage B 4b: ONE boot line naming the ENGAGED pairing - the member that survived the
+    // resolution above, not the one asked for (a refused neural member ends as "ngram only").
+    const char* pairing = (fell_back_to_ngram_ || !neural_active_)
+                              ? "ngram only"
+                              : ((member == HybridNeuralMember::kMtp) ? "ngram+mtp" : "ngram+dflash2");
+    std::fprintf(stderr, "hydragen serve hybrid: drafter pairing %s\n", pairing);
+    std::fflush(stderr);
 
     open_ = true;
     return true;
@@ -146,6 +170,7 @@ void HybridDrafterAdapter::invalidate_stream(int64_t stream_id) {
     auto it = streams_.find(stream_id);
     if (it != streams_.end()) {
         it->second.source = RoundSource::kNone;
+        it->second.offer_tier = 0;
         it->second.ngram_ids.clear();
         it->second.ngram_probs.clear();
     }
@@ -156,6 +181,7 @@ void HybridDrafterAdapter::invalidate_stream(int64_t stream_id) {
 void HybridDrafterAdapter::invalidate_all() {
     for (auto& kv : streams_) {
         kv.second.source = RoundSource::kNone;
+        kv.second.offer_tier = 0;
         kv.second.ngram_ids.clear();
         kv.second.ngram_probs.clear();
     }
@@ -169,6 +195,7 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
     st.source = RoundSource::kNone;
     st.ngram_ids.clear();
     st.ngram_probs.clear();
+    st.offer_tier = 0;
 
     if (!neural_active_ || !neural_) {
         if (!ngram_.draft_launch(stream_id, in, err)) return false;
@@ -209,8 +236,17 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
                 return false;
             }
         }
+        // Forward the anchor token even when Tier-1 skips neural draft_launch so cell P is recorded
+        // in the neural transcript (e.g. if Tier-1 fires on round 1 after prefill).
+        if (!neural_->on_window_context(stream_id, nullptr, &in.anchor_token, 1, in.pos0 + in.n_new, err,
+                                        in.ring)) {
+            return false;
+        }
         st.ngram_ids.assign(tmp_ids, tmp_ids + got_ngram);
-        st.ngram_probs.assign((size_t) got_ngram, 1.0f);
+        // v0.3.3 Stage A 3a-d: Tier 1 (fast skip) reports its own observed-acceptance EWMA instead of
+        // the unearned 1.0f when opened with the SpecPilot posture; SpecPilot-off keeps 1.0f as shipped.
+        st.ngram_probs.assign((size_t) got_ngram, calib_on_ ? (float) accept_ewma_t1_ : 1.0f);
+        st.offer_tier = 1;
         st.source = RoundSource::kNgram;
         ++ngram_rounds_;
         return true;
@@ -218,7 +254,11 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
 
     if (got_ngram >= 2 && match_len >= min_match_len_) {
         st.ngram_ids.assign(tmp_ids, tmp_ids + got_ngram);
-        st.ngram_probs.assign((size_t) got_ngram, 1.0f);
+        // v0.3.3 Stage A 3a-d: Tier 2 (consensus) reports its own observed-acceptance EWMA; the round
+        // observes through this tier's EWMA only when the consensus agrees (draft_finish keeps the
+        // n-gram source) - a disagreement commits the neural drafts and observes nothing here.
+        st.ngram_probs.assign((size_t) got_ngram, calib_on_ ? (float) accept_ewma_t2_ : 1.0f);
+        st.offer_tier = 2;
         ngram_.on_commit_rollback(stream_id, 0, 0, nullptr, 0, 0, in.ring);
         if (!neural_->draft_launch(stream_id, in, err)) {
             st.ngram_ids.clear();
@@ -290,10 +330,21 @@ void HybridDrafterAdapter::on_commit_rollback(int64_t stream_id, int64_t propose
     accepted_total_ += accepted;
     auto it = streams_.find(stream_id);
     const RoundSource src = (it != streams_.end()) ? it->second.source : RoundSource::kNone;
+    const uint8_t offer_tier = (it != streams_.end()) ? it->second.offer_tier : 0;
     if (it != streams_.end()) {
         it->second.source = RoundSource::kNone;
+        it->second.offer_tier = 0;
         it->second.ngram_ids.clear();
         it->second.ngram_probs.clear();
+    }
+    // v0.3.3 Stage A 3a-d: per-tier acceptance observation.  A round's n-gram drafts reached the
+    // verifier only when the round ended on the n-gram source: Tier 1 keeps kNgram, Tier 2 keeps it
+    // exactly when the consensus agreed (draft_finish rewrote the source to kNgram).  A Tier-2
+    // disagreement commits the neural drafts and observes nothing here; the pure-ngram path
+    // (offer_tier 0) observes through the sub-adapter's own EWMA in the fold below.
+    if (src == RoundSource::kNgram) {
+        if (offer_tier == 1) accept_ewma_t1_ = acceptance_ewma_step(accept_ewma_t1_, proposed, accepted);
+        else if (offer_tier == 2) accept_ewma_t2_ = acceptance_ewma_step(accept_ewma_t2_, proposed, accepted);
     }
 
     if (src == RoundSource::kNeural && neural_active_ && neural_) {
@@ -339,6 +390,29 @@ SpecCensus HybridDrafterAdapter::census() const {
     c.hybrid_ngram_rounds = ngram_rounds_;
     c.hybrid_neural_rounds = neural_rounds_;
     return c;
+}
+
+// §v0.3.3 Stage B 4b: the MTP residency facts ride the active neural member - the MTP adapter answers
+// with its resolved residency; dflash2 and the not-present default answer with the defaulted struct,
+// so every non-MTP pairing keeps the pre-4b census surface.
+MtpCensusFacts HybridDrafterAdapter::mtp_census() const {
+    return (neural_active_ && neural_) ? neural_->mtp_census() : MtpCensusFacts{};
+}
+
+// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): the per-stream miss EWMA folds into the hybrid's
+// own per-stream state (the same StreamState the tier attribution lives in), alpha 0.25 (one EWMA
+// family), independent of which tier staged the round - the miss rate is the expert tier's signal,
+// not the drafter's.  An unbound stream has nothing to fold; pool_ms_per_row is engine-level
+// telemetry serve keeps and the census reports.
+void HybridDrafterAdapter::note_window_telemetry(int64_t stream_id, double miss_rate, double) {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return;
+    it->second.miss_ewma = miss_rate_ewma_step(it->second.miss_ewma, miss_rate);
+}
+
+double HybridDrafterAdapter::stream_miss_ewma(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it == streams_.end() ? kMissEwmaPrior : it->second.miss_ewma;
 }
 
 void register_hybrid_drafter() {
