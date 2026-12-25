@@ -236,6 +236,12 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
                 return false;
             }
         }
+        // Forward the anchor token even when Tier-1 skips neural draft_launch so cell P is recorded
+        // in the neural transcript (e.g. if Tier-1 fires on round 1 after prefill).
+        if (!neural_->on_window_context(stream_id, nullptr, &in.anchor_token, 1, in.pos0 + in.n_new, err,
+                                        in.ring)) {
+            return false;
+        }
         st.ngram_ids.assign(tmp_ids, tmp_ids + got_ngram);
         // v0.3.3 Stage A 3a-d: Tier 1 (fast skip) reports its own observed-acceptance EWMA instead of
         // the unearned 1.0f when opened with the SpecPilot posture; SpecPilot-off keeps 1.0f as shipped.

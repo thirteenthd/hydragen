@@ -71,6 +71,15 @@ foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.
     add_executable(hydragen_serve src/hydragen/hydragen_serve.cpp)
     target_include_directories(hydragen_serve PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(hydragen_serve PRIVATE hydragen_v2_core strata_artifact ${_strata_gpu_runtime_target})
+    if(UNIX AND NOT APPLE)
+      # Relocatable runtime library search path: RUNPATH "$ORIGIN;$ORIGIN/lib".
+      # Leave BUILD_WITH_INSTALL_RPATH unset so dev/source builds keep toolkit paths appended;
+      # release package builds pass -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON.
+      set_target_properties(hydragen_serve PROPERTIES
+        BUILD_RPATH "$ORIGIN;$ORIGIN/lib"
+        INSTALL_RPATH "$ORIGIN;$ORIGIN/lib")
+      target_link_options(hydragen_serve PRIVATE -Wl,--enable-new-dtags)
+    endif()
   endif()
 
   # The standalone test + microbench binary (§306 M0).  GPU runs are taken by hand under ~/g9/bench.lock, so

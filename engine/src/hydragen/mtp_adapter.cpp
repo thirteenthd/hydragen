@@ -657,6 +657,14 @@ bool mtp_name_map_check(const MtpGeometry& g, const std::string& prefix, std::ve
 
 // ------------------------------------------------------------------ the adapter's state
 
+namespace {
+constexpr const char* kMtpUnitSyntheticPath = "__hydragen_mtp_unit_synthetic__";
+MtpAdapter::Impl*& unit_active_impl() {
+    static MtpAdapter::Impl* p = nullptr;
+    return p;
+}
+}  // namespace
+
 struct MtpAdapter::Impl {
     // ---- telemetry (the dflash2 law, ruling iii): per-stream miss EWMA on the bound-stream map.
     std::unordered_map<int64_t, double> streams;
@@ -712,6 +720,7 @@ struct MtpAdapter::Impl {
     void* page_table = nullptr;  // identity [kMtpKvCap] int32 (page_size 1)
     cudaStream_t own_stream = nullptr;
     DevAlloc dev;
+    bool unit_no_kernels = false;  // unit-test synthetic open only (never set in production)
 
     // ---- per-stream state
     struct StreamState {
@@ -785,13 +794,12 @@ struct MtpAdapter::Impl {
         int64_t pending_n = 0;
         uint64_t vram = 0;
 
-        // Frees every per-stream allocation.  The arena covers gr_base and every carve (a second
-        // cudaFree of gr_base would be a double free); the K/V pools and the staging ring were raw
+        // Frees every per-stream allocation.  The arena covers gr_base, pre_taps, and every carve (a
+        // second cudaFree of an arena-owned pointer would be a double free); the K/V pools were raw
         // cudaMalloc, the staging buffers cudaHostAlloc.
         ~StreamState() {
             if (k_pool) cudaFree(k_pool);
             if (v_pool) cudaFree(v_pool);
-            if (pre_taps) cudaFree(pre_taps);
             arena.release();
             for (void* p : {(void*)h_tok,   (void*)h_step,      (void*)h_pos,        (void*)h_step_attn,
                             (void*)h_ids_attn, (void*)h_out, (void*)h_prob})
@@ -817,6 +825,7 @@ struct MtpAdapter::Impl {
         if (experts_host) cudaFreeHost(experts_host);
         if (own_stream) cudaStreamDestroy(own_stream);
         dev.release();
+        if (unit_no_kernels && unit_active_impl() == this) unit_active_impl() = nullptr;
     }
 };
 
@@ -881,6 +890,30 @@ bool MtpAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
     if (!cfg.geometry) {
         err = "mtp: target RuntimeGeometry is required";
         return false;
+    }
+    if (cfg.model_path == kMtpUnitSyntheticPath && cfg.target_shards.empty() && !cfg.native_embed &&
+        !cfg.native_head) {
+        if (!mtp_geometry_from_runtime(*cfg.geometry, impl_->geo, err)) return false;
+        impl_->vocab = cfg.geometry->vocab_size;
+        impl_->trunk_layers = cfg.geometry->n_layers - 1;
+        impl_->device = cfg.device;
+        if (cudaSetDevice(cfg.device) != cudaSuccess) {
+            err = cuda_err("mtp: cudaSetDevice");
+            return false;
+        }
+        if (cudaStreamCreate(&impl_->own_stream) != cudaSuccess) {
+            err = cuda_err("mtp: cudaStreamCreate");
+            return false;
+        }
+        const MtpGeometry& g = impl_->geo;
+        impl_->gs = strata::kernels::GrShapes{g.n_embd, g.hc, g.hc_lr};
+        impl_->qs = mtp_kernel_shapes(*cfg.geometry, g);
+        impl_->rope = rope_scaling();
+        if (cfg.geometry->rope_freq_base > 0.0) impl_->rope.freq_base = cfg.geometry->rope_freq_base;
+        impl_->unit_no_kernels = true;
+        unit_active_impl() = impl_.get();
+        open_ = true;
+        return true;
     }
     if (!cfg.native_embed || !cfg.native_head) {
         err = "mtp: target NativeEmbed and NativeHead handles are required (token_embd/output stay with the trunk;"
@@ -1672,10 +1705,34 @@ bool MtpAdapter::begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int
     const int64_t m = (int64_t)std::min<size_t>((size_t)n_tokens, st.transcript.size());
     while (lcp < m && prompt_tokens[(size_t)lcp] == st.transcript[(size_t)lcp]) ++lcp;
     if (lcp > 0) {
+        if (st.ring_last >= lcp) {
+            const int64_t ring_lo = st.ring_last - st.ring_valid + 1;
+            if (lcp - 1 < ring_lo) {
+                mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty,
+                                         st.transcript);
+                st.transcript.assign(prompt_tokens, prompt_tokens + n_tokens);
+                impl_->turn_resets += 1;
+                return false;
+            }
+            st.ring_last = lcp - 1;
+            st.ring_valid = st.ring_last - ring_lo + 1;
+            if (st.pre_last >= lcp) {
+                if (st.pre_base >= lcp) {
+                    st.pre_base = -1;
+                    st.pre_last = -1;
+                    st.feed_dirty = false;
+                } else {
+                    st.pre_last = lcp - 1;
+                }
+            }
+        }
+        st.transcript.resize((size_t)lcp);
+        st.transcript.insert(st.transcript.end(), prompt_tokens + lcp, prompt_tokens + n_tokens);
         impl_->ring_adopts += 1;
         return true;
     }
     mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty, st.transcript);
+    st.transcript.assign(prompt_tokens, prompt_tokens + n_tokens);
     impl_->turn_resets += 1;
     return false;
 }
@@ -1731,8 +1788,8 @@ bool mtp_feed_taps(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, cons
             st.pre_base = std::min(st.pre_base, src);
         st.pre_last = std::max(st.pre_last, pos0 + n_tokens - 1);
         st.feed_dirty = true;
+        im.ctx_rows += n_tokens;
     }
-    im.ctx_rows += n_tokens;
     return true;
 }
 
@@ -1986,6 +2043,12 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
     // Rin rows are the staged taps at the cells' ring slots; the tokens come from the transcript, and
     // a cell the feeds never named a token for refuses BY NAME.
     if (st.feed_dirty) {
+        const int64_t seed_prev_last = st.ring_last;
+        const int64_t seed_prev_valid = st.ring_valid;
+        auto restore_seed_ring = [&]() {
+            st.ring_last = seed_prev_last;
+            st.ring_valid = seed_prev_valid;
+        };
         const int64_t s0 = std::max(st.pre_base, st.ring_last + 1);
         const int64_t s1 = std::min(st.pre_last, in.pos0 - 1);
         if (s0 <= s1) {
@@ -1995,6 +2058,7 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
                 return false;
             }
             if (!ring_advance(s0, s1)) {
+                restore_seed_ring();
                 err = "mtp: the staged tap feed does not continue the K/V ring (a gap or a recycled slot)";
                 return false;
             }
@@ -2008,6 +2072,7 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
                 for (int i = 0; i < nc; ++i) {
                     const int64_t cell = c + i;
                     if ((size_t)cell >= st.transcript.size()) {
+                        restore_seed_ring();
                         err = "mtp: the token at cell " + std::to_string(cell) +
                               " was never fed (the transcript does not cover it)";
                         return false;
@@ -2021,12 +2086,16 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
                 }
                 if (cudaMemcpyAsync(st.tok_dev, st.h_tok, (size_t)nc * 4, cudaMemcpyHostToDevice, cs) !=
                     cudaSuccess) {
+                    restore_seed_ring();
                     err = cuda_err("mtp: seed token staging");
                     return false;
                 }
                 broadcast_streams((const float*)st.pre_taps + (size_t)(c % kMtpAttnWindow) * N, st.Rin, N,
                                   (int)HC, nc, cs);
-                if (!mtp_front(*impl_, st, nc, st.h_step, st.h_pos, cs, err)) return false;
+                if (!impl_->unit_no_kernels && !mtp_front(*impl_, st, nc, st.h_step, st.h_pos, cs, err)) {
+                    restore_seed_ring();
+                    return false;
+                }
                 c += chunk;
             }
         }
@@ -2045,7 +2114,27 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
         st.h_tok[t] = st.transcript[(size_t)cell];
     }
     st.h_tok[in.n_new] = in.anchor_token;
-    if (!ring_advance(a, W)) {
+    if (st.transcript.size() < (size_t)(P + 1)) st.transcript.resize((size_t)(P + 1), 0);
+    st.transcript[(size_t)P] = in.anchor_token;
+
+    // Advance only the committed range [a .. P-1] permanently; advance the speculative range [P .. W]
+    // temporarily for staging and kernel launch, then rewind to committed_last/committed_valid before
+    // returning true (or restore prev_last/prev_valid on any early error return).
+    const int64_t prev_last = st.ring_last;
+    const int64_t prev_valid = st.ring_valid;
+    auto restore_ring_err = [&]() {
+        st.ring_last = prev_last;
+        st.ring_valid = prev_valid;
+    };
+    if (!ring_advance(a, P - 1)) {
+        restore_ring_err();
+        err = "mtp: the round's cells do not continue the K/V ring (a gap or a recycled slot)";
+        return false;
+    }
+    const int64_t committed_last = st.ring_last;
+    const int64_t committed_valid = st.ring_valid;
+    if (!ring_advance(P, W)) {
+        restore_ring_err();
         err = "mtp: the round's cells do not continue the K/V ring (a gap or a recycled slot)";
         return false;
     }
@@ -2079,15 +2168,25 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
     // the front by then), and the chain's argmax/sampler output always lands at ids[0].
     // H2D the round's small staging.
     if (cudaMemcpyAsync(st.tok_dev, st.h_tok, (size_t)T * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+        restore_ring_err();
         err = cuda_err("mtp: token staging");
         return false;
     }
     {
         int32_t row_host[2] = {(int32_t)(T - 1), 0};
         if (cudaMemcpyAsync(st.row_dev, row_host, 8, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            restore_ring_err();
             err = cuda_err("mtp: row staging");
             return false;
         }
+    }
+    if (impl_->unit_no_kernels) {
+        st.pending_n = max_steps;
+        impl_->rounds += 1;
+        impl_->proposed += max_steps;
+        st.ring_last = committed_last;
+        st.ring_valid = committed_valid;
+        return true;
     }
     // The front cells' Rin_: the tap broadcast (row t = dev_tap_row[t]; the anchor = the LAST committed
     // row's tap - the anchor's own tap is not in the feed, per the serve contract).
@@ -2096,28 +2195,38 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
                       N, (int)HC, 1, cs);
 
     // ---- the round: one front pass over the T cells, then the full layer at the anchor, then the chain.
-    if (!mtp_front(*impl_, st, T, st.h_step, st.h_pos, cs, err)) return false;
+    if (!mtp_front(*impl_, st, T, st.h_step, st.h_pos, cs, err)) {
+        restore_ring_err();
+        return false;
+    }
     if (T > 1) {
         // The anchor's intermediates to row 0 (the shipped capture_round's copy + re-quantize).
         copy_row_to_first(st.row_dev, st.R0, HCN, st.inj, (int64_t)HC, st.mixed, N, cs);
         native_quantize_q8_1(st.mixed, st.xq, (int)N, 1, cs);
     }
-    if (!mtp_rest(*impl_, st, st.h_pos + (size_t)(T - 1) * NH, st.h_step_attn, st.h_ids_attn, cs, err))
+    if (!mtp_rest(*impl_, st, st.h_pos + (size_t)(T - 1) * NH, st.h_step_attn, st.h_ids_attn, cs, err)) {
+        restore_ring_err();
         return false;
+    }
     // Draft 0 to the mapped output + the chain's next input seeded from the anchor's final residual.
     mtp_select(st.R0, HCN, st.out_ids_dev, st.row_dev + 1, st.Rin, st.tok_dev, st.h_out, 0, cs, st.probs_dev,
                st.h_prob);
     for (int j = 1; j < max_steps; ++j) {
         const int row = (int)(T - 1 + j);  // the chain cell P+j's staging row
-        if (!mtp_front(*impl_, st, 1, st.h_step + (size_t)row * 4, st.h_pos + (size_t)row * NH, cs, err))
+        if (!mtp_front(*impl_, st, 1, st.h_step + (size_t)row * 4, st.h_pos + (size_t)row * NH, cs, err)) {
+            restore_ring_err();
             return false;
+        }
         if (!mtp_rest(*impl_, st, st.h_pos + (size_t)row * NH, st.h_step_attn + (size_t)j * 4,
-                      st.h_ids_attn + (size_t)j * kMtpAttnWindow, cs, err))
+                      st.h_ids_attn + (size_t)j * kMtpAttnWindow, cs, err)) {
+            restore_ring_err();
             return false;
+        }
         mtp_select(st.R0, HCN, st.out_ids_dev, st.row_dev + 1, st.Rin, st.tok_dev, st.h_out, j, cs, st.probs_dev,
                    st.h_prob);
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) {
+        restore_ring_err();
         err = cuda_err("mtp: the draft chain");
         return false;
     }
@@ -2125,6 +2234,8 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
     impl_->rounds += 1;
     impl_->proposed += max_steps;
     impl_->ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.ring_last = committed_last;
+    st.ring_valid = committed_valid;
     return true;
 }
 
@@ -2151,8 +2262,18 @@ int64_t MtpAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, float* out
 void MtpAdapter::on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted,
                                     const int32_t* committed_tokens, int64_t n_committed,
                                     int64_t pos_first_emitted, int ring) {
-    (void)stream_id; (void)proposed; (void)committed_tokens; (void)n_committed; (void)pos_first_emitted; (void)ring;
+    (void)proposed; (void)ring;
     impl_->accepted += accepted;
+    if (open_ && committed_tokens && n_committed > 0 && pos_first_emitted >= 0) {
+        auto it = impl_->states.find(stream_id);
+        if (it != impl_->states.end()) {
+            auto& st = it->second;
+            const size_t need = (size_t)(pos_first_emitted + n_committed);
+            if (st.transcript.size() < need) st.transcript.resize(need, 0);
+            for (int64_t i = 0; i < n_committed; ++i)
+                st.transcript[(size_t)(pos_first_emitted + i)] = committed_tokens[i];
+        }
+    }
 }
 
 uint64_t MtpAdapter::vram_bytes() const {
@@ -2196,6 +2317,37 @@ MtpCensusFacts MtpAdapter::mtp_census() const {
 
 void register_mtp_drafter() {
     DrafterRegistry::instance().register_drafter("mtp", []() { return std::make_unique<MtpAdapter>(); });
+}
+
+bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base,
+                               int64_t& pre_last, bool& feed_dirty, std::vector<int32_t>& transcript) {
+    MtpAdapter::Impl* im = unit_active_impl();
+    if (!im) return false;
+    auto it = im->states.find(stream_id);
+    if (it == im->states.end()) return false;
+    const auto& st = it->second;
+    ring_last = st.ring_last;
+    ring_valid = st.ring_valid;
+    pre_base = st.pre_base;
+    pre_last = st.pre_last;
+    feed_dirty = st.feed_dirty;
+    transcript = st.transcript;
+    return true;
+}
+
+bool mtp_unit_set_ring_state(int64_t stream_id, int64_t ring_last, int64_t ring_valid, int64_t pre_base,
+                             int64_t pre_last, bool feed_dirty) {
+    MtpAdapter::Impl* im = unit_active_impl();
+    if (!im) return false;
+    auto it = im->states.find(stream_id);
+    if (it == im->states.end()) return false;
+    auto& st = it->second;
+    st.ring_last = ring_last;
+    st.ring_valid = ring_valid;
+    st.pre_base = pre_base;
+    st.pre_last = pre_last;
+    st.feed_dirty = feed_dirty;
+    return true;
 }
 
 }  // namespace hydragen
