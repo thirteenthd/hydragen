@@ -433,6 +433,169 @@ class HardwarePolicyAndValidationTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def _start_verify_stub(self):
+        seen_models: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = json.dumps({"loaded": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    n = int(self.headers.get("Content-Length", "0"))
+                    req = json.loads(self.rfile.read(n).decode("utf-8"))
+                    seen_models.append(str(req.get("model", "")))
+                    body = json.dumps({"choices": [{"message": {"role": "assistant", "content": "OK"}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, port, seen_models
+
+    def _copy_configure_into_fake_repo(self, base: Path) -> tuple[Path, Path, Path]:
+        fake_repo = base / "repo"
+        fake_tools = fake_repo / "engine" / "tools"
+        fake_tools.mkdir(parents=True)
+        fake_script = fake_tools / "configure.py"
+        shutil.copy2(TOOLS_DIR / "configure.py", fake_script)
+        return fake_repo, fake_script, fake_repo / "hydragen.json"
+
+    def test_verify_default_config_resolves_to_repo_root(self):
+        srv, port, seen_models = self._start_verify_stub()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                fake_repo, fake_script, default_cfg = self._copy_configure_into_fake_repo(Path(td))
+                r_miss = subprocess.run(
+                    [sys.executable, str(fake_script), "--verify", "--verify-timeout", "5"],
+                    cwd=str(fake_repo), capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(r_miss.returncode, 2, r_miss.stdout + "\n" + r_miss.stderr)
+                self.assertEqual(
+                    r_miss.stderr.strip(),
+                    f"configure.py: config file not found: {default_cfg}",
+                )
+
+                default_cfg.write_text(
+                    json.dumps({"host": "127.0.0.1", "port": port, "model_name": "repo-default-model"}),
+                    encoding="utf-8",
+                )
+                r_ok = subprocess.run(
+                    [sys.executable, str(fake_script), "--verify", "--verify-timeout", "5"],
+                    cwd=str(fake_repo), capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + "\n" + r_ok.stderr)
+                self.assertIn("verify OK", r_ok.stdout)
+                self.assertIn(str(default_cfg), r_ok.stdout)
+                self.assertEqual(seen_models, ["repo-default-model"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_verify_explicit_config_overrides_default(self):
+        srv, port, seen_models = self._start_verify_stub()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                fake_repo, fake_script, default_cfg = self._copy_configure_into_fake_repo(base)
+                default_cfg.write_text(
+                    json.dumps({"host": "127.0.0.1", "port": port, "model_name": "default-should-not-win"}),
+                    encoding="utf-8",
+                )
+                explicit_cfg = base / "explicit.json"
+                explicit_cfg.write_text(
+                    json.dumps({"host": "127.0.0.1", "port": port, "model_name": "explicit-model"}),
+                    encoding="utf-8",
+                )
+                r_ok = subprocess.run(
+                    [sys.executable, str(fake_script), "--verify", "--config", str(explicit_cfg), "--verify-timeout", "5"],
+                    cwd=str(fake_repo), capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + "\n" + r_ok.stderr)
+                self.assertEqual(
+                    r_ok.stdout.strip(),
+                    f"verify OK: http://127.0.0.1:{port} model=explicit-model choices=1",
+                )
+                self.assertEqual(seen_models, ["explicit-model"])
+
+                missing_explicit = str(base / "no-such-config.json")
+                r_miss = subprocess.run(
+                    [sys.executable, str(fake_script), "--verify", "--config", missing_explicit, "--verify-timeout", "5"],
+                    cwd=str(fake_repo), capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(r_miss.returncode, 2, r_miss.stdout + "\n" + r_miss.stderr)
+                self.assertEqual(
+                    r_miss.stderr.strip(),
+                    f"configure.py: config file not found: {missing_explicit}",
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_verify_default_config_ignores_cwd(self):
+        srv, port, seen_models = self._start_verify_stub()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                fake_repo, fake_script, default_cfg = self._copy_configure_into_fake_repo(base)
+                other_cwd = base / "other_cwd"
+                other_cwd.mkdir()
+                decoy_cfg = other_cwd / "hydragen.json"
+                decoy_cfg.write_text(
+                    json.dumps({"host": "127.0.0.1", "port": port, "model_name": "cwd-decoy-model"}),
+                    encoding="utf-8",
+                )
+
+                # With repo-root hydragen.json absent, a decoy in cwd must not be picked up.
+                r_miss = subprocess.run(
+                    [sys.executable, str(fake_script), "--verify", "--verify-timeout", "5"],
+                    cwd=str(other_cwd), capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(r_miss.returncode, 2, r_miss.stdout + "\n" + r_miss.stderr)
+                self.assertEqual(
+                    r_miss.stderr.strip(),
+                    f"configure.py: config file not found: {default_cfg}",
+                )
+                self.assertEqual(seen_models, [])
+
+                # With repo-root hydragen.json present, cwd decoy is still ignored.
+                default_cfg.write_text(
+                    json.dumps({"host": "127.0.0.1", "port": port, "model_name": "repo-root-model"}),
+                    encoding="utf-8",
+                )
+                r_ok = subprocess.run(
+                    [sys.executable, str(fake_script), "--verify", "--verify-timeout", "5"],
+                    cwd=str(other_cwd), capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + "\n" + r_ok.stderr)
+                self.assertIn("verify OK", r_ok.stdout)
+                self.assertIn(str(default_cfg), r_ok.stdout)
+                self.assertNotIn(str(decoy_cfg), r_ok.stdout)
+                self.assertEqual(seen_models, ["repo-root-model"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 class ReconfigureAndPrebuiltTests(unittest.TestCase):
     """Exercise --reconfigure, model switching, prebuilt build-release/ contract, and scrub."""

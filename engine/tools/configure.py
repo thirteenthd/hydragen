@@ -32,6 +32,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG_PATH = REPO_ROOT / "hydragen.json"
+
 MIB_BYTES = 1024 * 1024
 GIB_BYTES = 1024 * 1024 * 1024
 TIER_100B_MIN_SHARD_BYTES = 32 * GIB_BYTES
@@ -783,13 +786,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.verify:
-        if not args.config:
-            print("configure.py: --verify requires --config <path>", file=sys.stderr)
+        using_default_config = not args.config
+        cfg_path = DEFAULT_CONFIG_PATH if using_default_config else Path(args.config)
+        cfg_label = str(cfg_path) if using_default_config else args.config
+        if not cfg_path.is_file():
+            print(f"configure.py: config file not found: {cfg_label}", file=sys.stderr)
             return 2
-        if not Path(args.config).is_file():
-            print(f"configure.py: config file not found: {args.config}", file=sys.stderr)
-            return 2
-        ok, msg = verify_server(args.config, timeout_sec=args.verify_timeout)
+        ok, msg = verify_server(cfg_path, timeout_sec=args.verify_timeout)
+        if using_default_config:
+            msg = f"{msg} config={cfg_label}"
         print(msg, file=(sys.stdout if ok else sys.stderr))
         return 0 if ok else 1
 
