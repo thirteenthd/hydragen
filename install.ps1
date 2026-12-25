@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 HydraGen first-time installer (Windows 10/11, NVIDIA CUDA).
 
@@ -21,7 +21,7 @@ tokenizer).  -Gguf PATH overrides a preset for any other model.
 .\install.ps1 -DryRun
 #>
 param(
-  [string]$Model = "qwen3.8-flash-next-iq3_xxs",
+  [string]$Model = "",
   [string]$ModelDir = "",
   [string]$Gguf = "",
   [string]$Pack = "",
@@ -34,11 +34,16 @@ param(
   [string]$DraftModel = "",
   [switch]$DownloadModels,
   [string]$CudaArch = "",
+  [string]$Gpu = "",
+  [switch]$Reconfigure,
   [string]$HostAddr = "127.0.0.1",
   [int]$Port = 8080,
   [switch]$Lan,
   [string]$ConfigPath = "",
   [switch]$OverwriteConfig,
+  [switch]$BuildFromSource,
+  [string]$ReleaseTag = "",
+  [string]$PrebuiltUrl = "",
   [switch]$DryRun
 )
 
@@ -52,10 +57,142 @@ if (-not [System.IO.Path]::IsPathRooted($ModelDir)) { $ModelDir = Join-Path $Rep
 if (-not $ConfigPath) { $ConfigPath = Join-Path $RepoDir "hydragen.json" }
 if (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path $RepoDir $ConfigPath }
 
+# ------------------------------------------------------------------ -Reconfigure (no rebuild)
+if ($Reconfigure) {
+  $VenvPyRc = Join-Path $RepoDir ".venv\Scripts\python.exe"
+  $CfgPyRc = $null
+  $IsPyLauncherRc = $false
+  if (Test-Path $VenvPyRc) {
+    $CfgPyRc = $VenvPyRc
+  } else {
+    foreach ($cand in @("py", "python")) {
+      $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+      if ($cmd) {
+        $CfgPyRc = $cmd.Source
+        $IsPyLauncherRc = ($cand -eq "py")
+        break
+      }
+    }
+  }
+  if (-not $CfgPyRc) {
+    Write-Error "install.ps1: Python not found; cannot run engine\tools\configure.py"
+  }
+  $rcArgs = @()
+  if ($IsPyLauncherRc) { $rcArgs += "-3" }
+  $rcArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--config", $ConfigPath)
+  if ($Model) { $rcArgs += @("--model", $Model) }
+  if ($Gguf) { $rcArgs += @("--gguf", $Gguf) }
+  if ($ExpertProfile) { $rcArgs += @("--expert-profile", $ExpertProfile) }
+  if ($ModelDir -and $PSBoundParameters.ContainsKey("ModelDir")) { $rcArgs += @("--model-dir", $ModelDir) }
+  if ($Gpu -ne "") { $rcArgs += @("--gpu", $Gpu) }
+  if ($DryRun) { $rcArgs += "--dry-run" }
+  Write-Host "install.ps1: Reconfiguring $ConfigPath (no rebuild) ..."
+  & $CfgPyRc @rcArgs
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "install.ps1: configure.py failed with exit code $LASTEXITCODE"
+  }
+  exit 0
+}
+
+# ------------------------------------------------------------------ hardware auto-detection
+# Probe GPU VRAM/CC and host RAM before preset resolution so `auto` selects the preset by VRAM.
+$GpuIndex = 0
+$GpuName = ""
+$VramMib = 0
+$ComputeCap = ""
+$DisplayActive = ($env:HYDRAGEN_DETECT_DISPLAY_ACTIVE -eq "1")
+if ($Gpu -ne "") {
+  $GpuIndex = [int]$Gpu
+}
+
+if ($env:HYDRAGEN_DETECT_VRAM_MIB) {
+  $VramMib = [int]$env:HYDRAGEN_DETECT_VRAM_MIB
+  if ($env:HYDRAGEN_DETECT_CC) { $ComputeCap = $env:HYDRAGEN_DETECT_CC }
+} else {
+  $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+  if (-not $smi) { $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue }
+  if ($smi) {
+    $lines = @(& $smi.Source --query-gpu=index,name,memory.total,compute_cap,display_active --format=csv,noheader,nounits 2>$null | Where-Object { $_ -and ($_ -match ',') })
+    $best = $null
+    if ($Gpu -ne "") {
+      $best = $lines | Where-Object { (($_ -split ',')[0].Trim()) -eq "$GpuIndex" } | Select-Object -First 1
+    } else {
+      $best = $lines | Sort-Object { [int](($_ -split ',')[2].Trim()) } -Descending | Select-Object -First 1
+    }
+    if ($best) {
+      $parts = $best -split ','
+      $GpuIndex = [int]($parts[0].Trim())
+      $GpuName = $parts[1].Trim()
+      $VramMib = [int]($parts[2].Trim())
+      $ComputeCap = $parts[3].Trim()
+      if ((-not $env:HYDRAGEN_DETECT_DISPLAY_ACTIVE) -and ($parts.Count -ge 5) -and ($parts[4].Trim().ToLowerInvariant() -eq "enabled")) {
+        $DisplayActive = $true
+      }
+    }
+  }
+}
+
+function Resolve-CudaArch {
+  param([string]$ComputeCap)
+  switch ($ComputeCap) {
+    "8.0"  { return "80-real" }
+    "8.6"  { return "86-real" }
+    "8.9"  { return "89-real" }
+    "9.0"  { return "90-real" }
+    "12.0" { return "120-real" }
+    default {
+      if ($ComputeCap -match '^(8|9|1[0-9])\.[0-9]+$') {
+        return ($ComputeCap -replace '\.', '') + "-real"
+      }
+      return "86-real"
+    }
+  }
+}
+
+if ($CudaArch) {
+  $Arch = $CudaArch
+} elseif ($env:HYDRAGEN_CUDA_ARCH) {
+  $Arch = $env:HYDRAGEN_CUDA_ARCH
+} elseif ($ComputeCap) {
+  $Arch = Resolve-CudaArch $ComputeCap
+} else {
+  $Arch = "86-real"
+}
+
+if ($VramMib -ge 20000) {
+  $VramReserveMib = 512
+  $ProfileTag = "Profile B (24 GB+ VRAM)"
+} else {
+  $VramReserveMib = 1536
+  $ProfileTag = "Profile A (12-16 GB VRAM)"
+}
+
+$RamMib = 0
+if ($env:HYDRAGEN_DETECT_RAM_MIB) {
+  $RamMib = [int]$env:HYDRAGEN_DETECT_RAM_MIB
+} else {
+  $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+  if ($cs -and $cs.TotalPhysicalMemory) {
+    $RamMib = [int]([math]::Floor($cs.TotalPhysicalMemory / 1MB))
+  }
+}
+
 # ------------------------------------------------------------------ model preset resolution
 # HfRepo / HfInclude are the published shards; the on-disk layout mirrors docs/MODELS.md and the
-# live ms01 tree: <model-dir>\models\<tier>\<tier>\<shards> for pack presets, and
+# standard layout: <model-dir>\models\<tier>\<tier>\<shards> for pack presets, and
 # <model-dir>\<ggufRel>\<tier>\<shards> for the direct-GGUF presets.
+# Keeps a fresh -Model auto install on a direct 2-shard GGUF (zero pack step, embedded MTP + ngram)
+# on both 12-16 GB and 24 GB+ GPUs, including 24 GB / 32 GB RAM hosts. Flash-Next stays explicit.
+$ModelOmitted = (-not $Model)
+$ModelAuto = $false
+if ($ModelOmitted -or $Model.ToLowerInvariant() -eq "auto") {
+  $ModelAuto = $true
+  if ($VramMib -ge 20000) {
+    $Model = "qwen4-35b-a3b-ud-q4_k_xl"
+  } else {
+    $Model = "qwen4-35b-a3b-ud-iq3_xxs"
+  }
+}
 $Preset = ""
 $Mode = "pack"            # pack = --pack/--native/--ple-gguf ; gguf = direct --gguf
 $Tier = ""
@@ -105,8 +242,8 @@ switch ($Model.ToLowerInvariant()) {
 }
 
 # The short tier names and family names still resolve, but they are ambiguous now that two model
-# families ship: say which canonical preset they landed on.
-if ($Model.ToLowerInvariant() -ne $Preset) {
+# families ship: say which canonical preset they landed on. Never warn for auto or omitted -Model.
+if ((-not $ModelAuto) -and (-not $ModelOmitted) -and ($Model.ToLowerInvariant() -ne $Preset)) {
   Write-Host "install.ps1: note: -Model $Model is a compatibility alias for '$Preset'; prefer the full name."
 }
 
@@ -155,98 +292,118 @@ if (-not $DraftModel -and $Drafter -ne "none") {
   if ($cands) { $DraftModel = $cands[0] }
 }
 if ($DraftModel -and $Drafter -eq "auto") { $Drafter = "hybrid" }
+$DraftVocab = ""
+if ($DraftModel -and ($VramMib -ge 16000)) {
+  $dvCand = Join-Under (Split-Path -Parent $DraftModel) "draft_vocab.bin"
+  if (Test-PathSafe $dvCand) { $DraftVocab = $dvCand }
+}
 
 $BuildDir = Join-Path $RepoDir "build-release"
 $BinPath = Join-Path $BuildDir "hydragen_serve.exe"
+$UsedPrebuilt = $false
 $ParkDir = Join-Path $RepoDir "park-disk"
 $LogDir = Join-Path $RepoDir "logs"
 $LogFile = Join-Path $LogDir "hydragen-serve.log"
 
-function Resolve-CudaArch {
-  param([string]$ComputeCap)
-  switch ($ComputeCap) {
-    "8.0"  { return "80-real" }
-    "8.6"  { return "86-real" }
-    "8.9"  { return "89-real" }
-    "9.0"  { return "90-real" }
-    "12.0" { return "120-real" }
-    default {
-      if ($ComputeCap -match '^(8|9|1[0-9])\.[0-9]+$') {
-        return ($ComputeCap -replace '\.', '') + "-real"
-      }
-      return "86-real"
+# Prebuilt release asset naming (matches docs/archive/CHANGES-pre-rewrite.md §171 and release SOP).
+if (-not $ReleaseTag) {
+  if ($env:HYDRAGEN_RELEASE_TAG) {
+    $ReleaseTag = $env:HYDRAGEN_RELEASE_TAG
+  } else {
+    $hgVer = "0.3.3"
+    $cmPath = Join-Path $RepoDir "engine\CMakeLists.txt"
+    if (Test-Path $cmPath) {
+      $verLine = Get-Content $cmPath | Where-Object { $_ -match '^set\(HYDRAGEN_VERSION "([^"]+)"\)' } | Select-Object -First 1
+      if ($verLine) { $hgVer = $matches[1] }
+    }
+    $ReleaseTag = "v$hgVer"
+  }
+}
+$PrebuiltAsset = "hydragen-windows-cuda-x86_64.zip"
+if (-not $PrebuiltUrl) {
+  if ($env:HYDRAGEN_RELEASE_BASE_URL) {
+    $PrebuiltUrl = $env:HYDRAGEN_RELEASE_BASE_URL
+  } elseif ($env:HYDRAGEN_PREBUILT_URL) {
+    $PrebuiltUrl = $env:HYDRAGEN_PREBUILT_URL
+  } else {
+    $PrebuiltUrl = "https://github.com/thirteenthd/hydragen/releases/download/$ReleaseTag"
+  }
+}
+$PrebuiltUrl = $PrebuiltUrl.TrimEnd('/')
+
+# ------------------------------------------------------------------ host policy (configure.py)
+# Single source of truth: delegate HG_HOST_EXPERT_*, STRATA_ARENA_PIN_GIB, --vram-reserve-mib,
+# --park-budget, and explicit STRP validation to engine\tools\configure.py.
+$ExpertMode = ""
+$ExpertPinMib = ""
+$ArenaPinGib = ""
+$ParkBudgetBytes = "17179869184"
+$VenvPyProbe = Join-Path $RepoDir ".venv\Scripts\python.exe"
+$CfgPyHost = $null
+$CfgPyIsLauncher = $false
+if (Test-Path $VenvPyProbe) {
+  $CfgPyHost = $VenvPyProbe
+} else {
+  foreach ($cand in @("py", "python")) {
+    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+    if ($cmd) {
+      $CfgPyHost = $cmd.Source
+      $CfgPyIsLauncher = ($cand -eq "py")
+      break
+    }
+  }
+}
+if ($CfgPyHost) {
+  if ($ExpertProfile) {
+    $valArgs = @()
+    if ($CfgPyIsLauncher) { $valArgs += "-3" }
+    $valArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--validate-expert-profile", $ExpertProfile)
+    & $CfgPyHost @valArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Error "install.ps1: invalid -ExpertProfile '$ExpertProfile' (failed STRP header validation)"
+    }
+  }
+  $vrArgs = @()
+  if ($CfgPyIsLauncher) { $vrArgs += "-3" }
+  $vrArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--vram-reserve", "--vram-mib", "$VramMib", "--platform", "windows")
+  if ($DisplayActive) { $vrArgs += "--display-active" }
+  $vrOut = (& $CfgPyHost @vrArgs)
+  if ($LASTEXITCODE -eq 0 -and $vrOut) { $VramReserveMib = [int]("$vrOut".Trim()) }
+
+  $pbArgs = @()
+  if ($CfgPyIsLauncher) { $pbArgs += "-3" }
+  $pbArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--park-budget", "--park-dir", $ParkDir)
+  $pbOut = (& $CfgPyHost @pbArgs)
+  if ($LASTEXITCODE -eq 0 -and $pbOut) { $ParkBudgetBytes = "$pbOut".Trim() }
+
+  $cfgArgs = @()
+  if ($CfgPyIsLauncher) { $cfgArgs += "-3" }
+  $cfgArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--model", $ModelName, "--ram-mib", "$RamMib", "--platform", "windows", "--format", "env")
+  if ($Gguf) { $cfgArgs += @("--gguf", $Gguf) }
+  $cfgOut = & $CfgPyHost @cfgArgs
+  if ($LASTEXITCODE -eq 0 -and $cfgOut) {
+    foreach ($line in $cfgOut) {
+      if ($line -match '^HG_HOST_EXPERT_MODE=(.+)$') { $ExpertMode = $matches[1].Trim() }
+      if ($line -match '^HG_HOST_EXPERT_PIN_MIB=(.+)$') { $ExpertPinMib = $matches[1].Trim() }
+      if ($line -match '^STRATA_ARENA_PIN_GIB=(.+)$') { $ArenaPinGib = $matches[1].Trim() }
     }
   }
 }
 
-# ------------------------------------------------------------------ hardware auto-detection
-$GpuName = ""
-$VramMib = 0
-$ComputeCap = ""
-
-if ($env:HYDRAGEN_DETECT_VRAM_MIB) {
-  $VramMib = [int]$env:HYDRAGEN_DETECT_VRAM_MIB
-  if ($env:HYDRAGEN_DETECT_CC) { $ComputeCap = $env:HYDRAGEN_DETECT_CC }
-} else {
-  $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
-  if (-not $smi) { $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue }
-  if ($smi) {
-    $lines = & $smi.Source --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits 2>$null
-    $best = $lines | Where-Object { $_ -and ($_ -match ',') } |
-      Sort-Object { [int](($_ -split ',')[1].Trim()) } -Descending | Select-Object -First 1
-    if ($best) {
-      $parts = $best -split ','
-      $GpuName = $parts[0].Trim()
-      $VramMib = [int]($parts[1].Trim())
-      $ComputeCap = $parts[2].Trim()
-    }
-  }
-}
-
-if ($CudaArch) {
-  $Arch = $CudaArch
-} elseif ($env:HYDRAGEN_CUDA_ARCH) {
-  $Arch = $env:HYDRAGEN_CUDA_ARCH
-} elseif ($ComputeCap) {
-  $Arch = Resolve-CudaArch $ComputeCap
-} else {
-  $Arch = "86-real"
-}
-
-if ($VramMib -ge 20000) {
-  $VramReserveMib = 512
-  $ProfileTag = "Profile B (24 GB+ VRAM)"
-} else {
-  $VramReserveMib = 1536
-  $ProfileTag = "Profile A (12-16 GB VRAM)"
-}
-
-$RamMib = 0
-if ($env:HYDRAGEN_DETECT_RAM_MIB) {
-  $RamMib = [int]$env:HYDRAGEN_DETECT_RAM_MIB
-} else {
-  $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
-  if ($cs -and $cs.TotalPhysicalMemory) {
-    $RamMib = [int]([math]::Floor($cs.TotalPhysicalMemory / 1MB))
-  }
-}
-
-$HybridHost = $false
-$HybridPinMib = 0
-if ($RamMib -gt 0 -and $RamMib -lt 56000) {
-  $HybridHost = $true
-  $HybridPinMib = [Math]::Min(24576, [Math]::Max(8192, $RamMib - 16384))
-  $ProfileTag = "$ProfileTag + Profile C (hybrid host experts, pin=$HybridPinMib MiB)"
+if ($ExpertMode -eq "hybrid") {
+  $ProfileTag = "$ProfileTag + Profile C (hybrid host experts, pin=$ExpertPinMib MiB)"
+} elseif ($ExpertMode -eq "mmap") {
+  $ProfileTag = "$ProfileTag + Profile C (mmap host experts)"
 }
 
 Write-Host "install.ps1: Model preset -> $Preset ($Mode layout)"
 Write-Host "install.ps1: Hardware sizing -> $ProfileTag"
 if ($GpuName) {
-  Write-Host "install.ps1: GPU: $GpuName ($VramMib MiB VRAM, compute_cap=$ComputeCap) -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
+  Write-Host "install.ps1: GPU[$GpuIndex]: $GpuName ($VramMib MiB VRAM, compute_cap=$ComputeCap, display_active=$DisplayActive) -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
 } else {
-  Write-Host "install.ps1: GPU VRAM=$VramMib MiB, compute_cap=$ComputeCap -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
+  Write-Host "install.ps1: GPU[$GpuIndex] VRAM=$VramMib MiB, compute_cap=$ComputeCap, display_active=$DisplayActive -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
 }
-Write-Host "install.ps1: Host RAM: $RamMib MiB (hybrid_host_experts=$HybridHost)"
+Write-Host "install.ps1: Host RAM: $RamMib MiB (host_expert_mode=$(if ($ExpertMode) { $ExpertMode } else { 'arena' }), park_budget=$ParkBudgetBytes)"
 if ($DraftModel) {
   Write-Host "install.ps1: Drafter -> --drafter $Drafter --draft-model $DraftModel --spec $Spec"
 } else {
@@ -284,9 +441,14 @@ function New-HydraGenConfig {
   $mdFwd = $ModelDir -replace '\\', '/'
   $repoFwd = $RepoDir -replace '\\', '/'
   $envMap = [ordered]@{ "CUDA_MODULE_LOADING" = "LAZY" }
-  if ($HybridHost) {
-    $envMap["HG_HOST_EXPERT_MODE"] = "hybrid"
-    $envMap["HG_HOST_EXPERT_PIN_MIB"] = "$HybridPinMib"
+  if ($ExpertMode) {
+    $envMap["HG_HOST_EXPERT_MODE"] = $ExpertMode
+    if ($ExpertPinMib) {
+      $envMap["HG_HOST_EXPERT_PIN_MIB"] = $ExpertPinMib
+    }
+  }
+  if ($ArenaPinGib) {
+    $envMap["STRATA_ARENA_PIN_GIB"] = $ArenaPinGib
   }
 
   $argsList = [System.Collections.Generic.List[string]]::new()
@@ -303,10 +465,15 @@ function New-HydraGenConfig {
   $argsList.Add("--vram-reserve-mib"); $argsList.Add("$VramReserveMib")
   $argsList.Add("--prefill-chunk"); $argsList.Add("7168")
   $argsList.Add("--park"); $argsList.Add(($ParkDir -replace '\\', '/'))
-  $argsList.Add("--park-budget"); $argsList.Add("17179869184")
+  $argsList.Add("--park-budget"); $argsList.Add("$ParkBudgetBytes")
   if ($Drafter -ne "none") {
     $argsList.Add("--drafter"); $argsList.Add($Drafter)
-    if ($DraftModel) { $argsList.Add("--draft-model"); $argsList.Add(($DraftModel -replace '\\', '/')) }
+    if ($DraftModel) {
+      $argsList.Add("--draft-model"); $argsList.Add(($DraftModel -replace '\\', '/'))
+      if ($DraftVocab) {
+        $argsList.Add("--draft-vocab"); $argsList.Add(($DraftVocab -replace '\\', '/'))
+      }
+    }
     $argsList.Add("--spec"); $argsList.Add("$Spec")
   }
 
@@ -319,7 +486,7 @@ function New-HydraGenConfig {
     "log" = ($LogFile -replace '\\', '/')
     "host" = $HostAddr
     "port" = $Port
-    "gpu" = 0
+    "gpu" = $GpuIndex
     "open_browser" = $false
     "env" = $envMap
   }
@@ -384,9 +551,172 @@ function Write-FetchPlan {
   }
 }
 
+function Install-PrebuiltRelease {
+  if ($BuildFromSource) {
+    Write-Host "install.ps1: -BuildFromSource set; skipping prebuilt release download."
+    return $false
+  }
+  if ($CudaArch) {
+    Write-Host "install.ps1: -CudaArch '$CudaArch' passed explicitly; skipping prebuilt release download."
+    return $false
+  }
+  $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hydragen-prebuilt-" + [Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+  $archive = Join-Path $tmpDir $PrebuiltAsset
+  $manifest = Join-Path $tmpDir "SHA256SUMS.txt"
+  Write-Host "install.ps1: Checking prebuilt release asset: $PrebuiltUrl/$PrebuiltAsset -> $BuildDir"
+  try {
+    $wc = [System.Net.WebClient]::new()
+    try {
+      $wc.DownloadFile("$PrebuiltUrl/$PrebuiltAsset", $archive)
+    } finally {
+      $wc.Dispose()
+    }
+  } catch {
+    Write-Host "install.ps1: prebuilt asset unavailable ($($_.Exception.Message)); falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  # Primary checksum sidecar: SHA256SUMS.txt; fallback to SHA256SUMS only on 404 / file-not-found.
+  $gotManifest = $false
+  try {
+    $wc = [System.Net.WebClient]::new()
+    try {
+      $wc.DownloadFile("$PrebuiltUrl/SHA256SUMS.txt", $manifest)
+      $gotManifest = $true
+    } finally {
+      $wc.Dispose()
+    }
+  } catch {
+    $inner = $_.Exception
+    if ($inner.InnerException) { $inner = $inner.InnerException }
+    $isNotFound = $false
+    if ($inner -is [System.Net.WebException]) {
+      $resp = $inner.Response
+      if ($resp -is [System.Net.HttpWebResponse] -and [int]$resp.StatusCode -eq 404) { $isNotFound = $true }
+      elseif ($inner.Message -match 'Could not find file|404') { $isNotFound = $true }
+    } elseif ($inner -is [System.IO.FileNotFoundException] -or $inner.Message -match 'Could not find file') {
+      $isNotFound = $true
+    }
+    if (-not $isNotFound) {
+      Write-Host "install.ps1: SHA256SUMS.txt download failed ($($_.Exception.Message)); falling back to source build."
+      Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+      return $false
+    }
+    try {
+      $wc = [System.Net.WebClient]::new()
+      try {
+        $wc.DownloadFile("$PrebuiltUrl/SHA256SUMS", $manifest)
+        $gotManifest = $true
+      } finally {
+        $wc.Dispose()
+      }
+    } catch {
+      Write-Host "install.ps1: neither SHA256SUMS.txt nor SHA256SUMS available ($($_.Exception.Message)); falling back to source build."
+      Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+      return $false
+    }
+  }
+  if (-not $gotManifest) {
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $expected = $null
+  foreach ($line in (Get-Content -Path $manifest -ErrorAction SilentlyContinue)) {
+    if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+      $leaf = Split-Path -Leaf $matches[2].Trim()
+      if ($leaf -eq $PrebuiltAsset) {
+        $expected = $matches[1].ToLowerInvariant()
+        break
+      }
+    }
+  }
+  if (-not $expected) {
+    Write-Host "install.ps1: checksum manifest missing entry for $PrebuiltAsset; falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+  if ($actual -ne $expected) {
+    Write-Host "install.ps1: SHA-256 mismatch for $PrebuiltAsset (expected $expected, got $actual); falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $extractDir = Join-Path $tmpDir "extract"
+  try {
+    Expand-Archive -LiteralPath $archive -DestinationPath $extractDir -Force
+  } catch {
+    Write-Host "install.ps1: failed to extract $PrebuiltAsset ($($_.Exception.Message)); falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  # Flatten either flat layout or nested bin/ + lib/ layout into staging dir for build-release\.
+  $stageDir = "$BuildDir.new"
+  if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+  New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+  $srcRoot = $extractDir
+  $topEntries = @(Get-ChildItem -LiteralPath $extractDir)
+  if ($topEntries.Count -eq 1 -and $topEntries[0].PSIsContainer -and ($topEntries[0].Name -notin @("bin", "lib"))) {
+    $srcRoot = $topEntries[0].FullName
+  }
+  foreach ($item in (Get-ChildItem -LiteralPath $srcRoot)) {
+    if ($item.PSIsContainer -and ($item.Name -in @("bin", "lib"))) {
+      foreach ($sub in (Get-ChildItem -LiteralPath $item.FullName)) {
+        Copy-Item -LiteralPath $sub.FullName -Destination (Join-Path $stageDir $sub.Name) -Recurse -Force
+      }
+    } else {
+      Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $stageDir $item.Name) -Recurse -Force
+    }
+  }
+  Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+
+  $stageBin = Join-Path $stageDir "hydragen_serve.exe"
+  if (-not (Test-Path $stageBin)) {
+    Write-Host "install.ps1: prebuilt archive did not contain hydragen_serve.exe; falling back to source build."
+    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $prevDir = "$BuildDir.prev"
+  if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+  if (Test-Path $BuildDir) { Rename-Item -LiteralPath $BuildDir -NewName (Split-Path -Leaf $prevDir) }
+  try {
+    Rename-Item -LiteralPath $stageDir -NewName (Split-Path -Leaf $BuildDir)
+  } catch {
+    if (Test-Path $prevDir) { Rename-Item -LiteralPath $prevDir -NewName (Split-Path -Leaf $BuildDir) }
+    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+    Write-Host "install.ps1: failed to swap prebuilt binary into $BuildDir ($($_.Exception.Message)); falling back to source build."
+    return $false
+  }
+  if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+
+  $script:BinPath = Join-Path $BuildDir "hydragen_serve.exe"
+  $script:UsedPrebuilt = $true
+  Write-Host "install.ps1: Installed verified prebuilt binary -> $script:BinPath"
+  return $true
+}
+
 # ------------------------------------------------------------------ dry-run exit
 if ($DryRun) {
   Write-Host "=== DRY RUN (no files written, no build executed) ==="
+  if ($BuildFromSource) {
+    Write-Host "Prebuilt release check: skipped (-BuildFromSource)"
+  } elseif ($CudaArch) {
+    Write-Host "Prebuilt release check: skipped (-CudaArch $CudaArch)"
+  } else {
+    Write-Host "Prebuilt release check:"
+    Write-Host "  tag=$ReleaseTag asset=$PrebuiltAsset"
+    Write-Host "  dest=$BuildDir"
+    Write-Host "  url=$PrebuiltUrl/$PrebuiltAsset"
+    Write-Host "  manifest=$PrebuiltUrl/SHA256SUMS.txt (fallback: SHA256SUMS on 404)"
+    Write-Host "  fallback=source build (if download, SHA-256 verification, or extraction fails)"
+  }
   Write-Host ("CMake configure: `"{0}`" {1}" -f $VenvCmake, ($CmakeConfigureArgs -join " "))
   Write-Host ("CMake build: `"{0}`" {1}" -f $VenvCmake, ($CmakeBuildArgs -join " "))
   Write-Host "Generated config ($ConfigPath):"
@@ -396,31 +726,6 @@ if ($DryRun) {
     Write-FetchPlan
   }
   exit 0
-}
-
-# ------------------------------------------------------------------ CUDA & MSVC activation
-if (-not $CudaDir) {
-  Write-Error "install.ps1: no nvcc.exe found. Install a CUDA toolkit (https://developer.nvidia.com/cuda-downloads) or set CUDA_PATH."
-}
-Write-Host "install.ps1: CUDA toolkit: $CudaDir"
-
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
-  $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-  $vsPath = $null
-  if (Test-Path $vswhere) {
-    $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-  }
-  if (-not $vsPath) {
-    Write-Error "install.ps1: no MSVC C++ toolchain found. Install Visual Studio 2022 Build Tools (Microsoft.VisualStudio.Workload.VCTools)."
-  }
-  $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-  if (-not (Test-Path $vcvars)) {
-    Write-Error "install.ps1: vcvars64.bat not found under $vsPath"
-  }
-  cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
-    if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
-  }
-  Write-Host "install.ps1: Activated MSVC x64 environment ($vsPath)"
 }
 
 # ------------------------------------------------------------------ Python + self-contained .venv
@@ -447,21 +752,50 @@ if (-not (Test-Path $VenvPy)) {
 }
 & $VenvPy -m pip -q install -U pip
 if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: pip upgrade failed" }
-Write-Host "install.ps1: Installing Python runtime, monitor, and build tools into .venv ..."
+Write-Host "install.ps1: Installing Python runtime and monitor tools into .venv ..."
 & $VenvPy -m pip -q install `
   -r (Join-Path $RepoDir "engine\requirements.txt") `
-  -r (Join-Path $RepoDir "engine\requirements-monitor.txt") `
-  -r (Join-Path $RepoDir "engine\requirements-build.txt")
+  -r (Join-Path $RepoDir "engine\requirements-monitor.txt")
 if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: pip install failed" }
 
-# ------------------------------------------------------------------ canonical T=16 build
-Write-Host "install.ps1: Configuring and building hydragen_serve (T=16, CUDA arch=$Arch) ..."
-& $VenvCmake @CmakeConfigureArgs
-if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: CMake configure failed" }
-& $VenvCmake @CmakeBuildArgs
-if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: CMake build failed" }
-if (-not (Test-Path $BinPath)) { Write-Error "install.ps1: build finished but $BinPath is missing" }
-Write-Host "install.ps1: Engine built OK -> $BinPath"
+# ------------------------------------------------------------------ prebuilt release or source build
+if (-not (Install-PrebuiltRelease)) {
+  if (-not $CudaDir) {
+    Write-Error "install.ps1: no nvcc.exe found. Install a CUDA toolkit (https://developer.nvidia.com/cuda-downloads) or set CUDA_PATH."
+  }
+  Write-Host "install.ps1: CUDA toolkit: $CudaDir"
+
+  if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    $vsPath = $null
+    if (Test-Path $vswhere) {
+      $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if (-not $vsPath) {
+      Write-Error "install.ps1: no MSVC C++ toolchain found. Install Visual Studio 2022 Build Tools (Microsoft.VisualStudio.Workload.VCTools)."
+    }
+    $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+    if (-not (Test-Path $vcvars)) {
+      Write-Error "install.ps1: vcvars64.bat not found under $vsPath"
+    }
+    cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+      if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+    }
+    Write-Host "install.ps1: Activated MSVC x64 environment ($vsPath)"
+  }
+
+  Write-Host "install.ps1: Installing Python build tools into .venv ..."
+  & $VenvPy -m pip -q install -r (Join-Path $RepoDir "engine\requirements-build.txt")
+  if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: pip build-tools install failed" }
+
+  Write-Host "install.ps1: Configuring and building hydragen_serve (T=16, CUDA arch=$Arch) ..."
+  & $VenvCmake @CmakeConfigureArgs
+  if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: CMake configure failed" }
+  & $VenvCmake @CmakeBuildArgs
+  if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: CMake build failed" }
+  if (-not (Test-Path $BinPath)) { Write-Error "install.ps1: build finished but $BinPath is missing" }
+  Write-Host "install.ps1: Engine built OK -> $BinPath"
+}
 
 # ------------------------------------------------------------------ runtime dirs & config
 New-Item -ItemType Directory -Force -Path $LogDir, $ParkDir, $ModelDir | Out-Null

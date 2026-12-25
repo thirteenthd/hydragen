@@ -13,11 +13,21 @@ logs\, or models\.
 .\update.ps1
 .\update.ps1 -Tag v0.3.3
 .\update.ps1 -Main -ForceRebuild
+.\update.ps1 -Reconfigure
 .\update.ps1 -DryRun
 #>
 param(
   [switch]$Main,
   [string]$Tag = "",
+  [switch]$BuildFromSource,
+  [string]$PrebuiltUrl = "",
+  [switch]$Reconfigure,
+  [string]$ConfigPath = "",
+  [string]$Model = "",
+  [string]$Gguf = "",
+  [string]$ExpertProfile = "",
+  [string]$ModelDir = "",
+  [string]$Gpu = "",
   [switch]$ForceRebuild,
   [switch]$NoRestart,
   [switch]$DryRun,
@@ -28,8 +38,52 @@ $ErrorActionPreference = "Stop"
 $RepoDir = $PSScriptRoot
 Set-Location $RepoDir
 
+if (-not $ConfigPath) { $ConfigPath = Join-Path $RepoDir "hydragen.json" }
+if (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path $RepoDir $ConfigPath }
+
 if ($Main -and $Tag) {
   Write-Error "update.ps1: -Main and -Tag are mutually exclusive"
+}
+
+# ------------------------------------------------------------------ -Reconfigure (no rebuild)
+if ($Reconfigure) {
+  $VenvPy = Join-Path $RepoDir ".venv\Scripts\python.exe"
+  $CfgPy = $null
+  $IsPyLauncher = $false
+  if (Test-Path $VenvPy) {
+    $CfgPy = $VenvPy
+  } else {
+    foreach ($cand in @("py", "python")) {
+      $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+      if ($cmd) {
+        $CfgPy = $cmd.Source
+        $IsPyLauncher = ($cand -eq "py")
+        break
+      }
+    }
+  }
+  if (-not $CfgPy) {
+    Write-Error "update.ps1: Python not found; cannot run engine\tools\configure.py"
+  }
+  $cfgArgs = @()
+  if ($IsPyLauncher) { $cfgArgs += "-3" }
+  $cfgArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--config", $ConfigPath)
+  if ($Model) { $cfgArgs += @("--model", $Model) }
+  if ($Gguf) { $cfgArgs += @("--gguf", $Gguf) }
+  if ($ExpertProfile) { $cfgArgs += @("--expert-profile", $ExpertProfile) }
+  if ($ModelDir) { $cfgArgs += @("--model-dir", $ModelDir) }
+  if ($Gpu -ne "") { $cfgArgs += @("--gpu", $Gpu) }
+  if ($DryRun) { $cfgArgs += "--dry-run" }
+  Write-Host "update.ps1: Reconfiguring $ConfigPath (no rebuild) ..."
+  & $CfgPy @cfgArgs
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "update.ps1: configure.py failed with exit code $LASTEXITCODE"
+  }
+  Write-Host "update.ps1: Reconfigure complete."
+  if ((-not $DryRun) -and (-not $NoRestart)) {
+    Write-Host "update.ps1: If HydraGen is running, restart your server process (or its Windows service) to apply the updated config."
+  }
+  exit 0
 }
 
 # ------------------------------------------------------------------ safety: dirty tracked files
@@ -77,6 +131,163 @@ $ShortSha = (git rev-parse --short $TargetSha).Trim()
 
 $BuildDir = Join-Path $RepoDir "build-release"
 $BinPath = Join-Path $BuildDir "hydragen_serve.exe"
+$PrebuiltAsset = "hydragen-windows-cuda-x86_64.zip"
+$EffectivePrebuiltUrl = $PrebuiltUrl
+if (-not $EffectivePrebuiltUrl) {
+  if ($env:HYDRAGEN_RELEASE_BASE_URL) {
+    $EffectivePrebuiltUrl = $env:HYDRAGEN_RELEASE_BASE_URL
+  } elseif ($env:HYDRAGEN_PREBUILT_URL) {
+    $EffectivePrebuiltUrl = $env:HYDRAGEN_PREBUILT_URL
+  } elseif ($TargetKind -eq "tag") {
+    $EffectivePrebuiltUrl = "https://github.com/thirteenthd/hydragen/releases/download/$TargetRef"
+  }
+}
+$EffectivePrebuiltUrl = if ($EffectivePrebuiltUrl) { $EffectivePrebuiltUrl.TrimEnd('/') } else { "" }
+
+function Update-PrebuiltRelease {
+  if ($TargetKind -ne "tag") {
+    Write-Host "update.ps1: target kind is '$TargetKind'; using source build."
+    return $false
+  }
+  if ($BuildFromSource) {
+    Write-Host "update.ps1: -BuildFromSource set; skipping prebuilt release download."
+    return $false
+  }
+  $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hydragen-update-prebuilt-" + [Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+  $archive = Join-Path $tmpDir $PrebuiltAsset
+  $manifest = Join-Path $tmpDir "SHA256SUMS.txt"
+  Write-Host "update.ps1: Checking prebuilt release asset: $EffectivePrebuiltUrl/$PrebuiltAsset -> $BuildDir"
+  try {
+    $wc = [System.Net.WebClient]::new()
+    try {
+      $wc.DownloadFile("$EffectivePrebuiltUrl/$PrebuiltAsset", $archive)
+    } finally {
+      $wc.Dispose()
+    }
+  } catch {
+    Write-Host "update.ps1: prebuilt asset unavailable ($($_.Exception.Message)); falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $gotManifest = $false
+  try {
+    $wc = [System.Net.WebClient]::new()
+    try {
+      $wc.DownloadFile("$EffectivePrebuiltUrl/SHA256SUMS.txt", $manifest)
+      $gotManifest = $true
+    } finally {
+      $wc.Dispose()
+    }
+  } catch {
+    $inner = $_.Exception
+    if ($inner.InnerException) { $inner = $inner.InnerException }
+    $isNotFound = $false
+    if ($inner -is [System.Net.WebException]) {
+      $resp = $inner.Response
+      if ($resp -is [System.Net.HttpWebResponse] -and [int]$resp.StatusCode -eq 404) { $isNotFound = $true }
+      elseif ($inner.Message -match 'Could not find file|404') { $isNotFound = $true }
+    } elseif ($inner -is [System.IO.FileNotFoundException] -or $inner.Message -match 'Could not find file') {
+      $isNotFound = $true
+    }
+    if (-not $isNotFound) {
+      Write-Host "update.ps1: SHA256SUMS.txt download failed ($($_.Exception.Message)); falling back to source build."
+      Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+      return $false
+    }
+    try {
+      $wc = [System.Net.WebClient]::new()
+      try {
+        $wc.DownloadFile("$EffectivePrebuiltUrl/SHA256SUMS", $manifest)
+        $gotManifest = $true
+      } finally {
+        $wc.Dispose()
+      }
+    } catch {
+      Write-Host "update.ps1: neither SHA256SUMS.txt nor SHA256SUMS available ($($_.Exception.Message)); falling back to source build."
+      Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+      return $false
+    }
+  }
+  if (-not $gotManifest) {
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $expected = $null
+  foreach ($line in (Get-Content -Path $manifest -ErrorAction SilentlyContinue)) {
+    if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+      $leaf = Split-Path -Leaf $matches[2].Trim()
+      if ($leaf -eq $PrebuiltAsset) {
+        $expected = $matches[1].ToLowerInvariant()
+        break
+      }
+    }
+  }
+  if (-not $expected) {
+    Write-Host "update.ps1: checksum manifest missing entry for $PrebuiltAsset; falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+  if ($actual -ne $expected) {
+    Write-Host "update.ps1: SHA-256 mismatch for $PrebuiltAsset (expected $expected, got $actual); falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $extractDir = Join-Path $tmpDir "extract"
+  try {
+    Expand-Archive -LiteralPath $archive -DestinationPath $extractDir -Force
+  } catch {
+    Write-Host "update.ps1: failed to extract $PrebuiltAsset ($($_.Exception.Message)); falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $stageDir = "$BuildDir.new"
+  if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+  New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+  $srcRoot = $extractDir
+  $topEntries = @(Get-ChildItem -LiteralPath $extractDir)
+  if ($topEntries.Count -eq 1 -and $topEntries[0].PSIsContainer -and ($topEntries[0].Name -notin @("bin", "lib"))) {
+    $srcRoot = $topEntries[0].FullName
+  }
+  foreach ($item in (Get-ChildItem -LiteralPath $srcRoot)) {
+    if ($item.PSIsContainer -and ($item.Name -in @("bin", "lib"))) {
+      foreach ($sub in (Get-ChildItem -LiteralPath $item.FullName)) {
+        Copy-Item -LiteralPath $sub.FullName -Destination (Join-Path $stageDir $sub.Name) -Recurse -Force
+      }
+    } else {
+      Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $stageDir $item.Name) -Recurse -Force
+    }
+  }
+  Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+
+  if (-not (Test-Path (Join-Path $stageDir "hydragen_serve.exe"))) {
+    Write-Host "update.ps1: prebuilt archive did not contain hydragen_serve.exe; falling back to source build."
+    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  $prevDir = "$BuildDir.prev"
+  if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+  if (Test-Path $BuildDir) { Rename-Item -LiteralPath $BuildDir -NewName (Split-Path -Leaf $prevDir) }
+  try {
+    Rename-Item -LiteralPath $stageDir -NewName (Split-Path -Leaf $BuildDir)
+  } catch {
+    if (Test-Path $prevDir) { Rename-Item -LiteralPath $prevDir -NewName (Split-Path -Leaf $BuildDir) }
+    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+    Write-Host "update.ps1: failed to swap prebuilt binary into $BuildDir ($($_.Exception.Message)); falling back to source build."
+    return $false
+  }
+  if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+  Write-Host "update.ps1: Installed verified prebuilt binary -> $BinPath"
+  return $true
+}
 
 # ------------------------------------------------------------------ up-to-date short-circuit
 if (($CurSha -eq $TargetSha) -and (Test-Path $BinPath) -and (-not $ForceRebuild)) {
@@ -168,6 +379,16 @@ if ($DryRun) {
   Write-Host "=== DRY RUN (no git checkout, no build) ==="
   Write-Host "Current HEAD: $CurSha"
   Write-Host "Target ref:   $TargetRef ($ShortSha, kind=$TargetKind)"
+  if (($TargetKind -eq "tag") -and (-not $BuildFromSource)) {
+    Write-Host "Prebuilt release check:"
+    Write-Host "  tag=$TargetRef asset=$PrebuiltAsset"
+    Write-Host "  dest=$BuildDir"
+    Write-Host "  url=$EffectivePrebuiltUrl/$PrebuiltAsset"
+    Write-Host "  manifest=$EffectivePrebuiltUrl/SHA256SUMS.txt (fallback: SHA256SUMS on 404)"
+    Write-Host "  fallback=source build (if download, SHA-256 verification, or extraction fails)"
+  } else {
+    Write-Host "Prebuilt release check: skipped (kind=$TargetKind, build_from_source=$BuildFromSource)"
+  }
   Write-Host "CMake flags:  STRATA_WINDOW_MAX_T=$WindowMaxT CMAKE_CUDA_ARCHITECTURES=$Arch"
   Write-Host ("CMake configure: `"{0}`" {1}" -f $VenvCmake, ($CmakeConfigureArgs -join " "))
   Write-Host ("CMake build: `"{0}`" {1}" -f $VenvCmake, ($CmakeBuildArgs -join " "))
@@ -197,32 +418,36 @@ if (-not (Test-Path $VenvPy)) {
 }
 & $VenvPy -m pip -q install `
   -r (Join-Path $RepoDir "engine\requirements.txt") `
-  -r (Join-Path $RepoDir "engine\requirements-monitor.txt") `
-  -r (Join-Path $RepoDir "engine\requirements-build.txt")
+  -r (Join-Path $RepoDir "engine\requirements-monitor.txt")
 if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: pip install failed" }
 
-# ------------------------------------------------------------------ MSVC activation & build
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
-  $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-  $vsPath = if (Test-Path $vswhere) { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath } else { $null }
-  if ($vsPath) {
-    $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-    if (Test-Path $vcvars) {
-      cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
-        if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+# ------------------------------------------------------------------ prebuilt-first (tag) or MSVC activation & source build
+if (-not (Update-PrebuiltRelease)) {
+  & $VenvPy -m pip -q install -r (Join-Path $RepoDir "engine\requirements-build.txt")
+  if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: pip build-tools install failed" }
+
+  if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    $vsPath = if (Test-Path $vswhere) { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath } else { $null }
+    if ($vsPath) {
+      $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+      if (Test-Path $vcvars) {
+        cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+          if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+        }
       }
     }
   }
-}
 
-if ((-not (Test-Path $CacheFile)) -or (-not $tLine) -or $ForceRebuild) {
-  if (-not $CudaDir) { Write-Error "update.ps1: no nvcc.exe found; set CUDA_PATH or install CUDA toolkit" }
-  & $VenvCmake @CmakeConfigureArgs
-  if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: CMake configure failed" }
+  if ((-not (Test-Path $CacheFile)) -or (-not $tLine) -or $ForceRebuild) {
+    if (-not $CudaDir) { Write-Error "update.ps1: no nvcc.exe found; set CUDA_PATH or install CUDA toolkit" }
+    & $VenvCmake @CmakeConfigureArgs
+    if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: CMake configure failed" }
+  }
+  & $VenvCmake @CmakeBuildArgs
+  if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: CMake build failed" }
+  if (-not (Test-Path $BinPath)) { Write-Error "update.ps1: build completed but $BinPath is missing" }
 }
-& $VenvCmake @CmakeBuildArgs
-if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: CMake build failed" }
-if (-not (Test-Path $BinPath)) { Write-Error "update.ps1: build completed but $BinPath is missing" }
 
 Write-Host "update.ps1: Update complete at $TargetRef ($ShortSha) -> $BinPath"
 if (-not $NoRestart) {
