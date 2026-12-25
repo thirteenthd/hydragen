@@ -4,9 +4,10 @@ is measuring, how that server identified itself, and the launch guidance that go
 The suite's client speaks one protocol: the OpenAI-compatible HTTP surface (SSE chat
 completions, /v1/models, /v1/messages/count_tokens, /metrics). Both serving stacks in
 this repo's orbit - the in-repo engine (``engine/serve/server.py --engine hydragen``)
-and the Strata product (``strata launch``) - expose that same surface, and their
-/v1/status even reports the same ``"service": "strata"`` family marker, so adapting the
-suite to Strata is NOT a second protocol. The adapter work is:
+and the Strata product (``strata launch``) - expose that same surface, and since v0.3.4
+their /v1/status reports a ``"service"`` family marker (``hydragen`` for the in-repo
+engine, ``strata`` for the product server), so adapting the suite to either stack is NOT a
+second protocol. The adapter work is:
 
   1. honest detection of what is on the other end (``detect``),
   2. per-stack launch-parameter equivalence guidance (``strata_launch_command`` +
@@ -34,9 +35,11 @@ from dataclasses import dataclass, field
 
 PROFILES = ("auto", "hydragen", "strata", "openai-compatible")
 
-#: The /v1/status "service" marker both serving stacks report (engine/serve/server.py
-#: and the Strata product server share the handler family).
-STRATA_FAMILY_SERVICE = "strata"
+#: The /v1/status "service" markers the server.py handler family reports (v0.3.4 C4.1):
+#: "hydragen" from engine/serve/server.py --engine hydragen (and its mock), "strata" from
+#: the same server --engine strata and from the Strata product server.  Either one means
+#: the same protocol family; a marker outside this tuple is a third-party engine.
+STRATA_FAMILY_SERVICES = ("hydragen", "strata")
 
 #: ``strata launch --parallel N`` answers "Requests answered at the same time, 1 to 8"
 #: (engine/docs/TERMINAL_LAUNCH.md, flags table). A matrix C above this is served with
@@ -87,8 +90,8 @@ def detect(client) -> dict:
         ctx = status.get("context")
         if isinstance(ctx, dict):
             out["context_native"] = ctx.get("native") or ctx.get("max_positions")
-        if out["service"] == STRATA_FAMILY_SERVICE:
-            out["profile"] = "strata"
+        if out["service"] in STRATA_FAMILY_SERVICES:
+            out["profile"] = "strata"           # the server.py handler family, whichever name it answers with
     # marker probes only - never required, and one-shot (the run start), not per cell
     out["props_endpoint"] = client.get_json("/props", timeout_s=5.0) is not None
     out["slots_endpoint"] = client.get_json("/slots", timeout_s=5.0) is not None
