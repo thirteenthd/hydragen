@@ -34,6 +34,8 @@ param(
   [string]$DraftModel = "",
   [switch]$DownloadModels,
   [string]$CudaArch = "",
+  [string]$Gpu = "",
+  [switch]$Reconfigure,
   [string]$HostAddr = "127.0.0.1",
   [int]$Port = 8080,
   [switch]$Lan,
@@ -55,11 +57,53 @@ if (-not [System.IO.Path]::IsPathRooted($ModelDir)) { $ModelDir = Join-Path $Rep
 if (-not $ConfigPath) { $ConfigPath = Join-Path $RepoDir "hydragen.json" }
 if (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path $RepoDir $ConfigPath }
 
+# ------------------------------------------------------------------ -Reconfigure (no rebuild)
+if ($Reconfigure) {
+  $VenvPyRc = Join-Path $RepoDir ".venv\Scripts\python.exe"
+  $CfgPyRc = $null
+  $IsPyLauncherRc = $false
+  if (Test-Path $VenvPyRc) {
+    $CfgPyRc = $VenvPyRc
+  } else {
+    foreach ($cand in @("py", "python")) {
+      $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+      if ($cmd) {
+        $CfgPyRc = $cmd.Source
+        $IsPyLauncherRc = ($cand -eq "py")
+        break
+      }
+    }
+  }
+  if (-not $CfgPyRc) {
+    Write-Error "install.ps1: Python not found; cannot run engine\tools\configure.py"
+  }
+  $rcArgs = @()
+  if ($IsPyLauncherRc) { $rcArgs += "-3" }
+  $rcArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--config", $ConfigPath)
+  if ($Model) { $rcArgs += @("--model", $Model) }
+  if ($Gguf) { $rcArgs += @("--gguf", $Gguf) }
+  if ($ExpertProfile) { $rcArgs += @("--expert-profile", $ExpertProfile) }
+  if ($ModelDir -and $PSBoundParameters.ContainsKey("ModelDir")) { $rcArgs += @("--model-dir", $ModelDir) }
+  if ($Gpu -ne "") { $rcArgs += @("--gpu", $Gpu) }
+  if ($DryRun) { $rcArgs += "--dry-run" }
+  Write-Host "install.ps1: Reconfiguring $ConfigPath (no rebuild) ..."
+  & $CfgPyRc @rcArgs
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "install.ps1: configure.py failed with exit code $LASTEXITCODE"
+  }
+  exit 0
+}
+
 # ------------------------------------------------------------------ hardware auto-detection
 # Probe GPU VRAM/CC and host RAM before preset resolution so `auto` selects the preset by VRAM.
+$GpuIndex = 0
 $GpuName = ""
 $VramMib = 0
 $ComputeCap = ""
+$DisplayActive = ($env:HYDRAGEN_DETECT_DISPLAY_ACTIVE -eq "1")
+if ($Gpu -ne "") {
+  $GpuIndex = [int]$Gpu
+}
 
 if ($env:HYDRAGEN_DETECT_VRAM_MIB) {
   $VramMib = [int]$env:HYDRAGEN_DETECT_VRAM_MIB
@@ -68,14 +112,22 @@ if ($env:HYDRAGEN_DETECT_VRAM_MIB) {
   $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
   if (-not $smi) { $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue }
   if ($smi) {
-    $lines = & $smi.Source --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits 2>$null
-    $best = $lines | Where-Object { $_ -and ($_ -match ',') } |
-      Sort-Object { [int](($_ -split ',')[1].Trim()) } -Descending | Select-Object -First 1
+    $lines = @(& $smi.Source --query-gpu=index,name,memory.total,compute_cap,display_active --format=csv,noheader,nounits 2>$null | Where-Object { $_ -and ($_ -match ',') })
+    $best = $null
+    if ($Gpu -ne "") {
+      $best = $lines | Where-Object { (($_ -split ',')[0].Trim()) -eq "$GpuIndex" } | Select-Object -First 1
+    } else {
+      $best = $lines | Sort-Object { [int](($_ -split ',')[2].Trim()) } -Descending | Select-Object -First 1
+    }
     if ($best) {
       $parts = $best -split ','
-      $GpuName = $parts[0].Trim()
-      $VramMib = [int]($parts[1].Trim())
-      $ComputeCap = $parts[2].Trim()
+      $GpuIndex = [int]($parts[0].Trim())
+      $GpuName = $parts[1].Trim()
+      $VramMib = [int]($parts[2].Trim())
+      $ComputeCap = $parts[3].Trim()
+      if ((-not $env:HYDRAGEN_DETECT_DISPLAY_ACTIVE) -and ($parts.Count -ge 5) -and ($parts[4].Trim().ToLowerInvariant() -eq "enabled")) {
+        $DisplayActive = $true
+      }
     }
   }
 }
@@ -240,16 +292,20 @@ if (-not $DraftModel -and $Drafter -ne "none") {
   if ($cands) { $DraftModel = $cands[0] }
 }
 if ($DraftModel -and $Drafter -eq "auto") { $Drafter = "hybrid" }
+$DraftVocab = ""
+if ($DraftModel -and ($VramMib -ge 16000)) {
+  $dvCand = Join-Under (Split-Path -Parent $DraftModel) "draft_vocab.bin"
+  if (Test-PathSafe $dvCand) { $DraftVocab = $dvCand }
+}
 
 $BuildDir = Join-Path $RepoDir "build-release"
-$RuntimeDir = Join-Path $RepoDir "runtime"
 $BinPath = Join-Path $BuildDir "hydragen_serve.exe"
 $UsedPrebuilt = $false
 $ParkDir = Join-Path $RepoDir "park-disk"
 $LogDir = Join-Path $RepoDir "logs"
 $LogFile = Join-Path $LogDir "hydragen-serve.log"
 
-# Prebuilt release asset naming (matches docs/archive/CHANGES-pre-rewrite.md §171).
+# Prebuilt release asset naming (matches docs/archive/CHANGES-pre-rewrite.md §171 and release SOP).
 if (-not $ReleaseTag) {
   if ($env:HYDRAGEN_RELEASE_TAG) {
     $ReleaseTag = $env:HYDRAGEN_RELEASE_TAG
@@ -265,7 +321,9 @@ if (-not $ReleaseTag) {
 }
 $PrebuiltAsset = "hydragen-windows-cuda-x86_64.zip"
 if (-not $PrebuiltUrl) {
-  if ($env:HYDRAGEN_PREBUILT_URL) {
+  if ($env:HYDRAGEN_RELEASE_BASE_URL) {
+    $PrebuiltUrl = $env:HYDRAGEN_RELEASE_BASE_URL
+  } elseif ($env:HYDRAGEN_PREBUILT_URL) {
     $PrebuiltUrl = $env:HYDRAGEN_PREBUILT_URL
   } else {
     $PrebuiltUrl = "https://github.com/thirteenthd/hydragen/releases/download/$ReleaseTag"
@@ -273,11 +331,13 @@ if (-not $PrebuiltUrl) {
 }
 $PrebuiltUrl = $PrebuiltUrl.TrimEnd('/')
 
-# ------------------------------------------------------------------ host expert tier policy (configure.py)
-# Single source of truth: delegate HG_HOST_EXPERT_MODE / HG_HOST_EXPERT_PIN_MIB to
-# engine\tools\configure.py so -DryRun predicts the deployed config identically.
+# ------------------------------------------------------------------ host policy (configure.py)
+# Single source of truth: delegate HG_HOST_EXPERT_*, STRATA_ARENA_PIN_GIB, --vram-reserve-mib,
+# --park-budget, and explicit STRP validation to engine\tools\configure.py.
 $ExpertMode = ""
 $ExpertPinMib = ""
+$ArenaPinGib = ""
+$ParkBudgetBytes = "17179869184"
 $VenvPyProbe = Join-Path $RepoDir ".venv\Scripts\python.exe"
 $CfgPyHost = $null
 $CfgPyIsLauncher = $false
@@ -294,15 +354,38 @@ if (Test-Path $VenvPyProbe) {
   }
 }
 if ($CfgPyHost) {
+  if ($ExpertProfile) {
+    $valArgs = @()
+    if ($CfgPyIsLauncher) { $valArgs += "-3" }
+    $valArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--validate-expert-profile", $ExpertProfile)
+    & $CfgPyHost @valArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Error "install.ps1: invalid -ExpertProfile '$ExpertProfile' (failed STRP header validation)"
+    }
+  }
+  $vrArgs = @()
+  if ($CfgPyIsLauncher) { $vrArgs += "-3" }
+  $vrArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--vram-reserve", "--vram-mib", "$VramMib", "--platform", "windows")
+  if ($DisplayActive) { $vrArgs += "--display-active" }
+  $vrOut = (& $CfgPyHost @vrArgs)
+  if ($LASTEXITCODE -eq 0 -and $vrOut) { $VramReserveMib = [int]("$vrOut".Trim()) }
+
+  $pbArgs = @()
+  if ($CfgPyIsLauncher) { $pbArgs += "-3" }
+  $pbArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--park-budget", "--park-dir", $ParkDir)
+  $pbOut = (& $CfgPyHost @pbArgs)
+  if ($LASTEXITCODE -eq 0 -and $pbOut) { $ParkBudgetBytes = "$pbOut".Trim() }
+
   $cfgArgs = @()
   if ($CfgPyIsLauncher) { $cfgArgs += "-3" }
-  $cfgArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--model", $ModelName, "--ram-mib", "$RamMib", "--format", "env")
+  $cfgArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--model", $ModelName, "--ram-mib", "$RamMib", "--platform", "windows", "--format", "env")
   if ($Gguf) { $cfgArgs += @("--gguf", $Gguf) }
   $cfgOut = & $CfgPyHost @cfgArgs
   if ($LASTEXITCODE -eq 0 -and $cfgOut) {
     foreach ($line in $cfgOut) {
       if ($line -match '^HG_HOST_EXPERT_MODE=(.+)$') { $ExpertMode = $matches[1].Trim() }
       if ($line -match '^HG_HOST_EXPERT_PIN_MIB=(.+)$') { $ExpertPinMib = $matches[1].Trim() }
+      if ($line -match '^STRATA_ARENA_PIN_GIB=(.+)$') { $ArenaPinGib = $matches[1].Trim() }
     }
   }
 }
@@ -316,11 +399,11 @@ if ($ExpertMode -eq "hybrid") {
 Write-Host "install.ps1: Model preset -> $Preset ($Mode layout)"
 Write-Host "install.ps1: Hardware sizing -> $ProfileTag"
 if ($GpuName) {
-  Write-Host "install.ps1: GPU: $GpuName ($VramMib MiB VRAM, compute_cap=$ComputeCap) -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
+  Write-Host "install.ps1: GPU[$GpuIndex]: $GpuName ($VramMib MiB VRAM, compute_cap=$ComputeCap, display_active=$DisplayActive) -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
 } else {
-  Write-Host "install.ps1: GPU VRAM=$VramMib MiB, compute_cap=$ComputeCap -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
+  Write-Host "install.ps1: GPU[$GpuIndex] VRAM=$VramMib MiB, compute_cap=$ComputeCap, display_active=$DisplayActive -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
 }
-Write-Host "install.ps1: Host RAM: $RamMib MiB (host_expert_mode=$(if ($ExpertMode) { $ExpertMode } else { 'arena' }))"
+Write-Host "install.ps1: Host RAM: $RamMib MiB (host_expert_mode=$(if ($ExpertMode) { $ExpertMode } else { 'arena' }), park_budget=$ParkBudgetBytes)"
 if ($DraftModel) {
   Write-Host "install.ps1: Drafter -> --drafter $Drafter --draft-model $DraftModel --spec $Spec"
 } else {
@@ -364,6 +447,9 @@ function New-HydraGenConfig {
       $envMap["HG_HOST_EXPERT_PIN_MIB"] = $ExpertPinMib
     }
   }
+  if ($ArenaPinGib) {
+    $envMap["STRATA_ARENA_PIN_GIB"] = $ArenaPinGib
+  }
 
   $argsList = [System.Collections.Generic.List[string]]::new()
   if ($Mode -eq "pack") { $argsList.Add("--pack"); $argsList.Add(($Pack -replace '\\', '/')) }
@@ -379,10 +465,15 @@ function New-HydraGenConfig {
   $argsList.Add("--vram-reserve-mib"); $argsList.Add("$VramReserveMib")
   $argsList.Add("--prefill-chunk"); $argsList.Add("7168")
   $argsList.Add("--park"); $argsList.Add(($ParkDir -replace '\\', '/'))
-  $argsList.Add("--park-budget"); $argsList.Add("17179869184")
+  $argsList.Add("--park-budget"); $argsList.Add("$ParkBudgetBytes")
   if ($Drafter -ne "none") {
     $argsList.Add("--drafter"); $argsList.Add($Drafter)
-    if ($DraftModel) { $argsList.Add("--draft-model"); $argsList.Add(($DraftModel -replace '\\', '/')) }
+    if ($DraftModel) {
+      $argsList.Add("--draft-model"); $argsList.Add(($DraftModel -replace '\\', '/'))
+      if ($DraftVocab) {
+        $argsList.Add("--draft-vocab"); $argsList.Add(($DraftVocab -replace '\\', '/'))
+      }
+    }
     $argsList.Add("--spec"); $argsList.Add("$Spec")
   }
 
@@ -395,7 +486,7 @@ function New-HydraGenConfig {
     "log" = ($LogFile -replace '\\', '/')
     "host" = $HostAddr
     "port" = $Port
-    "gpu" = 0
+    "gpu" = $GpuIndex
     "open_browser" = $false
     "env" = $envMap
   }
@@ -465,21 +556,69 @@ function Install-PrebuiltRelease {
     Write-Host "install.ps1: -BuildFromSource set; skipping prebuilt release download."
     return $false
   }
+  if ($CudaArch) {
+    Write-Host "install.ps1: -CudaArch '$CudaArch' passed explicitly; skipping prebuilt release download."
+    return $false
+  }
   $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hydragen-prebuilt-" + [Guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
   $archive = Join-Path $tmpDir $PrebuiltAsset
-  $manifest = Join-Path $tmpDir "SHA256SUMS"
-  Write-Host "install.ps1: Checking prebuilt release asset: $PrebuiltUrl/$PrebuiltAsset"
+  $manifest = Join-Path $tmpDir "SHA256SUMS.txt"
+  Write-Host "install.ps1: Checking prebuilt release asset: $PrebuiltUrl/$PrebuiltAsset -> $BuildDir"
   try {
     $wc = [System.Net.WebClient]::new()
     try {
       $wc.DownloadFile("$PrebuiltUrl/$PrebuiltAsset", $archive)
-      $wc.DownloadFile("$PrebuiltUrl/SHA256SUMS", $manifest)
     } finally {
       $wc.Dispose()
     }
   } catch {
     Write-Host "install.ps1: prebuilt asset unavailable ($($_.Exception.Message)); falling back to source build."
+    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    return $false
+  }
+
+  # Primary checksum sidecar: SHA256SUMS.txt; fallback to SHA256SUMS only on 404 / file-not-found.
+  $gotManifest = $false
+  try {
+    $wc = [System.Net.WebClient]::new()
+    try {
+      $wc.DownloadFile("$PrebuiltUrl/SHA256SUMS.txt", $manifest)
+      $gotManifest = $true
+    } finally {
+      $wc.Dispose()
+    }
+  } catch {
+    $inner = $_.Exception
+    if ($inner.InnerException) { $inner = $inner.InnerException }
+    $isNotFound = $false
+    if ($inner -is [System.Net.WebException]) {
+      $resp = $inner.Response
+      if ($resp -is [System.Net.HttpWebResponse] -and [int]$resp.StatusCode -eq 404) { $isNotFound = $true }
+      elseif ($inner.Message -match 'Could not find file|404') { $isNotFound = $true }
+    } elseif ($inner -is [System.IO.FileNotFoundException] -or $inner.Message -match 'Could not find file') {
+      $isNotFound = $true
+    }
+    if (-not $isNotFound) {
+      Write-Host "install.ps1: SHA256SUMS.txt download failed ($($_.Exception.Message)); falling back to source build."
+      Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+      return $false
+    }
+    try {
+      $wc = [System.Net.WebClient]::new()
+      try {
+        $wc.DownloadFile("$PrebuiltUrl/SHA256SUMS", $manifest)
+        $gotManifest = $true
+      } finally {
+        $wc.Dispose()
+      }
+    } catch {
+      Write-Host "install.ps1: neither SHA256SUMS.txt nor SHA256SUMS available ($($_.Exception.Message)); falling back to source build."
+      Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+      return $false
+    }
+  }
+  if (-not $gotManifest) {
     Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
     return $false
   }
@@ -495,7 +634,7 @@ function Install-PrebuiltRelease {
     }
   }
   if (-not $expected) {
-    Write-Host "install.ps1: SHA256SUMS missing entry for $PrebuiltAsset; falling back to source build."
+    Write-Host "install.ps1: checksum manifest missing entry for $PrebuiltAsset; falling back to source build."
     Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
     return $false
   }
@@ -516,22 +655,48 @@ function Install-PrebuiltRelease {
     return $false
   }
 
-  if (Test-Path $RuntimeDir) { Remove-Item -Recurse -Force $RuntimeDir }
-  New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
-  Copy-Item -Path (Join-Path $extractDir "*") -Destination $RuntimeDir -Recurse -Force
-  Get-ChildItem -LiteralPath $RuntimeDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+  # Flatten either flat layout or nested bin/ + lib/ layout into staging dir for build-release\.
+  $stageDir = "$BuildDir.new"
+  if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+  New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+  $srcRoot = $extractDir
+  $topEntries = @(Get-ChildItem -LiteralPath $extractDir)
+  if ($topEntries.Count -eq 1 -and $topEntries[0].PSIsContainer -and ($topEntries[0].Name -notin @("bin", "lib"))) {
+    $srcRoot = $topEntries[0].FullName
+  }
+  foreach ($item in (Get-ChildItem -LiteralPath $srcRoot)) {
+    if ($item.PSIsContainer -and ($item.Name -in @("bin", "lib"))) {
+      foreach ($sub in (Get-ChildItem -LiteralPath $item.FullName)) {
+        Copy-Item -LiteralPath $sub.FullName -Destination (Join-Path $stageDir $sub.Name) -Recurse -Force
+      }
+    } else {
+      Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $stageDir $item.Name) -Recurse -Force
+    }
+  }
+  Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
 
-  $found = $null
-  foreach ($cand in @((Join-Path $RuntimeDir "hydragen_serve.exe"), (Join-Path $RuntimeDir "bin\hydragen_serve.exe"))) {
-    if (Test-Path $cand) { $found = $cand; break }
-  }
-  if (-not $found) {
+  $stageBin = Join-Path $stageDir "hydragen_serve.exe"
+  if (-not (Test-Path $stageBin)) {
     Write-Host "install.ps1: prebuilt archive did not contain hydragen_serve.exe; falling back to source build."
-    Remove-Item -Recurse -Force $RuntimeDir -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
     return $false
   }
-  $script:BinPath = $found
+
+  $prevDir = "$BuildDir.prev"
+  if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+  if (Test-Path $BuildDir) { Rename-Item -LiteralPath $BuildDir -NewName (Split-Path -Leaf $prevDir) }
+  try {
+    Rename-Item -LiteralPath $stageDir -NewName (Split-Path -Leaf $BuildDir)
+  } catch {
+    if (Test-Path $prevDir) { Rename-Item -LiteralPath $prevDir -NewName (Split-Path -Leaf $BuildDir) }
+    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+    Write-Host "install.ps1: failed to swap prebuilt binary into $BuildDir ($($_.Exception.Message)); falling back to source build."
+    return $false
+  }
+  if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+
+  $script:BinPath = Join-Path $BuildDir "hydragen_serve.exe"
   $script:UsedPrebuilt = $true
   Write-Host "install.ps1: Installed verified prebuilt binary -> $script:BinPath"
   return $true
@@ -542,11 +707,14 @@ if ($DryRun) {
   Write-Host "=== DRY RUN (no files written, no build executed) ==="
   if ($BuildFromSource) {
     Write-Host "Prebuilt release check: skipped (-BuildFromSource)"
+  } elseif ($CudaArch) {
+    Write-Host "Prebuilt release check: skipped (-CudaArch $CudaArch)"
   } else {
     Write-Host "Prebuilt release check:"
     Write-Host "  tag=$ReleaseTag asset=$PrebuiltAsset"
+    Write-Host "  dest=$BuildDir"
     Write-Host "  url=$PrebuiltUrl/$PrebuiltAsset"
-    Write-Host "  manifest=$PrebuiltUrl/SHA256SUMS"
+    Write-Host "  manifest=$PrebuiltUrl/SHA256SUMS.txt (fallback: SHA256SUMS on 404)"
     Write-Host "  fallback=source build (if download, SHA-256 verification, or extraction fails)"
   }
   Write-Host ("CMake configure: `"{0}`" {1}" -f $VenvCmake, ($CmakeConfigureArgs -join " "))
