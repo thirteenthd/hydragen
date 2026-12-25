@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§427 → §403`)
+> Entries on this page: **25** (`§428 → §404`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-428 label=§428 -->
+<a id="entry-428"></a>
+## §428 — OWNER RESUME GO (e524)
+
+M5-B (§356) resumes per §427 on ms01 new boot db384d69-7792-448a-970b-ad3b085e8c68; coordination pre-GO rig verification + LEASE MOVE .131 -> .181 banked; recovery + Option (2) implementation GO issued to worker
+
+OWNER GO: ms01 powered back, power assessed, resume Stage M5-B per §427 sequence (recovery law -> Option (2) in-set -> re-bank -> fast G1 -> G2B from scratch (G2A PASS stands if nullptr branch untouched) -> Step 3a preview -> HOLD for kill-bar ruling). Standing power law stays active.
+COORDINATION PRE-GO VERIFICATION (live via DNS): modelserver01.chung.lan now resolves 192.168.7.181 (lease MOVED from .131 - DNS-based access unaffected, but any hardcoded IP constants in rig drivers must be updated); boot_id db384d69-7792-448a-970b-ad3b085e8c68 confirmed (breaker 42ceeb65 correctly breaks); booted 15:16:34Z; power.limit 260.00 W; clocks.sm 210 idle with gpu-management.service ACTIVE (applies -lgc 210,1650 at boot; clocks.max.sm=2100 is hardware-max field); driver 595.112.07 pkg == /proc module (no unattended-upgrades drift); stale ~/g9/bench.lock present (Dec 16 09:33, from the mid-G2B drop) - worker clears with disclosure per post-outage law. Worker GO issued: (1) recovery law in order (re-pin boot-id.txt AND hardcoded boot-id/IP constants in g356_* drivers, clear stale lock with disclosure, git fsck /var/tmp/hydragen-m5b + open trees, re-verify clamp+driver, freeze-relocate partial Gate 2B evidence with sha256 manifest + RELOCATION note before any re-arm); (2) implement §427 Option (2) per-hook pinned staging (nullptr default, non-vacuous fetch() h_ids_ vs staging-slice verification); (3) push + rebuild + mail tip/md5s for re-bank; (4) fast G1, G2B from scratch, Step 3a, HOLD. Counter 278.
+
+<!-- entry:end -->
 
 ---
 
@@ -322,21 +335,5 @@ Frozen md5 set now binding for G3/G4: binaries serve 6f9011ae / core_test 055c69
 
 ---
 
-<!-- entry:start id=entry-403 label=§403 -->
-<a id="entry-403"></a>
-## §403 — M2-C (§355) Gate 3 phase-1 PASS verbatim + phase-2 file_reads clause ruled Option (a) pre-ARM
-
-g3.2 re-anchored to file_read_bytes>0, core_test-only 1-line fix, Gate 2 STANDS (serve md5 unchanged), G3 full + G4 armed sequence set
-
-G3 PHASE 1 (g3.1) PASS: hybrid rss_anon_mib=1,287 (bar 22,000) pinned_mib=16,383 vm_swap_mib=0 pages_released_mib=16,271 bit-exact 32/32 0.000e+00; arena leg live rss_anon_mib=41,354 peak_rss 44,134 vm_swap_mib=530 (full arena tier already spills on 60 GB host); one-process side-by-side ~40 GiB anonymous-RAM delta = the stage payoff.
-PHASE 2 (g3.2) 6/7, FAIL file_reads==0 while file_read_mib=57,484.7: ruled SCORER/INSTRUMENT premise defect (Architect source-verified expert_source.cpp:4743 - file_reads_ increments only when complement_ready_, a complement-bypass counter; pure mmap has no complement so structurally 0; file_read_bytes_ unconditional). g3.2 re-anchored to file_read_bytes>0 (file_read_mib>0), zero bar weakening; g3.1 keeps ram_reads>0 AND file_reads>0 verbatim.
-CHAIN (don't-tax honored): edit hydragen_v2_core_test.cpp ONLY (1 line), rebuild core_test ONLY; verify hydragen_v2_serve md5 byte-identical to banked Gate 2 PASS binary 6f9011ae974d093061c8234961ea4e26 -> GATE 2 PARITY STANDS, no re-run; re-bank new core_test md5 + this amendment; fast Gate 1 -> full G3 g3.1/g3.2/g3.3 -> G4 paired board under R1 quiesce + bench.lock.
-REPORTING NOTE (disclosure, no bar change): FileExpertSource cudaHostAlloc complement sits outside Linux RssAnon; report-m2c.md must show total non-reclaimable (rss_anon_mib + pinned_mib) alongside the per-field numbers: g3.1 hybrid 1,287+16,383=17,670 vs arena 41,354+530 swap=41,884.
-EVIDENCE: g3-phase2-freeze-manifest.txt sha256 026415b292658fa856273c9785b699155a802aa0e8806bb27c5243d31c8ce9a6 (phase1+2 outs, status, launch3, sentinel, a-w; driver 92f5ef3b wrapper 94b13b8f); prior chain frozen-g3-399/ intact. Counter 253.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)

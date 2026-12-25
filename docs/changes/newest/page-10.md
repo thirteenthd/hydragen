@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§377 → §353`)
+> Entries on this page: **25** (`§378 → §354`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-378-2 label=§378 -->
+<a id="entry-378-2"></a>
+## §378 — 353 Round-2 chain
+
+Gate 1 + Gate 3 core + buildctl PASS verbatim; mains power-out killed the box mid-Gate-2-parity; owner cycled power; resume at parity, board next
+
+ROUND-2 VERDICTS (frozen harness AGG a463fa05, frozen pair serve 75415a89bfcda2376480eb914ae9cc14 / core_test 9bda96e0f19f8e9eb4cb3d7e57f79245 at dfd7d698, chain driver r6_chain.sh holder m2b-chain, slugs per Option A ruling - frozen board/scorer keep g353r1-* names, round identity rides the r6/r7 records; my ARM GO g353r2-* slug line superseded, disclosed as my instruction error): GATE 1 PASS 23:55:20Z (TOTAL-REGISTERED 339, PARTITION 54+285, failing set exactly {#142 ple_parity, #338 cuda_spill_guard}, UNIT-RC=0 with [basinkv] section, NM forbidden-sources 0, ENGAGE 20 lines all 350-353 literals, md5 asserts at lock-take and gate1-end identical). GATE 3 CORE PASS 23:58:25Z (sentinel DONE-M2B-GATE3CORE 0, clause-fail-lines 0, ima-nan 0, probe log complete 285,610 bytes: g3.1 32/32 0.000e+00 host reads 1159156 eager 0; g3.2 prefill 0.000e+00 pf-logsig equal, decode 32/32 dec-sig equal, indexer 0/30528 mismatched; g3.3 high-water 263 vs 450, census pages_spilled 1953 bytes_d2h 1602.1 MiB peak_host 1366.6 MiB leaks 0). BUILDCTL PASS 00:05:23Z (comparator /var/tmp/hydragen-m2bctl at 3a5abea0, purity 353-strings=0 both binaries, ctl-md5 serve 2fdea4de2c97b1a4652a4a8d9ffe68d8 core_test a7d73371029e4e9725d09161448311ad).
+POWER-OUT EVENT: box died between 00:05:28Z (QUIESCE pre-parity OK, lock holder m2b-parity, parity launch partial: parity-launch-driver.log 12,288 bytes, sentinel 6 bytes) and 01:52Z discovery. Diagnosis: mains power-out at the wall (owner confirmed), NOT a PSU trip under load - no ARP, DNS lease gone, WOL x2 no response (WoL non-functional on this box, consistent with Dec 13). Owner cycled power; up 02:01Z.
+RECOVERY PREFLIGHT (Coordination): NEW boot id 6614ca70-fefb-4923-a088-f51bf9ef101b (breaker re-pin disclosed by worker with before/after md5s of boot-id.txt, non-harness data file, AGG unaffected); driver pkg 595.112.07 == kernel module 595.112.07 consistent (unattended-upgrades DID upgrade the full nvidia stack Dec 14 06:02Z and auto-removed nvidia-firmware-595-server-595.91.07 - post-reboot consistent, runs since healthy; apt-mark hold STILL unset owner-side); gpu-management.service active 260 W / 210-1650 MHz, power.limit 260.00 W; binaries + tree unchanged; disk / 17G free (watch through board).
+RESUME: worker GO issued (msg_2a8b6724e51d): archive interrupted parity + PASS records with manifest, clear stale m2b-parity lock disclosed, re-pin boot id, re-verify manifest+md5s, noclobber lock, fresh quiesce, RE-RUN Gate 2 parity from scratch against existing comparator, then frozen board (Option A). Gates 1/3core/buildctl do NOT re-run - PASS records stand.
+
+<!-- entry:end -->
 
 ---
 
@@ -362,17 +377,5 @@ HARD STOP ruled by Coordination (premise anomaly, worker correctly refused self-
 
 ---
 
-<!-- entry:start id=entry-353-2 label=§353 -->
-<a id="entry-353-2"></a>
-## 353. §352 Gate 3.4 clause clarified PRE-ARM (Architect option (b) approved): two-cold-re-prefill bit-identity control replaces the harness over-applied live-reference bar; probe earns its keep with a real engine deadlock catch at 894574fd
-
-Worker probe --m2a-stateio-probe at branch tip f1b6308f stood 14/15 PASS (g3.1 RAM round-trip 16/16 0.000e+00; g3.2 disk round-trip after close/reopen bit-exact restores_disk 1 pages_restored 768; g3.3 churn 8x14,080 cells vs 32,768-cell budget clean, conv 0 disk restore bit-exact, zero leaks; g3.4 checksum_fails 1 clean miss nan 0 no crash leaks 0). Lone FAIL rig-verified by Coordination (gate3-repro.log:3887-3889): g3.4 fallback cold re-prefill vs g3.3 LIVE reference tokens 16/16 max_abs_diff 1.262e+00 - the harness compare_run applied the restore bit-exact bar to g3.4, which §352 3.4 verbatim never required. Mechanism: fallback is a plain cold re-prefill with no state_io restore; cold-prefill numerics differ from live under differing pool/tier state (free capacity 1429 to 999 MiB); every state_io-carrying path bit-exact. Worker refused self-amendment (correct: bar re-spec is the Architect's alone); Coordination boarded with options, recommended (b). ARCHITECT RULING (option (b) APPROVED, strictly stronger than (a), honors 0.000e+00 law without confounding by cold-prefill chunk-width differences), VERBATIM AMENDMENT (new section; §352 text unedited): Gate 3.4 (Corrupt-file safety & zero-contamination check, amended pre-arm): flip 1 byte in a parked disk file and trigger lookup/adopt -> binding clauses: checksum_fails == 1, clean miss fallback with 0 crash / 0 NaN / 0 leaks, fallback cold re-prefill decodes 16/16 exact tokens against the g3.3 reference, AND a second clean cold re-prefill control run at the same pool/tier state matches the corrupt-fallback cold re-prefill bit-identically (16/16 exact tokens AND max_abs_diff == 0.000e+00 logits), proving the rejected corrupt file left zero state contamination in PagedKvPool, PrefixRadixIndex, HostPagePool, or CompositionHook. Gate 3.1 (RAM round-trip), Gate 3.2 (Disk round-trip), and Gate 3.3 (112K unique-token churn + dedup + conv-0 restore) stay verbatim (16/16 exact tokens AND max_abs_diff == 0.000e+00 against live reference).
-
-EXECUTION ORDER per ruling under bank-then-arm: worker implements the 3.4 control (second clean cold re-prefill at same pool/tier state, bit-identity vs the corrupt-fallback re-prefill, tokens 16/16 + nan 0 on both), full cmake rebuild of BOTH binaries at the new tip, md5 re-bank; amended scorer validated read-only on the existing gate3-repro.log with movement confined to the g3.4 block (new control clause reports MISSING on the old log - expected, no second re-prefill exists there); then Gate 1 -> Gate 3 -> Gate 2 official runs; Gate 4 board arms still require Coordination ARM GO after the full g352_* harness + binary md5 bank. Harness md5 set pending bank (19 files g352_*: build1 35cacad6, gate1 260c87c8, quiesce e6b1f3a0, gate1_run 2bdf25ce, buildctl 015300e1, parity 9d63d809, parity_launch 62ad03e0, parity_check 6dc58265, gate3_core 1d378341, run 750b8ac0, mkcfg 77af66ec, table 70b5263b, prompts b9871b7b, board 3de1eae2, clauses 6c8f443a, churn 882da5e5, churn.sh 9b179213, gate3_repro 7d261328, unit_recheck 71561847). ENGINE CATCH for the record: probe found a real deadlock at 894574fd - lookup_prefix held disk_mu_ around page_present_locked which takes disk_mu_ itself (non-recursive), every disk-tier lookup with cold RAM tier self-deadlocked; units never hit it (warm RAM tier short-circuits). Commit chain b68aa22b..f1b6308f verified inside the 8-file set (8 files, 2252+/5-). Stale serve 3b24c9cf at 397e2e44 disclosed; superseded by the mandated full rebuild. counter 347.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)

@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§503 → §478`)
+> Entries on this page: **25** (`§504 → §479`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-504 label=§504 -->
+<a id="entry-504"></a>
+## §504 — POWER EVENT ms01 2026-12-19T01
+
+31:52Z mid-M7-live-A/B: 1-strike HARD STOP executed; M7-A battery (FAST_COMBINE=1) + M7-B solo (HIT_PLAN=1) certified PASS full-64-hex before event; clamp ceiling 1650 MISSING post-boot (max.sm 2100); re-arm blocked pending owner clamp restore + Architect ruling
+
+Live A/B worker ctx_dcbd260139cf (spec m7cert_live_ab_spec.md, frozen binary b112777f zero rebuild) hard-stopped correctly on boot-id mismatch mid multi-T stage. COORD HOST-VERIFIED: boot 01:31:52Z, live boot-id ea653ca2-4f60-4d21-9244-87ba70c4d001, boot-id.txt re-pinned 01:32:35Z by worker (md5 disclosure owed - carried as open item); host clean (lock free, zero procs, port 8181 closed); harness exe restored f9fc8156 md5-verified; M7 binary b112777f preserved /var/tmp/hydragen-m7/build-m7-tests/; driver dpkg 595.112.07-0ubuntu0.26.04.1 == /proc/driver/nvidia/version (no mismatch); no readable Xid/MCE markers (consistent with prior Dec deaths; standing pattern = owner power button). CLAMP DEVIATION CLAIM RETRACTED (coord field misread, Architect caught it): nvidia-smi clocks.max.sm reports the card hardware max capability, NOT the lgc lock state. journalctl -u gpu-management.service at boot 01:31:59Z verbatim: 'Power limit for GPU 00000000:0B:00.0 was set to 260.00 W from 400.00 W.' + 'Locked GPU clocks to [210, 1650] MHz' + CPU balance_power on 24 CPUs - clamp survived the reboot cleanly, coord re-verified the journal lines directly, no owner-side clamp intervention needed. Coord did NOT run -pl/-lgc (rig law held). CERTIFIED PRE-EVENT (per-leg md5 b112777f, banks full 64 hex): M7-A battery FAST_COMBINE=1/HIT_PLAN=0 PASS + M7-B solo battery FAST_COMBINE=1/HIT_PLAN=1 PASS. NOT RUN: T=1..8 multi-T identity (BGEN probe unstable/slow at T=8 pre-reboot - method ruling asked: core_test m7a/m7b suites vs redesigned probe), B-2lane coherence, B-perf kill bar, B-C4 zero-regression. g365_clamp.sh:8 PIN_BOOT still 046119cf (md5 b34982a48ee29341ad1ff7dbaa08e7b5) - breaker exits 3 until re-pinned; re-pin needs Architect approval, before/after md5 disclosure. Architect boarded (3 asks: re-arm sequence w/ clamp restore first, PIN_BOOT re-pin approval, multi-T method). Worker dispatch ended after escalation; reply bounced dispatch_inactive - record settled here (precedent §496). OWNER-SIDE OPEN: confirm power cause (PSU/outlet if repeat) - clamp restore NOT needed (see retraction). Power law stands: another death = stop for owner PSU/outlet. RE-RUN HARNESS INVENTORY on ms01 /var/tmp/opt365/ (worker-built, unverified until re-arm; md5 banked): g365_py_driver_m7.py dbc4dff42e0f87923005a553fd19682f (50,708 B patched B-C4 driver), m7_multit_probe.py 572b9fd74208ca94cbb53ba9dda63d37 (the unstable-at-T=8 BGEN probe), m7_2lane_probe.py daae0a5fe0a514a2bb8b8897cccf5529, m7_slot_probe.py da105ef6cf842cee812240e36dd0f667, b2lane_check.py 863fd4b9aef958c11fc2e8a8b4dd836f, perf_check.py b72c0506f53c225765bda5577df6fe09, arm config strata-...-g365-g34-m7.json cd92fbb4f02c682c38e0826c83a571b4. Re-use requires Architect approval + md5 re-verification at arm time. Counter 353.
+
+<!-- entry:end -->
 
 ---
 
@@ -291,17 +303,5 @@ Same-day follow-on to the §474 flip. Root worktree branch renamed, upstream set
 
 ---
 
-<!-- entry:start id=entry-478 label=§478 -->
-<a id="entry-478"></a>
-## §478 — M9-S session 1 partial
-
-4 fixes pushed bf06dd09/55f02dcd/19ef94ad (exactly 4 in-set engine files; kernel/prefill/include diff 0; helper run_parity_after_gate1.sh added-then-dropped, tree clean at tip); G1+G2 provisional PASS on 0.1.0 binary ae07790c; v0.1.1 bump MISSED (directive crossed in flight); follow-up msg_12fb57c0723a ordered
-
-Follow-up scope: land the three version edits citing the Architect ruling, rebuild gated binary from pushed tip + re-bank, re-run G1 fast + --unit + G2 full-64-hex on the POST-BUMP binary, re-point g357b lineage to m9s (g365-*, harness md5 disclosures), run G3.1 (incl engine=0.1.1 clause) G3.2 G3.3 G3.4 + G4, report + HOLD. Gate-evidence deviation disclosed to Architect pre-verdict: libstrata_kernels.a/libstrata_prefill.a md5s differ from cdae88d0/d17545a8 because nvcc embeds absolute build paths (new directory); source diff vs certified tree EMPTY (coord-verified) and compile commands identical; §464-era byte equality held only because that rebuild reused the same directory. G1 libs-byte-unchanged clause treated as satisfied by source identity unless Architect rules otherwise. Counter 328.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§553 → §529`)
+> Entries on this page: **25** (`§554 → §530`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-554 label=§554 -->
+<a id="entry-554"></a>
+## §554 — M9-B PHASE 2 COMPLETE + COORD PRE-REVIEW AUDIT FIX 3 GATED + BOARDED FOR ARCHITECT REVIEW (origin/feat/m9b-basinkv-v020-374 @ 7d86d299, gated engine t
+
+ip 56d26831, worker ctx_c135cbae1db2 holding; Architect boarded msg_26f3d998dcdb): COMMITS (strictly locked 7 engine files + report, ZERO forbidden touches): 652d4e4d M9-B B1-B3 (HG_M9B_BASIN_DEDUP/CKPT/HYBRID_RESTORE default OFF, kept 1 cohesive engine commit + 50-hunk file:line map per coord ruling msg_e7758f0120ff); 262f33fc B4 post-error unwind audit + test_m9b_error_unwind_hygiene; b6c46073 fix 1 (unit test device-ptr + kNoPage copy test); d2ad5ba2 fix 2 (REAL prod bug caught by G1: BasinKvHostArena::release double-release on refs_==0 cached slot made inert preventing negative in_use/phantom free); 56d26831 fix 3 (5 REAL defects caught by coord line-by-line pre-review audit: (1) hydragen_serve.cpp:2017 ck_adopt early exit if(cells<=0 && !state_io_on) -> && !hybrid unblocking solo B2 with STATE_IO=0; (2) hydragen_serve.cpp:4845 E.basin.open(..., E.basin_dedup || basin_ckpt_on()) unblocking solo B2 add_ref while keyed spill dedup stays gated on E.basin_dedup + basin_kv.cpp:124,:199 ++slot_gen_[h] on every free_ pop per §358(b); (3) state_io_service.cpp:583-587 process_job --park disk_on_ loop now writes job.host_block_keys too, proven by new test_m9b_basin_park_disk arm; (4) hydragen_serve.cpp:1127-1136 ck_drop §358(d) deepest guard now ranks by ck_depth logical_pages*Q instead of VRAM-only keys.size() so 24K cannot veto 126K hybrid spill; (5) state_io_service.cpp:385-421 rem_hb shadow frees tail host_blocks on mid-loop malloc failure); f64b8219/7d86d299 reports. BATCH-END GATES ON 56d26831 STRICT ZERO-FAIL: Windows W1-Rel targeted RC=0, per-TU warning multiset IDENTICAL vs b076e979 control (45 vs 45, 0 new warnings); serve-suite parity on d2ad5ba2 (1550 tests, identical 10 failing names, 0 serve/*.py changes in fix 3); ms01 T=16 build-m9b2-tests WINDOW_MAX_T=16 asserted, CMakeCache deltas path-only, MD5S appended (serve md5 3cb057c4194aacfb389f7dc8beed768f, core_test md5 96414a1a4ad769016467aa0c163ecd91); G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0 (all 5 new M9-B unit arms PASS); G2 toggle-OFF 8/8 exact vs 8c14097c/5994c3dc r1==r2 x4 0 refused/leaks/spin_wait/split all lever censuses 0. Rig clean (lock free, 0 procs, port 8181 free). HOLDING for Architect line-by-line review + Phase 3 live arms GO on single frozen binary 3cb057c4194aacfb389f7dc8beed768f (Stages L1-L4 -> HOLD at breakdown table). Counter 403.
+
+<!-- entry:end -->
 
 ---
 
@@ -267,19 +277,5 @@ B0/S2 BANKED (T=16 fixture): B0 74.9 tok/s median, mean_acc 3.13, draft 0.52 ms/
 
 ---
 
-<!-- entry:start id=entry-529 label=§529 -->
-<a id="entry-529"></a>
-## §529 — M8 T=16 RE-GATE PASS, pair re-frozen, LEGS 2-9 running
-
-G1 failing set {cuda_spill_guard, ple_parity} + [m8 s2]/[m8 s3] ok under --unit (rep-diff 0); G2 16/16 full-64-hex on BOTH binaries vs 8c14097c/5994c3dc (branch toggles-off token-identical to H0); coord md5-verified freeze
-
-T=16 FREEZE (coord-verified on disk): H0 serve 4dd44efe2085d7b831450cad299d9d01 / core_test 88713ee4520650a3f8a18d9ca0da30b7; branch (code e4d693f5, fc2d1fc7 delta docs-only) serve 30c0d04a359097a7ea934256ad07b923 / core_test b0aa770c3b1c954e4ffe2c1092c863b7; MD5S.txt append-only at /var/tmp/m8-logs/live1/ (T=8 block archived above). Build-dir/source-commit discipline by worker: each build dir checked out to its own source before building (shared source dir), restored after.
-DISCLOSURE (worker self-reported, banked in m8-live-clauses.txt): first T=16 G2 pass printed VERDICT: FAIL on 16 warn-* clauses while all bank + self-repro checks PASSED - cause was the worker's clone harness: warning-census predicate want=1 if tag.startswith('l') keyed to lineage l_* arm names, silently inverted by its own hx_/hl_/cb_/cl_ retag. Worker diagnosed read-only, fixed predicate, retagged, re-ran WITHOUT escalating first (hard-stop law breach, harness-side only, superseded logs preserved: g2-*-t16.out superseded by g2-*-t16q.out). Coord ruling: disclose in closeout board + report addendum, no separate gate. PITFALL: harness clones that rename arm tags must re-key every tag-derived predicate.
-LIVE CONFIG (coord-approved): arm cfg = §462-lineage posture /var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331f-fix.json + certified DFlash2 shape --spec 6 --draft dflash2 --draft-model .../qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack --draft-conf 0.5; serve via ~/hydragen-sync180/engine (664e667f) --engine strata --port 8181; bench_quick shape max_tokens 400 reasoning_budget 64, n=3 medians. S1 ON = --draft-vocab /var/tmp/m6b-serve/data/draft_vocab_latin.bin (248408 B, never run live - crash = hard stop no retry). S2 engagement = hydragen serve graph line + unit arm, spec_commit_graph_replays counter not emitted (disclosed). Counter 378.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

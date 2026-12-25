@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§402 → §378`)
+> Entries on this page: **25** (`§403 → §379`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-403 label=§403 -->
+<a id="entry-403"></a>
+## §403 — M2-C (§355) Gate 3 phase-1 PASS verbatim + phase-2 file_reads clause ruled Option (a) pre-ARM
+
+g3.2 re-anchored to file_read_bytes>0, core_test-only 1-line fix, Gate 2 STANDS (serve md5 unchanged), G3 full + G4 armed sequence set
+
+G3 PHASE 1 (g3.1) PASS: hybrid rss_anon_mib=1,287 (bar 22,000) pinned_mib=16,383 vm_swap_mib=0 pages_released_mib=16,271 bit-exact 32/32 0.000e+00; arena leg live rss_anon_mib=41,354 peak_rss 44,134 vm_swap_mib=530 (full arena tier already spills on 60 GB host); one-process side-by-side ~40 GiB anonymous-RAM delta = the stage payoff.
+PHASE 2 (g3.2) 6/7, FAIL file_reads==0 while file_read_mib=57,484.7: ruled SCORER/INSTRUMENT premise defect (Architect source-verified expert_source.cpp:4743 - file_reads_ increments only when complement_ready_, a complement-bypass counter; pure mmap has no complement so structurally 0; file_read_bytes_ unconditional). g3.2 re-anchored to file_read_bytes>0 (file_read_mib>0), zero bar weakening; g3.1 keeps ram_reads>0 AND file_reads>0 verbatim.
+CHAIN (don't-tax honored): edit hydragen_v2_core_test.cpp ONLY (1 line), rebuild core_test ONLY; verify hydragen_v2_serve md5 byte-identical to banked Gate 2 PASS binary 6f9011ae974d093061c8234961ea4e26 -> GATE 2 PARITY STANDS, no re-run; re-bank new core_test md5 + this amendment; fast Gate 1 -> full G3 g3.1/g3.2/g3.3 -> G4 paired board under R1 quiesce + bench.lock.
+REPORTING NOTE (disclosure, no bar change): FileExpertSource cudaHostAlloc complement sits outside Linux RssAnon; report-m2c.md must show total non-reclaimable (rss_anon_mib + pinned_mib) alongside the per-field numbers: g3.1 hybrid 1,287+16,383=17,670 vs arena 41,354+530 swap=41,884.
+EVIDENCE: g3-phase2-freeze-manifest.txt sha256 026415b292658fa856273c9785b699155a802aa0e8806bb27c5243d31c8ce9a6 (phase1+2 outs, status, launch3, sentinel, a-w; driver 92f5ef3b wrapper 94b13b8f); prior chain frozen-g3-399/ intact. Counter 253.
+
+<!-- entry:end -->
 
 ---
 
@@ -380,20 +396,5 @@ STATE: Gates 1, 3 core, buildctl, Gate 2 PASS stand on the frozen pair; Gate 4 F
 
 ---
 
-<!-- entry:start id=entry-378-2 label=§378 -->
-<a id="entry-378-2"></a>
-## §378 — 353 Round-2 chain
-
-Gate 1 + Gate 3 core + buildctl PASS verbatim; mains power-out killed the box mid-Gate-2-parity; owner cycled power; resume at parity, board next
-
-ROUND-2 VERDICTS (frozen harness AGG a463fa05, frozen pair serve 75415a89bfcda2376480eb914ae9cc14 / core_test 9bda96e0f19f8e9eb4cb3d7e57f79245 at dfd7d698, chain driver r6_chain.sh holder m2b-chain, slugs per Option A ruling - frozen board/scorer keep g353r1-* names, round identity rides the r6/r7 records; my ARM GO g353r2-* slug line superseded, disclosed as my instruction error): GATE 1 PASS 23:55:20Z (TOTAL-REGISTERED 339, PARTITION 54+285, failing set exactly {#142 ple_parity, #338 cuda_spill_guard}, UNIT-RC=0 with [basinkv] section, NM forbidden-sources 0, ENGAGE 20 lines all 350-353 literals, md5 asserts at lock-take and gate1-end identical). GATE 3 CORE PASS 23:58:25Z (sentinel DONE-M2B-GATE3CORE 0, clause-fail-lines 0, ima-nan 0, probe log complete 285,610 bytes: g3.1 32/32 0.000e+00 host reads 1159156 eager 0; g3.2 prefill 0.000e+00 pf-logsig equal, decode 32/32 dec-sig equal, indexer 0/30528 mismatched; g3.3 high-water 263 vs 450, census pages_spilled 1953 bytes_d2h 1602.1 MiB peak_host 1366.6 MiB leaks 0). BUILDCTL PASS 00:05:23Z (comparator /var/tmp/hydragen-m2bctl at 3a5abea0, purity 353-strings=0 both binaries, ctl-md5 serve 2fdea4de2c97b1a4652a4a8d9ffe68d8 core_test a7d73371029e4e9725d09161448311ad).
-POWER-OUT EVENT: box died between 00:05:28Z (QUIESCE pre-parity OK, lock holder m2b-parity, parity launch partial: parity-launch-driver.log 12,288 bytes, sentinel 6 bytes) and 01:52Z discovery. Diagnosis: mains power-out at the wall (owner confirmed), NOT a PSU trip under load - no ARP, DNS lease gone, WOL x2 no response (WoL non-functional on this box, consistent with Dec 13). Owner cycled power; up 02:01Z.
-RECOVERY PREFLIGHT (Coordination): NEW boot id 6614ca70-fefb-4923-a088-f51bf9ef101b (breaker re-pin disclosed by worker with before/after md5s of boot-id.txt, non-harness data file, AGG unaffected); driver pkg 595.112.07 == kernel module 595.112.07 consistent (unattended-upgrades DID upgrade the full nvidia stack Dec 14 06:02Z and auto-removed nvidia-firmware-595-server-595.91.07 - post-reboot consistent, runs since healthy; apt-mark hold STILL unset owner-side); gpu-management.service active 260 W / 210-1650 MHz, power.limit 260.00 W; binaries + tree unchanged; disk / 17G free (watch through board).
-RESUME: worker GO issued (msg_2a8b6724e51d): archive interrupted parity + PASS records with manifest, clear stale m2b-parity lock disclosed, re-pin boot id, re-verify manifest+md5s, noclobber lock, fresh quiesce, RE-RUN Gate 2 parity from scratch against existing comparator, then frozen board (Option A). Gates 1/3core/buildctl do NOT re-run - PASS records stand.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

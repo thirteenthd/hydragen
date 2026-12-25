@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 11 of 13)
 
-> Entries on this page: **25** (`§352 → §364`)
+> Entries on this page: **25** (`§353 → §365`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-353-2 label=§353 -->
+<a id="entry-353-2"></a>
+## 353. §352 Gate 3.4 clause clarified PRE-ARM (Architect option (b) approved): two-cold-re-prefill bit-identity control replaces the harness over-applied live-reference bar; probe earns its keep with a real engine deadlock catch at 894574fd
+
+Worker probe --m2a-stateio-probe at branch tip f1b6308f stood 14/15 PASS (g3.1 RAM round-trip 16/16 0.000e+00; g3.2 disk round-trip after close/reopen bit-exact restores_disk 1 pages_restored 768; g3.3 churn 8x14,080 cells vs 32,768-cell budget clean, conv 0 disk restore bit-exact, zero leaks; g3.4 checksum_fails 1 clean miss nan 0 no crash leaks 0). Lone FAIL rig-verified by Coordination (gate3-repro.log:3887-3889): g3.4 fallback cold re-prefill vs g3.3 LIVE reference tokens 16/16 max_abs_diff 1.262e+00 - the harness compare_run applied the restore bit-exact bar to g3.4, which §352 3.4 verbatim never required. Mechanism: fallback is a plain cold re-prefill with no state_io restore; cold-prefill numerics differ from live under differing pool/tier state (free capacity 1429 to 999 MiB); every state_io-carrying path bit-exact. Worker refused self-amendment (correct: bar re-spec is the Architect's alone); Coordination boarded with options, recommended (b). ARCHITECT RULING (option (b) APPROVED, strictly stronger than (a), honors 0.000e+00 law without confounding by cold-prefill chunk-width differences), VERBATIM AMENDMENT (new section; §352 text unedited): Gate 3.4 (Corrupt-file safety & zero-contamination check, amended pre-arm): flip 1 byte in a parked disk file and trigger lookup/adopt -> binding clauses: checksum_fails == 1, clean miss fallback with 0 crash / 0 NaN / 0 leaks, fallback cold re-prefill decodes 16/16 exact tokens against the g3.3 reference, AND a second clean cold re-prefill control run at the same pool/tier state matches the corrupt-fallback cold re-prefill bit-identically (16/16 exact tokens AND max_abs_diff == 0.000e+00 logits), proving the rejected corrupt file left zero state contamination in PagedKvPool, PrefixRadixIndex, HostPagePool, or CompositionHook. Gate 3.1 (RAM round-trip), Gate 3.2 (Disk round-trip), and Gate 3.3 (112K unique-token churn + dedup + conv-0 restore) stay verbatim (16/16 exact tokens AND max_abs_diff == 0.000e+00 against live reference).
+
+EXECUTION ORDER per ruling under bank-then-arm: worker implements the 3.4 control (second clean cold re-prefill at same pool/tier state, bit-identity vs the corrupt-fallback re-prefill, tokens 16/16 + nan 0 on both), full cmake rebuild of BOTH binaries at the new tip, md5 re-bank; amended scorer validated read-only on the existing gate3-repro.log with movement confined to the g3.4 block (new control clause reports MISSING on the old log - expected, no second re-prefill exists there); then Gate 1 -> Gate 3 -> Gate 2 official runs; Gate 4 board arms still require Coordination ARM GO after the full g352_* harness + binary md5 bank. Harness md5 set pending bank (19 files g352_*: build1 35cacad6, gate1 260c87c8, quiesce e6b1f3a0, gate1_run 2bdf25ce, buildctl 015300e1, parity 9d63d809, parity_launch 62ad03e0, parity_check 6dc58265, gate3_core 1d378341, run 750b8ac0, mkcfg 77af66ec, table 70b5263b, prompts b9871b7b, board 3de1eae2, clauses 6c8f443a, churn 882da5e5, churn.sh 9b179213, gate3_repro 7d261328, unit_recheck 71561847). ENGINE CATCH for the record: probe found a real deadlock at 894574fd - lookup_prefix held disk_mu_ around page_present_locked which takes disk_mu_ itself (non-recursive), every disk-tier lookup with cold RAM tier self-deadlocked; units never hit it (warm RAM tier short-circuits). Commit chain b68aa22b..f1b6308f verified inside the 8-file set (8 files, 2252+/5-). Stale serve 3b24c9cf at 397e2e44 disclosed; superseded by the mandated full rebuild. counter 347.
+
+<!-- entry:end -->
 
 ---
 
@@ -385,23 +397,5 @@ counter 323.
 
 ---
 
-<!-- entry:start id=entry-364 label=§364 -->
-<a id="entry-364"></a>
-## 364. 349 M3-3 CLOSED: FULL PASS Gates 1-4 on the rebuilt binaries under R1; merged to hydragen-v2 at a946b239
-
-FULL R1 RE-GATE 2026-12-13T00:35:58Z -> 01:46:34Z, DONE-M3C-CHAIN, zero power-offs, breaker never tripped, boot id aad5bb3d unchanged, zero timeout lines fired. Swap driver m3c_swap_r2.sh bdce9dea73841f64e0c9eb539a977c16 (preconditions + .pre-r3 rotation + staged md5 equality); chain driver m3c_chain_r2.sh b595c6b8098e643876080f408067f0f6 = e96ede49 with two hunks (Gate 1 RUN not stand; chain clause calls via s3b_r3).
-
-GATE 1 C++ PASS 00:36:18-01:07:40Z on cand serve d2cc5fb4 / core_test 753519f2: ctest failing set exactly {142,338}; [m3_batch_auto_guard] with section (7), [coalesce_plan], [m3_admit_graph8 admit]; nm clean; 503TEST + AUTO503 14 units; graph8 bit-exact (captures 4 replays 104448 repatch_fail 0 spin 0). gate1-status.txt 26d63b31c67dac0cca14ef2e10f365bf.
-GATE 2 PASS 8/8 01:08:11-01:18:14Z: pinned sha256 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d and 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae byte-identical; refused 0 all 8 legs; refused_bulk 0 on 4 candidate legs. parity-m3c.out 998f41607bc147a5cb6000767b22df27.
-GATE 3 PASS 01:25:48Z (g349r3-p3-calib/q429): clauses-m3c-board2.txt 8d19c6a05fee019fb1c1b70c17cd07c2, 52 lines 0 failing. fill_200 1.0 on the STRICT branch (6/6 exact at 512, 0 guard lines - the S3 carve-out was NOT needed); 42+42 structured 503 Retry-After 1 overloaded, 24 structured 429 admission_full, refused_bulk 42, 0 OOM, starts 1, 0 leaks/400/conn-errors, walls 120.5/127.6 s.
-GATE 4 board1 PASS 01:42:23Z: clauses-m3c-board1.txt 598f6afd4a06d8f3398e6f8fa2dfd745, 86 lines 0 failing. 4C g349r2-coal: wall 115.7 <= 116.0, fleet 70.8 >= 70.5, dec 75.2, PRIME 2010.9 >= 2000 (ttft 8336.0, prompt 16763), coalesce_passes 3, live_slots_min 3311, canary 5/5, fills 1.00, verify MISMATCH 0, census all-zero - the 117.2/69.9 near-miss cleared on re-measure, recorded as variance-consistent, not a measured fix effect. 4A g349r2-auto-scale: waves C1,2,4,6,8 ALL fill 1.00 errs 0; THE C=8 WEDGE IS GONE (same posture that deadlocked pre-fix now completes); 35 census refusals (refused_vram 29 + refused_bulk 6) with ZERO stdout ERR (grep -ac = 0) and ZERO co_chunk stderr fallbacks - silent-skip invariant engaged, reader never desynced; auto-floor 4735 >= 4352; s3b reads census-structured-refusals 35 and passes on the strict branch; sequence-first predicate condition did NOT recur, no predicate change written.
-GATE 4 board3 PASS 01:46:34Z, FIRST-EVER 4B g349-auto-flood: clauses-m3c-board3.txt 358f802901a347d11e6a69cb4b305441, 97 lines 0 failing. --batch auto slots=16 FLOOD_C=12: 6x200 fill 1.0 strict, 66 structured 503, refused_bulk 66, census requests 74 refused 66 leaks 0, 0 OOM, starts 1, wall 126.6 s. Chain final clauses-m3c-chain-final.txt 358f8029 (coordination-verified md5sum), m3c-chain-status.txt cc360c765dad5c904ae15b793e8e54af.
-
-MERGED: --no-ff into hydragen-v2 at a946b239 (exactly the 5 authorized files, +2228/-44: report-m3c.md 1723, server.py 84, bulk_prefill.cpp 105, core_test.cpp 119, serve.cpp 241), pushed to origin; origin branch feat/m3-batch-auto-bulk-guard-349 pruned (local branch held by worker worktree m3c, pruned at worker release); ms01 ~/hydragen-sync180 ff-synced to a946b239. Merge message carries disclosures (i) server.py ignore_eos fix, (ii) BCO stdout-protocol desync fix, (iii) S3 #606 clone scorers (unused on final arms), (iv) R1 quiesce gate + power forensics context, (v) timeout harness, (vi) 4C variance-consistent near-miss. M3-3 scoreboard returned to the Architect for M3 certification. counter 322.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
