@@ -91,6 +91,10 @@ int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
 int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
+bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base,
+                               int64_t& pre_last, bool& feed_dirty, std::vector<int32_t>& transcript);
+bool mtp_unit_set_ring_state(int64_t stream_id, int64_t ring_last, int64_t ring_valid, int64_t pre_base,
+                             int64_t pre_last, bool feed_dirty);
 }  // namespace hydragen
 
 namespace {
@@ -9987,6 +9991,203 @@ static void test_mtp_no_early_qsa_call() {
        "mtp_adapter.hpp, code and comments alike - the latch hazard cannot be reintroduced silently");
 }
 
+// (9) §v0.3.3 Stage B Round 5 (Defect 1 guard): bind_stream then unbind_stream must tear down cleanly
+// with cudaGetLastError() == cudaSuccess.  pre_taps is carved from st.arena (registered in arena.ptrs);
+// an explicit cudaFree(pre_taps) before arena.release() double-frees it and leaves cudaErrorInvalidValue.
+static hydragen::RuntimeGeometry mtp_round5_synthetic_geom() {
+    hydragen::RuntimeGeometry r;
+    r.n_layers = 2;
+    r.n_mtp_layers = 1;
+    r.n_embd = 64;
+    r.n_ff = 64;
+    r.n_ff_shared = 64;
+    r.n_expert = 4;
+    r.n_expert_used = 2;
+    r.hc = 4;
+    r.hc_lr = 16;
+    r.head_dim = 128;
+    r.n_head = 4;
+    r.n_head_kv = 2;
+    r.n_rot = 64;
+    r.vocab_size = 128;
+    r.has_indexer = true;
+    r.idx_q_heads = 2;
+    r.idx_dim = 128;
+    r.idx_block = 4;
+    r.idx_top_k = hydragen::kMtpAttnWindow;
+    return r;
+}
+
+static void test_mtp_stream_double_free() {
+    const int f0 = g_failures;
+    const hydragen::RuntimeGeometry rg = mtp_round5_synthetic_geom();
+    hydragen::DrafterOpenConfig cfg;
+    cfg.geometry = &rg;
+    cfg.model_path = "__hydragen_mtp_unit_synthetic__";
+    cfg.device = 0;
+    std::string err;
+    hydragen::MtpAdapter ad;
+    CHECK(ad.open(cfg, err), "synthetic MtpAdapter open failed: %s", err.c_str());
+    CHECK(ad.bind_stream(0, err), "synthetic MtpAdapter bind_stream failed: %s", err.c_str());
+    (void) cudaGetLastError();
+    ad.unbind_stream(0);
+    const cudaError_t e = cudaGetLastError();
+    CHECK(e == cudaSuccess,
+          "unbind_stream left sticky CUDA error %s (%d) after teardown (double cudaFree of arena-owned pre_taps)",
+          cudaGetErrorString(e), (int) e);
+    if (g_failures == f0) {
+        OK("mtp stream double-free guard: bind_stream + unbind_stream teardown leaves cudaSuccess");
+    }
+}
+
+// (10) §v0.3.3 Stage B Round 5 (Defects 2a-d & 3 guard): multi-round MtpAdapter transcript and ring
+// continuity through HybridDrafterAdapter:
+//   begin_turn(259) -> round 1 (pos0=258, n_new=1, anchor=P=259) -> on_commit_rollback(260..261) ->
+//   verify transcript covers P=259 and committed 260..261 BEFORE round 2 ->
+//   round 2 at pos0=259 with Tier-1 ngram skip (n_new=3, anchor=262) ->
+//   round 3 at pos0=262 (n_new=1, anchor=263) + begin_turn LCP clamp/reset checks.
+static void test_mtp_transcript_and_ring_continuity() {
+    const int f0 = g_failures;
+    const hydragen::RuntimeGeometry rg = mtp_round5_synthetic_geom();
+    hydragen::DrafterOpenConfig cfg;
+    cfg.geometry = &rg;
+    cfg.model_path = "__hydragen_mtp_unit_synthetic__";
+    cfg.device = 0;
+    cfg.allow_neural_fallback = false;
+    std::string err;
+
+    void* dev_tap = nullptr;
+    const size_t tap_bytes = 4 * (size_t) rg.n_embd * sizeof(float);
+    CHECK(cudaMalloc(&dev_tap, tap_bytes) == cudaSuccess, "dummy dev_tap cudaMalloc failed");
+    CHECK(cudaMemset(dev_tap, 0, tap_bytes) == cudaSuccess, "dummy dev_tap cudaMemset failed");
+
+    hydragen::HybridDrafterAdapter hy(std::make_unique<hydragen::MtpAdapter>(), 8, 8);
+    CHECK(hy.open(cfg, err), "hybrid+mtp open failed: %s", err.c_str());
+    CHECK(hy.bind_stream(0, err), "hybrid+mtp bind_stream failed: %s", err.c_str());
+
+    // Build a 259-token prompt (cells 0..258). Embed a 10-token pattern {500..509} at [100..109]
+    // followed by continuation {901, 902, 903, 904}; repeat the first 6 tokens {500..505} at
+    // [253..258] so:
+    //   - round 1 (anchor=506 at 259) reaches match_len=7 (< 8) -> neural draft_launch runs
+    //   - after committing {507, 508} at 260..261, round 2 (anchor=509 at 262) reaches match_len=10
+    //     (>= 8) -> Tier-1 ngram fast-skip runs!
+    std::vector<int32_t> prompt(259);
+    for (int i = 0; i < 259; ++i) prompt[(size_t) i] = 1000 + i;
+    for (int i = 0; i < 10; ++i) prompt[(size_t) (100 + i)] = 500 + i;
+    prompt[110] = 901;
+    prompt[111] = 902;
+    prompt[112] = 903;
+    prompt[113] = 904;
+    for (int i = 0; i < 6; ++i) prompt[(size_t) (253 + i)] = 500 + i;
+
+    int64_t rl = -99, rv = -99, pb = -99, pl = -99;
+    bool dirty = false;
+    std::vector<int32_t> tr;
+    std::vector<float> host_tap((size_t) rg.n_embd, 0.0f);
+
+    // Step 1: begin_turn (lcp == 0) must populate st.transcript[0..258].
+    CHECK(!hy.begin_turn(0, prompt.data(), (int64_t) prompt.size()), "initial begin_turn must report reset");
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after begin_turn");
+    CHECK(tr.size() == 259 && tr[258] == prompt[258],
+          "Defect 2a: begin_turn(lcp==0) did not populate transcript[0..258] (size=%zu)", tr.size());
+
+    // Seed prefill tap for cell 258 so round 1 has contiguous context when starting at pos0=258.
+    CHECK(hy.on_prefill_taps(0, prompt.data() + 258, 1, 258, host_tap.data(), err),
+          "on_prefill_taps(258) failed: %s", err.c_str());
+
+    // Step 2: Round 1 at pos0=258, n_new=1, anchor=506 (cell P=259).
+    hydragen::DraftLaunchInput in1;
+    in1.pos0 = 258;
+    in1.n_new = 1;
+    in1.anchor_token = 506;  // cell P=259
+    in1.dev_tap_row = dev_tap;
+    in1.max_draft = 4;
+    CHECK(hy.draft_launch(0, in1, err), "round 1 draft_launch failed: %s", err.c_str());
+    CHECK(hy.neural_rounds() == 1, "round 1 must take neural path (got neural=%lld ngram=%lld)",
+          (long long) hy.neural_rounds(), (long long) hy.ngram_rounds());
+    int32_t out_ids[8] = {};
+    CHECK(hy.draft_finish(0, out_ids, nullptr, 8, err) >= 0, "round 1 draft_finish failed: %s", err.c_str());
+
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after round 1");
+    CHECK(tr.size() >= 260 && tr[259] == 506,
+          "Defect 2b: round 1 draft_launch did not write anchor_token at transcript[259] (size=%zu)", tr.size());
+    CHECK(rl == 258,
+          "Defect 3: round 1 draft_launch left ring_last=%lld instead of rewinding speculative tail to P-1=258",
+          (long long) rl);
+
+    // Step 3: on_commit_rollback commits {507, 508} at pos_first_emitted=260..261.
+    const int32_t emitted_r1[2] = {507, 508};
+    hy.on_commit_rollback(0, 4, 1, emitted_r1, 2, 260);
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after commit");
+    CHECK(tr.size() >= 262 && tr[259] == 506 && tr[260] == 507 && tr[261] == 508,
+          "Defect 2b/2c: transcript must cover P=259 and committed 260..261 before round 2 (size=%zu)",
+          tr.size());
+
+    // Step 4: Round 2 at pos0=259 with Tier-1 ngram skip (n_new=3, anchor=509 at P=262).
+    const int64_t ctx_before_t1 = hy.census().ctx_rows;
+    hydragen::DraftLaunchInput in2;
+    in2.pos0 = 259;
+    in2.n_new = 3;
+    in2.anchor_token = 509;  // cell P2=262 (never written yet); completes 10-token match -> Tier-1 skip
+    in2.dev_tap_row = dev_tap;
+    in2.max_draft = 4;
+    CHECK(hy.draft_launch(0, in2, err), "round 2 (Tier-1 skip) draft_launch failed: %s", err.c_str());
+    CHECK(hy.ngram_rounds() == 1, "round 2 must trigger Tier-1 ngram fast-skip (got ngram=%lld)",
+          (long long) hy.ngram_rounds());
+    CHECK(hy.draft_finish(0, out_ids, nullptr, 8, err) >= 2, "round 2 draft_finish failed: %s", err.c_str());
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after round 2");
+    CHECK(tr.size() >= 263 && tr[262] == 509,
+          "Defect 2d: Tier-1 fast-skip did not forward anchor_token 509 at cell 262 (size=%zu)", tr.size());
+    CHECK(hy.census().ctx_rows == ctx_before_t1 + in2.n_new,
+          "Defect 2d: mtp_feed_taps counted null-tap anchor forward in ctx_rows (got %lld, expected %lld)",
+          (long long) hy.census().ctx_rows, (long long) (ctx_before_t1 + in2.n_new));
+
+    // Step 5: Round 3 at pos0=262, n_new=1, anchor=888 (non-repeating -> neural runs; reads transcript[262]
+    // written by Tier-1 and seeds [259..261] from pre_taps since round 1 rewound ring_last to 258).
+    hydragen::DraftLaunchInput in3;
+    in3.pos0 = 262;
+    in3.n_new = 1;
+    in3.anchor_token = 888;  // cell P3=263
+    in3.dev_tap_row = dev_tap;
+    in3.max_draft = 4;
+    CHECK(hy.draft_launch(0, in3, err), "round 3 draft_launch failed: %s", err.c_str());
+    CHECK(hy.neural_rounds() == 2, "round 3 must run neural path (got neural=%lld)",
+          (long long) hy.neural_rounds());
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after round 3");
+    CHECK(tr.size() >= 264 && tr[263] == 888,
+          "Defect 2b: round 3 draft_launch did not write anchor_token at transcript[263] (size=%zu)", tr.size());
+    CHECK(rl == 262,
+          "Defect 3: round 3 draft_launch left ring_last=%lld instead of P3-1=262", (long long) rl);
+
+    // Step 6: begin_turn LCP clamp (ring covers 0..262 -> ring_last=262 >= lcp=120, ring_lo=0 <= 119 ->
+    // clamp to ring_last=119, ring_valid=120) and reset (lcp=50 < ring_lo=213 -> reset).
+    CHECK(hydragen::mtp_unit_set_ring_state(0, 262, 263, 0, 262, false), "set_ring_state for lcp clamp failed");
+    std::vector<int32_t> prompt_lcp(prompt.begin(), prompt.begin() + 200);
+    prompt_lcp[120] = 4242;  // lcp = 120
+    CHECK(hy.begin_turn(0, prompt_lcp.data(), (int64_t) prompt_lcp.size()),
+          "begin_turn(lcp=120) must adopt clamped ring");
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after lcp clamp");
+    CHECK(rl == 119 && rv == 120 && tr.size() == 200 && tr[120] == 4242,
+          "Defect 2a: begin_turn(lcp=120) clamp failed (ring_last=%lld ring_valid=%lld size=%zu tr[120]=%d)",
+          (long long) rl, (long long) rv, tr.size(), tr.size() > 120 ? tr[120] : -1);
+
+    CHECK(hydragen::mtp_unit_set_ring_state(0, 262, 50, 250, 262, true), "set_ring_state failed");
+    std::vector<int32_t> prompt_reset(prompt.begin(), prompt.begin() + 100);
+    prompt_reset[50] = 9999;  // lcp = 50; ring_lo = 262 - 50 + 1 = 213 -> must reset
+    CHECK(!hy.begin_turn(0, prompt_reset.data(), (int64_t) prompt_reset.size()),
+          "begin_turn(lcp-1 < ring_lo) must reset ring");
+    CHECK(hydragen::mtp_unit_get_stream_state(0, rl, rv, pb, pl, dirty, tr), "get_stream_state after lcp reset");
+    CHECK(rl == -1 && rv == 0 && tr.size() == 100 && tr[50] == 9999,
+          "Defect 2a: begin_turn(lcp-1 < ring_lo) reset failed (ring_last=%lld ring_valid=%lld size=%zu)",
+          (long long) rl, (long long) rv, tr.size());
+
+    cudaFree(dev_tap);
+    if (g_failures == f0) {
+        OK("mtp transcript + ring continuity: begin_turn (lcp==0, clamp, reset), round 1 anchor + rewind, "
+           "on_commit_rollback, round 2 Tier-1 skip anchor forward without ctx_rows inflation, round 3 all PASS");
+    }
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -10046,6 +10247,8 @@ int unit_tests() {
     test_mtp_registry_geometry();  // v0.3.3 Stage B: the registry arm + geometry derivation
     test_mtp_kernel_shapes_and_reseed();  // v0.3.3 Stage B: the kernel-shape law + the invalidate re-seed
     test_hybrid_neural_choice();   // v0.3.3 Stage B 4b: the hybrid's neural-member choice (pure CPU)
+    test_mtp_stream_double_free();  // v0.3.3 Stage B Round 5: Defect 1 double cudaFree guard
+    test_mtp_transcript_and_ring_continuity();  // v0.3.3 Stage B Round 5: Defects 2a-d & 3 guard
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
