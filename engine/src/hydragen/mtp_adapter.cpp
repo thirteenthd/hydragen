@@ -37,9 +37,10 @@
 // MtpDrafter's record_front / record_rest (src/core/mtp.cpp L1054-1410) and its capture_round /
 // capture_step chain (L1455-1517) with the GGUF-native tensor names substituted.
 //
-// The MTP layer's rope is the pinned NATIVE path (native_rope_apply over the process-resolved
-// rope_scaling()): the rope_neox table fallback belongs to a trunk SessionState, which this layer
-// deliberately does not own - a round with the native rope disabled is refused, not mis-rotated.
+// The MTP layer's rope is the pinned NATIVE path (native_rope_apply over im.rope, seeded from the
+// process-resolved default at open and overridden by the target's rope_freq_base when it declares
+// one): the rope_neox table fallback belongs to a trunk SessionState, which this layer deliberately
+// does not own - a round with the native rope disabled is refused, not mis-rotated.
 // The layer's attention is over its OWN dense sliding-window FP16 K/V ring (the header's kMtpKvCap /
 // kMtpAttnWindow law), no indexer, no trunk pool.  The four `blk.<mtp>.indexer.*` tensors are skipped
 // with a logged line - a missing indexer must not refuse.
@@ -369,16 +370,24 @@ bool mtp_geometry_from_runtime(const RuntimeGeometry& rg, MtpGeometry& out, std:
 }
 
 strata::kernels::QsaShapes mtp_kernel_shapes(const RuntimeGeometry& rg, const MtpGeometry& g) {
-    // The real artifact's geometry as the base (the posture the trunk's own layers take), then every
-    // field this layer owns overwritten: the attention half from the layer's geometry, the indexer
-    // half from the TARGET's declared indexer geometry when it declares one and valid sentinels when
-    // it does not - the fields are inert on this layer's dense path (no indexer kernel runs; the
-    // append/decode kernels read only n_head, n_head_kv, head_dim and page_size), but the kernel
-    // family's validate() refuses a half-set-up QsaShapes, so they must be complete.  The layer's own
-    // blk.<mtp>.indexer.* tensors are skipped at load, so they are never a source.  mtp_geometry_
-    // from_runtime guarantees n_rot == 64 (even, <= head_dim in {128, 256}), so the idx_dim fallback
-    // (head_dim) always clears validate()'s n_rot <= idx_dim.
-    strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
+    // Every field is written below, so the shapes start from a default-constructed struct - NOT from
+    // the kernel family's shipped real-shape reader (qsa.hpp): that function reads STRATA_IDX_POOL_F16
+    // through a function-local static (the first caller wins, process-wide), and the serve opens the
+    // draft BEFORE CompositionHook::open runs its own setenv (composition.cpp) - reaching that reader
+    // here with the env var still unset would latch the static to 0, the hook's setenv would then come
+    // too late, and the hook would refuse the indexer pool ("the indexer pool did not come up FP16" -
+    // the live-arm failure one gate past the 0.3.3 geometry fix).  The [mtp pool-latch order] unit arm
+    // pins this law, and the [mtp no-early-qsa-call] arm scans this file and the header for the symbol
+    // so no future edit can silently reintroduce the early call.  The attention half comes from the
+    // layer's geometry, the indexer half from the TARGET's
+    // declared indexer geometry when it declares one and valid sentinels when it does not - the
+    // fields are inert on this layer's dense path (no indexer kernel runs; the append/decode kernels
+    // read only n_head, n_head_kv, head_dim and page_size), but the kernel family's validate()
+    // refuses a half-set-up QsaShapes, so they must be complete.  The layer's own blk.<mtp>.indexer.*
+    // tensors are skipped at load, so they are never a source.  mtp_geometry_from_runtime guarantees
+    // n_rot == 64 (even, <= head_dim in {128, 256}), so the idx_dim fallback (head_dim) always
+    // clears validate()'s n_rot <= idx_dim.
+    strata::kernels::QsaShapes s;   // default-constructed: every field is overwritten below
     s.n_head = g.n_head;
     s.n_head_kv = g.n_head_kv;
     s.head_dim = g.head_dim;
@@ -671,6 +680,11 @@ struct MtpAdapter::Impl {
     // ---- the layer's shapes
     strata::kernels::GrShapes gs{};
     strata::kernels::QsaShapes qs{};
+    // v0.3.3 Stage B Round 3 (Architect addendum): the rope config the layer's kernels rotate with.
+    // open() seeds it from the process-resolved default and overrides freq_base from the target's
+    // geometry when it declares one (> 0) - the same posture as the trunk's CompositionHook::open
+    // (composition.cpp:294-295).  The forward passes read im.rope, never the global directly.
+    strata::kernels::RopeScaling rope{};
 
     // ---- dense weights (device).  The native-MMVQ tensors keep their GGUF blocks verbatim; the gr
     // mix matrices, the router and the shared gate are BF16-repacked; the norms are F32 with +1 folded.
@@ -891,6 +905,12 @@ bool MtpAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
     const MtpGeometry& g = impl_->geo;
     impl_->gs = strata::kernels::GrShapes{g.n_embd, g.hc, g.hc_lr};
     impl_->qs = mtp_kernel_shapes(*cfg.geometry, g);
+    // v0.3.3 Stage B Round 3 (Architect addendum): the layer's rope config - the process-resolved
+    // default, then the target's own rope_freq_base when it declares one (> 0), exactly the posture
+    // the trunk's CompositionHook::open takes (composition.cpp:294-295).  A model that declares a
+    // custom base must not have its draft layer silently rotate on the default.
+    impl_->rope = rope_scaling();
+    if (cfg.geometry->rope_freq_base > 0.0) impl_->rope.freq_base = cfg.geometry->rope_freq_base;
 
     // ---- the source: a standalone Flash-Next rt-dir, else the target's own GGUF shards.
     const bool flash_next = !cfg.model_path.empty();
@@ -1779,17 +1799,17 @@ bool mtp_front(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, int T, c
     native_mmvq(im.w_lin_type[1], im.w_lin[1], st.xq, st.kcur, (int)N, (int)(NKV * HD), T, cs);
     native_mmvq(im.w_lin_type[2], im.w_lin[2], st.xq, st.vcur, (int)N, (int)(NKV * HD), T, cs);
     // The K norm + rope: fused over the one-token window when usable, else the pair.  Positions are the
-    // ABSOLUTE cell (the staged NH copies), the rope the process-resolved scaling.  No rope_neox fallback:
+    // ABSOLUTE cell (the staged NH copies), the rope im.rope.  No rope_neox fallback:
     // draft_launch has already refused a run without the native rope.
     const bool fuse = native_rope_enabled() && native_norm_rope_usable((int)HD, (int)g.n_rot);
     if (T == 1 && fuse) {
         native_qsa_rms_norm_rope(st.kcur, (int)HD, im.f32_k_norm, st.kcur, (int)NKV, (int)HD, (int)g.n_rot,
-                                 kMtpEps, rope_scaling(), pos_st, cs);
+                                 kMtpEps, im.rope, pos_st, cs);
     } else {
         native_qsa_rms_norm_weighted(st.kcur, im.f32_k_norm, st.kcur, (int)HD, (int)(T * NKV), kMtpEps, cs);
         for (int t = 0; t < T; ++t)
             native_rope_apply(st.kcur + (size_t)t * NKV * HD, st.kcur + (size_t)t * NKV * HD, (int)NKV, (int)HD,
-                              (int)g.n_rot, rope_scaling(), pos_st + (size_t)t * NH, cs);
+                              (int)g.n_rot, im.rope, pos_st + (size_t)t * NH, cs);
     }
     // The ring append: one step record per cell (kStepPos = the slot; the identity table + page_size 1
     // put the cell's K/V at slot*NKV*HD + h*HD).
@@ -1816,7 +1836,7 @@ bool mtp_rest(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, const int
     const bool fuse = native_rope_enabled() && native_norm_rope_usable((int)HD, (int)g.n_rot);
     if (fuse) {
         native_qsa_rms_norm_rope(st.qfull, (int)(2 * HD), im.f32_q_norm, st.qcur, (int)NH, (int)HD, (int)g.n_rot,
-                                 kMtpEps, rope_scaling(), pos_st, cs);
+                                 kMtpEps, im.rope, pos_st, cs);
     } else {
         if (cudaMemcpy2DAsync(st.qcur, (size_t)HD * 4, st.qfull, (size_t)HD * 2 * 4, (size_t)HD * 4, (size_t)NH,
                               cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
@@ -1824,7 +1844,7 @@ bool mtp_rest(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, const int
             return false;
         }
         native_qsa_rms_norm_weighted(st.qcur, im.f32_q_norm, st.qcur, (int)HD, (int)NH, kMtpEps, cs);
-        native_rope_apply(st.qcur, st.qcur, (int)NH, (int)HD, (int)g.n_rot, rope_scaling(), pos_st, cs);
+        native_rope_apply(st.qcur, st.qcur, (int)NH, (int)HD, (int)g.n_rot, im.rope, pos_st, cs);
     }
     QsaAttnPools pools;
     pools.k_pool = (const uint16_t*)st.k_pool;
