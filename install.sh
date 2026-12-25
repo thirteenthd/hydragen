@@ -40,6 +40,9 @@ LAN=0
 CONFIG_PATH=""
 OVERWRITE_CONFIG=0
 INSTALL_SERVICE=0
+BUILD_FROM_SOURCE=0
+RELEASE_TAG="${HYDRAGEN_RELEASE_TAG:-}"
+PREBUILT_URL="${HYDRAGEN_PREBUILT_URL:-}"
 DRY_RUN=0
 
 usage() {
@@ -47,7 +50,9 @@ usage() {
 HydraGen installer (Linux, NVIDIA CUDA)
 
 Options:
-  --model SLUG                Model preset (default: qwen3.8-flash-next-iq3_xxs)
+  --model SLUG                Model preset (default: auto by VRAM; <20000 MiB -> qwen4-35b-a3b-ud-iq3_xxs,
+                              >=20000 MiB -> qwen4-35b-a3b-ud-q4_k_xl)
+                                auto                          select preset from detected VRAM
                                 qwen3.8-flash-next-iq3_xxs   pack layout, 12 GB tier
                                 qwen3.8-flash-next-iq3_s     pack layout, 24 GB tier
                                 qwen4-35b-a3b-ud-iq3_xxs     direct --gguf, 2 shards
@@ -72,6 +77,9 @@ Options:
   --config PATH               Config JSON output path (default: <repo>/hydragen.json)
   --overwrite-config          Overwrite existing config instead of preserving user settings
   --install-service           Write & enable ~/.config/systemd/user/hydragen.service
+  --build-from-source         Skip prebuilt release download and compile from source
+  --release-tag TAG           Release tag for prebuilt asset lookup (default: v<HYDRAGEN_VERSION>)
+  --prebuilt-url URL          Base URL containing prebuilt asset and SHA256SUMS (supports file://)
   --dry-run                   Print planned CMake commands and config JSON without mutating disk
   -h, --help                  Show this help
 EOF
@@ -96,18 +104,93 @@ while [ $# -gt 0 ]; do
     --config) CONFIG_PATH="${2:?--config requires a file path}"; shift 2 ;;
     --overwrite-config) OVERWRITE_CONFIG=1; shift ;;
     --install-service) INSTALL_SERVICE=1; shift ;;
+    --build-from-source) BUILD_FROM_SOURCE=1; shift ;;
+    --release-tag) RELEASE_TAG="${2:?--release-tag requires a tag}"; shift 2 ;;
+    --prebuilt-url) PREBUILT_URL="${2:?--prebuilt-url requires a URL}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install.sh: unknown argument: $1 (try --help)" >&2; exit 2 ;;
   esac
 done
 
-[ -n "$MODEL" ] || MODEL="qwen3.8-flash-next-iq3_xxs"
+MODEL_OMITTED=0
+if [ -z "$MODEL" ]; then
+  MODEL_OMITTED=1
+  MODEL="auto"
+fi
+
+# ------------------------------------------------------------------ hardware auto-detection
+# Probe GPU VRAM/CC and host RAM before preset resolution so `auto` selects the preset by VRAM.
+GPU_NAME=""
+VRAM_MIB="${HYDRAGEN_DETECT_VRAM_MIB:-0}"
+CC="${HYDRAGEN_DETECT_CC:-}"
+if [ -z "${HYDRAGEN_DETECT_VRAM_MIB:-}" ] && command -v nvidia-smi >/dev/null 2>&1; then
+  GPU_LINE="$(nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null | sort -t, -k2 -rn | head -n 1 || true)"
+  if [ -n "$GPU_LINE" ]; then
+    GPU_NAME="$(printf '%s' "$GPU_LINE" | awk -F',' '{gsub(/^[ \t]+|[ \t]+$/,"",$1); print $1}')"
+    VRAM_MIB="$(printf '%s' "$GPU_LINE" | awk -F',' '{gsub(/[^0-9]/,"",$2); print $2}')"
+    CC="$(printf '%s' "$GPU_LINE" | awk -F',' '{gsub(/^[ \t]+|[ \t]+$/,"",$3); print $3}')"
+  fi
+fi
+VRAM_MIB="${VRAM_MIB:-0}"
+
+derive_arch() {
+  case "$1" in
+    8.0) echo "80-real" ;;
+    8.6) echo "86-real" ;;
+    8.9) echo "89-real" ;;
+    9.0) echo "90-real" ;;
+    12.0) echo "120-real" ;;
+    *)
+      if printf '%s' "$1" | grep -Eq '^(8|9|1[0-9])\.[0-9]+$'; then
+        printf '%s-real\n' "$(printf '%s' "$1" | tr -d '.')"
+      else
+        echo "86-real"
+      fi
+      ;;
+  esac
+}
+
+if [ -n "$CUDA_ARCH_ARG" ]; then
+  ARCH="$CUDA_ARCH_ARG"
+elif [ -n "${HYDRAGEN_CUDA_ARCH:-}" ]; then
+  ARCH="$HYDRAGEN_CUDA_ARCH"
+elif [ -n "$CC" ]; then
+  ARCH="$(derive_arch "$CC")"
+else
+  ARCH="86-real"
+fi
+
+if [ "$VRAM_MIB" -ge 20000 ] 2>/dev/null; then
+  VRAM_RESERVE_MIB=512
+  PROFILE_TAG="Profile B (24 GB+ VRAM)"
+else
+  VRAM_RESERVE_MIB=1536
+  PROFILE_TAG="Profile A (12-16 GB VRAM)"
+fi
+
+if [ -n "${HYDRAGEN_DETECT_RAM_MIB:-}" ]; then
+  RAM_MIB="$HYDRAGEN_DETECT_RAM_MIB"
+else
+  RAM_MIB="$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+fi
+RAM_MIB="${RAM_MIB:-0}"
 
 # ------------------------------------------------------------------ model preset resolution
 # HF_REPO / HF_INCLUDE are the published shards; the on-disk layout mirrors docs/MODELS.md
-# and the live ms01 tree: <model-dir>/models/<tier>/<tier>/<shards> for the pack presets,
+# and the standard layout: <model-dir>/models/<tier>/<tier>/<shards> for the pack presets,
 # <model-dir>/models/<preset-dir>/<tier>/<shards> for the direct-GGUF presets.
+# Keeps a fresh --model auto install on a direct 2-shard GGUF (zero pack step, embedded MTP + ngram)
+# on both 12-16 GB and 24 GB+ GPUs, including 24 GB / 32 GB RAM hosts. Flash-Next stays explicit.
+MODEL_AUTO=0
+if [ "$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')" = "auto" ]; then
+  MODEL_AUTO=1
+  if [ "$VRAM_MIB" -ge 20000 ] 2>/dev/null; then
+    MODEL="qwen4-35b-a3b-ud-q4_k_xl"
+  else
+    MODEL="qwen4-35b-a3b-ud-iq3_xxs"
+  fi
+fi
 PRESET=""
 MODE="pack"                 # pack = --pack/--native/--ple-gguf ; gguf = direct --gguf
 TIER=""
@@ -148,8 +231,9 @@ case "$MODEL" in
 esac
 
 # The short tier names and family names still resolve, but they are ambiguous now that two model
-# families ship: say which canonical preset they landed on.
-if [ "$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')" != "$PRESET" ]; then
+# families ship: say which canonical preset they landed on. Never warn for auto or omitted --model.
+if [ "$MODEL_AUTO" -eq 0 ] && [ "$MODEL_OMITTED" -eq 0 ] && \
+   [ "$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')" != "$PRESET" ]; then
   echo "install.sh: note: '--model $MODEL' is a compatibility alias for '$PRESET'; prefer the full name." >&2
 fi
 
@@ -211,75 +295,62 @@ fi
 if [ -n "$DRAFT_MODEL" ] && [ "$DRAFTER" = "auto" ]; then DRAFTER="hybrid"; fi
 
 BUILD_DIR="$REPO_DIR/build-release"
+RUNTIME_DIR="$REPO_DIR/runtime"
 BIN="$BUILD_DIR/hydragen_serve"
+USED_PREBUILT=0
 PARK_DIR="$REPO_DIR/park-disk"
 LOG_DIR="$REPO_DIR/logs"
 LOG_FILE="$LOG_DIR/hydragen-serve.log"
 
-# ------------------------------------------------------------------ hardware auto-detection
-GPU_NAME=""
-VRAM_MIB="${HYDRAGEN_DETECT_VRAM_MIB:-0}"
-CC="${HYDRAGEN_DETECT_CC:-}"
-if [ -z "${HYDRAGEN_DETECT_VRAM_MIB:-}" ] && command -v nvidia-smi >/dev/null 2>&1; then
-  GPU_LINE="$(nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null | sort -t, -k2 -rn | head -n 1 || true)"
-  if [ -n "$GPU_LINE" ]; then
-    GPU_NAME="$(printf '%s' "$GPU_LINE" | awk -F',' '{gsub(/^[ \t]+|[ \t]+$/,"",$1); print $1}')"
-    VRAM_MIB="$(printf '%s' "$GPU_LINE" | awk -F',' '{gsub(/[^0-9]/,"",$2); print $2}')"
-    CC="$(printf '%s' "$GPU_LINE" | awk -F',' '{gsub(/^[ \t]+|[ \t]+$/,"",$3); print $3}')"
+# Prebuilt release asset naming (matches docs/archive/CHANGES-pre-rewrite.md §171).
+if [ -z "$RELEASE_TAG" ]; then
+  HG_VER="$(sed -n 's/^set(HYDRAGEN_VERSION "\([^"]*\)").*/\1/p' "$REPO_DIR/engine/CMakeLists.txt" 2>/dev/null | head -n 1 || true)"
+  [ -n "$HG_VER" ] || HG_VER="0.3.3"
+  RELEASE_TAG="v${HG_VER}"
+fi
+PREBUILT_ASSET="hydragen-linux-cuda-x86_64.tar.gz"
+if [ -z "$PREBUILT_URL" ]; then
+  PREBUILT_URL="https://github.com/thirteenthd/hydragen/releases/download/${RELEASE_TAG}"
+fi
+PREBUILT_URL="${PREBUILT_URL%/}"
+
+# ------------------------------------------------------------------ host expert tier policy (configure.py)
+# Single source of truth: delegate HG_HOST_EXPERT_MODE / HG_HOST_EXPERT_PIN_MIB to
+# engine/tools/configure.py so --dry-run predicts the deployed config identically.
+CFG_PY_HOST=""
+if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+  CFG_PY_HOST="$REPO_DIR/.venv/bin/python"
+else
+  for c in python3 python; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys' >/dev/null 2>&1; then
+      CFG_PY_HOST="$c"; break
+    fi
+  done
+fi
+
+EXPERT_MODE=""
+EXPERT_PIN_MIB=""
+if [ -n "$CFG_PY_HOST" ]; then
+  CFG_ARGS=(engine/tools/configure.py --model "$MODEL_NAME" --ram-mib "$RAM_MIB" --format env)
+  if [ -n "$GGUF_ARG" ]; then
+    CFG_ARGS+=(--gguf "$GGUF_ARG")
+  fi
+  CFG_ENV_OUT="$("$CFG_PY_HOST" "${CFG_ARGS[@]}")"
+  if [ -n "$CFG_ENV_OUT" ]; then
+    while IFS='=' read -r k v; do
+      v="${v%$'\r'}"
+      case "$k" in
+        HG_HOST_EXPERT_MODE) EXPERT_MODE="$v" ;;
+        HG_HOST_EXPERT_PIN_MIB) EXPERT_PIN_MIB="$v" ;;
+      esac
+    done <<< "$CFG_ENV_OUT"
   fi
 fi
-VRAM_MIB="${VRAM_MIB:-0}"
 
-derive_arch() {
-  case "$1" in
-    8.0) echo "80-real" ;;
-    8.6) echo "86-real" ;;
-    8.9) echo "89-real" ;;
-    9.0) echo "90-real" ;;
-    12.0) echo "120-real" ;;
-    *)
-      if printf '%s' "$1" | grep -Eq '^(8|9|1[0-9])\.[0-9]+$'; then
-        printf '%s-real\n' "$(printf '%s' "$1" | tr -d '.')"
-      else
-        echo "86-real"
-      fi
-      ;;
-  esac
-}
-
-if [ -n "$CUDA_ARCH_ARG" ]; then
-  ARCH="$CUDA_ARCH_ARG"
-elif [ -n "${HYDRAGEN_CUDA_ARCH:-}" ]; then
-  ARCH="$HYDRAGEN_CUDA_ARCH"
-elif [ -n "$CC" ]; then
-  ARCH="$(derive_arch "$CC")"
-else
-  ARCH="86-real"
-fi
-
-if [ "$VRAM_MIB" -ge 20000 ] 2>/dev/null; then
-  VRAM_RESERVE_MIB=512
-  PROFILE_TAG="Profile B (24 GB+ VRAM)"
-else
-  VRAM_RESERVE_MIB=1536
-  PROFILE_TAG="Profile A (12-16 GB VRAM)"
-fi
-
-if [ -n "${HYDRAGEN_DETECT_RAM_MIB:-}" ]; then
-  RAM_MIB="$HYDRAGEN_DETECT_RAM_MIB"
-else
-  RAM_MIB="$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
-fi
-RAM_MIB="${RAM_MIB:-0}"
-
-HYBRID_HOST=0
-HYBRID_PIN_MIB=0
-if [ "$RAM_MIB" -gt 0 ] 2>/dev/null && [ "$RAM_MIB" -lt 56000 ] 2>/dev/null; then
-  HYBRID_HOST=1
-  HYBRID_PIN_MIB=$(( RAM_MIB - 16384 ))
-  [ "$HYBRID_PIN_MIB" -lt 8192 ] && HYBRID_PIN_MIB=8192
-  [ "$HYBRID_PIN_MIB" -gt 24576 ] && HYBRID_PIN_MIB=24576
-  PROFILE_TAG="$PROFILE_TAG + Profile C (hybrid host experts, pin=${HYBRID_PIN_MIB} MiB)"
+if [ "$EXPERT_MODE" = "hybrid" ]; then
+  PROFILE_TAG="$PROFILE_TAG + Profile C (hybrid host experts, pin=${EXPERT_PIN_MIB} MiB)"
+elif [ "$EXPERT_MODE" = "mmap" ]; then
+  PROFILE_TAG="$PROFILE_TAG + Profile C (mmap host experts)"
 fi
 
 echo "install.sh: Model preset -> $PRESET ($MODE layout)"
@@ -289,7 +360,7 @@ if [ -n "$GPU_NAME" ]; then
 else
   echo "install.sh: GPU VRAM=${VRAM_MIB} MiB, compute_cap=${CC:-default} -> CUDA arch=$ARCH, --vram-reserve-mib=$VRAM_RESERVE_MIB"
 fi
-echo "install.sh: Host RAM: ${RAM_MIB} MiB (hybrid_host_experts=$HYBRID_HOST)"
+echo "install.sh: Host RAM: ${RAM_MIB} MiB (host_expert_mode=${EXPERT_MODE:-arena})"
 if [ -n "$DRAFT_MODEL" ]; then
   echo "install.sh: Drafter -> --drafter $DRAFTER --draft-model $DRAFT_MODEL --spec $SPEC"
 else
@@ -337,8 +408,9 @@ render_config_json() {
   HYDRAGEN_CFG_PORT="$PORT" \
   HYDRAGEN_CFG_LAN="$LAN" \
   HYDRAGEN_CFG_RESERVE="$VRAM_RESERVE_MIB" \
-  HYDRAGEN_CFG_HYBRID="$HYBRID_HOST" \
-  HYDRAGEN_CFG_PIN="$HYBRID_PIN_MIB" \
+  HYDRAGEN_CFG_EXPERT_MODE="$EXPERT_MODE" \
+  HYDRAGEN_CFG_EXPERT_PIN="$EXPERT_PIN_MIB" \
+  HYDRAGEN_CFG_RUNTIME_LIB="$RUNTIME_LIB_PATH" \
   "$pybin" - <<'PYEOF'
 import json, os
 
@@ -370,9 +442,15 @@ if drafter not in ("", "none"):
     args += ["--spec", os.environ["HYDRAGEN_CFG_SPEC"]]
 
 env_map = {"CUDA_MODULE_LOADING": "LAZY"}
-if os.environ["HYDRAGEN_CFG_HYBRID"] == "1":
-    env_map["HG_HOST_EXPERT_MODE"] = "hybrid"
-    env_map["HG_HOST_EXPERT_PIN_MIB"] = os.environ["HYDRAGEN_CFG_PIN"]
+runtime_lib = os.environ.get("HYDRAGEN_CFG_RUNTIME_LIB", "")
+if runtime_lib:
+    env_map["LD_LIBRARY_PATH"] = runtime_lib
+expert_mode = os.environ.get("HYDRAGEN_CFG_EXPERT_MODE", "")
+if expert_mode:
+    env_map["HG_HOST_EXPERT_MODE"] = expert_mode
+    expert_pin = os.environ.get("HYDRAGEN_CFG_EXPERT_PIN", "")
+    if expert_pin:
+        env_map["HG_HOST_EXPERT_PIN_MIB"] = expert_pin
 
 cfg = {
     "exe": os.environ["HYDRAGEN_CFG_BIN"],
@@ -460,6 +538,88 @@ print_fetch_plan() {
   fi
 }
 
+RUNTIME_LIB_PATH=""
+
+try_install_prebuilt() {
+  local pybin="$1"
+  local tmpdir archive manifest expected actual found
+  if [ "$BUILD_FROM_SOURCE" -eq 1 ]; then
+    echo "install.sh: --build-from-source set; skipping prebuilt release download."
+    return 1
+  fi
+  tmpdir="$(mktemp -d 2>/dev/null || mktemp -d -t hydragen-prebuilt)"
+  archive="$tmpdir/$PREBUILT_ASSET"
+  manifest="$tmpdir/SHA256SUMS"
+  echo "install.sh: Checking prebuilt release asset: ${PREBUILT_URL}/${PREBUILT_ASSET}"
+  if ! "$pybin" - "$PREBUILT_URL" "$PREBUILT_ASSET" "$archive" "$manifest" <<'PYEOF'
+import sys, urllib.request, urllib.error
+
+base, asset, archive_path, manifest_path = sys.argv[1:5]
+try:
+    urllib.request.urlretrieve(f"{base}/{asset}", archive_path)
+    urllib.request.urlretrieve(f"{base}/SHA256SUMS", manifest_path)
+except (urllib.error.URLError, OSError) as exc:
+    print(f"install.sh: prebuilt asset unavailable ({exc}); falling back to source build.", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+  then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  expected="$(awk -v name="$PREBUILT_ASSET" '{f=$2; sub(/^\*/, "", f); if (f == name || f ~ ("/" name "$")) {print $1; exit}}' "$manifest" 2>/dev/null || true)"
+  if [ -z "$expected" ]; then
+    echo "install.sh: SHA256SUMS missing entry for $PREBUILT_ASSET; falling back to source build." >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  actual="$("$pybin" - "$archive" <<'PYEOF'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+print(h.hexdigest())
+PYEOF
+)"
+  if [ "$actual" != "$expected" ]; then
+    echo "install.sh: SHA-256 mismatch for $PREBUILT_ASSET (expected $expected, got $actual); falling back to source build." >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  mkdir -p "$tmpdir/extract"
+  if ! tar -xzf "$archive" -C "$tmpdir/extract"; then
+    echo "install.sh: failed to extract $PREBUILT_ASSET; falling back to source build." >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  rm -rf "$RUNTIME_DIR"
+  mkdir -p "$RUNTIME_DIR"
+  cp -a "$tmpdir/extract"/. "$RUNTIME_DIR"/
+  rm -rf "$tmpdir"
+
+  found=""
+  for cand in "$RUNTIME_DIR/hydragen_serve" "$RUNTIME_DIR/bin/hydragen_serve"; do
+    if [ -f "$cand" ]; then
+      chmod +x "$cand"
+      found="$cand"
+      break
+    fi
+  done
+  if [ -z "$found" ]; then
+    echo "install.sh: prebuilt archive did not contain hydragen_serve; falling back to source build." >&2
+    rm -rf "$RUNTIME_DIR"
+    return 1
+  fi
+  BIN="$found"
+  [ -d "$RUNTIME_DIR/lib" ] && RUNTIME_LIB_PATH="$RUNTIME_DIR/lib"
+  USED_PREBUILT=1
+  echo "install.sh: Installed verified prebuilt binary -> $BIN"
+  return 0
+}
+
 # ------------------------------------------------------------------ dry-run exit
 if [ "$DRY_RUN" -eq 1 ]; then
   DRY_PY=""
@@ -467,6 +627,15 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys' >/dev/null 2>&1; then DRY_PY="$c"; break; fi
   done
   echo "=== DRY RUN (no files written, no build executed) ==="
+  if [ "$BUILD_FROM_SOURCE" -eq 1 ]; then
+    echo "Prebuilt release check: skipped (--build-from-source)"
+  else
+    echo "Prebuilt release check:"
+    echo "  tag=$RELEASE_TAG asset=$PREBUILT_ASSET"
+    echo "  url=${PREBUILT_URL}/${PREBUILT_ASSET}"
+    echo "  manifest=${PREBUILT_URL}/SHA256SUMS"
+    echo "  fallback=source build (if download, SHA-256 verification, or extraction fails)"
+  fi
   echo "CMake configure:"
   printf '  %q' "${CMAKE_CONFIGURE_CMD[@]}"; echo
   echo "CMake build:"
@@ -488,13 +657,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-# ------------------------------------------------------------------ toolchain checks
-if [ -z "$CUDA" ]; then
-  echo "install.sh: no nvcc found. Install a CUDA toolkit (https://developer.nvidia.com/cuda-downloads) or set CUDA_HOME." >&2
-  exit 1
-fi
-echo "install.sh: CUDA toolkit: $CUDA ($("$CUDA/bin/nvcc" --version | grep -o 'release [0-9.]*' || true))"
-
+# ------------------------------------------------------------------ python & self-contained .venv
 PY=""
 for c in python3 python; do
   if command -v "$c" >/dev/null 2>&1 && \
@@ -507,21 +670,28 @@ if [ -z "$PY" ]; then
   exit 1
 fi
 
-# ------------------------------------------------------------------ self-contained .venv
 [ -x "$REPO_DIR/.venv/bin/python" ] || "$PY" -m venv "$REPO_DIR/.venv"
 "$REPO_DIR/.venv/bin/python" -m pip -q install -U pip
-echo "install.sh: Installing Python runtime, monitor, and build tools into .venv ..."
+echo "install.sh: Installing Python runtime and monitor tools into .venv ..."
 "$REPO_DIR/.venv/bin/python" -m pip -q install \
   -r "$REPO_DIR/engine/requirements.txt" \
-  -r "$REPO_DIR/engine/requirements-monitor.txt" \
-  -r "$REPO_DIR/engine/requirements-build.txt"
+  -r "$REPO_DIR/engine/requirements-monitor.txt"
 
-# ------------------------------------------------------------------ canonical T=16 build
-echo "install.sh: Configuring and building hydragen_serve (T=16, CUDA arch=$ARCH) ..."
-"${CMAKE_CONFIGURE_CMD[@]}"
-"${CMAKE_BUILD_CMD[@]}"
-[ -x "$BIN" ] || { echo "install.sh: build finished but $BIN is missing" >&2; exit 1; }
-echo "install.sh: Engine built OK -> $BIN"
+# ------------------------------------------------------------------ prebuilt release or source build
+if ! try_install_prebuilt "$REPO_DIR/.venv/bin/python"; then
+  if [ -z "$CUDA" ]; then
+    echo "install.sh: no nvcc found. Install a CUDA toolkit (https://developer.nvidia.com/cuda-downloads) or set CUDA_HOME." >&2
+    exit 1
+  fi
+  echo "install.sh: CUDA toolkit: $CUDA ($("$CUDA/bin/nvcc" --version | grep -o 'release [0-9.]*' || true))"
+  echo "install.sh: Installing Python build tools into .venv ..."
+  "$REPO_DIR/.venv/bin/python" -m pip -q install -r "$REPO_DIR/engine/requirements-build.txt"
+  echo "install.sh: Configuring and building hydragen_serve (T=16, CUDA arch=$ARCH) ..."
+  "${CMAKE_CONFIGURE_CMD[@]}"
+  "${CMAKE_BUILD_CMD[@]}"
+  [ -x "$BIN" ] || { echo "install.sh: build finished but $BIN is missing" >&2; exit 1; }
+  echo "install.sh: Engine built OK -> $BIN"
+fi
 
 # ------------------------------------------------------------------ runtime dirs & config
 mkdir -p "$LOG_DIR" "$PARK_DIR" "$MODEL_DIR"

@@ -12,6 +12,7 @@
 #   ./update.sh
 #   ./update.sh --tag v0.3.3
 #   ./update.sh --main --no-restart
+#   ./update.sh --reconfigure
 #   ./update.sh --dry-run
 set -euo pipefail
 
@@ -25,6 +26,10 @@ FORCE_REBUILD=0
 NO_RESTART=0
 DRY_RUN=0
 SKIP_FETCH=0
+RECONFIGURE=0
+CONFIG_PATH=""
+MODEL_ARG=""
+GGUF_ARG=""
 
 usage() {
   cat <<'EOF'
@@ -33,8 +38,12 @@ HydraGen in-place updater (Linux)
 Options:
   --main              Update to origin/main instead of latest v* release tag
   --tag vX.Y.Z        Update to a specific release tag (default: newest v* tag)
+  --reconfigure       Re-run engine/tools/configure.py against the installed tree (no rebuild)
+  --config PATH       Config JSON path for --reconfigure (default: <repo>/hydragen.json)
+  --model SLUG        Optional model id override for --reconfigure
+  --gguf PATH         Optional GGUF path override for --reconfigure
   --force-rebuild     Rebuild hydragen_serve even if HEAD already matches target
-  --no-restart        Do not restart hydragen.service after building
+  --no-restart        Do not restart hydragen.service after building/reconfiguring
   --dry-run           Print resolved target, build plan, and restart plan without mutating disk
   -h, --help          Show this help
 EOF
@@ -44,6 +53,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --main) USE_MAIN=1; shift ;;
     --tag) TARGET_TAG="${2:?--tag requires a tag name}"; shift 2 ;;
+    --reconfigure) RECONFIGURE=1; shift ;;
+    --config) CONFIG_PATH="${2:?--config requires a file path}"; shift 2 ;;
+    --model) MODEL_ARG="${2:?--model requires a preset slug}"; shift 2 ;;
+    --gguf) GGUF_ARG="${2:?--gguf requires a GGUF path}"; shift 2 ;;
     --force-rebuild) FORCE_REBUILD=1; shift ;;
     --no-restart) NO_RESTART=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -53,9 +66,47 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -n "$CONFIG_PATH" ] || CONFIG_PATH="$REPO_DIR/hydragen.json"
+case "$CONFIG_PATH" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) CONFIG_PATH="$REPO_DIR/$CONFIG_PATH" ;; esac
+
 if [ "$USE_MAIN" -eq 1 ] && [ -n "$TARGET_TAG" ]; then
   echo "update.sh: --main and --tag are mutually exclusive" >&2
   exit 2
+fi
+
+# ------------------------------------------------------------------ --reconfigure (no rebuild)
+if [ "$RECONFIGURE" -eq 1 ]; then
+  CFG_PY=""
+  if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+    CFG_PY="$REPO_DIR/.venv/bin/python"
+  else
+    for c in python3 python; do
+      if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys' >/dev/null 2>&1; then
+        CFG_PY="$c"; break
+      fi
+    done
+  fi
+  [ -n "$CFG_PY" ] || { echo "update.sh: python3 not found; cannot run engine/tools/configure.py" >&2; exit 1; }
+  CFG_SCRIPT="engine/tools/configure.py"
+  CFG_CONFIG_ARG="$CONFIG_PATH"
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$CFG_PY" in
+      *.exe|*.EXE) CFG_CONFIG_ARG="$(cygpath -m "$CONFIG_PATH")" ;;
+    esac
+  fi
+  CFG_CMD=("$CFG_PY" "$CFG_SCRIPT" --config "$CFG_CONFIG_ARG")
+  [ -n "$MODEL_ARG" ] && CFG_CMD+=(--model "$MODEL_ARG")
+  [ -n "$GGUF_ARG" ] && CFG_CMD+=(--gguf "$GGUF_ARG")
+  [ "$DRY_RUN" -eq 1 ] && CFG_CMD+=(--dry-run)
+  echo "update.sh: Reconfiguring $CONFIG_PATH (no rebuild) ..."
+  "${CFG_CMD[@]}"
+  if [ "$DRY_RUN" -eq 0 ] && [ "$NO_RESTART" -eq 0 ] && \
+     command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet hydragen.service 2>/dev/null; then
+    echo "update.sh: Restarting hydragen.service to apply updated config ..."
+    systemctl --user restart hydragen.service
+  fi
+  echo "update.sh: Reconfigure complete."
+  exit 0
 fi
 
 # ------------------------------------------------------------------ safety: dirty tracked files

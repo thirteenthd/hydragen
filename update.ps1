@@ -13,11 +13,16 @@ logs\, or models\.
 .\update.ps1
 .\update.ps1 -Tag v0.3.3
 .\update.ps1 -Main -ForceRebuild
+.\update.ps1 -Reconfigure
 .\update.ps1 -DryRun
 #>
 param(
   [switch]$Main,
   [string]$Tag = "",
+  [switch]$Reconfigure,
+  [string]$ConfigPath = "",
+  [string]$Model = "",
+  [string]$Gguf = "",
   [switch]$ForceRebuild,
   [switch]$NoRestart,
   [switch]$DryRun,
@@ -28,8 +33,49 @@ $ErrorActionPreference = "Stop"
 $RepoDir = $PSScriptRoot
 Set-Location $RepoDir
 
+if (-not $ConfigPath) { $ConfigPath = Join-Path $RepoDir "hydragen.json" }
+if (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path $RepoDir $ConfigPath }
+
 if ($Main -and $Tag) {
   Write-Error "update.ps1: -Main and -Tag are mutually exclusive"
+}
+
+# ------------------------------------------------------------------ -Reconfigure (no rebuild)
+if ($Reconfigure) {
+  $VenvPy = Join-Path $RepoDir ".venv\Scripts\python.exe"
+  $CfgPy = $null
+  $IsPyLauncher = $false
+  if (Test-Path $VenvPy) {
+    $CfgPy = $VenvPy
+  } else {
+    foreach ($cand in @("py", "python")) {
+      $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+      if ($cmd) {
+        $CfgPy = $cmd.Source
+        $IsPyLauncher = ($cand -eq "py")
+        break
+      }
+    }
+  }
+  if (-not $CfgPy) {
+    Write-Error "update.ps1: Python not found; cannot run engine\tools\configure.py"
+  }
+  $cfgArgs = @()
+  if ($IsPyLauncher) { $cfgArgs += "-3" }
+  $cfgArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--config", $ConfigPath)
+  if ($Model) { $cfgArgs += @("--model", $Model) }
+  if ($Gguf) { $cfgArgs += @("--gguf", $Gguf) }
+  if ($DryRun) { $cfgArgs += "--dry-run" }
+  Write-Host "update.ps1: Reconfiguring $ConfigPath (no rebuild) ..."
+  & $CfgPy @cfgArgs
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "update.ps1: configure.py failed with exit code $LASTEXITCODE"
+  }
+  Write-Host "update.ps1: Reconfigure complete."
+  if ((-not $DryRun) -and (-not $NoRestart)) {
+    Write-Host "update.ps1: If HydraGen is running, restart your server process (or its Windows service) to apply the updated config."
+  }
+  exit 0
 }
 
 # ------------------------------------------------------------------ safety: dirty tracked files
