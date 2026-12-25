@@ -578,6 +578,11 @@ print(json.dumps(cfg, indent=2))
 PYEOF
 }
 
+# The systemd user unit.  It carries no Alias= line: since v0.3.4 the server answers as HydraGen
+# (serve/server.py --engine hydragen, /health {"service": "hydragen"}), so the unit is reachable as
+# hydragen.service only - an older release also answered to the old product name, and update.sh
+# --reconfigure clears that leftover alias (the Alias= line and the strata.service symlink beside the
+# unit) from a tree installed before the rename.
 render_service_unit() {
   cat <<EOF
 [Unit]
@@ -598,7 +603,6 @@ LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=default.target
-Alias=strata.service
 EOF
 }
 
@@ -929,6 +933,13 @@ if [ "$INSTALL_SERVICE" -eq 1 ]; then
   mkdir -p "$UNIT_DIR"
   render_service_unit > "$UNIT_FILE"
   echo "install.sh: Wrote systemd user unit -> $UNIT_FILE"
+  # An install from before v0.3.4 also left systemd's alias of this unit next to it.  This release
+  # writes no Alias= line, so the old alias goes with it; update.sh --reconfigure clears the same
+  # leftover, plus the Alias= line in the unit, on a tree installed earlier.
+  if [ -L "$UNIT_DIR/strata.service" ]; then
+    rm -f "$UNIT_DIR/strata.service"
+    echo "install.sh: Removed the stale systemd alias $UNIT_DIR/strata.service (this unit carries no Alias= line)"
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload
     systemctl --user enable --now hydragen.service
