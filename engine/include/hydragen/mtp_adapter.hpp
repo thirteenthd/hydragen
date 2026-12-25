@@ -30,6 +30,7 @@
 #pragma once
 
 #include "hydragen/drafter_adapter.hpp"
+#include "strata/kernels/qsa.hpp"   // strata::kernels::QsaShapes (mtp_kernel_shapes below); the header carries no CUDA headers, so this stays CPU-safe
 
 #include <cstdint>
 #include <memory>
@@ -90,6 +91,32 @@ struct MtpGeometry {
 /// reports no MTP layer or any dimension the layer cannot run (non-positive, n_head not a multiple
 /// of n_head_kv, n_rot out of (0, head_dim]).
 bool mtp_geometry_from_runtime(const RuntimeGeometry& rg, MtpGeometry& out, std::string& err);
+
+/// The QsaShapes the draft layer hands the shipped QSA kernel family: kv_append_step's append and
+/// qsa_decode_attn_batch's dense window attention - the adapter's only two kernel-family entry
+/// points.  The layer runs NO indexer (its four blk.<mtp>.indexer.* tensors are skipped, the
+/// dense-ring law above), but the family's entry points take a COMPLETE geometry: kv_append_step
+/// validates one and refuses a half-set-up QsaShapes ("qsa: kv_append: geometry is not set up") -
+/// the 0.3.3 regression this function exists to prevent.  The idx_* fields are inert on the dense
+/// path (no indexer kernel is launched; the append/decode kernels read only n_head, n_head_kv,
+/// head_dim and page_size), so they carry the TARGET's declared indexer geometry when the target
+/// declares one, and valid sentinels when it does not - an indexer-less trunk's zeros would fail
+/// validate() just the same (idx_n_head 1..32 else 1, idx_dim >= n_rot else head_dim, idx_block
+/// >= 2 else 4, idx_top_k the layer's own selection window kMtpAttnWindow).  The layer's own
+/// indexer weights are never loaded, so they are not a source.  page_size stays 1 (the dense
+/// ring's granule: one page = one cell, identity page table) and idx_pool_f16 stays 0 (no indexer
+/// pool exists).  Pure - the [mtp kernel shapes] unit arm grades it against validate()'s own
+/// predicates for both an indexer-bearing and an indexer-less target.
+strata::kernels::QsaShapes mtp_kernel_shapes(const RuntimeGeometry& rg, const MtpGeometry& g);
+
+/// The empty-state reset of one stream's ring bookkeeping: the single sequence begin_turn's no-LCP
+/// path and invalidate_stream/invalidate_all both apply, so an invalidated stream and a freshly
+/// bound one are in exactly the same state and the next feed re-seeds the ring from empty (the
+/// ring_last < 0 branch), where a stale ring_last would make ring_advance refuse the re-feed as a
+/// gap.  dflash2's law (Dflash2Drafter::invalidate_ring): the transcript is cleared WITH the ring's
+/// coverage - the ring's rows were computed from the old lineage's tokens.  Pure.
+void mtp_reset_stream_context(int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base, int64_t& pre_last,
+                              bool& feed_dirty, std::vector<int32_t>& transcript);
 
 // ------------------------------------------------------------------ the fail-closed shape gate (pure)
 
@@ -180,6 +207,13 @@ public:
 
     bool bind_stream(int64_t stream_id, std::string& err) override;
     void unbind_stream(int64_t stream_id) override;
+    // The dflash2 invalidate law (Dflash2Drafter::invalidate_ring): a multi-stream window interrupting
+    // a single-stream draft lineage makes the bound streams' ring rows stale - reset the ring's
+    // bookkeeping AND the transcript together (mtp_reset_stream_context, the sequence begin_turn's
+    // no-LCP path shares) so the next feed re-seeds the ring from empty instead of tripping
+    // ring_advance's gap refusal, and count it in the census (SpecCensus::ring_invalidations).
+    void invalidate_stream(int64_t stream_id) override;
+    void invalidate_all() override;
     // The dflash2 telemetry law (ruling iii): per-stream miss EWMA on the bound-stream map, folded
     // with miss_rate_ewma_step, cold prior for unbound streams.  pool_ms_per_row stays engine-level.
     void note_window_telemetry(int64_t stream_id, double miss_rate, double pool_ms_per_row) override;
