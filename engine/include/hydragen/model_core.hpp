@@ -112,6 +112,15 @@ public:
     /// prefix is the hottest experts the VRAM tier could not seat.
     bool pin_host_expert_tier(std::string& err);
 
+    /// v0.3.4 C2: the elastic shrink guard's shape on a cache.  `guard_slots` comes back as the number of TAIL slots
+    /// `guard_mib` MiB of blob bytes covers (`ExpertCache::slots_within`, the same tail a VRAM shrink gives back),
+    /// and the function returns the lend region the guard asks `pin_cache_complement` to keep in RAM:
+    /// `max(slots / 2, slots - guard_slots)`, so a guard can never take more than half the tier.  A knob of 0 - or a
+    /// cache with no slots - returns `slots`, which the arm test `lend_from_slot < n_slots` refuses exactly as it
+    /// refuses today's `-1`: no guard, and every byte of today's behaviour is unchanged.
+    static int64_t shrink_guard_lend_from_slot(const strata::core::ExpertCache& cache, int64_t guard_mib,
+                                               int64_t& guard_slots);
+
     /// §355 M2-C: the host tier's live census - what mode is loaded, how much host RAM is pinned for
     /// experts, and the reads each tier has served.  All zeros in kArena mode (no FileExpertSource).
     struct HostExpertCensus {

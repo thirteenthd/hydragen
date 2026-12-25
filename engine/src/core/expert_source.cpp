@@ -3656,6 +3656,53 @@ bool FileExpertSource::pin_cache_complement(
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);
         uint64_t at = 0;
         int64_t held = 0;
+        // v0.3.4 C2: the elastic shrink guard.  The host tier is the one tier a VRAM shrink takes experts FROM: the
+        // cache's tail slots are the prompt path's lend region, and a shrink gives exactly that tail back
+        // (ExpertCache::shrink, §533).  A budget bought the copy hottest-expert-first, so the guard tail's experts -
+        // the ones a shrink is about to drop from VRAM - were the LAST bytes the budget bought, and after the shrink
+        // they came back through the mapped files.  ModelCore sizes that tail (HG_HYBRID_SHRINK_GUARD_MIB) and asks
+        // for it here; this honours the ask only when set_host_shrink_guard() was called with a positive slot count
+        // BEFORE the call, so every other call site - and a guard of 0 slots, which is what the knob's OFF value
+        // asks for - keeps today's precedence byte-identically.
+        // Precedence: the guard tail's pairs are placed FIRST, highest slot down - the order §336-A/§336-B1 evicts
+        // them in - and the ranked complement fills what is left, so the coldest tail of the ranked set gives way,
+        // never a guard pair.  They go at the FRONT of the arena because a partial (paced) pin registers a prefix and
+        // pinned() below only trusts an offset inside complement_pin_limit_; the guard must be inside it.
+        // The reservation is capped at half the budget and at what leaves the ranked set room for at least its widest
+        // expert, so a guard can neither starve the complement nor newly trip the bail below; a budget too small for
+        // even that reserves nothing and the whole arm is a no-op.
+        int64_t guard_held = 0;
+        if (host_shrink_guard_slots_ > 0 && lend_from_slot >= 0 && lend_from_slot < n_slots &&
+            additional_gpu_pairs.empty()) {
+            const int64_t guard_from = std::max(lend_from_slot, n_slots - host_shrink_guard_slots_);
+            uint64_t widest = 0;
+            for (uint64_t b : layer_blob_bytes_) widest = std::max(widest, b);
+            uint64_t guard_cap = widest >= budget_bytes ? 0 : std::min(budget_bytes / 2, budget_bytes - widest);
+            std::vector<size_t> guard_order;   // the guard region's pairs, highest slot first
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
+                if (pair_slot[i] >= guard_from && pair_slot[i] < n_slots) guard_order.push_back(i);
+            std::sort(guard_order.begin(), guard_order.end(),
+                      [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
+            for (size_t i : guard_order) {
+                const auto& pr = primary_gpu_pairs[i];
+                const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                if (b > guard_cap - at) break;   // a contiguous tail of the region, shrunk from the end
+                if (ranked[idx] != kNoComplement) continue;
+                ranked[idx] = at;
+                at += b;
+                ++guard_held;
+            }
+            if (guard_held > 0) {
+                budget_lent = guard_held;   // they are the lend region's slots a budget kept (see the census below)
+                budget_lendable = n_slots - guard_from;
+                std::fprintf(stderr, "FileExpertSource: shrink guard: %lld of the lend region's %lld tail slots keep "
+                                     "their experts in RAM ahead of the ranked complement (%.2f of the %.2f GiB "
+                                     "budget), so a shrink of that tail reads nothing from the files\n",
+                             (long long) guard_held, (long long) budget_lendable,
+                             (double) at / 1073741824.0, (double) budget_bytes / 1073741824.0);
+            }
+        }
         if (rank != nullptr)
             for (const auto& pr : *rank) {
                 if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
@@ -3682,7 +3729,8 @@ bool FileExpertSource::pin_cache_complement(
         // GiB) from the GGUF (a fresh 17K-token prompt 24 GB).  As the unbudgeted path does, take the lend region's
         // experts from the last slot down (the order the borrowing takes them) while they fit in what the budget has
         // left; the ones past it keep the file fallback, and `rank` keeps its precedence (the hottest experts first).
-        if (lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty()) {
+        // The guard arm above took that region's tail instead, ahead of the ranked set, so it does not run twice.
+        if (lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty() && guard_held == 0) {
             budget_lendable = n_slots - lend_from_slot;
             std::vector<size_t> order;   // the pairs in the lend region, highest slot first
             for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
