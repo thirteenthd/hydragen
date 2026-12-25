@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Host-RAM-aware expert-tier configurator for HydraGen (Python stdlib only).
 
-Implements the v0.3.3 Stage C pinning law, hardware/policy helpers, STRP
-validation, model-switching ``--reconfigure``, and ``--verify`` health + 16-token
-chat completion smoke check.
+Implements the v0.3.3 Stage C pinning law plus the v0.3.4 C1 amendment (a 64 GB
+class Linux dedicated server running an IQ3_XXS-class 100B model keeps the
+engine's own ``arena`` posture instead of a hybrid host-expert override),
+hardware/policy helpers, STRP validation, model-switching ``--reconfigure``, and
+``--verify`` health + 16-token chat completion smoke check.
 
 Engine anchors (verified in this tree):
   - ``engine/include/hydragen/hg_env.hpp:132`` defaults ``HG_HOST_EXPERT_MODE``
@@ -43,6 +45,20 @@ MMAP_CEILING_MIB = 24576
 CEILING_35B_MIB = 56000
 CEILING_100B_MIB = 88000
 
+# v0.3.4 C1: a dedicated Linux server in the 64 GB class (58000 MiB measured RAM
+# or more) running an IQ3_XXS-class 100B model keeps the engine's own ``arena``
+# posture: the weights plus the expert cache fit alongside the host's own work, so
+# a hybrid pin would only move work the engine was never short of.  A co-hosted
+# desktop (a display, other services) is below this line for a reason, so it keeps
+# the v0.3.3 hybrid override; --cohosted says so explicitly.
+LINUX_DEDICATED_100B_MIN_RAM_MIB = 58000
+# IQ3_XXS-class 100B shards on disk: 100B parameters at ~3.5 bytes-per-weight lands
+# near 45 GiB (Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS is 2 shards).  Above this cap the
+# quantization is heavier (IQ3_S and up), the model does not fit in a 64 GB host
+# alongside anything else, and the hybrid pin stays.  0 means "weights not on disk
+# at configure time": tier is decided from the model id, as it always has been.
+IQ3_XXS_MAX_TOTAL_SHARD_BYTES = 46 * GIB_BYTES
+
 PIN_HEADROOM_35B_MIB = 16384
 PIN_FLOOR_35B_MIB = 8192
 PIN_CAP_35B_MIB = 24576
@@ -59,7 +75,23 @@ PARK_BUDGET_MAX_BYTES = 16 * GIB_BYTES
 PARK_BUDGET_DEFAULT_BYTES = 16 * GIB_BYTES  # 17179869184
 
 VALID_HOST_EXPERT_MODES = ("arena", "hybrid", "mmap")
-MANAGED_ENV_KEYS = ("HG_HOST_EXPERT_MODE", "HG_HOST_EXPERT_PIN_MIB", "STRATA_ARENA_PIN_GIB")
+# v0.3.4 C4.4: HG_ARENA_PIN_GIB is the HydraGen spelling of the Windows arena pin.
+ARENA_PIN_GIB_ENV_KEY = "HG_ARENA_PIN_GIB"
+LEGACY_ARENA_PIN_GIB_ENV_KEY = "STRATA_ARENA_PIN_GIB"
+# Managed keys are scrubbed from a config on every reconfigure and rewritten from the
+# decision that reconfigure just made, so a posture the hardware no longer earns cannot
+# survive into the next boot.  The legacy arena-pin spelling is managed too: clearing it
+# is what keeps an old entry from sitting next to the new one.  HG_SPECPILOT is
+# deliberately NOT managed: configure.py writes or removes it only when --specpilot or
+# --no-specpilot is on the command line, so an operator's own HG_SPECPILOT survives an
+# unrelated reconfigure.
+MANAGED_ENV_KEYS = (
+    "HG_HOST_EXPERT_MODE",
+    "HG_HOST_EXPERT_PIN_MIB",
+    ARENA_PIN_GIB_ENV_KEY,
+    LEGACY_ARENA_PIN_GIB_ENV_KEY,
+)
+SPECPILOT_ENV_KEY = "HG_SPECPILOT"
 
 _SPLIT_GGUF_RE = re.compile(r"^(?P<prefix>.+)-(?P<idx>\d+)-of-(?P<total>\d+)\.gguf$", re.IGNORECASE)
 
@@ -399,41 +431,82 @@ def classify_model_tier(
     return "35b", shard_bytes
 
 
+def _dedicated_linux_100b_exempt(
+    ram_mib: int,
+    tier: str,
+    shard_bytes: int,
+    plat: str,
+    cohosted: bool,
+) -> bool:
+    """True when the v0.3.4 C1 law leaves the engine's own ``arena`` posture in place.
+
+    All four conditions must hold: Linux, the 100B tier, RAM in the 64 GB class
+    (``LINUX_DEDICATED_100B_MIN_RAM_MIB`` or above) and an IQ3_XXS-class weight set
+    (``shard_bytes`` at or below ``IQ3_XXS_MAX_TOTAL_SHARD_BYTES``, or 0 when the
+    weights are not on disk yet).  A co-hosted host is exempt from the exemption: it
+    shares its RAM with a display and other services, which is exactly the situation
+    the v0.3.3 hybrid pin was measured for.
+    """
+    if cohosted or plat != "linux" or tier != "100b":
+        return False
+    if ram_mib < LINUX_DEDICATED_100B_MIN_RAM_MIB:
+        return False
+    return shard_bytes == 0 or shard_bytes <= IQ3_XXS_MAX_TOTAL_SHARD_BYTES
+
+
 def compute_host_expert_env(
     ram_mib: int,
     tier: str,
     platform_name: str | None = None,
+    shard_bytes: int = 0,
+    cohosted: bool = False,
+    host_expert_mode: str | None = None,
 ) -> dict[str, str]:
-    """Compute ``HG_HOST_EXPERT_*`` (and Windows ``STRATA_ARENA_PIN_GIB``) overrides.
+    """Compute ``HG_HOST_EXPERT_*`` (and Windows ``HG_ARENA_PIN_GIB``) overrides.
 
-    Returns no ``HG_HOST_EXPERT_*`` override when host RAM is unreadable (<= 0)
-    or at/above the tier ceiling (full-pinned posture, leaving the engine's
-    default ``arena`` behavior untouched).  On Windows with ``ram_mib >= 90000``,
-    emits ``STRATA_ARENA_PIN_GIB=16``.
+    Returns no ``HG_HOST_EXPERT_*`` override when host RAM is unreadable (<= 0), when
+    RAM is at or above the tier ceiling (full-pinned posture), or when the v0.3.4 C1
+    dedicated-Linux law applies - all three leave the engine's default ``arena``
+    behavior untouched.  On Windows with ``ram_mib >= 90000``, emits
+    ``HG_ARENA_PIN_GIB=16``.  An explicit ``host_expert_mode`` wins over the RAM law
+    and over the C1 exemption; a mode without a pin is legal (the mmap case shows the
+    engine accepts it), so an explicit ``hybrid`` with unreadable RAM emits the mode
+    only.
     """
     if tier not in ("35b", "100b"):
         raise ValueError(f"unsupported model tier: {tier!r}")
+    if host_expert_mode is not None and host_expert_mode not in VALID_HOST_EXPERT_MODES:
+        raise ValueError(f"unsupported host expert mode: {host_expert_mode!r}")
 
     plat = _current_platform(platform_name)
     result: dict[str, str] = {}
 
-    if ram_mib > 0:
+    if tier == "35b":
+        headroom, pin_floor, pin_cap = PIN_HEADROOM_35B_MIB, PIN_FLOOR_35B_MIB, PIN_CAP_35B_MIB
+    else:
+        headroom, pin_floor, pin_cap = PIN_HEADROOM_100B_MIB, PIN_FLOOR_100B_MIB, PIN_CAP_100B_MIB
+
+    if host_expert_mode is not None:
+        if host_expert_mode != "arena":
+            result["HG_HOST_EXPERT_MODE"] = host_expert_mode
+            if host_expert_mode == "hybrid" and ram_mib > 0:
+                result["HG_HOST_EXPERT_PIN_MIB"] = str(_clamp(ram_mib - headroom, pin_floor, pin_cap))
+    elif ram_mib > 0:
         if ram_mib < MMAP_CEILING_MIB:
             # on a 16 GB host an 8 GiB pin floor would lock half of physical RAM.
             result["HG_HOST_EXPERT_MODE"] = "mmap"
         elif tier == "35b":
             if ram_mib < CEILING_35B_MIB:
-                pin_mib = _clamp(ram_mib - PIN_HEADROOM_35B_MIB, PIN_FLOOR_35B_MIB, PIN_CAP_35B_MIB)
                 result["HG_HOST_EXPERT_MODE"] = "hybrid"
-                result["HG_HOST_EXPERT_PIN_MIB"] = str(pin_mib)
-        else:
-            if ram_mib < CEILING_100B_MIB:
-                pin_mib = _clamp(ram_mib - PIN_HEADROOM_100B_MIB, PIN_FLOOR_100B_MIB, PIN_CAP_100B_MIB)
-                result["HG_HOST_EXPERT_MODE"] = "hybrid"
-                result["HG_HOST_EXPERT_PIN_MIB"] = str(pin_mib)
+                result["HG_HOST_EXPERT_PIN_MIB"] = str(_clamp(ram_mib - headroom, pin_floor, pin_cap))
+        elif ram_mib < CEILING_100B_MIB and not _dedicated_linux_100b_exempt(
+            ram_mib, tier, shard_bytes, plat, cohosted
+        ):
+            result["HG_HOST_EXPERT_MODE"] = "hybrid"
+            result["HG_HOST_EXPERT_PIN_MIB"] = str(_clamp(ram_mib - headroom, pin_floor, pin_cap))
 
     if plat == "windows" and ram_mib >= WIN_ARENA_PIN_RAM_THRESHOLD_MIB:
-        result["STRATA_ARENA_PIN_GIB"] = WIN_ARENA_PIN_GIB
+        result[ARENA_PIN_GIB_ENV_KEY] = WIN_ARENA_PIN_GIB
 
     # Invariants matching engine/src/hydragen/hydragen_serve.cpp:5287-5294.
     mode = result.get("HG_HOST_EXPERT_MODE")
@@ -450,15 +523,24 @@ def compute_config(
     ram_mib: int | None = None,
     total_shard_bytes: int | None = None,
     platform_name: str | None = None,
+    cohosted: bool = False,
+    host_expert_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve RAM, model tier, and ``HG_HOST_EXPERT_*`` / ``STRATA_ARENA_PIN_GIB`` overrides."""
+    """Resolve RAM, model tier, and ``HG_HOST_EXPERT_*`` / ``HG_ARENA_PIN_GIB`` overrides."""
     resolved_ram = detect_ram_mib(ram_mib)
     tier, shard_bytes = classify_model_tier(
         model_id=model_id,
         gguf_path=gguf_path,
         total_shard_bytes=total_shard_bytes,
     )
-    env_overrides = compute_host_expert_env(resolved_ram, tier, platform_name=platform_name)
+    env_overrides = compute_host_expert_env(
+        resolved_ram,
+        tier,
+        platform_name=platform_name,
+        shard_bytes=shard_bytes,
+        cohosted=cohosted,
+        host_expert_mode=host_expert_mode,
+    )
     mode = env_overrides.get("HG_HOST_EXPERT_MODE")
     pin_str = env_overrides.get("HG_HOST_EXPERT_PIN_MIB")
     pin_mib = int(pin_str) if pin_str is not None else None
@@ -469,6 +551,9 @@ def compute_config(
         "mode": mode,
         "pin_mib": pin_mib,
         "env": env_overrides,
+        "dedicated_exempt": _dedicated_linux_100b_exempt(
+            resolved_ram, tier, shard_bytes, _current_platform(platform_name), cohosted
+        ),
     }
 
 
@@ -581,12 +666,19 @@ def apply_to_config_dict(
     model_dir: str | Path | None = None,
     gpu_index: int | None = None,
     platform_name: str | None = None,
+    cohosted: bool = False,
+    host_expert_mode: str | None = None,
+    specpilot: bool | None = None,
 ) -> dict[str, Any]:
     """Compute host-expert overrides for ``cfg`` and apply them to ``cfg['env']``.
 
     When ``model_id`` is explicitly provided, also switches ``model_name``,
     ``aliases``, model path ``args``, and ``tokenizer``.  When ``model_id`` is
-    omitted, preserves existing ``model_name`` and paths.
+    omitted, preserves existing ``model_name`` and paths.  Keys configure.py owns
+    (``MANAGED_ENV_KEYS``) are dropped and rewritten from this decision; every other
+    entry - an operator's ``HG_SPECPILOT``, ``CUDA_MODULE_LOADING``, anything else -
+    is left exactly as it was.  ``specpilot`` is applied only when set: ``True``
+    writes ``HG_SPECPILOT=1``, ``False`` removes it, ``None`` leaves the key alone.
     """
     if model_id is not None and model_id.strip():
         eff_model, eff_gguf = _apply_model_switch(
@@ -609,6 +701,8 @@ def apply_to_config_dict(
         gguf_path=eff_gguf,
         ram_mib=ram_mib,
         platform_name=platform_name,
+        cohosted=cohosted,
+        host_expert_mode=host_expert_mode,
     )
 
     env_map = cfg.get("env")
@@ -620,6 +714,11 @@ def apply_to_config_dict(
     for key in MANAGED_ENV_KEYS:
         env_map.pop(key, None)
     env_map.update(decision["env"])
+    if specpilot is not None:
+        if specpilot:
+            env_map[SPECPILOT_ENV_KEY] = "1"
+        else:
+            env_map.pop(SPECPILOT_ENV_KEY, None)
     cfg["env"] = env_map
     return decision
 
@@ -634,6 +733,9 @@ def update_config_file(
     gpu_index: int | None = None,
     platform_name: str | None = None,
     dry_run: bool = False,
+    cohosted: bool = False,
+    host_expert_mode: str | None = None,
+    specpilot: bool | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -645,6 +747,8 @@ def update_config_file(
     before_args = list(cfg.get("args", [])) if isinstance(cfg.get("args"), list) else []
     before_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
     before = {k: before_env[k] for k in MANAGED_ENV_KEYS if k in before_env}
+    if specpilot is not None and SPECPILOT_ENV_KEY in before_env:
+        before[SPECPILOT_ENV_KEY] = before_env[SPECPILOT_ENV_KEY]
 
     decision = apply_to_config_dict(
         cfg,
@@ -655,8 +759,13 @@ def update_config_file(
         model_dir=model_dir,
         gpu_index=gpu_index,
         platform_name=platform_name,
+        cohosted=cohosted,
+        host_expert_mode=host_expert_mode,
+        specpilot=specpilot,
     )
     after = dict(decision["env"])
+    if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
+        after[SPECPILOT_ENV_KEY] = cfg["env"][SPECPILOT_ENV_KEY]
     decision["config_path"] = str(path)
     decision["model_name"] = cfg.get("model_name")
     decision["previous_env"] = before
@@ -747,6 +856,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--validate-expert-profile", default=None, help="Validate a STRP expert-profile file and exit.")
     parser.add_argument("--ram-mib", type=int, default=None, help="Override detected host RAM in MiB.")
     parser.add_argument("--platform", choices=("linux", "windows"), default=None, help="Override target platform.")
+    parser.add_argument(
+        "--cohosted",
+        action="store_true",
+        help="This host also runs a display or other services: never take the v0.3.4 dedicated-server exemption.",
+    )
+    parser.add_argument(
+        "--host-expert-mode",
+        choices=VALID_HOST_EXPERT_MODES,
+        default=None,
+        help="Write HG_HOST_EXPERT_MODE this way instead of the RAM law (arena writes no override at all).",
+    )
+    parser.add_argument("--specpilot", dest="specpilot", action="store_true", default=None,
+                        help="With --config, write HG_SPECPILOT=1 into the config's env map.")
+    parser.add_argument("--no-specpilot", dest="specpilot", action="store_false",
+                        help="With --config, remove HG_SPECPILOT from the config's env map.")
     parser.add_argument("--gpu", type=int, default=None, help="GPU index to write when updating --config.")
     parser.add_argument("--park-budget", action="store_true", help="Print computed --park-budget in bytes and exit.")
     parser.add_argument("--park-dir", default=None, help="Directory whose free disk space bounds --park-budget.")
@@ -820,6 +944,9 @@ def main(argv: list[str] | None = None) -> int:
                 gpu_index=args.gpu,
                 platform_name=args.platform,
                 dry_run=args.dry_run,
+                cohosted=args.cohosted,
+                host_expert_mode=args.host_expert_mode,
+                specpilot=args.specpilot,
             )
         except ValueError as exc:
             print(f"configure.py: {exc}", file=sys.stderr)
@@ -830,6 +957,8 @@ def main(argv: list[str] | None = None) -> int:
             gguf_path=args.gguf,
             ram_mib=args.ram_mib,
             platform_name=args.platform,
+            cohosted=args.cohosted,
+            host_expert_mode=args.host_expert_mode,
         )
 
     out = _format_output(decision, args.format)
