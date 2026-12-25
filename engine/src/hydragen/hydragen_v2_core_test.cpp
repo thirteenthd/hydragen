@@ -9800,16 +9800,22 @@ static void test_mtp_kernel_shapes_and_reseed() {
     CHECK(s.n_rot > 0 && s.n_rot % 2 == 0 && s.n_rot <= s.head_dim && s.n_rot <= s.idx_dim,
           "n_rot must be even and <= head_dim and idx_dim");
     CHECK(s.idx_n_head <= 32, "idx_n_head must be <= 32 (one warp per indexer head)");
-    // The indexer-LESS trunk: the target declares no indexer (every idx_* field zero), so the sentinels
-    // must carry the geometry - idx_n_head 1, idx_dim the layer's head_dim (>= n_rot), idx_block 4 -
-    // and validate()'s predicates must still hold.
+    // The indexer-LESS trunk: the target declares no indexer (every idx_* field zero).  The geometry
+    // gate never inspects has_indexer or any idx_* field, so it still accepts this target - which is
+    // precisely why the helper, not the gate, has to repair the fields: the sentinels must carry the
+    // geometry (idx_n_head 1, idx_dim the layer's head_dim (>= n_rot), idx_block 4) and validate()'s
+    // predicates must still hold.
     auto rg2 = rg;
     rg2.has_indexer = false;
     rg2.idx_q_heads = 0;
     rg2.idx_dim = 0;
     rg2.idx_block = 0;
     rg2.idx_top_k = 0;
-    const strata::kernels::QsaShapes s2 = hydragen::mtp_kernel_shapes(rg2, g);
+    hydragen::MtpGeometry g2;
+    std::string err2;
+    CHECK(hydragen::mtp_geometry_from_runtime(rg2, g2, err2),
+          "the indexer-less target must still pass the geometry gate: %s", err2.c_str());
+    const strata::kernels::QsaShapes s2 = hydragen::mtp_kernel_shapes(rg2, g2);
     CHECK(s2.idx_n_head == 1 && s2.idx_dim == 256 && s2.idx_block == 4 &&
               s2.idx_top_k == hydragen::kMtpAttnWindow,
           "the indexer-less sentinel law broke (%lld/%lld/%lld/%lld)", (long long) s2.idx_n_head,
