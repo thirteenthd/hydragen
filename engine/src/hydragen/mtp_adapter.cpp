@@ -368,6 +368,40 @@ bool mtp_geometry_from_runtime(const RuntimeGeometry& rg, MtpGeometry& out, std:
     return true;
 }
 
+strata::kernels::QsaShapes mtp_kernel_shapes(const RuntimeGeometry& rg, const MtpGeometry& g) {
+    // The real artifact's geometry as the base (the posture the trunk's own layers take), then every
+    // field this layer owns overwritten: the attention half from the layer's geometry, the indexer
+    // half from the TARGET's declared indexer geometry when it declares one and valid sentinels when
+    // it does not - the fields are inert on this layer's dense path (no indexer kernel runs; the
+    // append/decode kernels read only n_head, n_head_kv, head_dim and page_size), but the kernel
+    // family's validate() refuses a half-set-up QsaShapes, so they must be complete.  The layer's own
+    // blk.<mtp>.indexer.* tensors are skipped at load, so they are never a source.  mtp_geometry_
+    // from_runtime guarantees n_rot == 64 (even, <= head_dim in {128, 256}), so the idx_dim fallback
+    // (head_dim) always clears validate()'s n_rot <= idx_dim.
+    strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
+    s.n_head = g.n_head;
+    s.n_head_kv = g.n_head_kv;
+    s.head_dim = g.head_dim;
+    s.n_rot = g.n_rot;
+    s.idx_n_head = (rg.idx_q_heads > 0 && rg.idx_q_heads <= 32) ? rg.idx_q_heads : 1;
+    s.idx_dim = (rg.idx_dim >= g.n_rot) ? rg.idx_dim : g.head_dim;
+    s.idx_block = (rg.idx_block >= 2) ? rg.idx_block : 4;
+    s.idx_top_k = kMtpAttnWindow;  // the layer's own selection window: the dense ring reads the last kMtpAttnWindow cells
+    s.page_size = 1;               // one page = one cell: the dense ring's granule (identity page table)
+    s.idx_pool_f16 = 0;            // no indexer pool exists on this layer
+    return s;
+}
+
+void mtp_reset_stream_context(int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base, int64_t& pre_last,
+                              bool& feed_dirty, std::vector<int32_t>& transcript) {
+    ring_last = -1;  // the ring is empty: the next feed takes the re-seed branch (ring_last < 0)
+    ring_valid = 0;
+    pre_base = -1;   // the tap feed's staging range is empty
+    pre_last = -1;
+    feed_dirty = false;
+    transcript.clear();  // dflash2's law: the transcript goes WITH the ring's coverage
+}
+
 std::vector<std::pair<std::string, std::vector<uint64_t>>> mtp_gate_table(const MtpGeometry& g,
                                                                            const std::string& p) {
     const int64_t N = g.n_embd, FF = g.n_ff, NE = g.n_expert, HC = g.hc, LR = g.hc_lr;
@@ -753,7 +787,8 @@ struct MtpAdapter::Impl {
     std::unordered_map<int64_t, StreamState> states;
 
     // ---- census
-    int64_t rounds = 0, proposed = 0, accepted = 0, ctx_rows = 0, ring_adopts = 0, turn_resets = 0;
+    int64_t rounds = 0, proposed = 0, accepted = 0, ctx_rows = 0, ring_adopts = 0, turn_resets = 0,
+            ring_invalidations = 0;
     double ms_draft = 0.0, ms_ctx = 0.0;
 
     ~Impl() {
@@ -855,17 +890,7 @@ bool MtpAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
 
     const MtpGeometry& g = impl_->geo;
     impl_->gs = strata::kernels::GrShapes{g.n_embd, g.hc, g.hc_lr};
-    impl_->qs = strata::kernels::QsaShapes{};
-    impl_->qs.n_head = g.n_head;
-    impl_->qs.n_head_kv = g.n_head_kv;
-    impl_->qs.head_dim = g.head_dim;
-    impl_->qs.n_rot = g.n_rot;
-    impl_->qs.idx_n_head = 0;
-    impl_->qs.idx_dim = 0;
-    impl_->qs.idx_block = 1;  // unused (no indexer); 1 keeps any stray division legal
-    impl_->qs.idx_top_k = 0;
-    impl_->qs.page_size = 1;  // one page = one cell: the dense ring's granule
-    impl_->qs.idx_pool_f16 = 0;
+    impl_->qs = mtp_kernel_shapes(*cfg.geometry, g);
 
     // ---- the source: a standalone Flash-Next rt-dir, else the target's own GGUF shards.
     const bool flash_next = !cfg.model_path.empty();
@@ -1572,6 +1597,34 @@ void MtpAdapter::unbind_stream(int64_t stream_id) {
     impl_->states.erase(stream_id);
 }
 
+// The dflash2 invalidate law (Dflash2Adapter::invalidate_stream -> Dflash2Drafter::invalidate_ring):
+// a multi-stream window interrupting a single-stream draft lineage makes the bound streams' ring rows
+// stale.  serve flips the draft mode through invalidate_all() (hydragen_serve.cpp) and cannot reset
+// the adapter's per-stream ring itself, so without these overrides a stream keeps a stale ring_last
+// and ring_advance refuses its next feed ("gap: cells were never fed").  Reset the ring's bookkeeping
+// AND the transcript together (the shared mtp_reset_stream_context) so the next feed re-seeds the
+// ring from empty, and count the invalidation in the census.
+void MtpAdapter::invalidate_stream(int64_t stream_id) {
+    if (!open_) return;
+    auto it = impl_->states.find(stream_id);
+    if (it != impl_->states.end()) {
+        auto& st = it->second;
+        mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty,
+                                 st.transcript);
+    }
+    impl_->ring_invalidations += 1;
+}
+
+void MtpAdapter::invalidate_all() {
+    if (!open_) return;
+    for (auto& kv : impl_->states) {
+        auto& st = kv.second;
+        mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty,
+                                 st.transcript);
+    }
+    impl_->ring_invalidations += 1;
+}
+
 // §v0.3.3 Stage A 3b (ruling iii): the miss-EWMA fold.  pool_ms_per_row stays engine-level telemetry
 // (serve keeps that EWMA and the census readout), so the adapter stores only the per-stream miss rate.
 // It works with no pack opened: an unbound stream simply has no entry (the cold prior reads).
@@ -1602,12 +1655,7 @@ bool MtpAdapter::begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int
         impl_->ring_adopts += 1;
         return true;
     }
-    st.transcript.clear();
-    st.ring_last = -1;
-    st.ring_valid = 0;
-    st.pre_base = -1;
-    st.pre_last = -1;
-    st.feed_dirty = false;
+    mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty, st.transcript);
     impl_->turn_resets += 1;
     return false;
 }
@@ -2102,6 +2150,7 @@ SpecCensus MtpAdapter::census() const {
     c.accepted = impl_->accepted;
     c.ring_adopts = impl_->ring_adopts;
     c.turn_resets = impl_->turn_resets;
+    c.ring_invalidations = impl_->ring_invalidations;
     c.ctx_rows = impl_->ctx_rows;
     c.ms_draft = impl_->ms_draft;
     c.ms_ctx = impl_->ms_ctx;

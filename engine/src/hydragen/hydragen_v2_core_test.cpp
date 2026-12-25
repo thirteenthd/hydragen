@@ -9338,11 +9338,11 @@ static void test_v032_state_io_live_stats() {
 
 // ---------------------------------------------------------------- §v0.3.3 Stage B: the MTP adapter
 //
-// Five CPU-only fixtures for the clean-sheet MTP draft adapter (mtp_adapter.hpp/.cpp).  The synthetic
+// Six CPU-only fixtures for the clean-sheet MTP draft adapter (mtp_adapter.hpp/.cpp).  The synthetic
 // geometry is the MEASURED Qwen4-35B-A3B MTP layer (blk.40.*): N=2048, FF=512, NE=256, K=8, HC=4,
 // hc_lr=256, head_dim=256, n_head=16, n_head_kv=2, n_rot=64 -> H = hc_dim() = 8192.  No fixture
-// opens a pack or touches CUDA: the residency law, the shape gate, the name map, the telemetry fold
-// and the registry/geometry arms all grade the shipped pure code.
+// opens a pack or touches CUDA: the residency law, the shape gate, the name map, the telemetry fold,
+// the registry/geometry, the kernel-shape and the reseed arms all grade the shipped pure code.
 
 static hydragen::MtpGeometry mtp_fixture_geometry() {
     hydragen::MtpGeometry g;
@@ -9738,6 +9738,110 @@ static void test_mtp_registry_geometry() {
        "head_dim 128 accepted; no-MTP-layer, head multiple, n_rot, head_dim, FF-shared and zero-dim refuse");
 }
 
+// (6) The kernel-shape law and the invalidate re-seed - the guard for the 0.3.3 MTP-arm regression:
+// the QsaShapes the draft layer hands the shipped QSA kernel family must be a COMPLETE geometry.  The
+// MTP layer runs no indexer (its four blk.40.indexer.* tensors are skipped), but kv_append_step
+// validates its geometry and refuses a half-set-up QsaShapes - "qsa: kv_append: geometry is not set
+// up" - which is how the arm died on its first decode step in 0.3.3 (every request 503).  The CHECK
+// groups below are validate()'s own predicates (qsa.cu), applied to the shipped mtp_kernel_shapes
+// output for BOTH an indexer-bearing and an indexer-less target: the pre-fix construction zeroed
+// idx_dim/idx_n_head and set idx_block 1, failing the first and the n_rot groups here.  The re-seed
+// half grades mtp_reset_stream_context - the empty-state sequence invalidate_stream/invalidate_all
+// and begin_turn's no-LCP path share, so an invalidated stream re-seeds its ring from empty (the
+// ring_last < 0 branch) instead of tripping ring_advance's gap refusal after a draft-mode flip.
+static void test_mtp_kernel_shapes_and_reseed() {
+    // The measured Qwen4-35B-A3B target: the MTP layer's geometry (mtp_fixture_geometry) plus the
+    // target's declared indexer geometry - the same 4/128/4/2048 the gate fixture's skipped
+    // blk.40.indexer.* tensors carry (k_proj {2048,128}, q_proj {2048,512} = 4 x 128) and the
+    // selection budget the dense-ring law quotes (idx_top_k 2048 on the measured artifact).
+    auto rg = []() {
+        hydragen::RuntimeGeometry r;
+        r.n_layers = 40;   // block_count 41 with the MTP layer at blk.40: the trunk is blk.0..blk.39
+        r.n_mtp_layers = 1;
+        r.n_embd = 2048;
+        r.n_ff = 512;
+        r.n_ff_shared = 512;
+        r.n_expert = 256;
+        r.n_expert_used = 8;
+        r.hc = 4;
+        r.hc_lr = 256;
+        r.head_dim = 256;
+        r.n_head = 16;
+        r.n_head_kv = 2;
+        r.n_rot = 64;
+        r.has_indexer = true;
+        r.idx_q_heads = 4;
+        r.idx_dim = 128;
+        r.idx_block = 4;
+        r.idx_top_k = 2048;
+        return r;
+    }();
+    hydragen::MtpGeometry g;
+    std::string err;
+    CHECK(hydragen::mtp_geometry_from_runtime(rg, g, err), "the synthetic target refused: %s", err.c_str());
+    const strata::kernels::QsaShapes s = hydragen::mtp_kernel_shapes(rg, g);
+    // The attention half is the layer's own; the indexer half is the target's; the ring keeps its constants.
+    CHECK(s.n_head == 16 && s.n_head_kv == 2 && s.head_dim == 256 && s.n_rot == 64,
+          "the kernel shapes lost the layer's attention geometry (NH=%lld NKV=%lld HD=%lld n_rot=%lld)",
+          (long long) s.n_head, (long long) s.n_head_kv, (long long) s.head_dim, (long long) s.n_rot);
+    CHECK(s.idx_n_head == rg.idx_q_heads && s.idx_dim == rg.idx_dim && s.idx_block == rg.idx_block,
+          "the kernel shapes' idx_* are not the target's declared indexer geometry (%lld/%lld/%lld)",
+          (long long) s.idx_n_head, (long long) s.idx_dim, (long long) s.idx_block);
+    CHECK(s.idx_top_k == hydragen::kMtpAttnWindow,
+          "idx_top_k is not the layer's selection window (%lld vs %lld)", (long long) s.idx_top_k,
+          (long long) hydragen::kMtpAttnWindow);
+    CHECK(s.page_size == 1 && s.idx_pool_f16 == 0, "the dense ring's page_size 1 / no f16 pool broke");
+    // validate()'s predicates (qsa.cu) on the shipped shapes - the property that broke.
+    CHECK(s.n_head > 0 && s.n_head_kv > 0 && s.head_dim > 0 && s.idx_dim > 0 && s.idx_n_head > 0 &&
+              s.idx_block >= 2 && s.page_size >= 1,
+          "the kernel shapes must clear validate()'s positivity (the 0.3.3 first-decode-step failure)");
+    CHECK(s.n_head % s.n_head_kv == 0, "n_head must be a multiple of n_head_kv");
+    CHECK(s.head_dim % 4 == 0, "head_dim must be a multiple of 4 (the gather copies uint2)");
+    CHECK(s.n_rot > 0 && s.n_rot % 2 == 0 && s.n_rot <= s.head_dim && s.n_rot <= s.idx_dim,
+          "n_rot must be even and <= head_dim and idx_dim");
+    CHECK(s.idx_n_head <= 32, "idx_n_head must be <= 32 (one warp per indexer head)");
+    // The indexer-LESS trunk: the target declares no indexer (every idx_* field zero), so the sentinels
+    // must carry the geometry - idx_n_head 1, idx_dim the layer's head_dim (>= n_rot), idx_block 4 -
+    // and validate()'s predicates must still hold.
+    auto rg2 = rg;
+    rg2.has_indexer = false;
+    rg2.idx_q_heads = 0;
+    rg2.idx_dim = 0;
+    rg2.idx_block = 0;
+    rg2.idx_top_k = 0;
+    const strata::kernels::QsaShapes s2 = hydragen::mtp_kernel_shapes(rg2, g);
+    CHECK(s2.idx_n_head == 1 && s2.idx_dim == 256 && s2.idx_block == 4 &&
+              s2.idx_top_k == hydragen::kMtpAttnWindow,
+          "the indexer-less sentinel law broke (%lld/%lld/%lld/%lld)", (long long) s2.idx_n_head,
+          (long long) s2.idx_dim, (long long) s2.idx_block, (long long) s2.idx_top_k);
+    CHECK(s2.n_head > 0 && s2.n_head_kv > 0 && s2.head_dim > 0 && s2.idx_dim > 0 && s2.idx_n_head > 0 &&
+              s2.idx_block >= 2 && s2.page_size >= 1 && s2.n_head % s2.n_head_kv == 0 && s2.head_dim % 4 == 0 &&
+              s2.n_rot > 0 && s2.n_rot % 2 == 0 && s2.n_rot <= s2.head_dim && s2.n_rot <= s2.idx_dim &&
+              s2.idx_n_head <= 32,
+          "the indexer-less kernel shapes must clear every validate() predicate too");
+    // The re-seed: prime every bookkeeping field dirty, reset, and require the empty state - the
+    // sequence both invalidate overrides and begin_turn's no-LCP path run.
+    int64_t ring_last = 500, ring_valid = 64, pre_base = 400, pre_last = 460;
+    bool feed_dirty = true;
+    std::vector<int32_t> transcript = {7, 8, 9};
+    hydragen::mtp_reset_stream_context(ring_last, ring_valid, pre_base, pre_last, feed_dirty, transcript);
+    CHECK(ring_last == -1 && ring_valid == 0 && pre_base == -1 && pre_last == -1 && !feed_dirty &&
+              transcript.empty(),
+          "the re-seed did not return the bookkeeping to the empty state");
+    // The overrides' no-open safety: an unopened adapter (no pack, no CUDA) survives both calls and
+    // counts nothing (the dflash2 guard).
+    hydragen::MtpAdapter ad;
+    CHECK(ad.bind_stream(3, err), "bind without open must succeed: %s", err.c_str());
+    ad.invalidate_stream(3);
+    ad.invalidate_all();
+    CHECK(ad.census().ring_invalidations == 0, "an unopened adapter must not count invalidations");
+    OK("mtp kernel shapes + reseed: the layer's attention geometry + the target's indexer geometry "
+       "(4/128/4) or the sentinels (1/256/4) reach the kernel family complete for BOTH an indexer-bearing "
+       "and an indexer-less target - every validate() predicate holds (the 0.3.3 zeroed-idx regression's "
+       "guard), idx_top_k is the selection window, page_size stays the ring's 1, no f16 pool, the re-seed "
+       "empties the ring bookkeeping and the transcript, unopened invalidate calls are no-ops");
+}
+
 // (4) §v0.3.3 Stage B 4b: the hybrid's neural-member choice - the pure function grades the WHOLE
 // decision table without a GPU (the same table HybridDrafterAdapter::open consults at boot):
 // precedence 1 (an injected drafter or an armed model path) stays dflash2 byte-identically; precedence
@@ -9825,6 +9929,7 @@ int unit_tests() {
     test_mtp_name_map();           // v0.3.3 Stage B: the written-down Qwen4 <-> dense-contract name map
     test_mtp_telemetry();          // v0.3.3 Stage B: the dflash2 telemetry law, no pack opened
     test_mtp_registry_geometry();  // v0.3.3 Stage B: the registry arm + geometry derivation
+    test_mtp_kernel_shapes_and_reseed();  // v0.3.3 Stage B: the kernel-shape law + the invalidate re-seed
     test_hybrid_neural_choice();   // v0.3.3 Stage B 4b: the hybrid's neural-member choice (pure CPU)
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
