@@ -5548,11 +5548,21 @@ def slot_save_dir(value, base: str | None = None) -> str:
         raise ValueError(f"slot_save_path {path} is not a directory")
     return path
 
+# v0.3.4 C4.1: the name this server answers with on /health, /api/health and /v1/status.  The serve/server.py
+# family serves two stacks: HydraGen (--engine hydragen, and the mock used by the tests and --script) reports
+# the HydraGen name, and the Strata product engine (--engine strata) keeps reporting the Strata name.  A client
+# decides which stack it is talking to from this field, so it follows the engine the run chose - never the
+# handler that answers - and both names are kept here so the payload sites cannot drift apart.
+HYDRAGEN_SERVICE_NAME = "hydragen"
+STRATA_SERVICE_NAME = "strata"
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.service_name = HYDRAGEN_SERVICE_NAME       # C4.1: main() sets the Strata name for --engine strata
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -6555,7 +6565,7 @@ class Service:
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.vision is not None
         return {
-            "service": "strata", "model": self.model,
+            "service": self.service_name, "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
@@ -8874,7 +8884,7 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata",
+                                 "loaded": svc.loaded(), "service": svc.service_name,
                                  # M6 (§436) 1: the v0.1.0 version cut - the engine's own INFO engine= figure,
                                  # the manifest version as fallback (older engines report no INFO version).
                                  "engine": str((getattr(svc.engine, "info", None) or {}).get("engine")
@@ -11148,6 +11158,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
+    svc.service_name = STRATA_SERVICE_NAME if a.engine == "strata" else HYDRAGEN_SERVICE_NAME   # C4.1
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
