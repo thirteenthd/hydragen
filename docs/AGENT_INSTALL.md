@@ -106,10 +106,10 @@ GGUF directly — split shards and the embedded tokenizer are auto-discovered.
 **Host RAM posture (the installer decides automatically; verify it in the dry-run, do not set it by
 hand):**
 
-- Hosts with less than ~56 GB RAM get `HG_HOST_EXPERT_MODE: "hybrid"` plus a sized
-  `HG_HOST_EXPERT_PIN_MIB` in `hydragen.json`'s `"env"` block (clamped to 8192–24576 MiB; a 32 GB host
-  pins 16384 MiB).
-- 64 GB+ hosts keep the default full host-RAM expert arena (no `HG_HOST_EXPERT_MODE` key).
+- Hosts with less than 24576 MiB RAM get `HG_HOST_EXPERT_MODE: "mmap"` in `hydragen.json`'s
+  `"env"` block — zero pinned RAM, and no `HG_HOST_EXPERT_PIN_MIB` is written.
+- Hosts at or above 24576 MiB RAM get `HG_HOST_EXPERT_MODE: "hybrid"` (pinned-hot complement +
+  mmap-cold tail) for both the 35B and 100B tiers.
 - MTP drafting residency (`HG_MTP_EXPERTS_VRAM`, engine default `auto`, and the installer does not
   write this key): on cards with less than 20480 MiB of total VRAM the MTP experts stay in host RAM,
   which is what keeps drafting free on a 12 GB card. At 20480 MiB or more they move into VRAM only
@@ -154,8 +154,8 @@ Verify in the dry-run output before executing:
 - The generated `hydragen.json` block: `exe` points at `build-release/hydragen_serve` (`.exe` on
   Windows); `--vram-reserve-mib` is `1536` (12–16 GB cards) or `512` (24 GB+ cards); the Flash-Next
   presets carry `--expert-profile` pointing at `engine/data/expert-profile.bin`, the Qwen4 presets
-  carry `--gguf` and no `--expert-profile`; hosts with less than ~56 GB RAM add
-  `HG_HOST_EXPERT_MODE: "hybrid"`.
+  carry `--gguf` and no `--expert-profile`; hosts with less than 24576 MiB RAM add
+  `HG_HOST_EXPERT_MODE: "mmap"`.
 - With `--download-models` / `-DownloadModels`, the printed fetch plan uses `hf download` (plus
   `engine/tools/iq_pack.py` for pack presets) and says "no pack needed" for the Qwen4 presets.
 
