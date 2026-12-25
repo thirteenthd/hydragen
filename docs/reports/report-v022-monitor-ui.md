@@ -1,7 +1,7 @@
 # HydraGen `v0.2.2` Phase 1 Report — Monitor UI & `/metrics` Scraper Fixes (`U1`–`U3`)
 
 **Branch:** `feat/v022-monitor-ui-fixes` (cut from `origin/main` / tag `v0.2.1` @ `f1be6b8806bef03fc1be790f006dcaf6df94f685`)  
-**Scope:** 100% offline Windows Phase 1 implementation & dual-suite verification (ZERO `ms01` touches; live `ms01:8080` production untouched).
+**Scope:** 100% offline Windows Phase 1 implementation & dual-suite verification (ZERO `the Linux RTX 3080 Ti 12 GB test host` touches; live `the Linux RTX 3080 Ti 12 GB test host:8080` production untouched).
 
 ---
 
@@ -82,4 +82,4 @@
 ---
 
 ## 4. Hold Status
-Phase 1 + 1b are complete and pushed to `origin/feat/v022-monitor-ui-fixes`. **HOLDING** for final Architect sign-off before Phase 2 (`ms01` `T=16` gate, `--no-ff` merge to `main`, `v0.2.2` tag, and live `./update.sh` dogfood on `ms01:8080`).
+Phase 1 + 1b are complete and pushed to `origin/feat/v022-monitor-ui-fixes`. **HOLDING** for final Architect sign-off before Phase 2 (`the Linux RTX 3080 Ti 12 GB test host` `T=16` gate, `--no-ff` merge to `main`, `v0.2.2` tag, and live `./update.sh` dogfood on `the Linux RTX 3080 Ti 12 GB test host:8080`).

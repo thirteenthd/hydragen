@@ -2,10 +2,10 @@
 
 Branch `feat/m7c-queue-v020-365` @ 5b733e71 (chain 62252446 -> 3c24a2ba -> 47fbbe68 -> de11d7d6 -> 5b733e71), base 62252446 (v0.1.1).
 Authority: §487 (the Card 1.5 contract) and the Architect's ruling to advance offline. This dispatch was 100%
-offline: no GPU serve arm was started anywhere, and the ms01 work was build-only under `~/g9/bench.lock`
+offline: no GPU serve arm was started anywhere, and the Linux RTX 3080 Ti 12 GB test host work was build-only under `<bench-output-dir>/g9/bench.lock`
 (taken 06:41Z, released 07:20Z; taken again 08:55Z, released 09:01Z for the W1-Rel re-verify; boot pin
-ea653ca2-4f60-4d21-9244-87ba70c4d001 confirmed before any of it). The §487 live ms01 bar was run afterwards in a
-separate dispatch under the Architect's ARM GO, on the frozen tip `de11d7d6` - see "Live ms01 C=8 burst addendum".
+ea653ca2-4f60-4d21-9244-87ba70c4d001 confirmed before any of it). The §487 live the Linux RTX 3080 Ti 12 GB test host bar was run afterwards in a
+separate dispatch under the Architect's ARM GO, on the frozen tip `de11d7d6` - see "Live the Linux RTX 3080 Ti 12 GB test host C=8 burst addendum".
 
 ## Clause table
 
@@ -82,16 +82,16 @@ v0.1.1 code: the base TU at 62252446 emits the same 10 warnings at the same line
 the base fails with the same 10 errors, so the rename introduced none.
 
 The bar asks for a zero-warning build, so the ten were split onto their own lines - no braces, no reordering,
-no behaviour. Re-verified on ms01 under the bench lock: `build-w1rel` rc=0, 0 errors, 0 warnings naming
+no behaviour. Re-verified on the Linux RTX 3080 Ti 12 GB test host under the bench lock: `build-w1rel` rc=0, 0 errors, 0 warnings naming
 `hydragen_serve.cpp`; `build-tests` rc=0, 0 warnings naming the TU; both binaries keep 34 `hydragen serve `
 strings and 0 old ones, 0 `strata::engine` symbols, 0 `libstrata_engine.a`, 0 strata-named shared deps.
 The binary md5s are unchanged from the pre-split build (`e6d98545520678465ef4c9354ddb53ed`,
 `04482a700793edb6a85c1f02424059ec`) - the compiler emitted identical code, which is the cleanest available
 proof that the split was cosmetic.
 
-## Live ms01 C=8 burst addendum (frozen `de11d7d6`, evidence `/var/tmp/m7-logs/live6/`)
+## Live the Linux RTX 3080 Ti 12 GB test host C=8 burst addendum (frozen `de11d7d6`, evidence `/var/tmp/m7-logs/live6/`)
 
-Rig: `modelserver01.chung.lan`, RTX 3080 Ti 12 GB, boot id `ea653ca2-4f60-4d21-9244-87ba70c4d001` re-verified
+Rig: `the Linux RTX 3080 Ti 12 GB test host`, RTX 3080 Ti 12 GB, boot id `ea653ca2-4f60-4d21-9244-87ba70c4d001` re-verified
 before every leg against `/var/tmp/m2b-logs/boot-id.txt`; `~/g9/bench.lock` taken 09:35:51Z, released 10:19:44Z;
 clamp captured read-only (`power.limit=260.00W`, `gpu-management=active`, never `-pl`/`-lgc`); the certified
 quiesce gate run before and after every engine launch; one runner; dmesg power-guard one-strike, never tripped.
@@ -153,7 +153,7 @@ docs/UPSTREAM_DELTA.md. `serve/test_parallel.py` was authorized and needed no ch
 
 ## Left for the ledger
 
-- The §487 live ms01 C=8 closed-loop burst bar is now RUN (see the live addendum). LEG 1: 88/88 rows `ok`,
+- The §487 live the Linux RTX 3080 Ti 12 GB test host C=8 closed-loop burst bar is now RUN (see the live addendum). LEG 1: 88/88 rows `ok`,
   **0.00 pct HTTP 503**, 0 OOM, 0 null/empty rows, engine alive at end. LEG 2 (`--max-queue 0`): 202/224
   structured HTTP 429 rejections with `code: admission_full`, 0 pct 503, engine alive and serving two sanity
   requests after the flood. **The `engine_full` latch did not fire in any live leg**: with `--max-queue` unset the
@@ -173,4 +173,4 @@ docs/UPSTREAM_DELTA.md. `serve/test_parallel.py` was authorized and needed no ch
   `bulk_prefill.cpp`, `composition.cpp`, `hydragen_v2_core_test.cpp` and `v2_kernels.cu`. All are outside the
   authorized set; none is functional.
 - Line endings: the TU's git blob is LF at base and at the tip, the Windows working tree is CRLF and stayed CRLF
-  (5302 CRLF pairs, 0 lone LF, 0 double CR). The ms01 tree received the LF blob through `git archive`.
+  (5302 CRLF pairs, 0 lone LF, 0 double CR). The Linux RTX 3080 Ti 12 GB test host tree received the LF blob through `git archive`.

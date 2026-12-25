@@ -1,7 +1,7 @@
 # §345 M4-3B — Partitioned 4-slot DFlash2 ring pool + SpecPilot adaptive concurrent speculative scheduler
 
 Worker packet. Branch `feat/specpilot-m4c2`, base `cda2e5ba` (§344 M4-3A merged).
-Measurement host ms01 (modelserver01.chung.lan). Candidate tree `/var/tmp/hydragen-m4c2`
+Measurement host the Linux RTX 3080 Ti 12 GB test host (the Linux RTX 3080 Ti 12 GB test host). Candidate tree `/var/tmp/hydragen-m4c2`
 (build `build-m4c2`), control tree `/var/tmp/hydragen-m4c2ctl` @ `cda2e5ba` (build `build-m4c2ctl`).
 Logs/harness bank: `/var/tmp/m4c2-logs/`.
 
@@ -277,7 +277,7 @@ cost (79 ms) is real, and the cost model correctly refused growth; the loss is t
 ## 6. Handoff block
 FINAL STATE (this worker is done): gates 1 PASS, 2 PASS, 3 PASS (run3), 4 **FAIL** — hard stop
 executed, no arm re-run, no bar edits. Verdict detail, full telemetry pointers and preserved state
-are in the gate 4 section. Branch tip `65ffe5ad` (pushed, ls-remote confirmed); ms01 trees and all
+are in the gate 4 section. Branch tip `65ffe5ad` (pushed, ls-remote confirmed); the Linux RTX 3080 Ti 12 GB test host trees and all
 logs preserved at `/var/tmp/hydragen-m4c2*` and `/var/tmp/m4c2-logs/`; `bench.lock` free.
 Adjudication entry points: (a) C1 FAIL is an implementation gap — the ledger's allocator scope is
 "1<=C<=4" but the solo arm stayed on M4-3A flat-conf `df_draft`, which collapses at conf 0.0;

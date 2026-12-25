@@ -2,7 +2,7 @@
 
 - **Branch:** `feat/v032-monitor-live-census` (cut from `origin/main` `v0.3.1 @ cfe76251a7ef435dcb88f0c44ab272f2b7444f8f`)
 - **Phase 1 Code Pin:** `b85de664932a007110e123973bf100902fc90b32` (`10` files, `+818/-158`)
-- **Production Hygiene:** ZERO `ms01` touches during Phase 1 (`ms01:8080` `hydragen.service` untouched at `v0.3.1 @ cfe76251`); local Windows `:8080` untouched; ZERO touches to legacy `generate.cpp`, `verify.cpp`, `src/qwen35/`, CUDA compute kernels, or `STRATA_VERSION` (`0.1.60`).
+- **Production Hygiene:** ZERO `the Linux RTX 3080 Ti 12 GB test host` touches during Phase 1 (`the Linux RTX 3080 Ti 12 GB test host:8080` `hydragen.service` untouched at `v0.3.1 @ cfe76251`); local Windows `:8080` untouched; ZERO touches to legacy `generate.cpp`, `verify.cpp`, `src/qwen35/`, CUDA compute kernels, or `STRATA_VERSION` (`0.1.60`).
 - **Status:** **Phase 1 COMPLETE & GATED OFFLINE ON WINDOWS — HOLD for Architect Phase 1 line-by-line review.**
 
 ---
@@ -75,9 +75,9 @@
 
 ---
 
-## 4. Phase 2 Live `ms01` `T=16` Certification Receipts (`ALL PASS`)
+## 4. Phase 2 Live `the Linux RTX 3080 Ti 12 GB test host` `T=16` Certification Receipts (`ALL PASS`)
 
-- **Host & Provenance:** `modelserver01` (`NVIDIA GeForce RTX 3080 Ti 12 GB`, read-only power clamp `260.00 W`, `gpu-management.service=active`, `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001`, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` unset on every boot).
+- **Host & Provenance:** `the Linux RTX 3080 Ti 12 GB test host` (`NVIDIA GeForce RTX 3080 Ti 12 GB`, read-only power clamp `260.00 W`, `gpu-management.service=active`, `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001`, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` unset on every boot).
 - **Frozen Canonical `T=16` Build:** `/var/tmp/hydragen-v032/build-v032-tests` built from `b40f10f5` (code pin `b85de664`, `0` code edits) while live `hydragen.service` stayed UP during compile; `.venv/bin` OFF `PATH` at configure; `STRATA_WINDOW_MAX_T:STRING=16`, `sm_86`, `STRATA_BUILD_TESTS:BOOL=ON` asserted in `CMakeCache.txt`.
 - **Frozen Linux `T=16` Binary Hashes (asserted unchanged before & after every stage):**
 

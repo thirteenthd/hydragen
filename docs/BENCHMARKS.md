@@ -1,6 +1,6 @@
 # HydraGen `v0.3.1` Benchmarks & Verification
 
-## Measured `v0.3.1` Published 2-Shard `Qwen4-35B-A3B` Direct `--gguf` Highlights (`ms01` RTX 3080 Ti 12 GB @ `260.00 W`)
+## Measured `v0.3.1` Published 2-Shard `Qwen4-35B-A3B` Direct `--gguf` Highlights (`the Linux RTX 3080 Ti 12 GB test host` RTX 3080 Ti 12 GB @ `260.00 W`)
 
 Certified directly on published `unsloth/Qwen4-35B-A3B-GGUF` `UD-IQ3_XXS` (`00001-of-00002.gguf` + `00002-of-00002.gguf`, `26.76 GiB`, **direct `--gguf` with NO `--ple-gguf`, NO `--pack`, and NO external tokenizer directory**, frozen `T=16` binary MD5 `a62ca9edb7483d57e332d91df4f60ef4`, full receipts in [report-v031-qwen4-35b-a3b.md](reports/report-v031-qwen4-35b-a3b.md)):
 
@@ -14,9 +14,9 @@ Certified directly on published `unsloth/Qwen4-35B-A3B-GGUF` `UD-IQ3_XXS` (`0000
 
 ---
 
-## Measured `v0.3.0` Modular Adapter Highlights (`M10 → M12`, `ms01` RTX 3080 Ti 12 GB @ `260.00 W`)
+## Measured `v0.3.0` Modular Adapter Highlights (`M10 → M12`, `the Linux RTX 3080 Ti 12 GB test host` RTX 3080 Ti 12 GB @ `260.00 W`)
 
-Certified across `M10-A`, `M10-B`, `M11` (`M11-A`/`M11-B`/`M11-C`), and `M12` (`M12-A`/`M12-B`) on `ms01` (`T=16`, `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset, full milestone reports in [report-m10a-arch-runtime.md](reports/report-m10a-arch-runtime.md), [report-m10b-multimodel.md](reports/report-m10b-multimodel.md), [report-m11-spec-adapter.md](reports/report-m11-spec-adapter.md), [report-m12-loop-lora.md](reports/report-m12-loop-lora.md), and [report-v030-release.md](reports/report-v030-release.md)):
+Certified across `M10-A`, `M10-B`, `M11` (`M11-A`/`M11-B`/`M11-C`), and `M12` (`M12-A`/`M12-B`) on `the Linux RTX 3080 Ti 12 GB test host` (`T=16`, `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset, full milestone reports in [report-m10a-arch-runtime.md](reports/report-m10a-arch-runtime.md), [report-m10b-multimodel.md](reports/report-m10b-multimodel.md), [report-m11-spec-adapter.md](reports/report-m11-spec-adapter.md), [report-m12-loop-lora.md](reports/report-m12-loop-lora.md), and [report-v030-release.md](reports/report-v030-release.md)):
 
 | Capability / Stage | Workload & Model | Certified Result |
 |---|---|---|
@@ -32,7 +32,7 @@ Certified across `M10-A`, `M10-B`, `M11` (`M11-A`/`M11-B`/`M11-C`), and `M12` (`
 
 ## Measured `v0.2.1` Targeted Fixes & `>24K` Prefill Deltas (`F1`–`F5`)
 
-Measured on `ms01` (NVIDIA GeForce RTX 3080 Ti 12 GB @ `260.00 W` enforced power limit, Qwen3.8-Flash-Next IQ3_XXS, `T=16`, `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset, full details in [report-v021-fixes.md](reports/report-v021-fixes.md)):
+Measured on `the Linux RTX 3080 Ti 12 GB test host` (NVIDIA GeForce RTX 3080 Ti 12 GB @ `260.00 W` enforced power limit, Qwen3.8-Flash-Next IQ3_XXS, `T=16`, `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset, full details in [report-v021-fixes.md](reports/report-v021-fixes.md)):
 
 | Fix / Metric | `v0.2.0` (or `F5=0`) | `v0.2.1` (`F5=1` default ON) | Delta / Reference |
 |---|---|---|---|
@@ -54,8 +54,8 @@ Measured on `ms01` (NVIDIA GeForce RTX 3080 Ti 12 GB @ `260.00 W` enforced power
 ### Provenance & Hardware Fingerprint
 
 - **Engine:** HydraGen `v0.2.0` (`engine=0.2.0`, `feat/v020-release-cut @ dd5560d7c16ccf2f905a101ee4ce3ecdd1e73798`, `main @ 9db1b16f` + version/docs bump).
-- **Gated Linux `T=16` Binary (`ms01`):** `hydragen_serve` md5 `35381b887c1f6bc529dfbca0f0d84610`, sha256 `308441bfa0546a7e671333f13e030c679413ee41450249d2ba96a2a002478c0b` (asserted pre-launch and post-run; Gate 1 exact `{cuda_spill_guard, ple_parity}` `RC=0`, default-ON Gate 2 `8/8` exact vs `8c14097c`/`5994c3dc`).
-- **Rig (`ms01`, identical hardware to the `v0.1.0` baseline):**
+- **Gated Linux `T=16` Binary (`the Linux RTX 3080 Ti 12 GB test host`):** `hydragen_serve` md5 `35381b887c1f6bc529dfbca0f0d84610`, sha256 `308441bfa0546a7e671333f13e030c679413ee41450249d2ba96a2a002478c0b` (asserted pre-launch and post-run; Gate 1 exact `{cuda_spill_guard, ple_parity}` `RC=0`, default-ON Gate 2 `8/8` exact vs `8c14097c`/`5994c3dc`).
+- **Rig (`the Linux RTX 3080 Ti 12 GB test host`, identical hardware to the `v0.1.0` baseline):**
   - **GPU:** NVIDIA GeForce RTX 3080 Ti (`12,288 MiB` VRAM, driver `595.112.07`, vBIOS `94.02.71.80.74`).
   - **Power Clamp:** **260.00 W enforced power limit** (`gpu-management.service` active; verified read-only before/after; peak observed under `128k` load `223.5 W` @ `100%` util).
   - **Host:** AMD Ryzen 9 5900X (12-core / 24-thread), `60 GiB` RAM, Ubuntu 26.04 LTS (kernel `7.0.0-48-generic`), boot-id pin `ea653ca2-4f60-4d21-9244-87ba70c4d001` unchanged across all 6 stages.
@@ -197,10 +197,10 @@ Measured on `ms01` (NVIDIA GeForce RTX 3080 Ti 12 GB @ `260.00 W` enforced power
   4. **`>24K` `BasinKV` prefill step-down (`v0.2.1` `F5`):** solo `fixed-C1` pure prefill steps down past the 24K spill threshold (`1,699 → 1,449 → 1,183 → 1,164 tok/s` at `8k → 32k → 64k → 128k`) and warm `3K` TTFT doubles (`1.83 s → 3.64 s` at `64k`).
   5. **`BGEN` `cached_tokens` & `server-totals` `prefill`/`decode` accounting (`v0.2.1` `F1`/`F3`):** noted under the capability tables above.
 
-### Reproduction & Artifacts (`ms01`)
+### Reproduction & Artifacts (`the Linux RTX 3080 Ti 12 GB test host`)
 
 - Suite: `bench/agentic/` (`bench/agentic/README.md`, `PORTING.md`).
-- Run root (`145 MB`, intact): `/home/thirteenthd/v020-agentic-bench/` (`20261221-104645_v020-rc-4k`, `20261221-143701_v020-rc-8k`, `20261221-173038_v020-rc-16k`, `20261221-190634_v020-rc-32k`, `20261221-205728_v020-rc-64k`, `20261221-235709_v020-rc-128k`, `server-v020r.log`, `drive-v020r.out`).
+- Run root (`145 MB`, intact): `<workspace>/v020-agentic-bench/` (`20261221-104645_v020-rc-4k`, `20261221-143701_v020-rc-8k`, `20261221-173038_v020-rc-16k`, `20261221-190634_v020-rc-32k`, `20261221-205728_v020-rc-64k`, `20261221-235709_v020-rc-128k`, `server-v020r.log`, `drive-v020r.out`).
 
 ---
 
@@ -214,7 +214,7 @@ Measured on `ms01` (NVIDIA GeForce RTX 3080 Ti 12 GB @ `260.00 W` enforced power
 - **`refusals_503` total:** **`4,392`** (`4k` 2,722, `8k` 910, `16k` 758, `32k` 2; `refusals_429 = 0`).
 - **4k medians (`r=3`):** C1 `27.2 tok/s` (TTFT p95 `2.78 s`, TPOT `29.6 ms`, err `2.128%`); C2 `22.6` (`3.64 s`, `130.8 ms`, `0%`); C4 `27.1` (`4.81 s`, `179.7 ms`, `11.1%`); C8 `33.8` (`9.85 s`, `366.0 ms`, `85.6%`); C16 `45.6` (`5.86 s`, `111.8 ms`, `96.1%`).
 - **Canaries:** `8k=1.00, 16k=1.00, 32k=1.00, 64k=1.00, 128k=0.20`; `4k` C=16 invariance `2/64` divergent (`sim 0.969`).
-- **Artifacts (`ms01`):** `~/v010-agentic-bench/20261218-054834_v010-baseline-4k-honest/` and `~/v010-agentic-bench/20261218-084106_v010-baseline-8k-128k-honest/`.
+- **Artifacts (`the Linux RTX 3080 Ti 12 GB test host`):** `<bench-output-dir>/v010-agentic-bench/20261218-054834_v010-baseline-4k-honest/` and `<bench-output-dir>/v010-agentic-bench/20261218-084106_v010-baseline-8k-128k-honest/`.
 
 </details>
 

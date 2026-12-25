@@ -2,7 +2,7 @@
 
 **Branch:** `feat/v021-post-bench-fixes` (cut from `origin/main @ 7f463637350410f4be6d97bb2e895b55d36d9858`, post-`v0.2.0` tag `18ad23cc`)  
 **Phase 1 Status:** **COMPLETE & GATED (OFFLINE WINDOWS)** — **HOLD** for Architect line-by-line review.  
-**Rig Hygiene:** **ZERO** `ms01` builds, probes, or GPU/CPU load during Phase 1 (`bot:Tester` holds `/var/tmp/bench.lock` for the fresh upstream Strata `4K–128K` comparison run). Local Windows `:8080` untouched.
+**Rig Hygiene:** **ZERO** `the Linux RTX 3080 Ti 12 GB test host` builds, probes, or GPU/CPU load during Phase 1 (`bot:Tester` holds `/var/tmp/bench.lock` for the fresh upstream Strata `4K–128K` comparison run). Local Windows `:8080` untouched.
 
 ---
 
@@ -49,19 +49,19 @@
 
 ---
 
-## 3. Phase 2 Plan (`ms01`, Gated on Architect Review + `bot:Tester` Lock Release)
+## 3. Phase 2 Plan (`the Linux RTX 3080 Ti 12 GB test host`, Gated on Architect Review + `bot:Tester` Lock Release)
 
-1. Build `ms01` `T=16` (`WINDOW_MAX_T=16` asserted), bank frozen binary MD5, run `G1` (`RC=0`, exact `{cuda_spill_guard, ple_parity}` set + 2x `--unit` rep-diff 0) and default-OFF `G2` (`8/8` exact vs `8c14097c`/`5994c3dc`).
+1. Build `the Linux RTX 3080 Ti 12 GB test host` `T=16` (`WINDOW_MAX_T=16` asserted), bank frozen binary MD5, run `G1` (`RC=0`, exact `{cuda_spill_guard, ple_parity}` set + 2x `--unit` rep-diff 0) and default-OFF `G2` (`8/8` exact vs `8c14097c`/`5994c3dc`).
 2. **A/B `F5` (`HG_V021_PF_STAGE_BASIN=0` vs `=1`):** measure `32K/64K/128K` `C=1` pure prefill `tok/s`, `64K` `C=1` warm `3K`-turn TTFT (`1.83 s` vs `3.64 s` target), `HG_RES_ASYNC=0` parity, and `0` leaks/VRAM delta.
 3. **A/B `F4b` (`HG_V021_C4_COALESCE=0` vs `=1`):** measure `growth-4k/8k/64k` `C=4` `tpot_p50` + pure active/fleet decode rates vs `C=8`.
 4. **Verify `F1`–`F4a` live:** `fixed-128k-C1` (`context_length` probe `131072`, `0` HTTP 400s, warm-turn cache hit), `growth-4k-C4` (`cached_tokens > 0`, accurate `prefill_tok_s`, separated `decode_tok_s` / `decode_fleet_tok_s` / `bulk_pause_ms`), and `C=16` prefix-cache entries `= 16`.
-5. Decide default-ON flip for `F4b` / `F5` strictly on measured ms01 wins (prune any non-winner per M9-A/M9-C/M9-D honest-negative law), bump `HYDRAGEN_VERSION → "0.2.1"`, re-gate, merge `--no-ff` to `main`, and tag `v0.2.1`.
+5. Decide default-ON flip for `F4b` / `F5` strictly on measured the Linux RTX 3080 Ti 12 GB test host wins (prune any non-winner per M9-A/M9-C/M9-D honest-negative law), bump `HYDRAGEN_VERSION → "0.2.1"`, re-gate, merge `--no-ff` to `main`, and tag `v0.2.1`.
 
 ---
 
 ## 4. Phase 1b Review Fixups Addendum (Architect `msg_f3de053478ae`)
 
-All three Architect line-by-line review fixups were applied offline on `feat/v021-post-bench-fixes` with zero `ms01` touches:
+All three Architect line-by-line review fixups were applied offline on `feat/v021-post-bench-fixes` with zero `the Linux RTX 3080 Ti 12 GB test host` touches:
 
 1. **`F5` Pinned Host Page-Table Staging (`composition.hpp:1483-1492`, `bulk_prefill.cpp:422-530, 991-996, 1635-1653, 2750-2790`, `hydragen_v2_core_test.cpp`):**
    - Removed the stack-local pageable `std::vector<int32_t> gt`.
@@ -83,7 +83,7 @@ All three Architect line-by-line review fixups were applied offline on `feat/v02
 
 ---
 
-## 5. Phase 2 Live Verification & A/B Results (`ms01`, Frozen Binary `5f743fed`)
+## 5. Phase 2 Live Verification & A/B Results (`the Linux RTX 3080 Ti 12 GB test host`, Frozen Binary `5f743fed`)
 
 **Provenance (asserted before & after every stage):**
 - **Tree:** `/var/tmp/hydragen-v021` @ `7757d24b31b518f31c9221749cb7743de43aaf2f` (clean, 0 source edits)
@@ -116,7 +116,7 @@ All three Architect line-by-line review fixups were applied offline on `feat/v02
 - BCO engagement confirmed: `[strata] coalesce:` `4 → 8` (`2×`), `bco_adopted_full` `2 → 8` (`4×`), `coprefill_dedup_tokens` `3,968 → 15,872` (`4×`), `0` leaks.
 - `growth-4k-C4` (2-rep avg): `tpot_p50` `122.85 → 102.16 ms` (`-16.8%`), `tok/s` `22.27 → 24.54` (`+10.2%`), `ttft_p50` `1.980 → 2.024 s` (`+2.2%`) — clears on `4k`.
 - `growth-16k-C4`: `ttft_p50` regressed **`+29.0%`** r0 (`3.011 → 3.883 s`) and **`+22.5%`** r1 (`0.759 → 0.930 s`), violating the `<= +10%` TTFT p50 bar, with `cache_hit_rate` dropping `-4.9 pp` / `-7.4 pp` and `tpot_p95` rising `+4.4%` / `+59.2%`.
-- **Proposed disposition:** Flip **`F5` (`HG_V021_PF_STAGE_BASIN`) DEFAULT ON**, keep **`F1` + `F2` + `F3` + `F4a`**, archive **`F4b` (`HG_V021_C4_COALESCE`)** to `exp/v021-f4b-c4-coalesce` and revert `F4b` from `feat/v021-post-bench-fixes` (zero dead lever code on `main`), bump `HYDRAGEN_VERSION → "0.2.1"`, re-gate (`W1-Rel` + `ms01` `G1`/default-ON `G2` + `126K` quick parity/perf confirm), merge `--no-ff` to `main`, and tag `v0.2.1`.
+- **Proposed disposition:** Flip **`F5` (`HG_V021_PF_STAGE_BASIN`) DEFAULT ON**, keep **`F1` + `F2` + `F3` + `F4a`**, archive **`F4b` (`HG_V021_C4_COALESCE`)** to `exp/v021-f4b-c4-coalesce` and revert `F4b` from `feat/v021-post-bench-fixes` (zero dead lever code on `main`), bump `HYDRAGEN_VERSION → "0.2.1"`, re-gate (`W1-Rel` + `the Linux RTX 3080 Ti 12 GB test host` `G1`/default-ON `G2` + `126K` quick parity/perf confirm), merge `--no-ff` to `main`, and tag `v0.2.1`.
 
 ---
 
@@ -135,7 +135,7 @@ All three Architect line-by-line review fixups were applied offline on `feat/v02
   - `hydragen_serve.exe` MD5: `299D39BE2E6F5F886EDF98535EEC259C`; `hydragen_v2_core_test.exe` MD5: `0C22AA3FA3CB16369C016DD6EB631769`.
   - `hydragen_v2_core_test.exe --unit`: **`UNIT_RC = 0`** (`0` failures, `[m6 hg_env]` `0.2.1` + `F5` default ON, `[v021 f4_f5]` `0.000e+00`, `:8080` untouched).
   - Python: `bench/agentic` **`175/175 OK` (`RC = 0`)**; `engine/serve` `test_v021_fixes` **`3/3 OK` (`RC = 0`)**, full discovery `1,553` tests exact parity vs `main @ 7f463637` (`NEW=[] GONE=[]`).
-- **Linux `ms01` Canonical `T=16` (`/var/tmp/hydragen-v021/build-v021-tests`, `-DSTRATA_WINDOW_MAX_T=16`, CUDA 13.1, Ninja, `sm_86-real`):**
+- **Linux `the Linux RTX 3080 Ti 12 GB test host` Canonical `T=16` (`/var/tmp/hydragen-v021/build-v021-tests`, `-DSTRATA_WINDOW_MAX_T=16`, CUDA 13.1, Ninja, `sm_86-real`):**
   - `hydragen_serve`: MD5 `a6e209b0ec8c5be367ea87b324a56aff`, SHA256 `a2f87274f3b3470d43b7845b9182763fc627cf2c1d3a9c7a425a7d0e226ba725` (`md5_before == md5_after`).
   - `hydragen_v2_core_test`: MD5 `90e84ae8e70b7a4288a589b949b2dadf`, SHA256 `0a4c253a24613069afb8052a2774ac785b0554f286476a562861bfce2be6313d`.
   - **Gate 1:** **PASS (`RC = 0`)** — `280` registered (`passA=28`, `passB=236`, 120s), exact failing set `{cuda_spill_guard, ple_parity}`; `--unit` `r1=r2=0` (`rep-diff 0`).

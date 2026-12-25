@@ -2,7 +2,7 @@
 
 **Branch:** `feat/m12-loop-lora-v030` (cut from post-M11 `main @ 0bff5e3a`)
 **Design spec:** `doc/designs/v030-modular-architecture.md` §2 (Stage M12-A + M12-B)
-**Phase 1 Status:** COMPLETE & GATED OFFLINE ON WINDOWS (`W1-Rel` + RTX 3090 `--unit` + Python suites) — **HOLDING FOR ARCHITECT LINE-BY-LINE REVIEW** (ZERO `ms01` GPU/build touches during Phase 1)
+**Phase 1 Status:** COMPLETE & GATED OFFLINE ON WINDOWS (`W1-Rel` + RTX 3090 `--unit` + Python suites) — **HOLDING FOR ARCHITECT LINE-BY-LINE REVIEW** (ZERO `the Linux RTX 3080 Ti 12 GB test host` GPU/build touches during Phase 1)
 
 ---
 
@@ -44,7 +44,7 @@
 - **Frozen Windows Binaries (working tree bytes match Commits 1–3 verbatim):**
   - `hydragen_serve.exe` (`40,418,816` B): MD5 `7137a75a6cbf6b67b2d0c36e9f8d8ff7`, SHA256 `763f0b59883f4a989fe89c11ae9cb2884e90a4efc327ae9dad9829459f82917b`
   - `hydragen_v2_core_test.exe` (`41,161,728` B): MD5 `5a8233c8735d8bf62cc4cf33a25b53e8`, SHA256 `cece634989023541da8d78350ccbcc4b76c04c695711d248b4a17f3f68c73855`
-- **Rig hygiene:** Local Windows `:8080` untouched; zero `ms01` touches.
+- **Rig hygiene:** Local Windows `:8080` untouched; zero `the Linux RTX 3080 Ti 12 GB test host` touches.
 
 ### 3.2 Local RTX 3090 `hydragen_v2_core_test.exe --unit` (`UNIT_RC=0`, `0` failures)
 ```text
@@ -66,7 +66,7 @@ Coverage verified inside `[m12 loop_lora]`:
 
 ---
 
-## 4. Phase 2 & Phase 2b Live `ms01` `T=16` Verification Receipts
+## 4. Phase 2 & Phase 2b Live `the Linux RTX 3080 Ti 12 GB test host` `T=16` Verification Receipts
 
 ### 4.1 Phase 1b Hygiene, `server.py` Wiring, and Phase 2b Surgical Fixup Commits
 - **`9196ce76` (`M12 Phase 1b`):** Removed 3 accidental duplicate `nextn_predict_layers` lines in `hydragen_v2_core_test.cpp` and added `--layer-schedule` / `HG_LAYER_SCHEDULE` aliases in `hydragen_serve.cpp`. Windows `W1-Rel` re-gated (`BUILD_RC=0`, `0` new warnings, `UNIT_RC=0`, `hydragen_serve.exe` MD5 `C87DF2835D018CEC2D4CFCAAF0862FCE`).
@@ -82,7 +82,7 @@ Coverage verified inside `[m12 loop_lora]`:
     - `hydragen_serve.exe` (`40,471,040` B): MD5 `400e451fcc3e6b04eaa08487bc9ebed3`, SHA256 `e0886b4b395ab4459b01fdbfa1544551e5cf9bf7a48e42d2154e58c90cdd3b3b`
     - `hydragen_v2_core_test.exe` (`41,213,952` B): MD5 `77092298a1ee2b352380d3442df261a9`, SHA256 `0991d85ce16a77faae5af4c4abceabc690d873fb4d70bc2e83eb8e0df303525a`
 
-### 4.2 Final Phase 2b Frozen `ms01` `T=16` Certification (`4c9d08876b8af869bfe04ea1b266f4e2da090084`)
+### 4.2 Final Phase 2b Frozen `the Linux RTX 3080 Ti 12 GB test host` `T=16` Certification (`4c9d08876b8af869bfe04ea1b266f4e2da090084`)
 - **Build & Provenance:** `/var/tmp/hydragen-m12/build-m12-tests` (GCC `15.2.0`, CUDA `13.1.115`, `sm_86`, `STRATA_WINDOW_MAX_T:STRING=16` asserted), `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001`, read-only clamp `260.00 W` intact, `hydragen.service` inactive & untouched at `v0.2.2 @ 00746f0b`, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` verified UNSET in `/proc/<pid>/environ` on every live boot, `md5_before == md5_after` across all stages.
   - `hydragen_serve`: MD5 `44827a183aef1356e323731f6d15cf06`, SHA256 `335421c6628f5750407539af619314d66528f33818fd4d7635b8cd7898fe3ab6`
   - `hydragen_v2_core_test`: MD5 `46c38093aaa62d189c69875c1ba6d13f`, SHA256 `4b6eb0dc91cebb3b65d9e1b5c161424f0c6d70afe02994e0f310eea059d13e10`

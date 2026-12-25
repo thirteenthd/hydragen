@@ -161,7 +161,7 @@ class InstallerPresetTests(unittest.TestCase):
     def test_a_foreign_family_dflash2_pack_is_never_attached(self):
         """A Flash-Next .pack sitting in <model-dir>/dflash2/ must not be picked up by a Qwen4 install.
 
-        ms01 has exactly this layout. Attaching the wrong trunk's pack flips --drafter auto to
+        The Linux RTX 3080 Ti 12 GB test host has exactly this layout. Attaching the wrong trunk's pack flips --drafter auto to
         hybrid and hard-fails the DF2P geometry check at boot.
         """
         tmp = Path(tempfile.mkdtemp(prefix="hg-dflash2-"))

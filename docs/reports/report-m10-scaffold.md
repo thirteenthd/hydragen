@@ -3,7 +3,7 @@
 Date: 2026-12-17 (UTC-7). Branch `feat/m10-arch-adapter-v030-364` @ `fe0012dc` (cut from frozen
 `feat/m6-v010-release-357`), worktree `C:/DevOps/HydraGen/m10`, build dir `C:/DevOps/HydraGen/build-m10-win-rel`.
 Contract: `docs/CHANGES.md` §456 (banked §364, dev tip `77dd9b5b`). Design: `doc/designs/v030-modular-architecture.md`.
-SAFETY LAWS honored: OFFLINE (zero ms01 contact), zero `:8080` touch, zero serve launch, zero CUDA `--unit` run —
+SAFETY LAWS honored: OFFLINE (zero the Linux RTX 3080 Ti 12 GB test host contact), zero `:8080` touch, zero serve launch, zero CUDA `--unit` run —
 verification is compile + a pure-CPU zero-CUDA probe. ZERO-TAX MODULARITY LAW: adapter dispatch lives only in the
 new scaffold files; nothing is wired into serve; zero changes to composition/bulk_prefill/serve/model_core/kernels.
 
@@ -262,7 +262,7 @@ Method (§447/§450 verbatim-extraction precedent): `m10_probe.cpp` = the `[m10 
 `eabab623`) + CHECK/OK macros + main. Compiled with plain MSVC (`cl /W4 /EHsc /std:c++17`, vcvars64,
 MSVC 14.44.35207) against the **shipped** headers and the **shipped** `qwen4_exp_adapter.cpp` /
 `qwen35_moe_adapter.cpp` TUs compiled and linked as-is. Zero CUDA: no `cuda_runtime` include, no CUDA library
-on the link line, no GPU touched, no ms01/:8080 contact. The reference formulas inside the bodies are the
+on the link line, no GPU touched, no the Linux RTX 3080 Ti 12 GB test host/:8080 contact. The reference formulas inside the bodies are the
 verbatim paged_kv.cpp:29-48/472-490 transcriptions (the shipped `KvPageGeometry::for_model` is not *called* —
 its `VramPool::granularity()` query reaches the CUDA driver, vram_pool.cpp:12).
 

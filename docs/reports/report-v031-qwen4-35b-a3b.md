@@ -6,7 +6,7 @@
   - `5cb2a4e52da06527f106d53cdd0c28b538551a33` (Phase 2b Catch #6: pure-Python no-op `_GenerationExtension` for HuggingFace `{% generation %}...{% endgeneration %}` Jinja tags in `engine/serve/frontend.py` + regression test)
   - `addb6161510074962529ada600dd6728d7aea926` (Phase 2c Catch #7: `X(12) X(21)` added to `STRATA_D_FMTS` in `engine/src/kernels/cuda/iq_kernels.cu:857,859` + GPU-resident `(18 IQ3_XXS, 21 IQ3_S)` & `(23 IQ4_XS, 12 Q4_K)` unit coverage)
   - `0` bytes changed in legacy `generate.cpp`, `verify.cpp`, `src/qwen35/`, `gguf_reader.hpp`, `model_family.hpp`, or `STRATA_VERSION (0.1.60)`
-- **Status:** **PHASE 1 & PHASE 2 100% CERTIFIED — READY FOR `v0.3.1` RELEASE TAG & LIVE `ms01:8080` `./update.sh` REDEPLOY.**
+- **Status:** **PHASE 1 & PHASE 2 100% CERTIFIED — READY FOR `v0.3.1` RELEASE TAG & LIVE `the Linux RTX 3080 Ti 12 GB test host:8080` `./update.sh` REDEPLOY.**
 
 ---
 
@@ -71,14 +71,14 @@
 
 ---
 
-## 4. Phase 2 Live Certification on `ms01` (`T=16`, RTX 3080 Ti 12 GB @ `260.00 W`)
+## 4. Phase 2 Live Certification on `the Linux RTX 3080 Ti 12 GB test host` (`T=16`, RTX 3080 Ti 12 GB @ `260.00 W`)
 
 ### Provenance & Invariants
-- **Rig:** `ms01` (`modelserver01.chung.lan`), RTX 3080 Ti 12 GB @ `260.00 W` read-only power clamp (`gpu-management.service=active`), boot-id `ea653ca2-4f60-4d21-9244-87ba70c4d001` constant across all stages, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` unset on every boot.
+- **Rig:** `the Linux RTX 3080 Ti 12 GB test host` (`the Linux RTX 3080 Ti 12 GB test host`), RTX 3080 Ti 12 GB @ `260.00 W` read-only power clamp (`gpu-management.service=active`), boot-id `ea653ca2-4f60-4d21-9244-87ba70c4d001` constant across all stages, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` unset on every boot.
 - **Frozen Linux `T=16` Binaries (`/var/tmp/hydragen-v031/build-v031-tests`, `STRATA_WINDOW_MAX_T:STRING=16`, `sm_86`, asserted unchanged before & after every stage):**
   - `hydragen_serve`: MD5 `a62ca9edb7483d57e332d91df4f60ef4` / SHA256 `66e55d7981a201e8df8573effc21ffe8b49c65973b3d79747bb2a0efc7090113`
   - `hydragen_v2_core_test`: MD5 `48d39ec62486007e7fbfb9294ec79a47` / SHA256 `d05c633ae78600bee25f7262ec24fb8ac9f266e94b142649e8ce40cd8f2c9e1f`
-- **Published Model Under Test:** `/home/thirteenthd/.models_backup/Qwen4-35B-A3B/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf` (`17,214,963,808` B, SHA256 `baf836c6...`) + `00002-of-00002.gguf` (`11,520,258,240` B, SHA256 `419b9385...`), passed via direct `--gguf` with **NO `--ple-gguf`**, **NO `--pack`**, and **NO external tokenizer directory**.
+- **Published Model Under Test:** `<workspace>/.models_backup/Qwen4-35B-A3B/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf` (`17,214,963,808` B, SHA256 `baf836c6...`) + `00002-of-00002.gguf` (`11,520,258,240` B, SHA256 `419b9385...`), passed via direct `--gguf` with **NO `--ple-gguf`**, **NO `--pack`**, and **NO external tokenizer directory**.
 - **Reference Baseline:** `llama.cpp` `cc69a1f7` (`llama-completion` & `llama-tokenize`, `qwen4exp` + `tokenizer_pre == "qwen4"`).
 
 ### Stage 1 — Zero-Drift `Qwen3.8-Flash-Next` Gates (`100% PASS`)

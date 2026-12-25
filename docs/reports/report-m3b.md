@@ -114,7 +114,7 @@ PENDING (coal board).
   arm bind-failing at 3 of 5 because it started while the dead graph arm's 5.9 GB was still being
   reclaimed (589 MiB free post-tier-fill vs 2107 for the graph arm). gate1 now waits for
   nvidia-smi used < 500 MiB (up to 120 s) before the ctl arm.
-- Harness clones (ms01, not repo): m3b_gate1.sh, m3b_build2.sh, m3b_parity2.py, m3b_chain1d.sh,
+- Harness clones (the Linux RTX 3080 Ti 12 GB test host, not repo): m3b_gate1.sh, m3b_build2.sh, m3b_parity2.py, m3b_chain1d.sh,
   m3b_chain2.sh, m3b_board1.sh, m3b_board2.sh, m3b_run.sh, m3b_mkcfg.py, table-m3b.py,
   m3b_clauses.py, m3b_flood.py,
   m3b_payload_{needle,flood}.sh — each carries its named-change header; the 347 artifacts
@@ -423,7 +423,7 @@ r6 lock-take). Gates 1 C++ / 2 parity / 3 needle / board1 all STAND per ruling -
 Test extension (ruling C): test_overloaded_503.py gains TestIgnoreEosForwarding - three unit
 checks: truthy (True/1/2) -> " temperature=0.7 ignore_eos=1"; absent/False/0/None -> byte-identical
 to no-field; string/list/dict not forwarded. md5 7e02cd6fb243e7b5d28c4f4fc64f43dd ->
-691dec9d65206c2d27a9f3f329ee0efd. On ms01 at tip 60c97a99: py_compile server.py PASS (md5
+691dec9d65206c2d27a9f3f329ee0efd. On the Linux RTX 3080 Ti 12 GB test host at tip 60c97a99: py_compile server.py PASS (md5
 2f856da113f8ba3030eca9707466db74), 503 suite 8 tests RC=0 OK (test503-r6.log).
 
 Harness named changes (patch_r6.py, all disclosed):
@@ -447,7 +447,7 @@ Harness named changes (patch_r6.py, all disclosed):
 Disclosure: the ruling-C commit initially landed on a DETACHED HEAD (this worktree was detached
 from 844e9d42; push said "Everything up-to-date" while the remote stayed at 844e9d42). Repaired
 by checking the branch out and merge --ff-only 60c97a99, then push; remote tip verified
-60c97a99b9417e73fc25259a12779367449ac602 before the ms01 ff-sync. No arm impact (launch was
+60c97a99b9417e73fc25259a12779367449ac602 before the Linux RTX 3080 Ti 12 GB test host ff-sync. No arm impact (launch was
 after the repair).
 
 Board 2 r6 launched 09:58:45Z (pid 2237982, SLA_MAX=55.0 TIER_MIN=5800 exactly as ruled):
@@ -499,7 +499,7 @@ Per-arm flood summaries (C=8 unless noted, rounds=6, max_tokens=512):
   q429   wall 467.0s   5x200 43x503 (13 mapped) 24x429 (24 admission_full) fill 1.0  C=12
 restart-fail markers: g348r6-ovl-{calib,sla,q429}; none on vram. TIER_MIN 5800 / SLA_MAX 55.0
 exactly as ruled. Binaries unchanged all board (serve c39185f2, coretest f5c20969 at every
-lock-take). ms01 clean after verdict.
+lock-take). the Linux RTX 3080 Ti 12 GB test host clean after verdict.
 
 Boarded question for the Architect: the q429 clause set (zero 503 + zero restarts) collides with
 the ruling-B posture (C=12 uncoalesced flood on tier-6394 shipped posture) at the bulk-ring
@@ -583,14 +583,14 @@ the SAME 505 MiB free-at-bulk-open and the zero-restart clauses cannot be met at
 coalesce OFF and C>=8 - the only posture that clears them is an admission gate in front of the
 bulk (vram tier-floor: 0 OOM both rounds). Either the flood arms get a gate/posture the clauses
 accept, or the P3 bulk-open guard (banked M3-3) is the real fix; both are rulings, not worker
-tuning. Binaries unchanged all board (c39185f2/f5c20969 at every lock-take); ms01 clean after
+tuning. Binaries unchanged all board (c39185f2/f5c20969 at every lock-take); the Linux RTX 3080 Ti 12 GB test host clean after
 verdict; r6/r7 banked artifacts byte-frozen.
 
 ## Round 8 S2 rescore (ruling msg_8e504dddec49, banked on dev at ebef60a7, counter 304): read-only, zero GPU re-spend
 
 S2 clone scorer `m3b_clauses_s2.py` md5 `24b6093919eb50b930799652adf5c48c`, built from the r7
 scorer by named-change patcher `patch_s2.py` (every edit site asserted exactly-1 occurrence).
-Byte-unchanged proof (md5sum on ms01 after the rescore): scorers `m3b_clauses.py`
+Byte-unchanged proof (md5sum on the Linux RTX 3080 Ti 12 GB test host after the rescore): scorers `m3b_clauses.py`
 `8c31ff0f5a562235d420a64ba2a4acd4`, `_r5fix` `0e12e20af202b803e21d0e9b98376b49`, `_r6`
 `b6bd8494b18029ba269f8d00ac9c84ee`, `_r7` `5e732aea9578eaeb7b52674323752518`; clause files
 `clauses-m3b-board1.txt` `1842288bd8af5dc3b40f78cd5723f800`, `clauses-m3b-board1-r5fix.txt` `6e86f0b1416e749b8e98727fd0074956`,
@@ -636,11 +636,11 @@ discloses. Ruling says: STOP AND BOARD, do not re-arm to manufacture a census.
 Disclosure: first patcher push lost its stdin redirect (empty file, python no-op, exit 0);
 detected immediately (scorer absent), re-pushed with redirect - zero artifact impact; the
 empty `clauses-m3b-board2-r7-s2.txt` from that no-op run (`d41d8cd9...`) was overwritten by
-the real rescore (`572266c0...`). ms01 untouched otherwise: no lock, no process, GPU idle.
+the real rescore (`572266c0...`). the Linux RTX 3080 Ti 12 GB test host untouched otherwise: no lock, no process, GPU idle.
 
 ## Round 9 S2-on-r6 rescore (ruling msg_16e7f207924f, banked on dev at de83f0cc, counter 305): round-choice deviation, VERDICT PASS
 
-Scorer chain with md5s (all byte-unchanged, re-proved on ms01 after the rescore):
+Scorer chain with md5s (all byte-unchanged, re-proved on the Linux RTX 3080 Ti 12 GB test host after the rescore):
 `m3b_clauses.py` `8c31ff0f5a562235d420a64ba2a4acd4` -> `_r5fix` `0e12e20af202b803e21d0e9b98376b49`
 (S1) -> `_r6` `b6bd8494b18029ba269f8d00ac9c84ee` -> `_r7` `5e732aea9578eaeb7b52674323752518` ->
 `_s2` `24b6093919eb50b930799652adf5c48c` -> NEW slug-only variant `m3b_clauses_s2r6.py`

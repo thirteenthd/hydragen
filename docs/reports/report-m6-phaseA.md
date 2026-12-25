@@ -1,8 +1,8 @@
 # M6 (§357/§436) Phase-A report - v0.1.0 release cut, HG_* unification, five dashboard updates
 
-Branch: `feat/m6-v010-release-357` (worktree `m6`, base `af06395f`). Phase A only: zero ms01 contact.
+Branch: `feat/m6-v010-release-357` (worktree `m6`, base `af06395f`). Phase A only: zero the Linux RTX 3080 Ti 12 GB test host contact.
 Phase B (on-device gates, merge into `hydragen-v2`, tag `v0.1.0`) is HELD until the owner confirms the
-ms01 hardware repair. Nothing here was merged.
+Linux RTX 3080 Ti 12 GB test host hardware repair. Nothing here was merged.
 
 ## Deliverables
 

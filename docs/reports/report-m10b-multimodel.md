@@ -1,8 +1,8 @@
 # HydraGen v0.3.0 — Stage M10-B Multi-Model Execution Report (`M10-B1` + `M10-B2`)
 
 - **Branch:** `feat/m10b-multimodel-v030` (cut from `origin/main @ 6fc4060b60d32f2eddbb9cb833ccebac1888ee0a` after `M10-A` `--no-ff` merge)
-- **Status:** Phase 1 Offline + Phase 2 Live `ms01` `T=16` Verification (Stages 1–4 across `Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, and real published `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`) **COMPLETE — FULL PASS (HOLD for Architect final `--no-ff` merge GO)**
-- **Zero-Disruption Compliance:** ZERO `ms01` GPU/build/service touches during Phase 1 (`hydragen.service` stopped & untouched at `v0.2.2 @ 00746f0b`); local Windows `:8080` untouched.
+- **Status:** Phase 1 Offline + Phase 2 Live `the Linux RTX 3080 Ti 12 GB test host` `T=16` Verification (Stages 1–4 across `Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, and real published `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`) **COMPLETE — FULL PASS (HOLD for Architect final `--no-ff` merge GO)**
+- **Zero-Disruption Compliance:** ZERO `the Linux RTX 3080 Ti 12 GB test host` GPU/build/service touches during Phase 1 (`hydragen.service` stopped & untouched at `v0.2.2 @ 00746f0b`); local Windows `:8080` untouched.
 
 ---
 
@@ -90,16 +90,16 @@ Verified via `git diff origin/main -- ...` (0 bytes diff):
 
 ---
 
-## 4. Phase 2 Live `ms01` `T=16` Verification Receipts (Stages 1–4 — FULL PASS)
+## 4. Phase 2 Live `the Linux RTX 3080 Ti 12 GB test host` `T=16` Verification Receipts (Stages 1–4 — FULL PASS)
 
 ### 4.1 Rig Provenance & Single Frozen Binary Pins (`c50ef7b4`)
-- **Host / GPU / Boot ID:** `modelserver01.chung.lan` (RTX 3080 Ti 12 GB `sm_86`, CUDA `13.1.115`, GCC `15.2.0`), `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001` (unchanged across entire Phase 2).
+- **Host / GPU / Boot ID:** `the Linux RTX 3080 Ti 12 GB test host` (RTX 3080 Ti 12 GB `sm_86`, CUDA `13.1.115`, GCC `15.2.0`), `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001` (unchanged across entire Phase 2).
 - **Power Clamp (read-only):** `260.00 W` / `enforced=260.00 W`, `gpu-management.service=active` (zero `-pl` / `-lgc` calls).
-- **Production Service:** `/home/thirteenthd/hydragen` untouched at `v0.2.2 @ 00746f0b`, `hydragen.service=inactive`.
+- **Production Service:** `<workspace>/hydragen` untouched at `v0.2.2 @ 00746f0b`, `hydragen.service=inactive`.
 - **Env & Build Hygiene:** `STRATA_WINDOW_MAX_T:STRING=16` asserted in `CMakeCache.txt`; `HYDRAGEN_V2_RES_VERIFY` and `HG_RES_VERIFY` explicitly unset on every boot; `/var/tmp/bench.lock` held and released cleanly (`LOCK_FREE`, `0` GPU processes at close).
 - **Surgical Phase 2 Fix (`c50ef7b4`, 1 file `hydragen_serve.cpp` `+11/-3`):** Stage 3A caught `bc.shared_ple` passing an unopened `PleTable*` to `hook_b` when booting a `qwen4exp` model without a PLE shard under default-ON `Ping-Pong`, plus an early-exit `return 3;` before `E.state_io.close()`. Fixed by guarding `bc.shared_ple = (E.hook.ple_table() && E.hook.ple_table()->is_open()) ? E.hook.ple_table() : nullptr;` and adding `fail_pp` clean teardown.
   - **Windows `W1-Rel` (`c50ef7b4`):** `hydragen_serve.exe` `BUILD_RC=0`, `0` warnings, `0` `nvcuda.dll`, `0` `strata_engine`, MD5 `FA45E95FDAAE7F7CE2ECB6A22B08D48D`, SHA256 `289F37D2EBF8E4D19D9E056C1F012D924FB2A95BD950F5D1A5491498C5FDD3AB`.
-  - **Linux `ms01` `T=16` (`c50ef7b4`, canonical frozen binary):**
+  - **Linux `the Linux RTX 3080 Ti 12 GB test host` `T=16` (`c50ef7b4`, canonical frozen binary):**
     - `hydragen_serve`: MD5 **`78e7baafdcb65e064b4022de41e987e6`**, SHA256 **`9d7cb394cd6a0a67ba078ac33c8757080ddfbc0586a109b2e010b5c4cb42909b`** (`0` warnings in `hydragen_serve.cpp`; asserted `md5_before == md5_after` around every Stage 3, Gate 2, and Stage 4A re-anchor boot).
     - `hydragen_v2_core_test` (unchanged between `63d4299e` and `c50ef7b4`): MD5 **`7a1d18ac4cda2e3db867c83b0e9859b5`**, SHA256 `0e8f5c4fbaa759787322189c579560c40729e4904c418f586913d9f98e8d7cdc`.
     - Pre-fix `63d4299e` `hydragen_serve` (Stage 1 G2, Stage 2 perf, Stage 4 full 4A/4B/4C): MD5 `80429bd6be49b9d19c3820e796f6326a`.
@@ -141,8 +141,8 @@ Verified via `git diff origin/main -- ...` (0 bytes diff):
 - Temporary `synth_q4lite_40L_256E.gguf` deleted immediately after Stage 3 (`/` back to `49G` free / `48%`).
 
 ### 4.5 Stage 4 — Live Real Published `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (`qwen35moe`, Direct `--gguf` Only)
-- **Artifact:** `/home/thirteenthd/.models_backup/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (`unsloth/Qwen3.6-35B-A3B-MTP-GGUF`, rev `5bc3e238d916f48a861bac2f8a1990a0e9b7e98d`, `22,853,663,008 B`, `41 - 1 = 40` trunk layers, `blk.40.*` MTP skipped, embedded GGUF tokenizer `248,320` vocab + `8,057`-char chat template, zero `--pack`).
-- **Stage 4A — Reference Parity vs `/home/thirteenthd/llama.cpp/build/bin/llama-completion` (CPU `-t 11 --temp 0 --top-k 1 -s 0 -n 64`, identical Jinja-rendered prompts, verified on `63d4299e` AND re-anchored on `c50ef7b4` MD5 `78e7baaf`):**
+- **Artifact:** `<workspace>/.models_backup/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (`unsloth/Qwen3.6-35B-A3B-MTP-GGUF`, rev `5bc3e238d916f48a861bac2f8a1990a0e9b7e98d`, `22,853,663,008 B`, `41 - 1 = 40` trunk layers, `blk.40.*` MTP skipped, embedded GGUF tokenizer `248,320` vocab + `8,057`-char chat template, zero `--pack`).
+- **Stage 4A — Reference Parity vs `<workspace>/llama.cpp/build/bin/llama-completion` (CPU `-t 11 --temp 0 --top-k 1 -s 0 -n 64`, identical Jinja-rendered prompts, verified on `63d4299e` AND re-anchored on `c50ef7b4` MD5 `78e7baaf`):**
   - **5/5 EXACT BYTE-FOR-BYTE & TOKEN-FOR-TOKEN MATCH (`186/186` prompt tokens exact, `152/152` generated tokens exact, `543/543` chars exact):**
 
 | Prompt | Prompt Toks (`HG == LL`) | `EXACT_STR` | `char_lcp` | `tok_lcp` | Verbatim Completion (identical on HydraGen & `llama.cpp`) |
