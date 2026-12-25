@@ -1,8 +1,8 @@
 # §352 M2-A — StateIOService: host-RAM + disk park/spill/restore for VRAM-evicted conversations
 
 Branch `feat/m2a-state-io-service-352`, cut from `hydragen-v2` tip `b68aa22b` (§351 M5-A2 merged).
-Ledger authorization: §352 (dev branch counter 346). Measurement host: ms01
-(`modelserver01.chung.lan`, RTX 3080 Ti, power/clk clamp 260 W / 1650 MHz untouched, boot id
+Ledger authorization: §352 (dev branch counter 346). Measurement host: the Linux RTX 3080 Ti 12 GB test host
+(`the Linux RTX 3080 Ti 12 GB test host`, RTX 3080 Ti, power/clk clamp 260 W / 1650 MHz untouched, boot id
 `aad5bb3d-71bb-45de-ba0b-69bd61707492` 1-strike breaker).
 
 ## What was built (authorized 8-file set, zero server.py/legacy edits)

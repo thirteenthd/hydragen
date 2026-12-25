@@ -2,7 +2,7 @@
 
 **Branch:** `feat/v030-hybrid-release` (cut from post-M12 `main @ 55d30d40e3e99d37191a8b8a3126f32f9f76f256`)
 **Version Cut:** `HYDRAGEN_VERSION = "0.3.0"` (`STRATA_VERSION = "0.1.60"` untouched)
-**Phase 1 Status:** COMPLETE & GATED OFFLINE ON WINDOWS (`W1-Rel` + RTX 3090 `--unit` + Python suites) — **HOLDING FOR ARCHITECT LINE-BY-LINE RC REVIEW** (ZERO `ms01` GPU/build touches during Phase 1)
+**Phase 1 Status:** COMPLETE & GATED OFFLINE ON WINDOWS (`W1-Rel` + RTX 3090 `--unit` + Python suites) — **HOLDING FOR ARCHITECT LINE-BY-LINE RC REVIEW** (ZERO `the Linux RTX 3080 Ti 12 GB test host` GPU/build touches during Phase 1)
 
 ---
 
@@ -48,7 +48,7 @@
 - **Frozen Windows Binaries:**
   - `hydragen_serve.exe` (`47,292,416` B): MD5 `9AE109FA7FC601E8790F6B6B09386C48`, SHA256 `5BFFC2A744467C943884D9402FC663BCEE0907169BB9AD243BCBDEA553093E2B`
   - `hydragen_v2_core_test.exe` (`48,058,368` B): MD5 `D2B4FF554796046564763DF76C4AE23F`, SHA256 `5AC84580F6B250D0577AC6E3E7F69328340DD889C841B32782A25EF3494376DD`
-- **Rig hygiene:** Local Windows `:8080` untouched; zero `ms01` touches.
+- **Rig hygiene:** Local Windows `:8080` untouched; zero `the Linux RTX 3080 Ti 12 GB test host` touches.
 
 ### 3.2 Local RTX 3090 `hydragen_v2_core_test.exe --unit` (`UNIT_RC=0`, `0` failures)
 ```text
@@ -79,7 +79,7 @@
 
 ---
 
-## 4. Phase 2b Live `ms01` `T=16` Final Release Certification (`1b80c16b6f9c9df9c7e6d6916306ff6e222ef494`)
+## 4. Phase 2b Live `the Linux RTX 3080 Ti 12 GB test host` `T=16` Final Release Certification (`1b80c16b6f9c9df9c7e6d6916306ff6e222ef494`)
 
 ### 4.1 M11-C Two-Threshold First-Token Consensus Fixup (`1b80c16b`)
 - Initial Phase 2 (`3825587b`) passed Stage 1 (`G1`/`2x --unit`/`G2 8/8`), Stage 3 (`--drafter auto` & cross-model adaptive `BasinKV`), and Stage 2B `json_refactor` (`105.7 tok/s`, `+15.0%` over `dflash2`), but exposed false-positive `3`-token n-gram hijacks on `novel_prose` (`134` rounds, `44.5` vs `dflash2` `47.0 tok/s`).
@@ -90,7 +90,7 @@
     - `hydragen_serve.exe` (`47,292,416` B): MD5 `F37CBBA6AE350AA8E2BC2051DDBA03F4`, SHA256 `D7AE3E35D70E29FB16F8C1770B017DEE2F46C9874D3257BBDED2A39BA5C69793`
     - `hydragen_v2_core_test.exe` (`48,062,464` B): MD5 `DC5328D273B7C5DB480EAB4E1ECDC27E`, SHA256 `BA716F87C3A1FEC0D6065A4599B5D5625A221F6C5B0E836D9E09301F8E88BB68`
 
-### 4.2 Final Frozen `ms01` `T=16` Provenance & Stage 1–3 Scorecard
+### 4.2 Final Frozen `the Linux RTX 3080 Ti 12 GB test host` `T=16` Provenance & Stage 1–3 Scorecard
 - **Build & Provenance:** `/var/tmp/hydragen-v030/build-v030-tests` (`STRATA_WINDOW_MAX_T:STRING=16` asserted, `.venv/bin` OFF `PATH`, `sm_86-real`, `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001`, read-only `260.00 W` clamp intact, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` verified UNSET in `/proc/<pid>/environ` on every live boot, `md5_before == md5_after`, `0` engine edits):
   - `hydragen_serve`: MD5 `84dd9adbeaa264fec03dea6b5827a884`, SHA256 `9e2d1e33df004cde27d584ff309e1698234048ffa43af4ee2b3d47dc2a104a5f`
   - `hydragen_v2_core_test`: MD5 `fc04a1174aa26220b4cc3b077c2e1cd2`, SHA256 `df37ad4c48545578b85c6d9d3b612657d0b7673ea6f22a1733defe3227f53462`

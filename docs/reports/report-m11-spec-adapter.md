@@ -2,7 +2,7 @@
 
 **Branch:** `feat/m11-spec-adapter-v030` (cut from post-M10-B `main @ f02a3c2cd2863059d19665c6db614b89c10e01b6`)
 **Design spec:** `doc/designs/v030-modular-architecture.md` §2 (Stage M11-A + M11-B)
-**Phase 1 Status:** COMPLETE & GATED OFFLINE ON WINDOWS (`W1-Rel` + RTX 3090 `--unit` + Python suites) — **HOLDING FOR ARCHITECT LINE-BY-LINE REVIEW** (ZERO `ms01` GPU/build touches during Phase 1)
+**Phase 1 Status:** COMPLETE & GATED OFFLINE ON WINDOWS (`W1-Rel` + RTX 3090 `--unit` + Python suites) — **HOLDING FOR ARCHITECT LINE-BY-LINE REVIEW** (ZERO `the Linux RTX 3080 Ti 12 GB test host` GPU/build touches during Phase 1)
 
 ---
 
@@ -54,7 +54,7 @@
 - **Frozen Windows Binaries:**
   - `hydragen_serve.exe`: MD5 `1AE0D8EF6582B884DD4C0C30BEE05B6C`, SHA256 `B2C2DCAF28BE2962606ABDE5CEB48D0DAB5FB2E35DF7DAAAD6670B437D05BC2C`
   - `hydragen_v2_core_test.exe`: MD5 `419A17D45801E933F689CE76698B25D3`, SHA256 `0C671A02AABB4BC24F25602BE4D5013ACDDB5F891D0984524EFC0A546EF585B5`
-- **Rig hygiene:** Local Windows `:8080` untouched; zero `ms01` touches.
+- **Rig hygiene:** Local Windows `:8080` untouched; zero `the Linux RTX 3080 Ti 12 GB test host` touches.
 
 ### 3.2 Local RTX 3090 `hydragen_v2_core_test.exe --unit` (`UNIT_RC=0`, `0` failures)
 ```text
@@ -78,23 +78,23 @@
 
 ---
 
-## 4. Phase 2 Live `ms01` `T=16` Verification Receipts (Stages 1–3 FULL PASS)
+## 4. Phase 2 Live `the Linux RTX 3080 Ti 12 GB test host` `T=16` Verification Receipts (Stages 1–3 FULL PASS)
 
 ### 4.1 Build, Frozen Provenance & Surgical Portability Fix
-- **1-line GCC 15.2 portability fix (`engine/src/hydragen/dflash2_adapter.cpp`):** Added `#include <cstring>` for `std::memcmp`/`std::memcpy` (MSVC pulled it transitively; GCC 15.2 on `ms01` required the explicit header). Committed on `feat/m11-spec-adapter-v030` and re-gated on Windows `W1-Rel` (`BUILD_RC=0`, `0` new warnings, `dumpbin` `0` `nvcuda.dll` / `0` `strata_engine`, `UNIT_RC=0` `0` failures; updated `hydragen_serve.exe` MD5 `161806BB6B8A7D281B8367A186F41382`, `hydragen_v2_core_test.exe` MD5 `AC183A5A9D620470726B915F881C9054`).
-- **Frozen `ms01` Canonical `T=16` Binaries (`/var/tmp/hydragen-m11/build-m11-tests`, `STRATA_WINDOW_MAX_T:STRING=16` asserted, `.venv/bin` OFF `PATH` at configure, `sm_86`, zero edits after build, `md5_before == md5_after` on every boot):**
+- **1-line GCC 15.2 portability fix (`engine/src/hydragen/dflash2_adapter.cpp`):** Added `#include <cstring>` for `std::memcmp`/`std::memcpy` (MSVC pulled it transitively; GCC 15.2 on `the Linux RTX 3080 Ti 12 GB test host` required the explicit header). Committed on `feat/m11-spec-adapter-v030` and re-gated on Windows `W1-Rel` (`BUILD_RC=0`, `0` new warnings, `dumpbin` `0` `nvcuda.dll` / `0` `strata_engine`, `UNIT_RC=0` `0` failures; updated `hydragen_serve.exe` MD5 `161806BB6B8A7D281B8367A186F41382`, `hydragen_v2_core_test.exe` MD5 `AC183A5A9D620470726B915F881C9054`).
+- **Frozen `the Linux RTX 3080 Ti 12 GB test host` Canonical `T=16` Binaries (`/var/tmp/hydragen-m11/build-m11-tests`, `STRATA_WINDOW_MAX_T:STRING=16` asserted, `.venv/bin` OFF `PATH` at configure, `sm_86`, zero edits after build, `md5_before == md5_after` on every boot):**
   - `hydragen_serve`: MD5 `2aacd6d230ec0f9dcec029290530d47d`, SHA256 `74062ce75f759cfa9598b3665a85f74ed1c434f391836cb4e6b134da9f14c520`
   - `hydragen_v2_core_test`: MD5 `30c2b3282defab37ac5cd8477d4fe262`, SHA256 `034a13b7f30f51964b75f87be951790bda7d17ffaab9fac1f2b4425df31e50de`
 - **Rig Hygiene (pre & post):** `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001`, GPU idle `9 MiB`, `260.00 W` read-only clamp intact, `/var/tmp/bench.lock` free, `hydragen.service` inactive & untouched at `v0.2.2 @ 00746f0b`, `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (`22,853,663,008 B`) retained, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` verified unset in `/proc/<pid>/environ` on every live boot.
 
 ### 4.2 Stage 1 — `Qwen3.8-Flash-Next` Gate 1, `2x --unit`, and Gate 2 `8/8` (SPEC-OFF Zero-Tax) — PASS
 - **Gate 1 (`tools/gate1_run.sh --base-ref f02a3c2c`):** `G1_RC=0`, `registered=280` (`gpu=118`, `cpu=162`, `slow_kernel=16`, `unlabeled=0`), exact failing set `{cuda_spill_guard, ple_parity}` (`149 s`).
-- **`2x hydragen_v2_core_test --unit`:** `R1_RC=0`, `R2_RC=0`, `DIFF_LINES=0`, `== unit: PASS (0 failures) ==` (`[m11 spec_adapter]` `0.000e+00` bit-exact on both `qwen36_35b_a3b` and `qwen4_35b_a3b` on `ms01` `sm_86`).
+- **`2x hydragen_v2_core_test --unit`:** `R1_RC=0`, `R2_RC=0`, `DIFF_LINES=0`, `== unit: PASS (0 failures) ==` (`[m11 spec_adapter]` `0.000e+00` bit-exact on both `qwen36_35b_a3b` and `qwen4_35b_a3b` on `the Linux RTX 3080 Ti 12 GB test host` `sm_86`).
 - **Gate 2 `8/8` (`--drafter none` SPEC-OFF):** **PASS (`8/8`)**, exact banks `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` and `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (`r1==r2==bank`), `taps=0`, `tap_bytes=0`, `spec_windows=0`, `spec_commit_graph_replays=0`, `0` leaks/refusals/errors.
 
 ### 4.3 Stage 2 — Live `Dflash2Adapter` (`M11-A`: `S1` + `S2`) on `Qwen3.8-Flash-Next` IQ3_XXS — PASS
 - **2A (12 GB Tier Rule Proof):**
-  - Unset `--draft-vocab` on `12,155 MiB` `ms01`: `head=native`, `vram=417 MiB`, `graphs=752`, `wait_nodes=0`.
+  - Unset `--draft-vocab` on `12,155 MiB` `the Linux RTX 3080 Ti 12 GB test host`: `head=native`, `vram=417 MiB`, `graphs=752`, `wait_nodes=0`.
   - Explicit `--draft-vocab engine/data/draft_vocab.bin`: `head=vocab`, `vram=592 MiB` (`+175 MiB`), `graphs=752`, `wait_nodes=0`.
 - **2B (`§538` `S2` Deterministic Parity, `HG_RES_ASYNC=0`, `max_tokens=128`, 3 prompts):** **PASS 3/3 byte-exact** (`code`: `88e9ca6d02d48a7d`, `explain`: `cd8b3c1ccb6735e9`, `math`: `74d6109b49a6b401`); `HG_COMMIT_GRAPH=0` (`spec_commit_graph_replays=0`) vs `HG_COMMIT_GRAPH=1` (`spec_commit_graph_replays=94`, `wait_nodes=0`, `0` leaks).
 - **2C (`C=1` 3-Rep Throughput & `C=4` Coexistence, `HG_RES_ASYNC=1`, `max_tokens=256`, thinking OFF):**
@@ -105,7 +105,7 @@
 | Arm B | `dflash2`, `S1=0`, `S2=0` (`head=native`) | `417 MiB` | **`74.12`** | **`+48.9%`** | `4.39` | `0.10 ms` | `0` |
 | Arm C | `dflash2`, `S1=1`, `S2=1` (`head=vocab`) | `592 MiB` | **`71.83`** | **`+44.3%`** (`-3.1%` vs B) | `4.23` | `0.17 ms` | `184` |
 
-  *12 GB S1 tier finding:* On `12 GB` `ms01`, `+175 MiB` for `--draft-vocab` trims the hot expert tier and reduces `mean_acc` (`4.23` vs `4.39`), empirically confirming the approved policy of keeping `S1` auto-ON on `>= 16 GB` GPUs and opt-in on `< 16 GB` GPUs.
+  *12 GB S1 tier finding:* On `12 GB` `the Linux RTX 3080 Ti 12 GB test host`, `+175 MiB` for `--draft-vocab` trims the hot expert tier and reduces `mean_acc` (`4.23` vs `4.39`), empirically confirming the approved policy of keeping `S1` auto-ON on `>= 16 GB` GPUs and opt-in on `< 16 GB` GPUs.
 - **`C=4` Coexistence (Arm C):** `4/4 HTTP 200` (`cts=[96, 96, 96, 96]`), `0` refusals, `0` errors, `0` leaks.
 
 ### 4.4 Stage 3 — Live Zero-VRAM `NgramSuffixAdapter` (`M11-B`: `--drafter ngram --spec 6`) on BOTH Models — PASS

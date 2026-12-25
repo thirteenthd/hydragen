@@ -1,14 +1,14 @@
-# M9-A Phase 1 — H0 build, gates, B0 baseline, A-GI + §389 repros (ms01, 2026-12-19/20)
+# M9-A Phase 1 — H0 build, gates, B0 baseline, A-GI + §389 repros (the Linux RTX 3080 Ti 12 GB test host, 2026-12-19/20)
 
 Lane `feat/m9a-prefill-v020-373` @ `5237ee81` (Commit 1 = D0 UAF cherry-pick `0d2d0595` +
 D7 banner/comment sweep). Dispatch ctx_c2dfb934bd2e / task_7efc2c1bb82c, per Architect GO
 msg_7cbecee5f1f6 (§534). No engine code was edited in this dispatch; this report is the
-only committed artifact. All measurements below were produced by this worker on ms01 in
+only committed artifact. All measurements below were produced by this worker on the Linux RTX 3080 Ti 12 GB test host in
 this dispatch; findings from reading code are marked as unconfirmed static analysis.
 
 ## Rig and ceremony
 
-- Host ms01 (modelserver01.chung.lan), RTX 3080 Ti 12 GB, boot id
+- Host the Linux RTX 3080 Ti 12 GB test host (the Linux RTX 3080 Ti 12 GB test host), RTX 3080 Ti 12 GB, boot id
   `ea653ca2-4f60-4d21-9244-87ba70c4d001` (matches `/var/tmp/m2b-logs/boot-id.txt`; re-checked
   at master start and by `g365_clamp.sh` before every serve leg — power.limit 260.00 W,
   gpu-management active, read-only, never `-pl`/`-lgc`).
@@ -249,7 +249,7 @@ present at lane tip `hydragen_serve.cpp:2270`).
 - `HG_TELE=1` is set only on the b2 diagnostic boot (remainder-chunk prime-breakdown); §336-C1
   records the telemetry as diagnostic-only. b1/b3 carry no env levers.
 
-## Evidence index (ms01 `/var/tmp/m9a-logs/live1/`)
+## Evidence index (the Linux RTX 3080 Ti 12 GB test host `/var/tmp/m9a-logs/live1/`)
 
 - `MD5S.txt` (append-only), `H0-MD5.txt`, `cmake-configure.log`, `ninja-build.log`,
   `cmakecache-diff-vs-m9s.txt`
@@ -419,7 +419,7 @@ self-heals at the next emitting row or the next bulk open.
 
 ## Batch-end gates (final tip `b893bcea`)
 
-ms01 T=16 build `/var/tmp/hydragen-m9a/build-m9a2-tests`, canonical §528 flags, boot
+The Linux RTX 3080 Ti 12 GB test host T=16 build `/var/tmp/hydragen-m9a/build-m9a2-tests`, canonical §528 flags, boot
 `ea653ca2-4f60-4d21-9244-87ba70c4d001`, bench.lock holder `m9a2`/`m9a2-gates`, quiesce and read-only
 clamp proof per the banked ceremony. `tree tip b893bcea7178c1c7aac3e402eb82d103c93caefb dirty=0`,
 `WINDOW-MAX-T OK: STRATA_WINDOW_MAX_T:STRING=16`, `cmakecache diff lines=122`,
@@ -480,7 +480,7 @@ run additionally printed 2 warnings; warnings are not in the failure set and the
   carried on, reporting `BUILD-OK full ninja (4 steps)` while re-pinning the previous build's md5s.
   `m9a2_build.sh` now fast-forwards (`fetch "$BR"` + `merge --ff-only FETCH_HEAD`, exit 6 on failure)
   and breaks on `TREE-TIP-MISMATCH`. Every build quoted above was re-run under the fixed script.
-- The gather-hygiene arm failed on its first ms01 run (`d4ebac49`, core_test md5
+- The gather-hygiene arm failed on its first the Linux RTX 3080 Ti 12 GB test host run (`d4ebac49`, core_test md5
   `2071c26e482b7447aae3c6e07020a898`, 03:00:38Z) on exactly one clause, and the bug was in the arm: it
   planted `cudaEventQuery(nullptr)` and then asserted `cudaGetLastError() == cudaSuccess`, but that
   call consumes and returns the code — the clause contradicted the law the arm grades. Corrected in
@@ -495,7 +495,7 @@ run additionally printed 2 warnings; warnings are not in the failure set and the
 - ITEM 4's deferral is graded only by the toggle-OFF legs (lever off, byte-identical) and the unit arm.
   No leg ran with `HG_M9A_TTFT_OPT=1`, so its TTFT claim is a target, not a result.
 
-## Evidence index (Phase 2 additions, ms01 `/var/tmp/m9a-logs/live1/`)
+## Evidence index (Phase 2 additions, the Linux RTX 3080 Ti 12 GB test host `/var/tmp/m9a-logs/live1/`)
 
 - `m9a2_build.sh`, `m9a2_stage1_g1.sh`, `m9a2_gates.sh`, `m9a2_g2.py`, `m9a2_unit.sh`,
   `m9a2_agi_runner.sh`, `m9a2_agi_probe.py`, `m9a-agit.bundle`
@@ -521,7 +521,7 @@ no merge. Engine tip throughout: `9bd88794`.
 ## Frozen binary (one binary for the whole board)
 
 `hydragen_serve` md5 `afb2e7254ed5126701498120a84f5fef`, sha256
-`f1fa43c74f351e0916b4cc8f410564d945443be884365c4f002b8cb1f9bcfd59`, ms01 T=16 build
+`f1fa43c74f351e0916b4cc8f410564d945443be884365c4f002b8cb1f9bcfd59`, the Linux RTX 3080 Ti 12 GB test host T=16 build
 `/var/tmp/hydragen-m9a/build-m9a2-tests`, tree `9bd88794` dirty=0, `MD5S.txt` tag
 `M9A2 2424c3ad hydragen_serve 2026-12-20T06:33:52Z`. The `9bd88794` test correction rebuilt only
 `hydragen_v2_core_test`, so the graded serve bytes are identical at `2424c3ad` and `9bd88794`.
@@ -680,7 +680,7 @@ not a runtime measurement.
 - No engine file was edited after `9bd88794`; the board ran on the frozen bytes and the tree stayed
   dirty=0.
 
-## Evidence index (Phase 3 additions, ms01 `/var/tmp/m9a-logs/live1/`)
+## Evidence index (Phase 3 additions, the Linux RTX 3080 Ti 12 GB test host `/var/tmp/m9a-logs/live1/`)
 
 - `m9a2_board2.sh` / `m9a2-board2.out` / `m9a2-board3.out`, `STATUS5.txt`
   (`STAGE g1/g2/agi` earlier, `STAGE perf1 rc=0`, `STAGE parity1 rc=0`, `BOARD2-OK`)

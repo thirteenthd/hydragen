@@ -156,7 +156,7 @@ the `s_ctl_pin`/`s_off_pin` `.err` pairs carrying the C2 banner lines and both d
 
 ## 4. Build provenance and binary identity
 
-Both trees built on ms01 (RTX 3080 Ti 12,288 MiB, `nvcc` 13.1, `CMAKE_CUDA_ARCHITECTURES=86-real`) with one
+Both trees built on the Linux RTX 3080 Ti 12 GB test host (RTX 3080 Ti 12,288 MiB, `nvcc` 13.1, `CMAKE_CUDA_ARCHITECTURES=86-real`) with one
 shared flag line; candidate tree `/var/tmp/hydragen-337` at `56581d7c`, control `/var/tmp/hydragen-337ctl` at
 `811df2e1`. Build-status law: `${PIPESTATUS[0]}` plus the `[N/N] Linking CXX executable` line, not `tail`'s
 status.
@@ -352,7 +352,7 @@ SPEED  g337-cand: g4_perreq <= ctl (target <= 12.5)                             
   the window wall did not move by the `exec` saving.
 - `idx_gathers=2280` is 190 dirty events x 12 QSA layers. The dirty rule fires on every page-list growth,
   including a page this stream filled itself, where the gather is a harmless re-copy.
-- Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` untouched. ms01 trees used: `/var/tmp/hydragen-337`
+- Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` untouched. the Linux RTX 3080 Ti 12 GB test host trees used: `/var/tmp/hydragen-337`
   (cand), `/var/tmp/hydragen-337ctl` (ctl), `/var/tmp/hydragen-337-git` (bare mirror). No binaries or weights
   in the commit.
 

@@ -2,7 +2,7 @@
 
 Worker: Orca dispatch `ctx_7b70d7dc6f67`.
 Branch: `exp/m5a-pingpong-probe-350` (pushed tip `9083af3bfaff94be54e075c82317aa5c8262edbb`).
-Rig: `modelserver01.chung.lan`, 1x RTX 3080 Ti 12 GB, tree `/var/tmp/hydragen-m5a`, build `/var/tmp/hydragen-m5a/build-m5a`, harness + logs `/var/tmp/m5a-logs`.
+Rig: `the Linux RTX 3080 Ti 12 GB test host`, 1x RTX 3080 Ti 12 GB, tree `/var/tmp/hydragen-m5a`, build `/var/tmp/hydragen-m5a/build-m5a`, harness + logs `/var/tmp/m5a-logs`.
 Ledger: pre-registration §366; amendments §367 (single-owner residency), §368 (stale-`res_` fix + shipped law), §371 (hit floor re-anchored to 55.0 pct), §372/§373 (Gate 2 vacuous-parity repair + denominator assertions), §374 (chain r2 result), §375 (pairs 2-3 ordered, pool-adjusted binding bar, bonus ctx 2048 x 8).
 
 ## 1. Verdict

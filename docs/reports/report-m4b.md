@@ -7,7 +7,7 @@ Packet date: 2026-12-10 (UTC). Worker: orca_session_id:2f0b88ce-04cb-4810-89d3-5
 **GATES 1–3: PASS. GATE 4: FAIL (5 binding clauses). HARD STOP — no merge, no further board spend.**
 
 Gates 1–3 were scored on the final binaries and the engine tree was NOT touched after
-gate 3 (every later fix was ms01 harness-side), so gates 1–3 stand against the exact
+gate 3 (every later fix was the Linux RTX 3080 Ti 12 GB test host harness-side), so gates 1–3 stand against the exact
 gate-4 binaries:
 
 | binary | md5 |
@@ -36,7 +36,7 @@ Logs: `/var/tmp/m4b-logs/configure.log`, `build.log`, `build-full.log`, `ctest.l
   symbols (no `strata::core::Dflash2*`, no generate/verify/mtp engine objects), 0 forbidden
   archive members, 43 `hydragen::Dflash2Drafter` symbols defined. PASS.
 
-Build recipe (ms01): `-G Ninja -S engine -B build-m4b -DCMAKE_BUILD_TYPE=Release
+Build recipe (the Linux RTX 3080 Ti 12 GB test host): `-G Ninja -S engine -B build-m4b -DCMAKE_BUILD_TYPE=Release
 -DCMAKE_CUDA_ARCHITECTURES=86-real -DSTRATA_GEOMETRY=flash_next -DSTRATA_ENABLE_CUDA=ON
 -DSTRATA_BUILD_TESTS=ON -DSTRATA_WINDOW_MAX_T=16 -DSTRATA_PLE_FIXTURE_DIR=...
 -DHYDRAGEN_V2_KERNELS=ON` (the KERNELS option is required — `strata_kernels` reaches
@@ -168,7 +168,7 @@ most tokens per round but pays 3371 proposals and 562 rollbacks. If the ring-ado
 re-sweep from 0.8 upward (0.9/1.0 candidates) — the direction of the curve at 0.8 is not yet
 bracketed.
 
-## Harness telemetry (ms01-side only; no engine change after gate 3)
+## Harness telemetry (the Linux RTX 3080 Ti 12 GB test host-side only; no engine change after gate 3)
 
 1. The serve wrapper (`~/hydragen-experimental/strata/serve/server.py` +
    `strata_control/drafting.py`) owns a drafting policy for the old engine and REWRITES engine
@@ -208,7 +208,7 @@ is real (+26.8% dec) — but 66.3 < 75.0. Not proved: multi-turn ring continuity
    (live_slots floor 3000 was met at 3024 — thin) or whether C4 arms run with the drafter
    loaded but disengaged (current C4 behavior already drafts only at ramp).
 
-## Telemetry index (ms01 `/var/tmp/m4b-logs/`)
+## Telemetry index (the Linux RTX 3080 Ti 12 GB test host `/var/tmp/m4b-logs/`)
 
 `configure.log build.log build-full.log build-ctl.log unit-cand*.log ctest.log full-status.txt
 md5s.txt parity-run.log parity-run2.log parity-status.txt logs/parity-m4b.json g3-fp32.log
@@ -228,7 +228,7 @@ Adjudication (msg_59e2857f8506) folded as commit `86b2dfe01952de583333df9238404f
 `16800302` (M4-2 packet) → `480009f9` (ring/engage fixes) → `86b2dfe0` (Fix A + Fix B +
 conc_max engage). Two source files touched: `engine/src/hydragen/composition.cpp` (one line
 plus comment) and `engine/src/hydragen/hydragen_v2_serve.cpp` (overlap draft, engage rule,
-census), plus the ms01 harness (`m4b_clauses.py`, `m4b_board.sh`) carrying the re-anchored
+census), plus the Linux RTX 3080 Ti 12 GB test host harness (`m4b_clauses.py`, `m4b_board.sh`) carrying the re-anchored
 bars before any arm scored against them.
 
 ## What was folded
@@ -305,9 +305,9 @@ The optimum shifted downward exactly as the adjudication predicted; 0.5–0.65 n
 
 ## Verdict and state
 
-**GATE 4 FAIL (one binding clause) → HARD STOP per merge policy. No merge.** Branch tip `86b2dfe01952de583333df9238404f2bc5a0a724` held for Architect ruling. ms01 candidate tree `/var/tmp/hydragen-m4b` @ `86b2dfe0` and gated binaries kept intact.
+**GATE 4 FAIL (one binding clause) → HARD STOP per merge policy. No merge.** Branch tip `86b2dfe01952de583333df9238404f2bc5a0a724` held for Architect ruling. the Linux RTX 3080 Ti 12 GB test host candidate tree `/var/tmp/hydragen-m4b` @ `86b2dfe0` and gated binaries kept intact.
 
-## Telemetry index (M4-2b, ms01 `/var/tmp/m4b-logs/`)
+## Telemetry index (M4-2b, the Linux RTX 3080 Ti 12 GB test host `/var/tmp/m4b-logs/`)
 
 `md5s-m4b3.txt build-m4b3.log unit-m4b3.log parity-run4.log g3-fp32-m4b3.log g3-bf16-m4b3.log smoke-serve.err board-m4b3.log m4b3_clauses.txt m4b_turns.py status-m4b-board.txt`. Engine logs `/var/tmp/opt328/logs/strata-g343-{candoff,draft,c4only,conf50,conf65,conf90,conf95}-fix.log`; scoreboards `/var/tmp/opt328/g343-*-agfix.out`; per-turn traces `/var/tmp/opt328/traces-g343-*-fix.jsonl`.
 
@@ -396,6 +396,6 @@ C1 gain vs the same-board Arm A baseline (51.4 tok/s): +32.1 pct at conf 0.5, wi
 Coordination per role boundary. Branch `feat/dflash2-drafter-m4b` tip `4de508602866ca918c7811afd6ddfe788eed46f9`
 (code tip `86b2dfe01952de583333df9238404f2bc5a0a724`).
 
-## Telemetry index (M4-2c, ms01)
+## Telemetry index (M4-2c, the Linux RTX 3080 Ti 12 GB test host)
 
 `/var/tmp/m4b-logs/`: `m4b_board4.sh patch_clauses_m42c.py board-m42c.log clauses-m4b-board.txt arm-g343-draft50.log status-m4b-board.txt table-m4b-board.txt`. Engine log `/var/tmp/opt328/logs/strata-g343-draft50-fix.log`; scoreboard `/var/tmp/opt328/g343-draft50-agfix.out`; traces `/var/tmp/opt328/traces-g343-draft50-fix.jsonl`.

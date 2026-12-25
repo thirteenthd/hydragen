@@ -2,8 +2,8 @@
 
 - **Branch:** `feat/m10a-arch-runtime-v030` (cut from `origin/main` / tag `v0.2.2 @ 00746f0b310acfc5651836a4fdb0f747df663961`; `feat/m10-arch-adapter-v030-364 @ 8f9269c4` preserved untouched)
 - **Code Tip:** `ed53edd33d2c3b27c6459bf8e0bcdf278cc7e784` (4 clean commits over `00746f0b`)
-- **Phase 1 Posture:** 100% offline on Windows (`W1-Rel` + local RTX 3090 `--unit` + Python `engine/serve` & `bench/agentic` suites). **ZERO `ms01` touches**; `ms01:8080` untouched; local Windows `:8080` untouched; zero edits to legacy `generate.cpp` / `verify.cpp` (`§306` boundary preserved).
-- **Status:** **HOLDING FOR ARCHITECT LINE-BY-LINE REVIEW** before Phase 2 (`ms01` `T=16` `G1`/`2x --unit`/`G2 8/8` + live Direct-GGUF vs `--pack` bit-exactness & SSD-wear verification).
+- **Phase 1 Posture:** 100% offline on Windows (`W1-Rel` + local RTX 3090 `--unit` + Python `engine/serve` & `bench/agentic` suites). **ZERO `the Linux RTX 3080 Ti 12 GB test host` touches**; `the Linux RTX 3080 Ti 12 GB test host:8080` untouched; local Windows `:8080` untouched; zero edits to legacy `generate.cpp` / `verify.cpp` (`§306` boundary preserved).
+- **Status:** **HOLDING FOR ARCHITECT LINE-BY-LINE REVIEW** before Phase 2 (`the Linux RTX 3080 Ti 12 GB test host` `T=16` `G1`/`2x --unit`/`G2 8/8` + live Direct-GGUF vs `--pack` bit-exactness & SSD-wear verification).
 
 ---
 
@@ -91,9 +91,9 @@ Eliminates eager and redundant NVMe writes while preserving cross-boot durabilit
 
 ---
 
-## 3. Phase 2 Live Verification Receipts on `ms01` (`PASS` Across All 5 Stages)
+## 3. Phase 2 Live Verification Receipts on `the Linux RTX 3080 Ti 12 GB test host` (`PASS` Across All 5 Stages)
 
-- **Rig Provenance:** `modelserver01.chung.lan` (RTX 3080 Ti `sm_86`) · `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001` (unchanged across all 5 stages) · power clamp `260.00 W` verified read-only (`gpu-management.service=active`, never touched `-pl`/`-lgc`) · `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset on every boot · zero engine edits · `hydragen.service` stopped cleanly and left stopped per owner ruling · `/var/tmp/bench.lock` released · `/var/tmp/m10a-park-test` removed.
+- **Rig Provenance:** `the Linux RTX 3080 Ti 12 GB test host` (RTX 3080 Ti `sm_86`) · `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001` (unchanged across all 5 stages) · power clamp `260.00 W` verified read-only (`gpu-management.service=active`, never touched `-pl`/`-lgc`) · `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset on every boot · zero engine edits · `hydragen.service` stopped cleanly and left stopped per owner ruling · `/var/tmp/bench.lock` released · `/var/tmp/m10a-park-test` removed.
 
 ### 3.1 Stage 1 — Canonical `T=16` Build (`/var/tmp/hydragen-m10a/build-m10a-tests`)
 - **Tree:** `origin/feat/m10a-arch-runtime-v030 @ 78799b350a5ceb4e76971150a3ed6b2606bbbdac` (code tip `ed53edd33d2c3b27c6459bf8e0bcdf278cc7e784`)
@@ -104,13 +104,13 @@ Eliminates eager and redundant NVMe writes while preserving cross-boot durabilit
 
 ### 3.2 Stage 2 — Gates `G1` + `2x --unit` + `G2 8/8`
 - **Gate 1 (`tools/gate1_run.sh --base-ref 00746f0b`):** **`GATE1 PASS`** (`G1_RC=0`, `registered=280`, `gpu=118`, `cpu=162`, `slow_kernel=16` INCLUDED via `expert_layout.cpp` trigger, `passA=659s passB=90s total=749s`, failing set **exact** `{cuda_spill_guard, ple_parity}`).
-- **`2x ./hydragen_v2_core_test --unit`:** `U1_RC=0`, `U2_RC=0` (`== unit: PASS (0 failures) ==`), **`UNIT_REP_DIFF=0`**. All 7 key suites verified passing on `ms01` `sm_86`: `[m10 arch_adapter]`, `[m12 layer_schedule]`, `[m10 update_pages]`, `[m10 direct_gguf]`, `[m10 state_io_ssd_wear]`, `[m9b_basin_park]`, `[v021 f4_f5]`.
+- **`2x ./hydragen_v2_core_test --unit`:** `U1_RC=0`, `U2_RC=0` (`== unit: PASS (0 failures) ==`), **`UNIT_REP_DIFF=0`**. All 7 key suites verified passing on `the Linux RTX 3080 Ti 12 GB test host` `sm_86`: `[m10 arch_adapter]`, `[m12 layer_schedule]`, `[m10 update_pages]`, `[m10 direct_gguf]`, `[m10 state_io_ssd_wear]`, `[m9b_basin_park]`, `[v021 f4_f5]`.
 - **Gate 2 (`8/8` full 64-hex banks):** **`G2-VERDICT: PASS (8/8)`** (`G2_DRIVER_RC=0`, `r1==r2 x4`, `0` leaks/refusals/clearing, `n_T=128`, `nan=0`):
   - `x_pin` / `l_pin`: `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` (exact)
   - `x_up` / `l_up`: `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (exact)
 
 ### 3.3 Stage 3 — Zero-Tax Performance Gate vs `v0.2.2` (`00746f0b`, `<= 1%` Law)
-Back-to-back under identical `ms01` shipped posture (`--max-context 131072 --batch auto --vram-reserve-mib 1536 --prefill-chunk 7168`, undrafted, `RES_VERIFY` unset, `temp=0`, `ignore_eos=true`):
+Back-to-back under identical `the Linux RTX 3080 Ti 12 GB test host` shipped posture (`--max-context 131072 --batch auto --vram-reserve-mib 1536 --prefill-chunk 7168`, undrafted, `RES_VERIFY` unset, `temp=0`, `ignore_eos=true`):
 
 | Metric (3-rep median) | `v0.2.2` (`00746f0b`, MD5 `bd49253f`) | `M10-A` (`78799b35`, MD5 `fe565983`) | Delta | Verdict |
 |---|---:|---:|---:|---|
@@ -145,4 +145,4 @@ Tested with fresh `--park /var/tmp/m10a-park-test`, `HG_PARK_WRITE_THROUGH` **UN
 ---
 
 ## 4. Merge Disposition
-All Phase 1 (Windows `W1-Rel` + `--unit` + Python) and Phase 2 (`ms01` `T=16` `G1`, `2x --unit`, `G2 8/8`, `<= 1%` zero-tax perf gate vs `v0.2.2`, live Direct-GGUF `3/3` byte-exact, live `--park` lazy write-back & cross-boot `0 B` rewrite) gates are **PASS** with `0` leaks. **HOLDING for Architect merge GO (`--no-ff` to `main`) ahead of Stage `M10-B`.**
+All Phase 1 (Windows `W1-Rel` + `--unit` + Python) and Phase 2 (`the Linux RTX 3080 Ti 12 GB test host` `T=16` `G1`, `2x --unit`, `G2 8/8`, `<= 1%` zero-tax perf gate vs `v0.2.2`, live Direct-GGUF `3/3` byte-exact, live `--park` lazy write-back & cross-boot `0 B` rewrite) gates are **PASS** with `0` leaks. **HOLDING for Architect merge GO (`--no-ff` to `main`) ahead of Stage `M10-B`.**

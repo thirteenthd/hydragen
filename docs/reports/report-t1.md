@@ -1,8 +1,8 @@
 # T1 (§354, contract §390 as amended by §391, §393 and §394) — native CTest labels, parameterized-test folding, Gate 1 runner
 
 Branch `chore/test-infra-fold-354`, base `32c615110cac9168deb2b0104323ade6595b8d43` (§389 M2-B BasinKV certified); the
-tip this packet describes is the head of the branch as pushed, mirrored on ms01 into `/var/tmp/t1-logs/banked-tip.txt`
-and checked out at `/var/tmp/hydragen-t1`. Measurement rig: `modelserver01.chung.lan`, tree `/var/tmp/hydragen-t1`, build
+tip this packet describes is the head of the branch as pushed, mirrored on the Linux RTX 3080 Ti 12 GB test host into `/var/tmp/t1-logs/banked-tip.txt`
+and checked out at `/var/tmp/hydragen-t1`. Measurement rig: `the Linux RTX 3080 Ti 12 GB test host`, tree `/var/tmp/hydragen-t1`, build
 `/var/tmp/hydragen-t1/build-t1`, logs `/var/tmp/t1-logs`. Boot id `42ceeb65-c248-4412-81f3-1ccde6dea3b6` — unchanged
 since dispatch, no reboot. Toolchain: `~/hydragen-experimental/.venv-build/bin` (cmake/ctest 4.4.3, ninja 1.13.2) +
 `/usr/local/cuda-13.1/bin/nvcc` (V13.1.115), `-DCMAKE_CUDA_ARCHITECTURES=86-real`, configure flags identical to the
@@ -168,7 +168,7 @@ fetches the tip, reconfigures, rebuilds, re-censuses both axes and re-captures t
 
 ### G2 FULL / G3 FAST — ARMED, RUN, BOTH CLOSED PASS
 
-Arm drivers staged on ms01, `bash -n` clean, md5 recorded in `/var/tmp/t1-logs/md5-drivers.txt`; neither driver was
+Arm drivers staged on the Linux RTX 3080 Ti 12 GB test host, `bash -n` clean, md5 recorded in `/var/tmp/t1-logs/md5-drivers.txt`; neither driver was
 edited after its arm, and both md5s below are the md5s coordination banked before the arm:
 
 | arm driver | md5 | bar |
@@ -200,7 +200,7 @@ any surviving `watch_restarts` watcher) that fails the run if anything it starte
 ```
 2026-12-15T17:12:21Z G2 START (armed by coordination GO; driver md5 971068e3a40f9e6d9a17a221a7601db7)
 2026-12-15T17:12:21Z G2 pre-check: procs=0 gpu_used_MiB=9 gpu_util_pct=0 MemAvailable_kib=61279020
-2026-12-15T17:12:41Z G2 bench lock taken: /home/thirteenthd/g9/bench.lock
+2026-12-15T17:12:41Z G2 bench lock taken: <workspace>/g9/bench.lock
 2026-12-15T17:26:44Z G2 wall=843s vs bar 850 rc=1
 2026-12-15T17:26:44Z G2 DONE rc=1 wall=843s
 2026-12-15T17:26:44Z G2 bench lock released
@@ -262,7 +262,7 @@ G3 GATE1 DRY-RUN: slow_kernel=ON - nothing was run
 2026-12-15T17:43:52Z G3 trigger dry-runs: fast-path rc=0, production-diff ON rc=0
 2026-12-15T17:43:52Z G3 pre-check: procs=0 gpu_used_MiB=9 gpu_util_pct=0 MemAvailable_kib=61237196
 2026-12-15T17:43:52Z G3 settle 20s
-2026-12-15T17:44:12Z G3 bench lock taken: /home/thirteenthd/g9/bench.lock
+2026-12-15T17:44:12Z G3 bench lock taken: <workspace>/g9/bench.lock
 2026-12-15T17:46:18Z G3 gate1 rc=0 wall=126s
 G3 GATE1 labels: registered=280 gpu=118 cpu=162 slow_kernel=16 gpu_and_cpu=0 unlabeled=0
 G3 GATE1 schedule: serial=44 parallel=236 serial_and_parallel=0 unscheduled=0

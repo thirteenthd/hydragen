@@ -5,7 +5,7 @@ Task `task_cd20916d85c7`, dispatch `ctx_31a7dd310cd8`.
 
 ## 1. What shipped (code)
 
-Commits on the branch (both pushed to origin and to the ms01 gate tree):
+Commits on the branch (both pushed to origin and to the Linux RTX 3080 Ti 12 GB test host gate tree):
 
 | commit | content |
 |---|---|
@@ -361,6 +361,6 @@ inside the candidate binary. For Coordination to rule on:
 4. The 23,209-token request that bulk prefill barely covered is the largest single PRIME cost visible in the
    new breakdown and is unexplained by anything in this change.
 
-Artifacts on ms01: `/var/tmp/hydragen-336c1/{gate-336c1.txt, gate-336c1b.txt, gate-clauses-336c1b.txt,
+Artifacts on the Linux RTX 3080 Ti 12 GB test host: `/var/tmp/hydragen-336c1/{gate-336c1.txt, gate-336c1b.txt, gate-clauses-336c1b.txt,
 evidence-336c1.txt, report-336c1-board.txt, table-336c1-board.txt, layers-336c1-board.txt,
 logs/{status-336c1.txt, chain336c1.out, units-336c1.log, parity-336c1.json, rf-check.out, arm-*.log}}`.

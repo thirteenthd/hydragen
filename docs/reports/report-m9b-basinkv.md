@@ -1,9 +1,9 @@
 # M9-B BasinKV / State-IO — Phase 1 report (baseline + repro census)
 
 Lane `feat/m9b-basinkv-v020-374` @ `b076e9790936b353930c0c480be6eb35409dd1b5` (main tip; the M9-A
-correctness chain). Rig `modelserver01.chung.lan` (RTX 3080 Ti 12 GB). Phase scope: H0 build, G1/G2
+correctness chain). Rig `the Linux RTX 3080 Ti 12 GB test host` (RTX 3080 Ti 12 GB). Phase scope: H0 build, G1/G2
 gates, B0 baseline table, and the R1–R4 repro/measure census that decides what B1–B4 must actually
-add. **No engine code was written in this phase.** All log artifacts live on ms01 under
+add. **No engine code was written in this phase.** All log artifacts live on the Linux RTX 3080 Ti 12 GB test host under
 `/var/tmp/m9b-logs/live1/` (MD5S.txt append-only; per-stage logs `stage-N-*.log`; per-boot
 `logs/<boot>.eng.log` / `.boot.log`; board banks `logs/board-<plan>.json`; G2 bank
 `logs/parity-m9b-t16q.json`).
@@ -30,7 +30,7 @@ Fresh tree `/var/tmp/hydragen-m9b` from the Windows worktree bundle (`m9b-lane.b
 
 - tip `b076e9790936b353930c0c480be6eb35409dd1b5`, tree `b361cc067a82d7e0281c64a8c7d7350709ed341b`
   — byte-identical tree to the M9-A correctness lane tip `222c9bee` (verified on both hosts:
-  `git rev-parse '222c9bee^{tree}'` == `git rev-parse 'b076e979^{tree}'` == the ms01 tree).
+  `git rev-parse '222c9bee^{tree}'` == `git rev-parse 'b076e979^{tree}'` == the Linux RTX 3080 Ti 12 GB test host tree).
 - configure: the dispatch flag record verbatim (cmake from
   `~/hydragen-experimental/.venv-build/lib/python3.14/site-packages/cmake/data/bin/cmake`, nvcc
   `/usr/local/cuda-13.1/bin/nvcc`, the ten `-D` flags) plus the two banked toolchain pins the
@@ -399,7 +399,7 @@ WHAT B1–B4 MUST ACTUALLY ADD (the shipped code does not do it):
 # Phase 2 report — B1–B4: content-addressed arena, hybrid checkpoints, hybrid restore, unwind guard
 
 Lane `feat/m9b-basinkv-v020-374`. Gate tip `d2ad5ba2210d600979fe646992f703d752412304`; rig
-`modelserver01.chung.lan` (RTX 3080 Ti 12 GB), boot-id pin `ea653ca2-4f60-4d21-9244-87ba70c4d001`
+`the Linux RTX 3080 Ti 12 GB test host` (RTX 3080 Ti 12 GB), boot-id pin `ea653ca2-4f60-4d21-9244-87ba70c4d001`
 matched at every stage. Four items, all default-off, all gated offline (G1 `--unit`, G2 toggle-OFF).
 No live arm was run in this phase; the phase HOLDs at the review package.
 
@@ -573,7 +573,7 @@ TOTAL HUNKS 50
   `40fb132fc66df8a364b26206e64cfb1b2d8ccd70006a7573f085b1d4482fb088`. `dumpbin /dependents` on both:
   `cublas64_13.dll` plus the CRT api-sets only — zero `strata_engine` import, zero `nvcuda`.
 
-## P5. ms01 T=16 build record (STEP 1)
+## P5. the Linux RTX 3080 Ti 12 GB test host T=16 build record (STEP 1)
 
 Bundle relay `m9b2-lane.bundle` → `~/hydragen-sync180` → tree `/var/tmp/hydragen-m9b`, with the
 object-exact tip asserted at every stage (`SYNC180-TIP-MISMATCH` / `TREE-TIP-MISMATCH` are hard stops).
@@ -688,7 +688,7 @@ Both banks match the Phase-1 references byte-for-byte
 posture line identical on every leg (`batch_auto=0 pingpong=0 state_io=0 basinkv=0`), and
 `VERDICT: PASS`. Rig left clean: `bench.lock` free, 0 engine procs, port 8181 free, clamp untouched.
 
-## P8. Harness-side changes on ms01 (staged files, not engine code)
+## P8. Harness-side changes on the Linux RTX 3080 Ti 12 GB test host (staged files, not engine code)
 
 - `m9b2_build.sh` (new): bundle relay into the existing lane tree (fetch + checkout, not a fresh
   clone), `M9B_TIP` supplied by the caller, configure into `build-m9b2-tests`, CMakeCache diff vs
@@ -849,7 +849,7 @@ The first fix-3 form did not compile on Linux:
 `hydragen_v2_core_test.cpp` guards `#include <filesystem>` to the `_WIN32` side (M6-Win: "the Linux token stream
 is untouched"), and my new arm called `std::filesystem::remove_all` unguarded. Repaired to the shipped arms'
 form: `std::filesystem` under `_WIN32`, `std::system("rm -rf ...")` with the result voided on POSIX. Amending
-that repair into the fix-3 commit rewrote the lane tip, which the ms01 relay refused as a non-fast-forward
+that repair into the fix-3 commit rewrote the lane tip, which the Linux RTX 3080 Ti 12 GB test host relay refused as a non-fast-forward
 (disclosed as a harness delta in §P3.5.1).
 
 After that, G1 failed on the unit binary (§P3.6). The failure was reproduced offline on the Windows build box in
@@ -883,7 +883,7 @@ clause now opens the arena at exactly one page. With that, the Windows unit bina
   (build OK at `d87602c4`), `stage-13` (G1 FAIL), `stage-14` (build OK at `56d26831`), `stage-15` (G1 PASS),
   `stage-16` (G2 PASS).
 
-### §P3.6 ms01 T=16 build record and the two gates
+### §P3.6 the Linux RTX 3080 Ti 12 GB test host T=16 build record and the two gates
 
 Build (`/var/tmp/hydragen-m9b/build-m9b2-tests`, canonical §528 flag record verbatim,
 `-DSTRATA_WINDOW_MAX_T=16` asserted in the CMakeCache):
@@ -984,9 +984,9 @@ every leg's own proof line reads `power.limit=260.00W gpu-management=active` aga
 
 ---
 
-# M9-B Phase 3 — live A/B on ms01, frozen binary
+# M9-B Phase 3 — live A/B on the Linux RTX 3080 Ti 12 GB test host, frozen binary
 
-Stage logs on ms01: `stage-17/18-m9b3-smoke*.log`, `stage-19-m9b3-l1.log`, `stage-20…24-m9b3-ctrl-{a,b,c,d,e}.log`,
+Stage logs on the Linux RTX 3080 Ti 12 GB test host: `stage-17/18-m9b3-smoke*.log`, `stage-19-m9b3-l1.log`, `stage-20…24-m9b3-ctrl-{a,b,c,d,e}.log`,
 `stage-25-m9b3-l2.log`, `stage-27-m9b3-l3.log` (void park evidence), `stage-28-m9b3-l3b.log`,
 `stage-29-m9b3-l4.log`. Banks: `logs/board-{smoke,l1,ctrl-a,ctrl-b,ctrl-c,ctrl-d,ctrl-e,l2,l3,l3-attempt1-nopark,l4}.json`.
 Every number below is read out of those banks by `m9b3_md.py`; none is transcribed by hand.
@@ -996,7 +996,7 @@ Every number below is read out of those banks by `m9b3_md.py`; none is transcrib
 | Item | Value |
 |---|---|
 | Binary | `/var/tmp/hydragen-m9b/build-m9b2-tests/hydragen_serve` |
-| Tree | `56d26831630d664d999785b625d494092d13d262` (ms01 tree hash `a84a18634f76c08d9d0c1d7a5bda29d55ad70dc1`) |
+| Tree | `56d26831630d664d999785b625d494092d13d262` (the Linux RTX 3080 Ti 12 GB test host tree hash `a84a18634f76c08d9d0c1d7a5bda29d55ad70dc1`) |
 | Expected MD5 | `3cb057c4194aacfb389f7dc8beed768f` |
 | MD5 asserted | before **and** after every boot: `3cb057c4->3cb057c4` on all 24 stage boots (26 with the two smoke boots) |
 | Engine edits / rebuilds in Phase 3 | **0 / 0** — `git diff 56d26831..HEAD -- engine/` is empty |
@@ -1007,7 +1007,7 @@ Every number below is read out of those banks by `m9b3_md.py`; none is transcrib
 | Teardown | `m9b_stop.sh` (recognises holder `m9b-p3`); `bench.lock` taken by `m9b3_wrap.sh` with an EXIT trap, released on every exit path including the two stage failures |
 | Grading posture | `HG_RES_ASYNC=0` on every parity / self-reproduction leg; shipped `HG_RES_ASYNC=1` on every perf / serving / needle / canary leg |
 
-Every GPU-touching command ran from a staged file on ms01: an inline ssh command line naming `hydragen_v2_*`
+Every GPU-touching command ran from a staged file on the Linux RTX 3080 Ti 12 GB test host: an inline ssh command line naming `hydragen_v2_*`
 self-matches `m9b_quiesce.sh`'s `pgrep -f "[h]ydragen_v2_"` and waits forever.
 
 ## P1. Two disclosures about the parity bank, up front
@@ -1145,7 +1145,7 @@ The combined posture costs 0.05–0.47 % of PRIME prefill throughput and stays i
 ## P8. Harness defects found and fixed during Phase 3 (all disclosed; none is an engine change)
 
 1. `spc4` / `warmturn` / `coldturn` / `l3a` records were stored under a single key per boot, so a boot running several legs of the same kind kept only the last one. Records are now keyed `<plen>-r<rep>`. This is what made the L1c 32.5K/65K per-stream detail unrecoverable on the first L1 pass.
-2. `stop_all()` polled `pgrep -fc '[h]ydragen'`, which self-matches the harness interpreter path (`/home/thirteenthd/hydragen-live-venv/bin/python`), so every boot paid a fixed dead wait (6 s + 30×4 s) and `stop_all()` returned `False`. Replaced with the ceremony's own census form.
+2. `stop_all()` polled `pgrep -fc '[h]ydragen'`, which self-matches the harness interpreter path (`<workspace>/hydragen-live-venv/bin/python`), so every boot paid a fixed dead wait (6 s + 30×4 s) and `stop_all()` returned `False`. Replaced with the ceremony's own census form.
 3. The parity blocks read `b["env"]` while the boot record stores the environment under `env_extra`, so every `C4-PARITY` line mislabelled the posture as `async=1`. Both sites now read `env_extra`.
 4. Per-leg reuse rows were taken from the boot-accumulated trace list, so every leg in a boot printed the last leg's adoption rows. And `leg_key()` is a stateful repeat counter: calling it twice in one leg burned two counters and the second call's key did not exist, which crashed L3 attempt 1 mid-boot with `KeyError: '32500-r3'`.
 5. `STRATA_PARK_DISK` without `--park` leaves the StateIO disk tier off (`hydragen_serve.cpp:330`), which silently voided L3 attempt 1. Now passed per-entry and enforced by a hard clause.
@@ -1248,7 +1248,7 @@ warnings in the three touched TUs (the `C4476` set at test `:1204-1225` is pre-e
 
 ### P11.1 The new frozen binary and the pre-live gates
 
-ms01 rebuild of `build-m9b2-tests` at `14790008` (`stage-32-m9b3-build.log`): sync180 lane tip == tree
+The Linux RTX 3080 Ti 12 GB test host rebuild of `build-m9b2-tests` at `14790008` (`stage-32-m9b3-build.log`): sync180 lane tip == tree
 tip == `14790008c48ce48ce033d5d4ba4b5423858e0966`, `tree=6ffd0220ee7f6198aa60a4a19204ecddaf2d96a9`,
 `WINDOW-MAX-T OK STRATA_WINDOW_MAX_T:STRING=16`, `cmakecache diff lines=45 changed=10`, `BUILD-OK full
 ninja (75 steps)`.
@@ -1327,7 +1327,7 @@ Clause outcome against the Option-A Step 2 (a) wording:
 
 The board hard-stopped after `ffresh` (`VERDICT: FAIL`, `stage-rc=2`), the Step-2 chain
 (`l3par → pair → l2cpin → c16fix`) detected the non-zero predecessor rc and aborted before its first
-boot, and nothing further ran on ms01.
+boot, and nothing further ran on the Linux RTX 3080 Ti 12 GB test host.
 
 **What the new traces prove.** Fix 4's whole point was the fundability branch, and none of its refusal
 paths fired: `logs/ffresh.eng.log` contains **no** `prefix sio-refuse pool-probe`, `tier-floor`,
@@ -1381,12 +1381,12 @@ is reported separately when both runs land. §P12 reports it.
 
 ## P12. Phase 4 addendum P12 — fix 5 landed and gated; the L3b restore gate still fails, and the cause moved one level up
 
-Run window 2026-12-21T04:21:49Z (preflight census) → 05:09:31Z (post-diagnostic census) on ms01, boot-id
+Run window 2026-12-21T04:21:49Z (preflight census) → 05:09:31Z (post-diagnostic census) on the Linux RTX 3080 Ti 12 GB test host, boot-id
 `ea653ca2-4f60-4d21-9244-87ba70c4d001` asserted before every stage and boot, one frozen binary throughout:
 tip `3153bc0b6813cd70ae71b78bc9f0da56b1474476`, `hydragen_serve` md5 `eaafbcfaf9c1acc3b305c81335196fa4` /
 sha256 `0b8f73013bfb415407cfa9aec1435e2df5c424d4e49adaad06cd862d4df10491`, `hydragen_v2_core_test` md5
 `888ebbffe0bb19fb4c61eb233b2c7132`. No engine file was edited in this addendum — the only repo file changed
-is this report; the two changes made on ms01 are harness files under `/var/tmp/m9b-logs/live1`.
+is this report; the two changes made on the Linux RTX 3080 Ti 12 GB test host are harness files under `/var/tmp/m9b-logs/live1`.
 
 ### P12.0 What fix 5 changed
 
@@ -1420,7 +1420,7 @@ Windows terminal suite, head vs control — re-derived here from the two logs ra
 
 The `FAILED`/`ERROR` name sets are 36 entries each and set-equal: `NEW = []`, `GONE = []`.
 
-ms01 G1 (`stage-48-m9b3-g1.log`): `GATE1 PASS: partition gpu^cpu=280, failing set exactly
+The Linux RTX 3080 Ti 12 GB test host G1 (`stage-48-m9b3-g1.log`): `GATE1 PASS: partition gpu^cpu=280, failing set exactly
 {cuda_spill_guard ple_parity}`, `GATE1 RC=0`, `--unit` r1 = r2 = 0, rep-diff 0.
 
 ### P12.3 Toggle-OFF G2 on the fix-5 binary — PASS
@@ -1518,7 +1518,7 @@ The question is no longer "why is the hybrid branch not entered". It is "why did
 ### P12.7 Diagnostic boot `d-t1` (harness-side `l3diag` plan, `stage-55-m9b3-l3diag.log`)
 
 To separate "the deep manifest is unfoundable" from "the 3-message conversation path misses it", one leg and
-one plan were added to the ms01 board (`m9b3_board.py`, staged harness file; `m9b3_board.py.pre-l3diag`
+one plan were added to the Linux RTX 3080 Ti 12 GB test host board (`m9b3_board.py`, staged harness file; `m9b3_board.py.pre-l3diag`
 kept): a fresh boot on the **retained** park dir that posts only the fixture's first message — the exact
 turn-1 shape. Not graded; the census is the answer.
 
@@ -1575,7 +1575,7 @@ absent (`LOCK_FREE`), nothing listening on 8181, GPU `0 %, 9 MiB, 260.00 W`, boo
 Frozen binary throughout: `eaafbcfaf9c1acc3b305c81335196fa4` (fix-5 tip `3153bc0b`), re-asserted by
 `m9b3_wrap.sh`'s EXE-MD5 pre-flight on every stage in this addendum. Boot pin
 `ea653ca2-4f60-4d21-9244-87ba70c4d001`, clamp 260.00 W / `[210, 1650] MHz`, unchanged. **No engine code was
-changed in Phase 4** — every edit below is in the staged ms01 harness file.
+changed in Phase 4** — every edit below is in the staged the Linux RTX 3080 Ti 12 GB test host harness file.
 
 ### P13.1 The key law: `enable_thinking` at the top level is not a key the engine reads
 
@@ -1743,7 +1743,7 @@ five times in four separate boots (`deep2 hfresh`, `deep3 ifresh`, `deep5 krest`
 numerically equivalent to recomputed pages is still open, and it needs the cold reference leg to actually
 serve — a 126K full re-prefill with nothing adoptable did not survive its own boot on this card.
 
-### P13.7 Harness changes on ms01
+### P13.7 Harness changes on the Linux RTX 3080 Ti 12 GB test host
 
 All in the staged file `/var/tmp/m9b-logs/live1/m9b3_board.py`; the pre-fix version is kept as
 `m9b3_board.py.bak-m9bstep2`. Board md5 `a0349daa28954d6c293d846f0af66f02` → `005cabe821ce3c5979006e17b174ceff`;
@@ -1804,7 +1804,7 @@ writer boot. The prior attempt's cited artifacts were archived to `logs/attempt-
 
 Frozen binary unchanged throughout: `eaafbcfaf9c1acc3b305c81335196fa4`, re-pinned by the wrapper on stages
 64-66. Boot pin `ea653ca2-4f60-4d21-9244-87ba70c4d001`, clamp 260.00 W / `[210, 1650]`. **Still no engine code
-change in Phase 4** — every edit is in the staged ms01 harness.
+change in Phase 4** — every edit is in the staged the Linux RTX 3080 Ti 12 GB test host harness.
 
 ### P14.1 Correction: §P13.4's attribution of the old passes was wrong
 
@@ -1882,7 +1882,7 @@ The restored path drops the word **window**. It is deterministic, not noise: the
 So the answer depends on which tier supplied the pages, and on whether they were supplied at all. Restored KV
 is not numerically equivalent to recomputed KV, and host-arena pages are not equivalent to disk pages.
 
-### P14.5 Harness changes on ms01
+### P14.5 Harness changes on the Linux RTX 3080 Ti 12 GB test host
 
 Board md5 `005cabe821ce3c5979006e17b174ceff` → `129c4d8ab7eba9c6bcf081cc2caa4725` (intermediate
 `6e52486d2ca5aa9fa1e9f078dc691289` after the churn and grading edits). `py_compile` clean at each upload; the
@@ -1921,7 +1921,7 @@ with each other as well.
 Verified clean at 2026-12-21T07:46:48Z: `CENSUS … serve=0 serverpy=0`, `~/g9/bench.lock` absent, nothing
 listening on 8181, GPU `0 %, 9 MiB, 260.00 W` with SM clock at the locked 210 MHz floor, boot-id
 `ea653ca2-4f60-4d21-9244-87ba70c4d001`, serve md5 `eaafbcfaf9c1acc3b305c81335196fa4`. Gate-1 and gate-2
-evidence archived on ms01 at `logs/attempt-gate2-divergence/` (11 files).
+evidence archived on the Linux RTX 3080 Ti 12 GB test host at `logs/attempt-gate2-divergence/` (11 files).
 
 ---
 
@@ -1952,9 +1952,9 @@ Per Architect ruling `msg_362ef728e797`, commit `bd6df1d48323eea7e4775e7f49d5bc3
 All mandatory post-flip gates passed strictly zero-fail on `bd6df1d4`:
 
 - **Windows `W1-Rel` targeted build (`m9b_step3_w1rel.log`):** `BUILD_RC=0` (9/9 ninja steps, `0` warnings in owned files), `hydragen_v2_core_test.exe --unit` → `== unit: PASS (0 failures) ==`, `UNIT_RC=0`.
-- **`ms01` canonical `T=16` build (`stage-71-step3-build.log`, boot-id `ea653ca2-4f60-4d21-9244-87ba70c4d001`):** `STRATA_WINDOW_MAX_T:STRING=16` asserted, 78 ninja steps, final `main`-candidate hashes banked in `/var/tmp/m9b-logs/live1/MD5S.txt`:
+- **`the Linux RTX 3080 Ti 12 GB test host` canonical `T=16` build (`stage-71-step3-build.log`, boot-id `ea653ca2-4f60-4d21-9244-87ba70c4d001`):** `STRATA_WINDOW_MAX_T:STRING=16` asserted, 78 ninja steps, final `main`-candidate hashes banked in `/var/tmp/m9b-logs/live1/MD5S.txt`:
   - `hydragen_serve`: md5 `52fc5ed1d775c7cf1c036301c70e2315`, sha256 `a0f083efcff8387fb8c2d79b6ea9e4751c7b3296dd9a497974cbe9c6f448bd00`
   - `hydragen_v2_core_test`: md5 `158c36f07bdd6d3ec1e69617e874f601`, sha256 `ef63cdcdaadbb3e4969e72be9f4ef02725e5107a6cdc5c4e50ff9a55ebb8f31b`
-- **`ms01` `G1` (`stage-72-step3-g1.log`):** `GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}`, `GATE1 RC=0`; `--unit` `r1=0 r2=0`, `rep-diff 0`, all 5 M9-B unit arms + `[m6 hg_env]` default-ON / `=0` checks PASS.
-- **`ms01` default-ON `G2` (`stage-73-step3-g2.log`, all `HG_M9B_*` UNSET):** `VERDICT: PASS`, 8/8 legs exact vs banked `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` and `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae`, `md5=52fc5ed1d775 -> 52fc5ed1d775`, `r1==r2` ×4, `0` refused/leaks/spin/split.
+- **`the Linux RTX 3080 Ti 12 GB test host` `G1` (`stage-72-step3-g1.log`):** `GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}`, `GATE1 RC=0`; `--unit` `r1=0 r2=0`, `rep-diff 0`, all 5 M9-B unit arms + `[m6 hg_env]` default-ON / `=0` checks PASS.
+- **`the Linux RTX 3080 Ti 12 GB test host` default-ON `G2` (`stage-73-step3-g2.log`, all `HG_M9B_*` UNSET):** `VERDICT: PASS`, 8/8 legs exact vs banked `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` and `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae`, `md5=52fc5ed1d775 -> 52fc5ed1d775`, `r1==r2` ×4, `0` refused/leaks/spin/split.
 - **Authorized file set (`b076e979..HEAD`):** strictly the 7 locked engine files (`basin_kv.hpp/.cpp`, `hg_env.hpp`, `state_io_service.hpp/.cpp`, `hydragen_serve.cpp`, `hydragen_v2_core_test.cpp`) plus `docs/reports/report-m9b-basinkv.md`; zero forbidden touches. Ready for `--no-ff` merge onto `main`.

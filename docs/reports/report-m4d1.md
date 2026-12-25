@@ -1,7 +1,7 @@
 # §346 M4-4A — GPU Top-64/argmax sampling + PCIE_FRAC calibration sweep (worker packet)
 
 Worker: Orca task_56cd91313b2c, dispatch ctx_9eeb6a4d9376, session 9d578d5b-afee-46f4-8e98-a696be07be35.
-Base: hydragen-v2 @ dac26d31. Branch: feat/gpu-topk-pcie-m4d1 (pushed tips only; gated binaries built on ms01 from the pushed tip).
+Base: hydragen-v2 @ dac26d31. Branch: feat/gpu-topk-pcie-m4d1 (pushed tips only; gated binaries built on the Linux RTX 3080 Ti 12 GB test host from the pushed tip).
 Pre-registration: af4252f2 (counter 298, on dev/v0.0.3-pipeline-rewrite; NOT an ancestor of this branch — coordination's merge step must carry it).
 
 ## 1. What shipped (engine diff, 6 authorized files)
@@ -16,10 +16,10 @@ Pre-registration: af4252f2 (counter 298, on dev/v0.0.3-pipeline-rewrite; NOT an 
 | commit | what |
 |---|---|
 | 48bd4ff4 | 346 M4-4A engine change, 6 files +536/-23 |
-| c18aa839 | fix free_window chained-nullptr type error (float* = int32_t* rejected by gcc; found by the ms01 cand build) |
+| c18aa839 | fix free_window chained-nullptr type error (float* = int32_t* rejected by gcc; found by the Linux RTX 3080 Ti 12 GB test host cand build) |
 | c71505b5 | unit [v2_gpu_topk] sampler bit-identity loops skip the NaN row (see Gate 1 round 1) |
 
-## 3. ms01 layout + binaries (md5s)
+## 3. the Linux RTX 3080 Ti 12 GB test host layout + binaries (md5s)
 
 - cand tree /var/tmp/hydragen-m4d1 @ c71505b5 (built from pushed tip; build logs build-m4d1-build.log / -build2 / -build3)
 - ctl tree /var/tmp/hydragen-m4d1ctl @ dac26d31 FROZEN (built once, never rebuilt)
@@ -76,7 +76,7 @@ Verdict (DONE-M4D1-PARITY, VERDICT: PASS, banked parity-driver.log; 9 arms, benc
 
 ## 7. Gate 3 board round 1 (g346-candoff / g346-draft50) — POISONED by harness bug, no verdict recorded
 
-The first board run (21:00:59Z) completed both arms in ~0s of board wait time. Root cause (my m4d1_board.sh clone): arm() omitted `local i=0` (present in the sweep clone, dropped in the board clone), and on a fresh OUT dir the `$STATUS` file did not exist when the before-counts were captured, so `grep -ac` printed nothing and the wait condition `[ "" -le "" ]` raised "integer expected" and evaluated false — the wait loop was skipped. The runner detaches itself (`exec setsid --fork bash "$0"`), so the board believed arm A had finished, released the lock, and launched arm B while arm A's runner was still live. The two runners then interleaved: each `stop_all` pkills every serve/server.py, so arm B killed arm A's engine mid-LEG-B and arm A's runner later booted its own engine into arm B's port window; two engines contended for 8181 and RAM and ms01 thrashed (sshd banner stalls) for ~15 minutes.
+The first board run (21:00:59Z) completed both arms in ~0s of board wait time. Root cause (my m4d1_board.sh clone): arm() omitted `local i=0` (present in the sweep clone, dropped in the board clone), and on a fresh OUT dir the `$STATUS` file did not exist when the before-counts were captured, so `grep -ac` printed nothing and the wait condition `[ "" -le "" ]` raised "integer expected" and evaluated false — the wait loop was skipped. The runner detaches itself (`exec setsid --fork bash "$0"`), so the board believed arm A had finished, released the lock, and launched arm B while arm A's runner was still live. The two runners then interleaved: each `stop_all` pkills every serve/server.py, so arm B killed arm A's engine mid-LEG-B and arm A's runner later booted its own engine into arm B's port window; two engines contended for 8181 and RAM and the Linux RTX 3080 Ti 12 GB test host thrashed (sshd banner stalls) for ~15 minutes.
 
 Recovery (21:16-21:19Z): ssh returned, all m4d1 runners/engines/rigs killed (bracket-guarded pkill patterns — the first unguarded attempt self-killed the ssh session, disclosed), bench.lock cleared, memavail back to 59 GiB, no stray processes. Round-1 artifacts under /var/tmp/opt346 (g346-candoff*, g346-draft50*) are preserved on disk, unmeasured and unjudged — no scored arm verdict was recorded, so the never-re-run law is not engaged.
 
@@ -120,7 +120,7 @@ Arm B's binding FAIL engages the pre-registered MERGE POLICY hard stop; the sequ
 Coordinator ruling recorded: hard stop held — no sweep, no bonus, no re-run, no clause edit. The board2 packet was independently re-read by the coordinator (g346b artifacts, clause files, board1 poisoning disclosure, kv-resident pins — all consistent; the 8192 draft50 pin matches §344's draft50 exactly, so comparability holds). Boarded to the Architect: (1) variance-accept the 0.2 s C4 near-miss per the §344 precedent (coordinator's lean, zero re-run); (2) authorize the staged PCIE_FRAC sweep + conditional bonus on the same md5-pinned binaries.
 Correction to section 11's ancestry note, per the coordinator: af4252f2 on dev is by design — the ledger lives on dev/v0.0.3-pipeline-rewrite and hydragen-v2 merges never carry it; it stays out of the merge diff.
 
-Preservation verified on ms01 at 21:38Z (hold-dispatch probe): cand tree /var/tmp/hydragen-m4d1 @ c71505b5, ctl tree /var/tmp/hydragen-m4d1ctl @ dac26d31; md5s re-hashed and match build-md5.txt exactly (cand serve ae9a34dc82168a8a39eb0cd5da903a69, cand core_test 9d02253705250ac2bb6c4bebf0da50be, ctl serve 39765e4f370dd8e3cccb4e7f961e75bf, ctl core_test d3b85cb7d2f16209e7a795a8d7f91134); staged sweep harness m4d1_sweep.sh present with slugs g346-fr015/020/025 + g346-bonus unconsumed (0 artifacts); board1 poisoned g346-candoff/g346-draft50 artifacts preserved unjudged (13 files); scorer lineage intact (frozen m4d1_clauses.py + read-only clone m4d1_clauses2.py + clauses-m4d1-board2.txt + table-m4d1-board2.txt); bench.lock free; zero live m4d1/engine/rig processes; disk 11 G free.
+Preservation verified on the Linux RTX 3080 Ti 12 GB test host at 21:38Z (hold-dispatch probe): cand tree /var/tmp/hydragen-m4d1 @ c71505b5, ctl tree /var/tmp/hydragen-m4d1ctl @ dac26d31; md5s re-hashed and match build-md5.txt exactly (cand serve ae9a34dc82168a8a39eb0cd5da903a69, cand core_test 9d02253705250ac2bb6c4bebf0da50be, ctl serve 39765e4f370dd8e3cccb4e7f961e75bf, ctl core_test d3b85cb7d2f16209e7a795a8d7f91134); staged sweep harness m4d1_sweep.sh present with slugs g346-fr015/020/025 + g346-bonus unconsumed (0 artifacts); board1 poisoned g346-candoff/g346-draft50 artifacts preserved unjudged (13 files); scorer lineage intact (frozen m4d1_clauses.py + read-only clone m4d1_clauses2.py + clauses-m4d1-board2.txt + table-m4d1-board2.txt); bench.lock free; zero live m4d1/engine/rig processes; disk 11 G free.
 
 ## 13. PCIE_FRAC calibration sweep (AUTHORIZED by Architect ruling msg_3cbe842107bc via coordinator handoff msg_11112640a47a; REPORT-ONLY)
 

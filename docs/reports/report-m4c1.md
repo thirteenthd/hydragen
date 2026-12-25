@@ -275,7 +275,7 @@ against the control numbers, lower `kSpecGraphMaxKeys`, or ship `HYDRAGEN_V2_SPE
 is a policy call, so it goes to Coordination rather than being decided here.
 
 
-## GATE 4 — board on ms01: **NOT RUN (hard stop at gate 3)**
+## GATE 4 — board on the Linux RTX 3080 Ti 12 GB test host: **NOT RUN (hard stop at gate 3)**
 
 The mandate is "HARD STOP on any gate FAIL: bank packet + telemetry, send worker_done, stop", so no
 board arm was spent.  Nothing on the GPU was consumed beyond the gate-2 parity runs, the three gate-3
@@ -545,7 +545,7 @@ would go.
   the lock from 11:21:42 to 11:30:59 (9 min 17 s idle, no probe running).  The stale file was removed by
   hand at 11:30:59 after `ps` confirmed no `core_test` process was live; gate 3 run 3 then took the lock
   and recorded `serve=e8126b111f173ca22149787f7d99f44f coretest=b6702b933241e41d55d01e4d302ea1d1` at
-  lock-take.  A follow-up control (`m4c1_vramctl2.sh`) used `fuser`, which is not installed on ms01, so
+  lock-take.  A follow-up control (`m4c1_vramctl2.sh`) used `fuser`, which is not installed on the Linux RTX 3080 Ti 12 GB test host, so
   its wait loop would have fallen through and run a probe concurrently with gate 3; it was killed at
   11:29 before starting anything (`vramctl2-status.txt` empty, no probe log written).  Its replacement
   `m4c1_specoff.sh` uses the noclobber convention.
