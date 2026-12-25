@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§559 → §535`)
+> Entries on this page: **25** (`§560 → §536`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-560 label=§560 -->
+<a id="entry-560"></a>
+## §560 — M9-B OPTION A STEP 2 HARD STOP -> HALL-OF-FAME ROOT CAUSE PROVEN -> FIX 5 DISPATCHED (fix 4 commit 14790008 + report c461ccb6; binary b7375ff6 G1 PASS
+
++ toggle-OFF G2 8/8 PASS + L3a warm reuse 99.85/99.94/99.96 pct; hard stop on ffresh restored_host_arena=0; Fix 5 dispatched msg_8170b27d21dc; Architect status heads-up sent): ROOT CAUSE PROVEN 100 PCT FROM DISK ARTIFACTS + LOGS: (1) All 26 manifests in park-l3/ckpt/*.bin verified missing=0 page files on disk (including 76f8f58f65469732.bin pos=65088 nl=1017 and 0df8960d54dea157.bin pos=126080 nl=1970). (2) ffresh.eng.log:15 logs total VRAM = 12,155 MiB (free 1190 MiB of 12155 MiB) on ms01 RTX 3080 Ti (133 MiB below 12ull << 30 = 12,288 MiB). Pre-existing bulk_prefill.cpp:381 v2_total_is_12gib(total_b) checks total_b >= (12ull << 30) && total_b < (13ull << 30) and therefore returned FALSE on ms01! (3) That made hydragen_serve.cpp:1799 too_deep=false -> n_host=0 -> COMPLETELY BYPASSED Fix 4 and fell into un-traced line 1818 v2_sio_restore_fundable (pool_free==0 -> silent return false), leaving ffresh with 0 disk reads and 0 Fix-4 trace lines despite free_mib=1,492 MiB at boot! FIX 5 (hydragen_serve.cpp ONLY, ZERO bulk_prefill.cpp edits): change :1810 from if(too_deep) to if (hy_restore && E.basin_spill_after > 0 && rs.logical_pages * P > E.basin_spill_after) (matching basin_spill:872 band law on any card size; shipped !hy_restore path byte-unchanged) + add prefix_trace() on remaining 4 returns (:1782,:1784,:1785,:1818) so no state_io_adopt return is ever silent. Re-gate G1/G2 -> complete Option A Step 2 (l3fix+l3par+pair2+l2cpin+c16fix+Win terminal parity) -> conditional Step 3 default-ON flip (keeping HG_M9B_* names per owner decision) & post-flip re-gate -> HOLD for coord merge. Counter 409.
+
+<!-- entry:end -->
 
 ---
 
@@ -249,18 +259,5 @@ MECHANISM CONFIRMED - HG_TELE=1 hot-loop timing shifts wall-clock vs HG_RES_ASYN
 
 ---
 
-<!-- entry:start id=entry-535 label=§535 -->
-<a id="entry-535"></a>
-## §535 — M9-A PHASE 1 PARTIAL
-
-H0 md5 fb97e722 G1 PASS {cuda_spill_guard, ple_parity} RC=0 + G2 8/8 token-identical to both banks; B0 HARD-STOP greedy-self-repro FAIL (same binary temp-0 4-prompt, wording-level drift across boots: ab3a973d vs a3fd307e) - CONFOUND FOUND: b2 carried HG_TELE=1, b1 none -> NOT identical posture; coord ruled fixture-defect re-cut (M8 board-4 precedent) msg_db7725728ece, Architect boarded msg_79b05dc19c8b
-
-B0 GREEN SO FAR: PRIME 2012.6/2010.8/1973.6 tok/s across 3 boots (banked as B0 variance; b1 ttft 8329 ms), 12/12 needles 6394 MiB, refused_bulk 0 refused_vram 0 leaks 0 all censuses, vram peak 11643, remainder probes 7168+627 passes. procs_after=1 x3 boots = pgrep self-match AGAIN (venv path hydragen-live-venv matches [h]ydragen; §533 class) - fixed to pgrep -cx hydragen_serve.
-RE-CUT CONTRACT: identical posture (no env levers) 2 boots same binary; byte-identical -> B0 PASS + HG_TELE-drift disclosed as reportable diagnostic (HG_TELE changes greedy temp-0 output); STILL drifts -> hard stop, Architect rules on residency-epoch drift as substrate finding (GPU- vs host-resident expert paths not bit-identical candidate) and every future self-repro gate must pin residency. Stages 4 (A-GI repro) + 5 (§389 refused_bulk count) run after verdict. Counter 384.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

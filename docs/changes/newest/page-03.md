@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§534 → §510`)
+> Entries on this page: **25** (`§535 → §511`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-535 label=§535 -->
+<a id="entry-535"></a>
+## §535 — M9-A PHASE 1 PARTIAL
+
+H0 md5 fb97e722 G1 PASS {cuda_spill_guard, ple_parity} RC=0 + G2 8/8 token-identical to both banks; B0 HARD-STOP greedy-self-repro FAIL (same binary temp-0 4-prompt, wording-level drift across boots: ab3a973d vs a3fd307e) - CONFOUND FOUND: b2 carried HG_TELE=1, b1 none -> NOT identical posture; coord ruled fixture-defect re-cut (M8 board-4 precedent) msg_db7725728ece, Architect boarded msg_79b05dc19c8b
+
+B0 GREEN SO FAR: PRIME 2012.6/2010.8/1973.6 tok/s across 3 boots (banked as B0 variance; b1 ttft 8329 ms), 12/12 needles 6394 MiB, refused_bulk 0 refused_vram 0 leaks 0 all censuses, vram peak 11643, remainder probes 7168+627 passes. procs_after=1 x3 boots = pgrep self-match AGAIN (venv path hydragen-live-venv matches [h]ydragen; §533 class) - fixed to pgrep -cx hydragen_serve.
+RE-CUT CONTRACT: identical posture (no env levers) 2 boots same binary; byte-identical -> B0 PASS + HG_TELE-drift disclosed as reportable diagnostic (HG_TELE changes greedy temp-0 output); STILL drifts -> hard stop, Architect rules on residency-epoch drift as substrate finding (GPU- vs host-resident expert paths not bit-identical candidate) and every future self-repro gate must pin residency. Stages 4 (A-GI repro) + 5 (§389 refused_bulk count) run after verdict. Counter 384.
+
+<!-- entry:end -->
 
 ---
 
@@ -315,17 +328,5 @@ Architect forensics from live3/serve-legA-hit1.log: (1) '--residency-swaps 0' di
 
 ---
 
-<!-- entry:start id=entry-510 label=§510 -->
-<a id="entry-510"></a>
-## §510 — M7-Cert ARM 1a FAIL
-
-C=4 batched decode nondeterministic run-to-run on b112777f even with RES_ASYNC=0 + swaps=0 + spec=0 + adapt-async=0 + thinking suppressed; C=1 byte-deterministic; ARM 2/3 frozen pending new-to-M7 control + synchronized-dispatch discriminator
-
-Worker ctx_046fc20311d1 (follow-up of ctx_1a68517334d7, terminal structworker_f03ad15e) ran ARM 1a with full ceremony; clause table 6 PASS / 4 FAIL. Knobs all proven in force (RES_ASYNC=0, --residency-swaps 0, FAST_COMBINE=1, PINGPONG=1, thinking suppression preflight content_len=325 finish=stop reasoning_len=0). FAILURES: cross-leg identity 13 diffs (r1s1 269v277 etc); self-reproduction r1==r2 FAILS within BOTH legs (hit1 3/4 slots, hit0 4/4). DIAGNOSTICS (NEW, disclosed): C=1 control r1==r2 BYTE-IDENTICAL (340/340 chars, pt 482, ct 56) -> engine deterministic at C=1; C=4 with --spec 0 AND --adapt-async 0 STILL r1!=r2 all 4 slots (336v353, 259v267, 285v291, 262v260) -> not spec/adaptive; prompt_tokens identical across rounds/legs (482/318/263/228) -> inputs match, divergence is C>1 batched generation. COORD ANALYSIS: no certified gate ever required C=4 byte self-reproduction (G2 banks C=1 sequential; G3.4/flood measured refusals/throughput) so pre-existence on v0.1.1 is live hypothesis; two discriminators asked of Architect: (1) same C=4 probe on f9fc8156 (~5 min) - if also r1!=r2, M7 exonerated, substrate property; (2) barrier-synchronized simultaneous dispatch C=4 - if r1==r2 then, nondeterminism = arrival-timing batch composition (batch-shape-dependent FP, §431 class via different trigger) and ARM 1a bar was mis-specified; if still fails, genuine engine nondeterminism at C>1 (atomics/reduction order over batch rows) and M7-Cert halts for engine investigation. ARM 2/3 stay FROZEN (coord position: kill-bar numbers from a nondeterministic batched path are uninterpretable). 1-strike stop correct; zero rebuild/edits; m9s f9fc8156 + M7 b112777f both md5-intact; host clean, lock free. Evidence /var/tmp/m7-logs/live3/ (arm1a-report.md, arm1a-leg{-A,B}-hit*.json, arm1a-clauses.txt, diag-c1-hit1.json, diag-c4-spec0-adapt0-hit1.json). Counter 359.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
