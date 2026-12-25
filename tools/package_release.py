@@ -138,6 +138,15 @@ SYSTEM_LINUX_PREFIXES = (
     "libutil", "libanl", "libBrokenLocale", "libSegFault", "libuuid",
 )
 
+# Platform dynamic loaders probed in order by verify_linux_self_contained so
+# --inhibit-cache forces bundled libraries to resolve via DT_RUNPATH (never
+# pass --library-path, which would mask a missing or wrong DT_RUNPATH).
+LINUX_LOADERS = (
+    "/lib64/ld-linux-x86-64.so.2",
+    "/lib/ld-linux-aarch64.so.1",
+)
+LOAD_ADDR_LINE_RE = re.compile(r"^(\S+)\s+\(0x[0-9a-fA-F]+\)$")
+
 
 class PackageError(Exception):
     """Environment or input error (exit 4)."""
@@ -511,6 +520,29 @@ def resolve_windows_bundle(exe: Path, toolkit_root: Path) -> list[Path]:
     return sorted(bundle.values(), key=lambda p: p.name.lower())
 
 
+def _resolve_bundled_library(lib: Path, toolkit_root: Path) -> Path:
+    """Resolve a located CUDA library through every symlink to the regular file
+    inside toolkit_root. Rejects dangling symlinks, loops, non-regular targets,
+    and resolutions that escape toolkit_root."""
+    tk_real = toolkit_root.resolve()
+    try:
+        resolved = lib.resolve(strict=True)
+    except (OSError, RuntimeError) as e:
+        raise PackageError(
+            f"cannot resolve bundled CUDA library {lib}: {e}") from e
+    try:
+        resolved.relative_to(tk_real)
+    except ValueError as e:
+        raise PackageError(
+            f"bundled CUDA library {lib} resolves to {resolved}, which escapes "
+            f"the CUDA toolkit root {tk_real}") from e
+    if not resolved.is_file():
+        raise PackageError(
+            f"bundled CUDA library {lib} resolves to {resolved}, which is not a "
+            f"regular file")
+    return resolved
+
+
 def resolve_linux_bundle(binary: Path, toolkit_root: Path) -> list[Path]:
     """The .so files the ELF's DT_NEEDED closure requires from the CUDA toolkit.
     Host libraries (libc, libstdc++, libgcc, ...) are never bundled."""
@@ -527,6 +559,7 @@ def resolve_linux_bundle(binary: Path, toolkit_root: Path) -> list[Path]:
         for imp in parse_elf_needed(path):
             found = _find_in_dirs(imp, lib_dirs)
             if found is not None:
+                _resolve_bundled_library(found, toolkit_root)
                 if imp not in bundle:
                     bundle[imp] = found
                     queue.append(found)
@@ -630,10 +663,15 @@ def build_windows_archive(asset: dict, binary_digest: dict, out_dir: Path, info:
 def build_linux_archive(asset: dict, binary_digest: dict, out_dir: Path, info: dict,
                         toolkit_root: Path) -> Path:
     """Flat gzip tarball: binary + bundled CUDA .so files + BUILD_INFO.json +
-    GLIBC_FLOOR + EULA.txt, all at the archive root."""
+    GLIBC_FLOOR + EULA.txt, all at the archive root. Bundled libraries are
+    dereferenced to their final regular file inside toolkit_root and stored
+    under their SONAME."""
     archive_path = out_dir / ASSET_NAMES["linux-x86_64"]
     out_dir.mkdir(parents=True, exist_ok=True)
     eula = find_eula(toolkit_root)
+    resolved_libs: dict[str, Path] = {}
+    for lib in asset["bundle"]:
+        resolved_libs[lib.name] = _resolve_bundled_library(lib, toolkit_root)
     with tarfile.open(archive_path, "w:gz", compresslevel=6) as tf:
         def _add(src: Path, arcname: str) -> None:
             ti = tf.gettarinfo(str(src), arcname=arcname)
@@ -644,7 +682,7 @@ def build_linux_archive(asset: dict, binary_digest: dict, out_dir: Path, info: d
                 tf.addfile(ti, f)
         _add(asset["src"], asset["member"])
         for lib in asset["bundle"]:
-            _add(lib, lib.name)
+            _add(resolved_libs[lib.name], lib.name)
         info_bytes = (json.dumps(info, indent=1) + "\n").encode("utf-8")
         ti = tarfile.TarInfo(BUILD_INFO_NAME)
         ti.size = len(info_bytes)
@@ -656,6 +694,26 @@ def build_linux_archive(asset: dict, binary_digest: dict, out_dir: Path, info: d
         ti.mode = 0o644
         tf.addfile(ti, io.BytesIO(floor_bytes))
         _add(eula, EULA_NAME)
+    if resolved_libs:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            members = {m.name: m for m in tf.getmembers()}
+            for arcname, resolved in resolved_libs.items():
+                member = members.get(arcname)
+                if member is None:
+                    raise GateError(
+                        f"{archive_path.name}: bundled library member {arcname!r} "
+                        f"is missing after packing")
+                if not member.isreg():
+                    raise GateError(
+                        f"{archive_path.name}: bundled library member {arcname!r} "
+                        f"is not a regular file (type={member.type!r}, "
+                        f"linkname={member.linkname!r})")
+                expected_size = resolved.stat().st_size
+                if member.size != expected_size:
+                    raise GateError(
+                        f"{archive_path.name}: bundled library member {arcname!r} "
+                        f"size {member.size} does not match resolved file {resolved} "
+                        f"size {expected_size}")
     return archive_path
 
 
@@ -689,7 +747,16 @@ def verify_archive(archive_path: Path, asset: dict, binary_digest: dict) -> dict
         else:
             try:
                 with tarfile.open(archive_path, "r:gz") as tf:
-                    names = set(tf.getnames())
+                    members = tf.getmembers()
+                    names = {m.name for m in members}
+                    by_name = {m.name: m for m in members}
+                    for lib in asset["bundle"]:
+                        member = by_name.get(lib.name)
+                        if member is not None and not member.isreg():
+                            raise GateError(
+                                f"{archive_path.name}: member {lib.name!r} is not a "
+                                f"regular file (type={member.type!r}, "
+                                f"linkname={member.linkname!r})")
                     tf.extractall(td_path, filter="tar")
             except (tarfile.TarError, OSError) as e:
                 raise GateError(f"{archive_path.name}: not a readable tar.gz archive: {e}") from e
@@ -771,27 +838,46 @@ def _strip_cuda_env(env: dict[str, str]) -> dict[str, str]:
     return clean
 
 
+def find_linux_loader() -> str | None:
+    """Return the first existing platform dynamic loader, or None."""
+    for cand in LINUX_LOADERS:
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
 def verify_linux_self_contained(extracted_dir: Path, asset: dict) -> None:
     """readelf -d must show RUNPATH/RPATH with the two-entry form
-    $ORIGIN:$ORIGIN/lib (never $ORIGIN/lib alone), and ldd from the archive
-    directory with the CUDA toolkit environment removed must resolve every
-    library (no "not found" line)."""
+    $ORIGIN:$ORIGIN/lib (never $ORIGIN/lib alone), and the dynamic loader with
+    --inhibit-cache --list (no --library-path, so a missing or wrong DT_RUNPATH
+    cannot be masked; falling back to ldd only when neither platform loader
+    exists) run from the archive directory with the CUDA toolkit environment
+    removed must resolve every library (no "not found" or bare unresolved line)
+    and every bundled CUDA SONAME inside the extracted archive directory."""
     binary = extracted_dir / asset["member"]
     readelf = shutil.which("readelf")
-    ldd = shutil.which("ldd")
-    if readelf is None or ldd is None:
-        raise PackageError(f"{archive_name_of(asset)}: readelf/ldd not available on this host - "
-                           f"cannot verify Linux self-containment (exit 4)")
+    loader = find_linux_loader()
+    ldd = None if loader is not None else shutil.which("ldd")
+    if readelf is None or (loader is None and ldd is None):
+        raise PackageError(f"{archive_name_of(asset)}: readelf/loader/ldd not available on "
+                           f"this host - cannot verify Linux self-containment (exit 4)")
     r = subprocess.run([readelf, "-d", str(binary)], capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         raise GateError(f"{archive_name_of(asset)}: readelf -d failed: {r.stderr.strip()}")
     assert_rpath_origin(r.stdout, archive_name_of(asset))
 
     clean_env = _strip_cuda_env(dict(os.environ))
-    r = subprocess.run([ldd, str(binary)], capture_output=True, text=True,
+    if loader is not None:
+        cmd = [loader, "--inhibit-cache", "--list", str(binary)]
+        probe_name = "ld.so --list"
+    else:
+        cmd = [ldd, str(binary)]
+        probe_name = "ldd"
+    r = subprocess.run(cmd, capture_output=True, text=True,
                        timeout=120, cwd=str(extracted_dir), env=clean_env)
     if r.returncode != 0:
-        raise GateError(f"{archive_name_of(asset)}: ldd failed: {r.stderr.strip()}")
+        detail = (r.stderr or r.stdout).strip()
+        raise GateError(f"{archive_name_of(asset)}: {probe_name} failed: {detail}")
     assert_ldd_resolves(r.stdout, extracted_dir,
                         [p.name for p in asset["bundle"]], archive_name_of(asset))
 
@@ -817,23 +903,66 @@ def assert_rpath_origin(readelf_output: str, where: str) -> None:
                             f"with flat archive layout)")
 
 
+def _is_inside_extract_dir(path_str: str, resolved_root: Path) -> bool:
+    if not path_str or path_str.startswith("("):
+        return False
+    try:
+        Path(path_str).resolve().relative_to(resolved_root)
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
 def assert_ldd_resolves(ldd_output: str, extract_dir: Path, cuda_lib_names: list[str],
                         where: str) -> None:
-    """No "not found" line, and every bundled CUDA library must resolve from a
-    path inside the extracted archive directory."""
-    bad = [ln.strip() for ln in ldd_output.splitlines() if "not found" in ln]
+    """No "not found" or bare unresolved line, and every bundled CUDA SONAME
+    present in the closure must resolve to a path inside the extracted archive
+    directory."""
+    cuda_set = set(cuda_lib_names)
+    resolved: dict[str, str] = {}
+    bad: list[str] = []
+    for raw in ldd_output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "not found" in line:
+            bad.append(line)
+            continue
+        if "=>" in line:
+            left, right = line.split("=>", 1)
+            lib_name = left.strip()
+            rhs = right.strip()
+            if not rhs:
+                bad.append(line)
+                continue
+            if rhs.startswith("("):
+                # Virtual DSO entry such as: linux-vdso.so.1 =>  (0x...)
+                if lib_name in cuda_set:
+                    bad.append(line)
+                continue
+            path_part = rhs.split()[0]
+            if not path_part or path_part.startswith("("):
+                bad.append(line)
+                continue
+            resolved[lib_name] = path_part
+            continue
+        m = LOAD_ADDR_LINE_RE.fullmatch(line)
+        if m:
+            if m.group(1) in cuda_set:
+                bad.append(line)
+            continue
+        bad.append(line)
     if bad:
-        raise GateError(f"{where}: ldd (CUDA toolkit environment removed) reports "
-                        f"unresolved libraries: {bad}")
-    resolved_root = str(extract_dir.resolve())
+        raise GateError(f"{where}: loader --list / ldd (CUDA toolkit environment "
+                        f"removed) reports unresolved libraries: {bad}")
+    resolved_root = extract_dir.resolve()
     for name in cuda_lib_names:
-        hit = [ln for ln in ldd_output.splitlines() if name in ln]
-        if not hit:
+        if name not in resolved:
             continue        # not in this binary's closure; nothing to prove
-        path_part = hit[0].split("=>")[-1].strip().split()[0] if "=>" in hit[0] else ""
-        if not path_part.startswith(resolved_root):
+        path_part = resolved[name]
+        if not _is_inside_extract_dir(path_part, resolved_root):
             raise GateError(f"{where}: {name} resolves to {path_part!r}, not from the "
-                            f"archive directory {resolved_root!r}")
+                            f"archive directory {str(resolved_root)!r}")
 
 
 # ------------------------------------------------------------------ SHA256SUMS.txt manifest
