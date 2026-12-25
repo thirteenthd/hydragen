@@ -386,8 +386,15 @@ fi
 PREBUILT_URL="${PREBUILT_URL%/}"
 
 # ------------------------------------------------------------------ host policy (configure.py)
-# Single source of truth: delegate HG_HOST_EXPERT_*, STRATA_ARENA_PIN_GIB, --vram-reserve-mib,
+# Single source of truth: delegate HG_HOST_EXPERT_*, HG_ARENA_PIN_GIB, --vram-reserve-mib,
 # --park-budget, and explicit STRP validation to engine/tools/configure.py.
+# HG_ARENA_PIN_GIB is the HydraGen name of the Windows arena pin since v0.3.4; the old name of the same
+# knob is STRATA_ARENA_PIN_GIB.  This installer reads the new name first and still accepts the old one,
+# which is what pairs a NEW installer with an OLD configure.py.  The opposite pairing - an OLD installer
+# against a NEW configure.py - is the one that fails silently today (the new name matches no case arm, so
+# the cap is dropped without an error), and no installer-side arm can close it: only configure.py can
+# speak the old name, and v0.3.4 deliberately does not write it into a config.  The pairing is kept safe
+# by shipping install.sh, install.ps1 and configure.py from the same release tag.
 CFG_PY_HOST=""
 if [ -x "$REPO_DIR/.venv/bin/python" ]; then
   CFG_PY_HOST="$REPO_DIR/.venv/bin/python"
@@ -426,7 +433,11 @@ if [ -n "$CFG_PY_HOST" ]; then
       case "$k" in
         HG_HOST_EXPERT_MODE) EXPERT_MODE="$v" ;;
         HG_HOST_EXPERT_PIN_MIB) EXPERT_PIN_MIB="$v" ;;
-        STRATA_ARENA_PIN_GIB) ARENA_PIN_GIB="$v" ;;
+        # New name first; the old name is the fallback that pairs this installer with a
+        # configure.py from before the rename.  The reverse pairing is documented at line
+        # "host policy (configure.py)" above: it cannot be closed from here.
+        HG_ARENA_PIN_GIB) ARENA_PIN_GIB="$v" ;;
+        STRATA_ARENA_PIN_GIB) if [ -z "$ARENA_PIN_GIB" ]; then ARENA_PIN_GIB="$v"; fi ;;
       esac
     done <<< "$CFG_ENV_OUT"
   fi
@@ -541,7 +552,9 @@ if expert_mode:
         env_map["HG_HOST_EXPERT_PIN_MIB"] = expert_pin
 arena_pin = os.environ.get("HYDRAGEN_CFG_ARENA_PIN_GIB", "")
 if arena_pin:
-    env_map["STRATA_ARENA_PIN_GIB"] = arena_pin
+    # The engine has read HG_ARENA_PIN_GIB since v0.3.4 (engine/src/core/pinned.cu still accepts the
+    # old STRATA_ARENA_PIN_GIB name, so an older engine keeps its cap with no change here).
+    env_map["HG_ARENA_PIN_GIB"] = arena_pin
 
 cfg = {
     "exe": os.environ["HYDRAGEN_CFG_BIN"],

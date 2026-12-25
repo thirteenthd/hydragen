@@ -332,8 +332,15 @@ if (-not $PrebuiltUrl) {
 $PrebuiltUrl = $PrebuiltUrl.TrimEnd('/')
 
 # ------------------------------------------------------------------ host policy (configure.py)
-# Single source of truth: delegate HG_HOST_EXPERT_*, STRATA_ARENA_PIN_GIB, --vram-reserve-mib,
+# Single source of truth: delegate HG_HOST_EXPERT_*, HG_ARENA_PIN_GIB, --vram-reserve-mib,
 # --park-budget, and explicit STRP validation to engine\tools\configure.py.
+# HG_ARENA_PIN_GIB is the HydraGen name of the Windows arena pin since v0.3.4; the old name of the same
+# knob is STRATA_ARENA_PIN_GIB.  This installer reads the new name first and still accepts the old one,
+# which is what pairs a NEW installer with an OLD configure.py.  The opposite pairing - an OLD installer
+# against a NEW configure.py - is the one that fails silently today (the new name matches no pattern, so
+# the cap is dropped without an error), and no installer-side pattern can close it: only configure.py can
+# speak the old name, and v0.3.4 deliberately does not write it into a config.  The pairing is kept safe
+# by shipping install.ps1, install.sh and configure.py from the same release tag.
 $ExpertMode = ""
 $ExpertPinMib = ""
 $ArenaPinGib = ""
@@ -385,7 +392,11 @@ if ($CfgPyHost) {
     foreach ($line in $cfgOut) {
       if ($line -match '^HG_HOST_EXPERT_MODE=(.+)$') { $ExpertMode = $matches[1].Trim() }
       if ($line -match '^HG_HOST_EXPERT_PIN_MIB=(.+)$') { $ExpertPinMib = $matches[1].Trim() }
-      if ($line -match '^STRATA_ARENA_PIN_GIB=(.+)$') { $ArenaPinGib = $matches[1].Trim() }
+      # New name first; the old name is the fallback that pairs this installer with a
+      # configure.py from before the rename.  The reverse pairing is documented at the
+      # "host policy (configure.py)" header above: it cannot be closed from here.
+      if ($line -match '^HG_ARENA_PIN_GIB=(.+)$') { $ArenaPinGib = $matches[1].Trim() }
+      if (-not $ArenaPinGib -and $line -match '^STRATA_ARENA_PIN_GIB=(.+)$') { $ArenaPinGib = $matches[1].Trim() }
     }
   }
 }
@@ -448,7 +459,9 @@ function New-HydraGenConfig {
     }
   }
   if ($ArenaPinGib) {
-    $envMap["STRATA_ARENA_PIN_GIB"] = $ArenaPinGib
+    # The engine has read HG_ARENA_PIN_GIB since v0.3.4 (engine/src/core/pinned.cu still accepts the
+    # old STRATA_ARENA_PIN_GIB name, so an older engine keeps its cap with no change here).
+    $envMap["HG_ARENA_PIN_GIB"] = $ArenaPinGib
   }
 
   $argsList = [System.Collections.Generic.List[string]]::new()
