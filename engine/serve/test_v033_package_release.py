@@ -47,6 +47,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -668,6 +669,202 @@ class PackagerUnitTests(unittest.TestCase):
             self.assertEqual(floor.strip(), "2.39")
             self.assertEqual(inner["glibc_floor"], "2.39")
             self.assertEqual(inner["platform"], "linux-x86_64")
+
+    def test_linux_archive_dereferences_soname_symlinks(self):
+        # Match a deb-installed CUDA toolkit layout where lib64/<SONAME> is a
+        # symlink into targets/x86_64-linux/lib/<versioned-file>. The archive
+        # member must be a regular file carrying the real bytes, not a symlink.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tk = _make_toolkit(tmp)
+            real_dir = tk / "targets" / "x86_64-linux" / "lib"
+            real_dir.mkdir(parents=True)
+            lib64 = tk / "lib64"
+            lib64.mkdir(parents=True)
+            real_bytes = _build_synthetic_elf([])
+            real_file = real_dir / "libcublas.so.13.2.1.1"
+            real_file.write_bytes(real_bytes)
+            soname_link = lib64 / "libcublas.so.13"
+            rel_target = Path("..") / "targets" / "x86_64-linux" / "lib" / real_file.name
+            soname_link.symlink_to(rel_target)
+            self.assertTrue(soname_link.is_symlink())
+
+            binary = tmp / "hydragen_serve"
+            binary.write_bytes(_build_synthetic_elf(["libcublas.so.13", "libc.so.6"]))
+            bundle = PR.resolve_linux_bundle(binary, tk)
+            self.assertEqual([p.name for p in bundle], ["libcublas.so.13"])
+            digest = PR.digest_file(binary)
+            facts = {"version": "9.9.9", "cuda_version": "13.5",
+                     "cuda_architectures": ["86"], "window_max_t": 16,
+                     "glibc_floor": "2.39"}
+            info = PR._build_info("9.9.9", FAKE_COMMIT, "linux-x86_64", facts,
+                                  digest, bundle)
+            asset = {"platform": "linux-x86_64", "member": "hydragen_serve",
+                     "src": binary, "bundle": bundle}
+            archive = PR.build_linux_archive(asset, digest, tmp / "dist", info, tk)
+            with tarfile.open(archive, "r:gz") as tf:
+                member = tf.getmember("libcublas.so.13")
+                self.assertTrue(member.isreg(),
+                                f"expected regular file, got type={member.type!r} "
+                                f"linkname={member.linkname!r}")
+                self.assertFalse(member.issym(),
+                                 f"bundled library must not be a symlink -> {member.linkname!r}")
+                self.assertEqual(member.size, len(real_bytes))
+                self.assertEqual(tf.extractfile("libcublas.so.13").read(), real_bytes)
+
+    def test_linux_archive_rejects_symlink_escaping_toolkit(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tk = _make_toolkit(tmp)
+            outside = tmp / "outside_lib"
+            outside.mkdir()
+            escaped_file = outside / "libcublas.so.13.2.1.1"
+            escaped_file.write_bytes(_build_synthetic_elf([]))
+            lib64 = tk / "lib64"
+            lib64.mkdir(parents=True)
+            soname_link = lib64 / "libcublas.so.13"
+            soname_link.symlink_to(escaped_file)
+
+            binary = tmp / "hydragen_serve"
+            binary.write_bytes(_build_synthetic_elf(["libcublas.so.13"]))
+            digest = PR.digest_file(binary)
+            facts = {"version": "9.9.9", "cuda_version": "13.5",
+                     "cuda_architectures": ["86"], "window_max_t": 16,
+                     "glibc_floor": "2.39"}
+            info = PR._build_info("9.9.9", FAKE_COMMIT, "linux-x86_64", facts,
+                                  digest, [soname_link])
+            asset = {"platform": "linux-x86_64", "member": "hydragen_serve",
+                     "src": binary, "bundle": [soname_link]}
+            with self.assertRaises(PR.PackageError) as ctx:
+                PR.build_linux_archive(asset, digest, tmp / "dist", info, tk)
+            self.assertIn("escapes", str(ctx.exception))
+
+    def test_loader_list_output_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            ex = Path(td).resolve()
+            bundled = ["libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"]
+            good_with_addr = (
+                f"\tlinux-vdso.so.1 (0x00007fff00000000)\n"
+                f"\tlibcudart.so.13 => {ex / 'libcudart.so.13'} (0x00007f0000000000)\n"
+                f"\tlibcublas.so.13 => {ex / 'libcublas.so.13'} (0x00007f0000100000)\n"
+                f"\tlibcublasLt.so.13 => {ex / 'libcublasLt.so.13'} (0x00007f0000200000)\n"
+                f"\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)\n"
+                f"\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)\n"
+            )
+            PR.assert_ldd_resolves(good_with_addr, ex, bundled, "test")
+
+            good_bare_arrow = (
+                f"\tlibcudart.so.13 => {ex / 'libcudart.so.13'}\n"
+                f"\tlibcublas.so.13 => {ex / 'libcublas.so.13'}\n"
+                f"\tlibcublasLt.so.13 => {ex / 'libcublasLt.so.13'}\n"
+            )
+            PR.assert_ldd_resolves(good_bare_arrow, ex, bundled, "test")
+
+            system_toolkit = (
+                "\tlinux-vdso.so.1 (0x00007fff00000000)\n"
+                "\tlibcudart.so.13 => /usr/local/cuda/targets/x86_64-linux/lib/libcudart.so.13 (0x00007f0000000000)\n"
+                f"\tlibcublas.so.13 => {ex / 'libcublas.so.13'} (0x00007f0000100000)\n"
+                f"\tlibcublasLt.so.13 => {ex / 'libcublasLt.so.13'} (0x00007f0000200000)\n"
+            )
+            with self.assertRaises(PR.GateError) as ctx:
+                PR.assert_ldd_resolves(system_toolkit, ex, bundled, "test")
+            self.assertIn("not from the archive directory", str(ctx.exception))
+
+            bare_unresolved = (
+                f"\tlibcudart.so.13 => {ex / 'libcudart.so.13'} (0x00007f0000000000)\n"
+                "\tlibcublasLt.so.13\n"
+            )
+            with self.assertRaises(PR.GateError) as ctx:
+                PR.assert_ldd_resolves(bare_unresolved, ex, bundled, "test")
+            self.assertIn("unresolved", str(ctx.exception))
+
+            sibling_prefix = (
+                f"\tlibcudart.so.13 => {str(ex) + '-other'}/libcudart.so.13 (0x00007f0000000000)\n"
+            )
+            with self.assertRaises(PR.GateError) as ctx:
+                PR.assert_ldd_resolves(sibling_prefix, ex, bundled, "test")
+            self.assertIn("not from the archive directory", str(ctx.exception))
+
+    def test_verify_linux_self_contained_uses_loader_with_inhibit_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            ex = Path(td).resolve()
+            binary = ex / "hydragen_serve"
+            binary.write_bytes(_fake_elf())
+            lib = ex / "libcudart.so.13"
+            asset = {"platform": "linux-x86_64", "member": "hydragen_serve",
+                     "bundle": [lib]}
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                if cmd[0] == "/usr/bin/readelf":
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout=" 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN:$ORIGIN/lib]\n",
+                        stderr="")
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=f"\tlibcudart.so.13 => {ex / 'libcudart.so.13'} (0x00007f0000000000)\n",
+                    stderr="")
+
+            def fake_which(name):
+                if name == "readelf":
+                    return "/usr/bin/readelf"
+                if name == "ldd":
+                    return "/usr/bin/ldd"
+                return None
+
+            with mock.patch.object(PR.shutil, "which", side_effect=fake_which), \
+                 mock.patch.object(PR, "find_linux_loader",
+                                   return_value="/lib64/ld-linux-x86-64.so.2"), \
+                 mock.patch.object(PR.subprocess, "run", side_effect=fake_run):
+                PR.verify_linux_self_contained(ex, asset)
+
+            self.assertEqual(len(calls), 2)
+            probe_cmd, probe_kw = calls[1]
+            self.assertEqual(
+                probe_cmd,
+                ["/lib64/ld-linux-x86-64.so.2", "--inhibit-cache",
+                 "--library-path", str(ex), "--list", str(binary)])
+            self.assertEqual(probe_kw["cwd"], str(ex))
+            for stripped in ("CUDA_PATH", "CUDA_HOME", "CUDA_TOOLKIT_ROOT_DIR",
+                             "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_RUN_PATH"):
+                self.assertNotIn(stripped, probe_kw["env"])
+
+    def test_verify_linux_self_contained_falls_back_to_ldd_and_errors_without_either(self):
+        with tempfile.TemporaryDirectory() as td:
+            ex = Path(td).resolve()
+            binary = ex / "hydragen_serve"
+            binary.write_bytes(_fake_elf())
+            lib = ex / "libcudart.so.13"
+            asset = {"platform": "linux-x86_64", "member": "hydragen_serve",
+                     "bundle": [lib]}
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd[0] == "/usr/bin/readelf":
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout=" 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN:$ORIGIN/lib]\n",
+                        stderr="")
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=f"\tlibcudart.so.13 => {ex / 'libcudart.so.13'} (0x00007f0000000000)\n",
+                    stderr="")
+
+            with mock.patch.object(PR.shutil, "which",
+                                   side_effect=lambda n: f"/usr/bin/{n}"), \
+                 mock.patch.object(PR, "find_linux_loader", return_value=None), \
+                 mock.patch.object(PR.subprocess, "run", side_effect=fake_run):
+                PR.verify_linux_self_contained(ex, asset)
+            self.assertEqual(calls[1], ["/usr/bin/ldd", str(binary)])
+
+            with mock.patch.object(PR.shutil, "which",
+                                   side_effect=lambda n: "/usr/bin/readelf" if n == "readelf" else None), \
+                 mock.patch.object(PR, "find_linux_loader", return_value=None):
+                with self.assertRaises(PR.PackageError):
+                    PR.verify_linux_self_contained(ex, asset)
 
     def test_toolkit_from_path_handles_both_separator_styles(self):
         with tempfile.TemporaryDirectory() as td:
