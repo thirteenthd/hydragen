@@ -9880,9 +9880,118 @@ static void test_hybrid_neural_choice() {
        "model/registry say), n_mtp_layers > 0 + registry mtp takes mtp, everything else ngram only");
 }
 
+// (7) §v0.3.3 Stage B Round 3: the STRATA_IDX_POOL_F16 ordering law.  qsa_real_shapes() reads that
+// env var through a function-local static - the FIRST caller wins, process-wide, forever (qsa.hpp).
+// CompositionHook::open sets it (composition.cpp) before it asks for any QSA shape, and the serve
+// opens the draft BEFORE the hook, so at drafter-open time the env var is still unset: if
+// mtp_kernel_shapes() reached qsa_real_shapes() there, that call would latch the static to 0, the
+// hook's own setenv would come too late, and the hook would then refuse the indexer pool ("the
+// indexer pool did not come up FP16" - the live-arm failure one gate past the 0.3.3 geometry fix).
+// The arm pins the law: unset the env var, run the adapter's shape helper, set the env var back to
+// "1", then ask qsa_real_shapes() and require idx_pool_f16 == 1 - the helper must have left the
+// static UNLATCHED, so THIS arm's post-setenv call is the one that latches it to 1.  It runs FIRST
+// in the suite on purpose: test_v021_f4_f5 below also calls qsa_real_shapes(), and the static is
+// first-call-wins - graded after that fixture, this arm would read the already-latched value and
+// pass vacuously.  Red-before-green: against the pre-fix helper (which builds its base from
+// qsa_real_shapes()) the CHECK reads the latched 0 and fails; against the fixed helper it passes.
+static void test_mtp_pool_latch_order() {
+    unsetenv("STRATA_IDX_POOL_F16");
+    auto rg = []() {
+        hydragen::RuntimeGeometry r;
+        r.n_layers = 40;   // block_count 41 with the MTP layer at blk.40: the trunk is blk.0..blk.39
+        r.n_mtp_layers = 1;
+        r.n_embd = 2048;
+        r.n_ff = 512;
+        r.n_ff_shared = 512;
+        r.n_expert = 256;
+        r.n_expert_used = 8;
+        r.hc = 4;
+        r.hc_lr = 256;
+        r.head_dim = 256;
+        r.n_head = 16;
+        r.n_head_kv = 2;
+        r.n_rot = 64;
+        r.has_indexer = true;
+        r.idx_q_heads = 4;
+        r.idx_dim = 128;
+        r.idx_block = 4;
+        r.idx_top_k = 2048;
+        return r;
+    }();
+    hydragen::MtpGeometry g;
+    std::string err;
+    CHECK(hydragen::mtp_geometry_from_runtime(rg, g, err), "the synthetic target refused: %s", err.c_str());
+    // The call IS the test: with the env var unset, a qsa_real_shapes() base inside the helper would
+    // latch the process-wide static to 0 here, and the post-setenv read below would keep reading 0.
+    hydragen::mtp_kernel_shapes(rg, g);
+    setenv("STRATA_IDX_POOL_F16", "1", 1);
+    const strata::kernels::QsaShapes sh = strata::kernels::qsa_real_shapes();
+    CHECK(sh.idx_pool_f16 == 1,
+          "the MTP adapter latched the STRATA_IDX_POOL_F16 static while the env var was unset: "
+          "qsa_real_shapes() reads idx_pool_f16=%lld after the env was set back to 1 (the draft opens "
+          "before CompositionHook::open's setenv - the hook would then refuse the indexer pool)",
+          (long long) sh.idx_pool_f16);
+    OK("mtp pool-latch order: mtp_kernel_shapes never reaches qsa_real_shapes() at drafter-open time - "
+       "the static is unlatched after the helper, and this arm's post-setenv call latches idx_pool_f16 to 1");
+}
+
+// (8) §v0.3.3 Stage B Round 3 (Architect addendum, zero-occurrence guard): the adapter must contain ZERO
+// occurrences of the real-shape reader's symbol - in code AND in comments - so no future edit can
+// silently reintroduce the early call that latches the STRATA_IDX_POOL_F16 static before
+// CompositionHook::open sets it (the hazard the [mtp pool-latch order] arm above pins behaviorally).
+// The scan reads the two source files themselves and counts the literal token per line.  It matches
+// the BARE identifier - the strictest form; a call-form-only match (identifier + open paren) would let
+// the symbol reappear in prose unchallenged.  That is why the adapter's hazard comment was reworded to
+// describe the reader without naming it: a guard that fails on its own tree gets deleted by the next
+// person who meets it, so the shipped tree must pass it.  Red-before-green: against the pre-reword
+// adapter the count was 2 (both occurrences in the comment); the reword brought it to 0.  The binary
+// always runs in-tree - __FILE__ is the compiler's absolute path to this file, and the bounded upward
+// walks below find the sources from there; an unlocatable or unreadable source is a hard CHECK fail,
+// never a vacuous pass.
+static void test_mtp_no_early_qsa_call() {
+    const std::string tok = "qsa_real_shapes";
+    const std::filesystem::path here = std::filesystem::absolute(__FILE__).parent_path();
+    std::filesystem::path cpp, hpp;
+    for (std::filesystem::path p = here; p.has_relative_path(); p = p.parent_path()) {
+        if (std::filesystem::exists(p / "mtp_adapter.cpp")) { cpp = p / "mtp_adapter.cpp"; break; }
+    }
+    for (std::filesystem::path p = here; p.has_relative_path(); p = p.parent_path()) {
+        if (std::filesystem::exists(p / "include" / "hydragen" / "mtp_adapter.hpp")) {
+            hpp = p / "include" / "hydragen" / "mtp_adapter.hpp";
+            break;
+        }
+    }
+    CHECK(!cpp.empty() && !hpp.empty(),
+          "the in-tree source scan could not locate mtp_adapter.cpp and include/hydragen/mtp_adapter.hpp "
+          "walking up from %s - the unit run must happen against an in-tree build",
+          here.string().c_str());
+    if (cpp.empty() || hpp.empty()) return;
+    int64_t total = 0;
+    const auto scan = [&](const std::filesystem::path& f) {
+        std::ifstream in(f);
+        CHECK(in.good(), "the symbol scan cannot open %s", f.string().c_str());
+        std::string line;
+        while (std::getline(in, line))
+            for (size_t at = line.find(tok); at != std::string::npos; at = line.find(tok, at + tok.size()))
+                ++total;
+    };
+    scan(cpp);
+    scan(hpp);
+    CHECK(total == 0,
+          "mtp_adapter.cpp/.hpp contain %lld occurrence(s) of the forbidden real-shape-reader symbol: at "
+          "drafter-open time that call latches the STRATA_IDX_POOL_F16 static before "
+          "CompositionHook::open's setenv and the hook then refuses the indexer pool (see the "
+          "[mtp pool-latch order] arm) - remove it from code AND comments",
+          (long long) total);
+    OK("mtp no-early-qsa-call: zero occurrences of the forbidden symbol in mtp_adapter.cpp and "
+       "mtp_adapter.hpp, code and comments alike - the latch hazard cannot be reintroduced silently");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
+    test_mtp_pool_latch_order();   // v0.3.3 Stage B Round 3: FIRST - the qsa_real_shapes() env static is first-call-wins
+    test_mtp_no_early_qsa_call();  // v0.3.3 Stage B Round 3 addendum: the zero-occurrence symbol scan (order-free)
     test_geometry();
     test_pool();
     test_range_map();
@@ -17036,6 +17145,15 @@ int main(int argc, char** argv) {
     if (cudaSetDevice(0) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
     std::printf("gdn-state=%s\n", g_gdn_bf16 ? "bf16" : "fp32");
     if (mode == "--unit") return unit_tests();
+    if (mode == "--mtp-pool-latch") {   // v0.3.3 Stage B Round 3: the ordering-law arm in its OWN process.
+        // The suite has no single-fixture filter, and the arm is only meaningful in a process where
+        // qsa_real_shapes() has not already been called (the env static is first-call-wins), so it is
+        // graded here alone, printing the standard unit verdict.  unit_tests() also runs it first.
+        std::printf("== hydragen_v2_core unit (mtp pool-latch arm) ==\n");
+        test_mtp_pool_latch_order();
+        std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
+        return g_failures ? 1 : 0;
+    }
     if (mode == "--gate1") return gate1();
     if (mode == "--gate2") return gate2();
     if (mode == "--gate4") return gate4();
@@ -17071,7 +17189,7 @@ int main(int argc, char** argv) {
                               hits, m5a_topk, true, m5a_shared_streams);
     }
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
-                "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
+                "[--expert-profile FILE] --unit | --mtp-pool-latch | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
                 "--spec-verify-probe FILES [--spec-k K] [--spec-plan 1,2,...] "
                 "[--spec-score c2a|c2b4|c2b8] | --tap-probe FILES "
