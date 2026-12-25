@@ -60,6 +60,37 @@ uvx hf download unsloth/Qwen4-35B-A3B-GGUF \
 `./install.sh --model qwen4-35b-a3b-ud-iq3_xxs` (or `-ud-q4_k_xl`) resolves the same paths;
 `--gguf <path>` takes any other GGUF directly.
 
+### Automatic model selection
+
+When `--model` is omitted, `install.sh`, `install.ps1` and `engine/tools/configure.py` pick the
+Qwen4-35B-A3B quant from the GPU you actually have:
+
+| GPU memory | Model selected |
+|---|---|
+| under 20000 MiB (12 GB class) | `qwen4-35b-a3b-ud-iq3_xxs` |
+| 20000 MiB and above (24 GB class) | `qwen4-35b-a3b-ud-q4_k_xl` |
+
+The Qwen3.8-Flash-Next pack is never selected automatically; it requires an explicit
+`--model qwen3.8-flash-next`. Expert residency follows the same rule of thumb: hosts under
+24576 MiB of RAM mmap without pinning, and hosts from 24576 MiB up run the hybrid expert tier
+with a pinned hot set instead of pinning the whole arena.
+
+### Prebuilt engine binaries
+
+`install.sh` and `install.ps1` install a prebuilt `hydragen_serve` from the GitHub Release
+matching `HYDRAGEN_VERSION` instead of compiling, and fall back to a source build only when the
+asset is missing or fails verification. The assets are named per platform without a version
+(`hydragen-linux-cuda-x86_64.tar.gz`, `hydragen-windows-cuda-x86_64.zip`), the checksum sidecar is
+`SHA256SUMS.txt`, and the archive root also carries `BUILD_INFO.json` with the version, commit,
+platform, CUDA version, architectures and binary digests. Override the source with
+`HYDRAGEN_RELEASE_BASE_URL` (alias `HYDRAGEN_PREBUILT_URL`); `file://` URLs are accepted, which is
+how an air-gapped host installs from a local copy. On Linux the shipped binary resolves its bundled
+CUDA libraries from its own directory, so no `LD_LIBRARY_PATH` is required.
+
+To confirm an installed engine answers the config you installed, run
+`engine/tools/configure.py --verify`; with no `--config` argument it verifies the generated
+`hydragen.json` at the repository root and prints the path it used.
+
 ---
 
 ## Licenses
