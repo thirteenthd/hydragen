@@ -70,6 +70,8 @@ nvcc --version                                                                  
     -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 ```
 
+**Windows prebuilt archive prerequisite:** `hydragen-windows-cuda-x86_64.zip` bundles `cublas64_13.dll` (and its transitive dependency `cublasLt64_13.dll`) but not the Visual C runtime or UCRT, so the target host must have the Microsoft Visual C++ Redistributable installed (measured imports on `hydragen_serve.exe`: `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, and the `api-ms-win-crt-{runtime,string,convert,heap,environment,stdio,filesystem,math,locale}-l1-1-0.dll` set, alongside `kernel32.dll`, `advapi32.dll`, and `cublas64_13.dll`); if it is missing, the executable fails to start with a Windows missing-DLL error rather than a HydraGen message.
+
 **Disk planning:** ~40 GB free for the direct-GGUF `Qwen4-35B-A3B` tiers (2 shards, no pack build);
 ~160 GB free for the `Qwen3.8-Flash-Next` pack layout (GGUF shards + built pack + optional drafter —
 see [docs/MODELS.md](MODELS.md)).

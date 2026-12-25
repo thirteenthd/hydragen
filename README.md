@@ -50,6 +50,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verificat
 - **Host RAM:** **64 GB+** recommended for the default full-arena host expert tier (`HG_HOST_EXPERT_MODE=arena`); hosts with less RAM (`32–48 GB`) are auto-configured with `HG_HOST_EXPERT_MODE=hybrid` by the installer (see [docs/TUNING.md](docs/TUNING.md)).
 - **Storage:** NVMe SSD (~160 GB free for GGUFs + built pack + optional drafter).
 - **Toolchain:** CUDA Toolkit 12/13 (`nvcc`), Python 3.10+, and GCC/Clang (Linux) or Visual Studio 2022 Build Tools / MSVC (Windows). `cmake` and `ninja` are installed automatically inside `.venv`.
+- **Windows prebuilt archive:** Requires the Microsoft Visual C++ Redistributable installed on the target host (the archive does not bundle it; measured `hydragen_serve.exe` imports are `cublas64_13.dll`, `kernel32.dll`, `advapi32.dll`, `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, and the `api-ms-win-crt-{runtime,string,convert,heap,environment,stdio,filesystem,math,locale}-l1-1-0.dll` set) — a missing redistributable causes the exe to fail at launch with a Windows missing-DLL error rather than a HydraGen message.
 
 ### One-Command Install & In-Place Update
 
