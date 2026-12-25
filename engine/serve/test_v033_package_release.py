@@ -825,7 +825,10 @@ class PackagerUnitTests(unittest.TestCase):
             self.assertEqual(
                 probe_cmd,
                 ["/lib64/ld-linux-x86-64.so.2", "--inhibit-cache",
-                 "--library-path", str(ex), "--list", str(binary)])
+                 "--list", str(binary)])
+            self.assertIn("--inhibit-cache", probe_cmd)
+            self.assertIn("--list", probe_cmd)
+            self.assertNotIn("--library-path", probe_cmd)
             self.assertEqual(probe_kw["cwd"], str(ex))
             for stripped in ("CUDA_PATH", "CUDA_HOME", "CUDA_TOOLKIT_ROOT_DIR",
                              "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_RUN_PATH"):

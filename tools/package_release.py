@@ -139,7 +139,8 @@ SYSTEM_LINUX_PREFIXES = (
 )
 
 # Platform dynamic loaders probed in order by verify_linux_self_contained so
-# --inhibit-cache overrides ld.so.cache (DT_RUNPATH is searched after cache).
+# --inhibit-cache forces bundled libraries to resolve via DT_RUNPATH (never
+# pass --library-path, which would mask a missing or wrong DT_RUNPATH).
 LINUX_LOADERS = (
     "/lib64/ld-linux-x86-64.so.2",
     "/lib/ld-linux-aarch64.so.1",
@@ -848,11 +849,11 @@ def find_linux_loader() -> str | None:
 def verify_linux_self_contained(extracted_dir: Path, asset: dict) -> None:
     """readelf -d must show RUNPATH/RPATH with the two-entry form
     $ORIGIN:$ORIGIN/lib (never $ORIGIN/lib alone), and the dynamic loader with
-    --inhibit-cache --library-path <extracted_dir> --list (falling back to ldd
-    only when neither platform loader exists) run from the archive directory
-    with the CUDA toolkit environment removed must resolve every library (no
-    "not found" or bare unresolved line) and every bundled CUDA SONAME inside
-    the extracted archive directory."""
+    --inhibit-cache --list (no --library-path, so a missing or wrong DT_RUNPATH
+    cannot be masked; falling back to ldd only when neither platform loader
+    exists) run from the archive directory with the CUDA toolkit environment
+    removed must resolve every library (no "not found" or bare unresolved line)
+    and every bundled CUDA SONAME inside the extracted archive directory."""
     binary = extracted_dir / asset["member"]
     readelf = shutil.which("readelf")
     loader = find_linux_loader()
@@ -867,8 +868,7 @@ def verify_linux_self_contained(extracted_dir: Path, asset: dict) -> None:
 
     clean_env = _strip_cuda_env(dict(os.environ))
     if loader is not None:
-        cmd = [loader, "--inhibit-cache", "--library-path", str(extracted_dir),
-               "--list", str(binary)]
+        cmd = [loader, "--inhibit-cache", "--list", str(binary)]
         probe_name = "ld.so --list"
     else:
         cmd = [ldd, str(binary)]
