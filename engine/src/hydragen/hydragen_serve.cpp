@@ -3384,8 +3384,13 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // adopt the work in flight.  Opt-in: it costs one host state copy per chunk.
         if (prefix_chunk_save() && r.pos % E.geo.page_tokens == 0 && r.pos < boundary) ck_save(E, r, "bulk");
         // Reset server.py's #481 watchdog after every bulk chunk.
-        std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens,
-                    (double) (now_ms() - r.t_start));
+        const double pp_dt = (double) (now_ms() - r.t_start);
+        const int64_t pp_fresh = std::max<int64_t>(0, r.pos - r.adopted_cells);
+        if (pp_fresh > 0 && pp_dt >= 1.0)
+            std::printf("PP %lld %lld %.1f %.1f\n", (long long) r.pos, (long long) r.prompt_tokens, pp_dt,
+                        (double) pp_fresh * 1000.0 / pp_dt);
+        else
+            std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens, pp_dt);
         std::fflush(stdout);
     }
     if (r.pos == boundary && !r.keys.empty()) {
@@ -3602,8 +3607,13 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
             ck_save(E, r, "bulk");
         // Reset server.py's #481 watchdog after every chunk (a staged slot's waiting request is priced on
         // the same clock; PP is a global liveness line, never attributed to a slot).
-        std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens,
-                    (double) (now_ms() - r.t_start));
+        const double pp_dt = (double) (now_ms() - r.t_start);
+        const int64_t pp_fresh = std::max<int64_t>(0, r.pos - r.adopted_cells);
+        if (pp_fresh > 0 && pp_dt >= 1.0)
+            std::printf("PP %lld %lld %.1f %.1f\n", (long long) r.pos, (long long) r.prompt_tokens, pp_dt,
+                        (double) pp_fresh * 1000.0 / pp_dt);
+        else
+            std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens, pp_dt);
         std::fflush(stdout);
     }
     return true;
@@ -5037,8 +5047,13 @@ bool run_window(Engine& E) {
         for (size_t i = 0; i < E.slots.size(); ++i) {
             if (hi[i] < 0) continue;
             Slot& pr = E.slots[i];
-            std::printf("PP %lld %lld %.1f\n", (long long) hi[i], (long long) pr.prompt_tokens,
-                        (double) (now_ms() - pr.t_start));
+            const double pp_dt = (double) (now_ms() - pr.t_start);
+            const int64_t pp_fresh = std::max<int64_t>(0, hi[i] - pr.adopted_cells);
+            if (pp_fresh > 0 && pp_dt >= 1.0)
+                std::printf("PP %lld %lld %.1f %.1f\n", (long long) hi[i], (long long) pr.prompt_tokens, pp_dt,
+                            (double) pp_fresh * 1000.0 / pp_dt);
+            else
+                std::printf("PP %lld %lld %.1f\n", (long long) hi[i], (long long) pr.prompt_tokens, pp_dt);
         }
         std::fflush(stdout);
     }
