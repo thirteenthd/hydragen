@@ -2999,12 +2999,34 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         r = Slot{};
         return true;
     }
-    if (!E.hook.bind_stream(slot, {}, E.err)) {
-        if (v2_line_may_reply(rq.co)) {
-            std::printf("ERR bind: %s\n", E.err.c_str()); std::fflush(stdout);
+    const bool first_bind_ok = E.hook.bind_stream(slot, {}, E.err);
+    if (!first_bind_ok) {
+        ck_drain_res(E, "bind-retry");
+        int other_active = 0;
+        for (size_t i = 0; i < E.slots.size(); ++i)
+            if ((int) i != slot && E.slots[i].active) ++other_active;
+        if (hydragen::V2GdnScratch::should_evict_cached(other_active))
+            E.kv.evict_cached(E.kv.slots_free_cached());
+        { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }
+        if (vram_guard()) {
+            std::string gerr;
+            if (!E.hook.ensure_vram_headroom(hydragen::V2GdnScratch::kBindRetryHeadroomBytes, gerr))
+                std::fprintf(stderr, "v2 vram guard (bind-retry): shrink failed: %s\n", gerr.c_str());
+            pp_refresh_b(E);
         }
-        r = Slot{};
-        return true;
+        const bool retry_bind_ok = E.hook.bind_stream(slot, {}, E.err);
+        if (hydragen::V2GdnScratch::bind_outcome(first_bind_ok, retry_bind_ok) ==
+            hydragen::BindRetryAction::kOverloaded) {
+            if (v2_line_may_reply(rq.co)) {
+                std::printf("ERR OVERLOADED vram bind (%s)\n", E.err.c_str());
+                std::fflush(stdout);
+                ++E.refused_vram;
+                ++E.refused;
+                E.live_census_dirty = true;
+            }
+            r = Slot{};
+            return true;
+        }
     }
     E.hook.set_stream_lora(slot, r.lora_id);
     if (E.draft_on && E.drafter && !E.drafter->bind_stream(slot, E.err)) {
