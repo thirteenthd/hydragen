@@ -186,8 +186,16 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
     return on && (head_dim == 128 || head_dim == 256) && n_rot == 64;
 }
 
+// v0.3.5 Lane 1b (V1c): the shipped arity, unchanged symbol, now a thin forwarder that hands down the value the
+// pure-text legacy path keeps on the process-global slot (mrope_table()), i.e. the law 0.3.4 ran byte for byte.
 void native_rope_apply(const float* x, float* out, int rows, int head_dim,
                        int n_rot, const RopeScaling& scaling, const int* positions, void* stream) {
+    native_rope_apply(x, out, rows, head_dim, n_rot, scaling, positions, stream, mrope_table());
+}
+
+void native_rope_apply(const float* x, float* out, int rows, int head_dim,
+                       int n_rot, const RopeScaling& scaling, const int* positions, void* stream,
+                       const int32_t* mrope_tab) {
     if (!x || !out || !positions || !stream || rows < 1 || rows > 65535 ||
         (head_dim != 128 && head_dim != 256) || n_rot != 64 ||
         rope_scaling_invalid(scaling) != nullptr ||
@@ -207,19 +215,30 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
     const RopeTab rt = rope_table_for(scaling);
     const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
     const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), rows);
+    // mrope_tab is the caller's table (null: the pure-text law); this launch never reads the global slot.
     if (rt.cos != nullptr)
         apply<true><<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_tab, rt);
     else
         apply<false><<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_tab, rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+// v0.3.5 Lane 1b (V1c): the shipped arity, unchanged symbol, a thin forwarder of the global slot's value - the
+// law the pure-text legacy path ran in 0.3.4.
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
                               int rows, int head_dim, int n_rot, float epsilon,
                               const RopeScaling& scaling, const int* positions, void* stream) {
+    native_qsa_rms_norm_rope(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, scaling, positions, stream,
+                             mrope_table());
+}
+
+void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
+                              int rows, int head_dim, int n_rot, float epsilon,
+                              const RopeScaling& scaling, const int* positions, void* stream,
+                              const int32_t* mrope_tab) {
     if (!x || !gamma || !out || !positions || !stream || rows < 1 || rows > 65535 ||
         (head_dim != 128 && head_dim != 256) || in_stride < head_dim || n_rot != 64 ||
         !std::isfinite(epsilon) || epsilon < 0.0f ||
@@ -234,11 +253,11 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     if (rt.cos != nullptr)
         norm_rope_kernel<true><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_tab, rt);
     else
         norm_rope_kernel<false><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_tab, rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

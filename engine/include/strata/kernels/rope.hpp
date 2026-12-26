@@ -61,4 +61,12 @@ void build_rope_table(int n_rot, const RopeScaling& scaling, int max_pos, float*
 void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int n_rot, const float* cos_tab,
                      const float* sin_tab, const int* pos, void* stream);
 
+// v0.3.5 Lane 1b (V1c): the same call with the M-RoPE chunk table (mrope.hpp: the DEVICE int32 [cells][3]) as an
+// argument instead of a read of the process-global slot mrope_table(); null is the pure-text law, and with it the
+// kernel indexes cos_tab/sin_tab by the position it is given, byte for byte as before.  A SEPARATE overload, never
+// a defaulted trailing parameter - a default would remove the shipped nine-parameter symbol the SYCL migrated copy
+// and the Metal stubs define.  The shipped form keeps its signature and forwards the global slot's value.
+void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int n_rot, const float* cos_tab,
+                     const float* sin_tab, const int* pos, void* stream, const int32_t* mrope_tab);
+
 }  // namespace strata::kernels
