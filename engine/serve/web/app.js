@@ -527,6 +527,14 @@ function calcConcurrencyAndQueue(live, eng, hw) {
   const slots = (live && live.slots && live.slots.length) ? live.slots : [];
   const inSlotsCount = slots.filter((s) => s.state && s.state !== "idle").length;
   const rawRunning = (live && live.running != null) ? live.running : (live && live.state !== "idle" ? 1 : 0);
+  if (slots.length) {
+    // v0.3.4 C6a: with the batch slots reported the slot states ARE the active count - neither the wrapper's
+    // running total nor the hardware history can inflate it.  A request without a slot is counted once.
+    const curConcurrency = Math.min(maxSlots, inSlotsCount);
+    const outsideCount = (live && live.outside_slots != null) ? live.outside_slots : Math.max(0, rawRunning - inSlotsCount);
+    const queuedCount = Math.max(0, outsideCount + ((live && live.waiting) || 0) + ((live && live.queued) || 0));
+    return { curConcurrency, maxSlots, queuedCount, slots, inSlotsCount };
+  }
   const curConcurrency = Math.min(maxSlots, Math.max(inSlotsCount, rawRunning, (hw && hw.concurrency) || 0));
   const outsideCount = (live && live.outside_slots != null) ? live.outside_slots : Math.max(0, rawRunning - maxSlots);
   const engineWaiters = ((live && live.waiting) || 0);
@@ -579,6 +587,7 @@ function renderConcurrency(live, eng, hw) {
     }
     const qTile = document.createElement("div");
     qTile.className = "slot-tile slot-tile--queue is-idle";
+    qTile.style.order = "1";
     qTile.id = "slot-queue-tile";
     qTile.hidden = true;
     qTile.innerHTML = `
@@ -623,6 +632,7 @@ function renderConcurrency(live, eng, hw) {
       sState = (live && live.state === "reading") ? "reading" : "generating";
     }
     tile.className = `slot-tile is-${sState}`;
+    tile.style.order = isBusy ? "0" : "2";    // v0.3.4 C6b: active tiles on top, parked context below the queue tile
 
     const badgeEl = $(`st-badge-${i}`);
     const stateTitle = sState === "generating" ? "Generating" : (sState === "reading" ? "Reading" : "Idle");
@@ -675,6 +685,7 @@ function renderConcurrency(live, eng, hw) {
     qTile.hidden = !isQActive;
     if (isQActive) shownCount++;
     qTile.className = `slot-tile slot-tile--queue ${isQActive ? "is-queued has-queue" : "is-idle"}`;
+    qTile.style.order = "1";
     const qBadge = $("queue-tile-badge");
     if (qBadge) {
       qBadge.textContent = isQActive ? `${queuedCount} Queued` : "0 Queued";
@@ -691,12 +702,13 @@ function renderConcurrency(live, eng, hw) {
   const slotsCard = $("slots-dashboard-card");
   if (slotsCard) slotsCard.classList.toggle("is-idle-compact", shownCount === 0);
 
+  const isGenerating = activeGeneratingSlots.length > 0 || (slots.length === 0 && live.state === "generating");
   const stateBadge = $("slots-state-badge");
   if (stateBadge) {
-    let overall = curConcurrency > 0 ? (activeGeneratingSlots.length > 0 || (live.state === "generating") ? "Generating" : "Reading") : "Idle";
+    let overall = curConcurrency > 0 ? (isGenerating ? "Generating" : "Reading") : "Idle";
     if (queuedCount > 0) overall += ` (${queuedCount} queued)`;
     stateBadge.textContent = overall;
-    stateBadge.className = curConcurrency > 0 ? ((activeGeneratingSlots.length > 0 || live.state === "generating") ? "st-badge st-badge--generating" : "st-badge st-badge--reading") : "st-badge";
+    stateBadge.className = curConcurrency > 0 ? (isGenerating ? "st-badge st-badge--generating" : "st-badge st-badge--reading") : "st-badge";
   }
   const activeBadge = $("slots-active-badge");
   if (activeBadge) {
@@ -706,7 +718,7 @@ function renderConcurrency(live, eng, hw) {
     activeBadge.textContent = eng && eng.batch_auto
       ? `${curConcurrency} active · auto (cap ${maxSlots})` + (eng.free_mib != null ? ` · ${fmt(eng.free_mib)} MiB headroom` : "")
       : `${curConcurrency} / ${maxSlots} Active`;
-    activeBadge.className = curConcurrency > 0 ? "st-badge st-badge--generating" : "st-badge";
+    activeBadge.className = curConcurrency > 0 ? (isGenerating ? "st-badge st-badge--generating" : "st-badge st-badge--reading") : "st-badge";
   }
 }
 
