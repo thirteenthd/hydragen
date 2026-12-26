@@ -1725,7 +1725,8 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
                                               // delta 0 staged exactly the cells, so the pure-text commit is bit-
                                               // identical and the buffer is the window's own staging, valid through
                                               // this commit (begin_window has not been called again).
-                                              pos_dev_ + (size_t) (first_row + j) * NH);
+                                              pos_dev_ + (size_t) (first_row + j) * NH,
+                                              nullptr);   // v0.3.5 Lane 1b (V1c): a commit names no chunk table
                 ++st_.spec_replay_rows;
             }
         }
@@ -3577,22 +3578,27 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         if (!native_of(wq, "attn_q.weight") || !native_of(wk, "attn_k.weight") || !native_of(wv, "attn_v.weight") ||
             !native_of(wo, "attn_output.weight")) return;
         sc::QsaState& st0 = sm().at(rows_[0].stream_id).qsa[(size_t) qsa_i];
+        // v0.3.5 Lane 1b (V1c): the window's M-RoPE table is named, and here it is null.  The positions handed to
+        // these lambdas already carry the interleaved advance (begin_window stages cell + mrope_delta into pos_dev_,
+        // and the commit and drafter appends read that staging), so the shipped one-position law is the right law
+        // for a window, and no window launch can pick up a chunk table another stream's pass owns.
         auto norm_rope_on = [&](float* data, const sc::WeightRef* norm, int rows, int cols, const int32_t* pos) {
             if (sk::native_qsa_enabled())
                 sk::native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, (void*) s);
             else
                 sk::rms_norm_weighted(data, (const float*) norm->data, rows, cols, EPS, (void*) s);
             if (sk::native_rope_enabled())
-                sk::native_rope_apply(data, data, rows, cols, (int) sh_.n_rot, rope_, pos, (void*) s);
+                sk::native_rope_apply(data, data, rows, cols, (int) sh_.n_rot, rope_, pos, (void*) s, nullptr);
             else
-                sk::rope_neox_apply(data, data, rows, cols, (int) sh_.n_rot, st0.cos_tab, st0.sin_tab, pos, (void*) s);
+                sk::rope_neox_apply(data, data, rows, cols, (int) sh_.n_rot, st0.cos_tab, st0.sin_tab, pos, (void*) s,
+                                    nullptr);
         };
         const bool fuse_nr = sk::native_qsa_enabled() && sk::native_rope_enabled() &&
                              sk::native_norm_rope_usable((int) HD, (int) sh_.n_rot);
         auto norm_rope = [&](float* data, const sc::WeightRef* norm, int rows, int cols, const int32_t* pos) {
             if (fuse_nr && sk::native_norm_rope_usable(cols, (int) sh_.n_rot)) {
                 sk::native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols,
-                                             (int) sh_.n_rot, EPS, rope_, pos, (void*) s);
+                                             (int) sh_.n_rot, EPS, rope_, pos, (void*) s, nullptr);
                 return;
             }
             norm_rope_on(data, norm, rows, cols, pos);
@@ -3635,7 +3641,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         if (qb) {
             if (fuse_nr)
                 sk::native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,
-                                             (int) sh_.n_rot, EPS, rope_, pos_dev_, (void*) s);
+                                             (int) sh_.n_rot, EPS, rope_, pos_dev_, (void*) s, nullptr);
             else {
                 sk::copy_rows_strided(qcur_, qfull_, (int64_t) n * NH, HD, 2 * HD, (void*) s);
                 norm_rope(qcur_, wqn, (int) (n * NH), (int) HD, pos_dev_);
@@ -3646,7 +3652,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                 if (fuse_nr)
                     sk::native_qsa_rms_norm_rope(qfull_ + (size_t) t * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
                                                  qcur_ + (size_t) t * NH * HD, (int) NH, (int) HD, (int) sh_.n_rot, EPS,
-                                                 rope_, pos_dev_ + t * NH, (void*) s);
+                                                 rope_, pos_dev_ + t * NH, (void*) s, nullptr);
                 else {
                     sk::copy_rows_strided(qcur_ + (size_t) t * NH * HD, qfull_ + (size_t) t * NH * 2 * HD, NH, HD, 2 * HD,
                                           (void*) s);
@@ -3694,7 +3700,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                               // v0.3.5 V1.1/V1.2: the decode row's rotary position from the staged
                                               // pos_dev_ Q block (row t, the NH stride begin_window uploaded at);
                                               // delta 0 staged the cells, so the pure-text decode is bit-identical.
-                                              pos_dev_ + (size_t) t * NH);
+                                              pos_dev_ + (size_t) t * NH,
+                                              nullptr);   // v0.3.5 Lane 1b (V1c): a decode row names no chunk table
                 sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_dev_ + t * sk::kStepCount,
                                      1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
                 sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,

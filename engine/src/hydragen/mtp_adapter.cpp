@@ -1882,15 +1882,18 @@ bool mtp_front(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, int T, c
     // The K norm + rope: fused over the one-token window when usable, else the pair.  Positions are the
     // ABSOLUTE cell (the staged NH copies), the rope im.rope.  No rope_neox fallback:
     // draft_launch has already refused a run without the native rope.
+    // v0.3.5 Lane 1b (V1c): the M-RoPE table argument is now named as well, and here it is null.  A draft takes
+    // its rotary from the positions the adapter staged in its own host block (st.h_pos); it stages no chunk
+    // table, and with a null table the kernel resolves each staged position directly - the law 0.3.4 ran.
     const bool fuse = native_rope_enabled() && native_norm_rope_usable((int)HD, (int)g.n_rot);
     if (T == 1 && fuse) {
         native_qsa_rms_norm_rope(st.kcur, (int)HD, im.f32_k_norm, st.kcur, (int)NKV, (int)HD, (int)g.n_rot,
-                                 kMtpEps, im.rope, pos_st, cs);
+                                 kMtpEps, im.rope, pos_st, cs, nullptr);
     } else {
         native_qsa_rms_norm_weighted(st.kcur, im.f32_k_norm, st.kcur, (int)HD, (int)(T * NKV), kMtpEps, cs);
         for (int t = 0; t < T; ++t)
             native_rope_apply(st.kcur + (size_t)t * NKV * HD, st.kcur + (size_t)t * NKV * HD, (int)NKV, (int)HD,
-                              (int)g.n_rot, im.rope, pos_st + (size_t)t * NH, cs);
+                              (int)g.n_rot, im.rope, pos_st + (size_t)t * NH, cs, nullptr);
     }
     // The ring append: one step record per cell (kStepPos = the slot; the identity table + page_size 1
     // put the cell's K/V at slot*NKV*HD + h*HD).
@@ -1914,10 +1917,13 @@ bool mtp_rest(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, const int
     const int64_t N = g.n_embd, K = g.k_expert, NE = g.n_expert, NH = g.n_head, HD = g.head_dim;
     // ---- dense attention over the ring's window
     native_mmvq(im.w_lin_type[0], im.w_lin[0], st.xq, st.qfull, (int)N, (int)(NH * 2 * HD), 1, cs);
+    // v0.3.5 Lane 1b (V1c): the Q side names its M-RoPE table as well, and it is null for the same reason as the
+    // K side of mtp_front - the attended cell's rotary is what the adapter staged in pos_st (its own st.h_pos),
+    // never a bulk chunk's table.
     const bool fuse = native_rope_enabled() && native_norm_rope_usable((int)HD, (int)g.n_rot);
     if (fuse) {
         native_qsa_rms_norm_rope(st.qfull, (int)(2 * HD), im.f32_q_norm, st.qcur, (int)NH, (int)HD, (int)g.n_rot,
-                                 kMtpEps, im.rope, pos_st, cs);
+                                 kMtpEps, im.rope, pos_st, cs, nullptr);
     } else {
         if (cudaMemcpy2DAsync(st.qcur, (size_t)HD * 4, st.qfull, (size_t)HD * 2 * 4, (size_t)HD * 4, (size_t)NH,
                               cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
@@ -1925,7 +1931,7 @@ bool mtp_rest(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, const int
             return false;
         }
         native_qsa_rms_norm_weighted(st.qcur, im.f32_q_norm, st.qcur, (int)HD, (int)NH, kMtpEps, cs);
-        native_rope_apply(st.qcur, st.qcur, (int)NH, (int)HD, (int)g.n_rot, im.rope, pos_st, cs);
+        native_rope_apply(st.qcur, st.qcur, (int)NH, (int)HD, (int)g.n_rot, im.rope, pos_st, cs, nullptr);
     }
     QsaAttnPools pools;
     pools.k_pool = (const uint16_t*)st.k_pool;
