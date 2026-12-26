@@ -2186,9 +2186,33 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     }
     if (has_hc) {
         model_->embed().gather_dev(p.tok, n, p.emb, s);
+        // v0.3.5 V1.4 (Layer-0 SVE1 injection): the gather put the image_pad token's own vector on every image row;
+        // the caller's SVE1 embedding replaces it row for row, ahead of the hyper-connection broadcast that copies
+        // the row into its HC streams.  Everything else about an image row stays the token's: p.tok, the PLE
+        // n-gram rows and the staged positions are the image_pad token's, because an image is one cell wide in the
+        // index and only the residual stream's content is replaced.  The embedding block is caller-owned host
+        // memory, live until the chunk ends.  No spans (every pure-text chunk) means no copy and no change.
+        for (const PfSeg& sg : segs)
+            for (int64_t k = 0; k < sg.n_img_spans; ++k) {
+                const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
+                if (cudaMemcpyAsync(p.emb + (size_t) (sg.off + sp.seg_off) * N, sp.host_emb,
+                                    (size_t) sp.nx * sp.ny * N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                    err = "bulk: an SVE1 embedding failed to upload"; return false;
+                }
+            }
         sk::broadcast_streams(p.emb, p.R, N, (int) HC, (int) n, s);   // M6-Win: explicit (int) - the kernel signature already takes int (MSVC C4244)
     } else {
         model_->embed().gather_dev(p.tok, n, p.R, s);
+        // v0.3.5 V1.4: the same Layer-0 SVE1 injection as in the hyper-connection arm above, into the gathered
+        // residual rows themselves.  No spans, no copy, no change.
+        for (const PfSeg& sg : segs)
+            for (int64_t k = 0; k < sg.n_img_spans; ++k) {
+                const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
+                if (cudaMemcpyAsync(p.R + (size_t) (sg.off + sp.seg_off) * N, sp.host_emb,
+                                    (size_t) sp.nx * sp.ny * N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                    err = "bulk: an SVE1 embedding failed to upload"; return false;
+                }
+            }
     }
 
     // §328 B1: per-chunk probe state.  seen_blob spans the whole pass (it is what makes a re-stream visible);
