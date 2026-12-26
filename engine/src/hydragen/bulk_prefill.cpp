@@ -1954,10 +1954,10 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     //
     // v0.3.5 Lane 1b (V1c): the table travels as an argument.  chunk_mtab below is the pointer every rope and
     // indexer launch of THIS chunk names, so a kernel this pass enqueues can never read the table another stream's
-    // pass owns, and nothing has to be armed or unbound: the pass never touches the process-global slot
-    // mrope_table(), and a pure-text chunk is simply chunk_mtab == nullptr - the shipped law.  Dropping MropeGuard
-    // (the slot write, its arm() bookkeeping and its destructor sync) is the point of this lane: the guard existed
-    // only to keep one stream's binding off another stream's launches, which an explicit argument settles.
+    // pass owns, and nothing has to be armed or unbound: the pass neither reads nor writes the process-global
+    // table slot, and a pure-text chunk is simply chunk_mtab == nullptr - the shipped law.  The guard that used to
+    // arm that slot for a whole chunk (its arm() bookkeeping and its destructor sync) is gone: naming the table per
+    // launch is what keeps one stream's table off another stream's launches.
     const int64_t RB = sh_.idx_block > 0 ? (int64_t) sh_.idx_block : 1;
     bool mrope_table_mode = false;
     // v0.3.5 V1 (the Architect's public-API ruling) + the chunk-split fixup: one slice of one span of the
