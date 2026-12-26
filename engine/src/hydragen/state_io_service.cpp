@@ -6,11 +6,9 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
-#ifdef _WIN32
-// M6-Win (§358): MSVC's <sys/stat.h> has no two-arg mkdir and defines S_ISDIR as the mode BIT, not
-// the POSIX test macro; _mkdir/_stat64 with an explicit _S_IFMT test stand in below.
-#include <direct.h>
-#endif
+// M6-Win (§358): MSVC's <sys/stat.h> has no two-arg mkdir and defines S_ISDIR as the mode BIT, not the POSIX test
+// macro - which is why file_size below tests st_mode through _stat64.  v0.3.4 C8 took the mkdir/_S_IFMT stand-ins
+// out of this file (mkdir_p goes through std::filesystem), and <direct.h> left with _mkdir.
 #if defined(__linux__)
 // v0.3.4 C3: fileno/fdatasync (<unistd.h>), posix_fadvise and the POSIX_FADV_* constants (<fcntl.h>).  Linux only:
 // macOS has neither fdatasync nor posix_fadvise, and the Windows page-cache laws live in FileExpertSource.
@@ -62,29 +60,22 @@ std::string hex16(uint64_t v) {
     return std::string(b);
 }
 
-bool mkdir_one(const std::string& path) {
-    if (path.empty()) return true;
-#ifdef _WIN32
-    struct _stat64 st;
-    if (_stat64(path.c_str(), &st) == 0) return (st.st_mode & _S_IFMT) == _S_IFDIR;
-    return _mkdir(path.c_str()) == 0;   // MSVC _mkdir: no mode argument
-#else
-    struct stat st;
-    if (::stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-    return ::mkdir(path.c_str(), 0775) == 0;
-#endif
-}
-
+// v0.3.4 C8: the whole --park tree is created through std::filesystem, not a hand-rolled '/' split.  The v0.3.3
+// mkdir_p walked path[i] == '/' from i = 1 and created every prefix, so a drive-rooted park dir - which is exactly
+// what a Windows install hands --park - gave it its first prefix at i = 2: "C:", which MSVC's _stat64 refused and
+// then _mkdir refused, and StateIOService::open failed with "cannot create --park tree" and lost the whole disk
+// tier.  A backslash path never split at all, so a multi-level one failed at the first missing parent.
+// create_directories covers drive roots, mixed separators, UNC paths and a creation that raced another process.
 bool mkdir_p(std::string path) {
     if (path.empty()) return false;
-    while (!path.empty() && path.back() == '/') path.pop_back();
-    if (path.empty()) return false;
-    for (size_t i = 1; i < path.size(); ++i) {
-        if (path[i] == '/') {
-            if (!mkdir_one(path.substr(0, i))) return false;
-        }
-    }
-    return mkdir_one(path);
+    std::error_code ec;
+    const std::filesystem::path p(path);
+    if (std::filesystem::is_directory(p, ec)) return true;
+    ec.clear();
+    std::filesystem::create_directories(p, ec);
+    if (!ec) return true;
+    ec.clear();
+    return std::filesystem::is_directory(p, ec);   // somebody else won the race: the directory is there, which is all the caller wanted
 }
 
 bool file_size(const std::string& path, int64_t& out) {
@@ -139,7 +130,13 @@ bool write_atomic(const std::string& path, const void* hdr, int64_t hdr_bytes,
 #endif
     if (ok) ok = std::fclose(f) == 0; else std::fclose(f);
     if (!ok) { std::remove(tmp.c_str()); return false; }
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+    // v0.3.4 C8: REPLACE the target.  std::rename is MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows and
+    // ::rename on POSIX, so an artifact the header/size validation above already refused is overwritten atomically
+    // instead of refusing the spill: on Windows v0.3.3 the rename failed on the name that already existed, and a
+    // stale or corrupt .bin could never be repaired.  The .tmp -> final step is still atomic on both platforms.
+    std::error_code ec;
+    std::filesystem::rename(std::filesystem::path(tmp), std::filesystem::path(path), ec);
+    if (ec) { std::remove(tmp.c_str()); return false; }
     return true;
 }
 
