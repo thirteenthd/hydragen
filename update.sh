@@ -46,7 +46,8 @@ Options:
   --build-from-source Skip prebuilt release download and compile from source
   --prebuilt-url URL  Base URL containing prebuilt asset and SHA256SUMS.txt (supports file://;
                       also honors HYDRAGEN_RELEASE_BASE_URL / HYDRAGEN_PREBUILT_URL)
-  --reconfigure       Re-run engine/tools/configure.py against the installed tree (no rebuild)
+  --reconfigure       Re-run engine/tools/configure.py against the installed tree (no rebuild);
+                      also clears a pre-v0.3.4 systemd alias (Alias=strata.service, strata.service)
   --config PATH       Config JSON path for --reconfigure (default: <repo>/hydragen.json)
   --model SLUG        Optional model id override for --reconfigure (switches model and args)
   --gguf PATH         Optional GGUF path override for --reconfigure
@@ -90,6 +91,48 @@ if [ "$USE_MAIN" -eq 1 ] && [ -n "$TARGET_TAG" ]; then
   exit 2
 fi
 
+# ------------------------------------------------------------------ stale systemd alias (v0.3.4 C4.3)
+# A unit written by an install.sh from before v0.3.4 carried "Alias=strata.service", and systemd saved
+# that as ~/.config/systemd/user/strata.service pointing at hydragen.service, so the server answered to
+# the old product name as well.  The unit this release renders carries no alias (the server reports
+# "service": "hydragen" now), but a tree installed earlier still has the line in its unit file and the
+# symlink beside it.  This clears both, and only both: it never writes a unit, never starts or stops a
+# service, and never touches a unit file that is not HydraGen's own or a symlink that does not target
+# hydragen.service.  With nothing stale it changes nothing, and --dry-run changes nothing either.
+clear_stale_strata_alias() {
+  UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  [ -d "$UNIT_DIR" ] || return 0
+  stale=0
+  unit="$UNIT_DIR/hydragen.service"
+  if [ -f "$unit" ] && grep -qE '^[[:space:]]*Alias=strata\.service[[:space:]]*$' "$unit"; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "update.sh: dry run: would drop the stale Alias=strata.service line from $unit"
+    else
+      grep -vE '^[[:space:]]*Alias=strata\.service[[:space:]]*$' "$unit" > "$unit.v034-tmp" \
+        && mv "$unit.v034-tmp" "$unit" \
+        && { echo "update.sh: dropped the stale Alias=strata.service line from $unit"; stale=1; }
+    fi
+  fi
+  alias_link="$UNIT_DIR/strata.service"
+  if [ -L "$alias_link" ]; then
+    case "$(readlink -f "$alias_link" 2>/dev/null || readlink "$alias_link" 2>/dev/null || echo "")" in
+      */hydragen.service|hydragen.service)
+        if [ "$DRY_RUN" -eq 1 ]; then
+          echo "update.sh: dry run: would remove $alias_link (an older install's alias of hydragen.service)"
+        else
+          rm -f "$alias_link" \
+            && { echo "update.sh: removed $alias_link (an older install's alias of hydragen.service)"; stale=1; }
+        fi
+        ;;
+      *) echo "update.sh: $alias_link points somewhere else; left alone" >&2 ;;
+    esac
+  fi
+  [ "$stale" -eq 1 ] || return 0
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload        # systemd re-reads the units, so the alias leaves its view too
+  fi
+}
+
 # ------------------------------------------------------------------ --reconfigure (no rebuild)
 if [ "$RECONFIGURE" -eq 1 ]; then
   CFG_PY=""
@@ -119,6 +162,7 @@ if [ "$RECONFIGURE" -eq 1 ]; then
   [ "$DRY_RUN" -eq 1 ] && CFG_CMD+=(--dry-run)
   echo "update.sh: Reconfiguring $CONFIG_PATH (no rebuild) ..."
   "${CFG_CMD[@]}"
+  clear_stale_strata_alias              # C4.3: an installed unit may still carry the pre-v0.3.4 alias
   if [ "$DRY_RUN" -eq 0 ] && [ "$NO_RESTART" -eq 0 ] && \
      command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet hydragen.service 2>/dev/null; then
     echo "update.sh: Restarting hydragen.service to apply updated config ..."

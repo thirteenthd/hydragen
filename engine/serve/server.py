@@ -94,6 +94,52 @@ from serve import images as images_api  # noqa: E402
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 
+# v0.3.4 C4.1/C4.2: which product this run answers as.  The serve/server.py family serves two stacks: HydraGen
+# (--engine hydragen, and the mock every test and --script uses) and the Strata product engine (--engine strata).
+# The name is what /health, /api/health and /v1/status report, and it is the tag on the lines this launcher writes
+# about the engine it started, the requests it served and what failed - so a log line says which stack is speaking.
+# The name is settled from the command line before main() folds "--engine hydragen" onto the same engine object, so
+# that fold cannot decide it, and a Strata run keeps the name and the log tag it has always used.
+HYDRAGEN_SERVICE_NAME = "hydragen"
+STRATA_SERVICE_NAME = "strata"
+SERVICE_LOG_PREFIX = {HYDRAGEN_SERVICE_NAME: "[hydragen]", STRATA_SERVICE_NAME: "[strata]"}
+_SERVICE_IDENTITY = HYDRAGEN_SERVICE_NAME
+
+
+def service_name_for_argv(argv) -> str:
+    """The stack a command line asks for: only the value that follows --engine, or is joined to it with "=", is
+    read, and only the Strata name selects the Strata stack (the default, "mock" and "hydragen" are HydraGen)."""
+    items = list(argv)
+    chosen = ""
+    for i, raw in enumerate(items):
+        if raw == "--engine" and i + 1 < len(items):
+            chosen = items[i + 1]
+        elif isinstance(raw, str) and raw.startswith("--engine="):
+            chosen = raw[len("--engine="):]
+    return STRATA_SERVICE_NAME if chosen == STRATA_SERVICE_NAME else HYDRAGEN_SERVICE_NAME
+
+
+def service_identity() -> str:
+    """The name this process answers as (one of HYDRAGEN_SERVICE_NAME, STRATA_SERVICE_NAME)."""
+    return _SERVICE_IDENTITY
+
+
+def set_service_identity(name: str) -> str:
+    """Record which stack this run is - from --engine, before main() maps the product name onto the engine - and
+    return the name it settled on.  Anything that is not the Strata engine is HydraGen."""
+    global _SERVICE_IDENTITY
+    _SERVICE_IDENTITY = STRATA_SERVICE_NAME if name == STRATA_SERVICE_NAME else HYDRAGEN_SERVICE_NAME
+    return _SERVICE_IDENTITY
+
+
+def log_prefix() -> str:
+    """The tag on a line this launcher writes about the engine, a request or a failure: the run's own name in
+    brackets, so "[hydragen] done: ..." on a HydraGen run and "[strata] done: ..." on a Strata run."""
+    return SERVICE_LOG_PREFIX[_SERVICE_IDENTITY]
+
+
+_SERVICE_IDENTITY = service_name_for_argv(sys.argv[1:])
+
 
 def popen(what: str, args: list, role: str = "engine", **kw):
     """#735: subprocess.Popen, but Windows' refusal to start a program (WinError 4551, or 1260 when a policy blocks it:
@@ -151,12 +197,12 @@ def end_leftover_engines(exe: str) -> None:
         stuck = [r["pid"] for r in procs.end_leftovers(say=say, settle=LEFTOVER_SETTLE_S)["stuck"]]
         stuck += [r["pid"] for r in procs.end_orphans(exe, say=say, settle=LEFTOVER_SETTLE_S) if r["outcome"] == "stuck"]
         if stuck:
-            print(f"[strata] WARNING: the engine from an earlier run (process {', '.join(map(str, stuck))}) was told to stop "
+            print(f"{log_prefix()} WARNING: the engine from an earlier run (process {', '.join(map(str, stuck))}) was told to stop "
                   f"but still holds its memory after {LEFTOVER_SETTLE_S:.0f} s. Starting the next one now can leave this PC "
                   "short of RAM and very slow: wait until that process is gone (it is shown by `ps`/Task Manager), "
                   "or restart the PC if it does not go.", flush=True)
     except Exception as e:  # noqa: BLE001 - a failed check must not stop a start
-        print(f"[strata] could not check for engines left by an earlier run: {type(e).__name__}", flush=True)
+        print(f"{log_prefix()} could not check for engines left by an earlier run: {type(e).__name__}", flush=True)
 
 
 def listen_problem(host: str, port: int, e: OSError) -> str:
@@ -748,7 +794,7 @@ def echo_requests(log_path: str, offset: int) -> None:
             m = ENGINE_REQUEST.search(line)
             if m:
                 read_ms, gen_ms = float(m["read"]), float(m["gen_ms"])
-                print("[strata] request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms prefill %s "
+                print(f"{log_prefix()} request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms prefill %s "
                       "tok/s decode %s tok/s" % (m["prompt"], m["reused"], m["gen"], read_ms, read_ms + gen_ms, m["pp"],
                                                  m["tg"]), flush=True)
 
@@ -801,7 +847,7 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             last = time.time()
             print(text, flush=True)
 
-    say("weights", "[strata] starting the engine: reading the model's weights ...")
+    say("weights", f"{log_prefix()} starting the engine: reading the model's weights ...")
     pos = offset
     while not done.wait(0.5):
         try:
@@ -815,21 +861,21 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             pos += cut
             for line in chunk[:cut].decode("utf-8", "replace").splitlines():
                 if "PLE on" in line or "expert arena:" in line or "experts via mmap" in line:   # #505: mapped
-                    say("arena", f"[strata] {loading}\n"
+                    say("arena", f"{log_prefix()} {loading}\n"
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
                                  "         Please wait and don't close this window"
                                  + ("; the browser opens when it is ready." if OPENS_BROWSER else "; the server says when it is ready."))
                 elif " loaded " in line and "GiB at" in line:
-                    say("loaded", "[strata] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
+                    say("loaded", f"{log_prefix()} experts loaded: " + line.split(" loaded ", 1)[1].strip() +
                         f" ({time.time() - t0:.0f} s so far)")
                 elif "expert cache " in line and " slots, " in line and "auto" not in line:
                     n = line.split("expert cache ", 1)[1].split(";")[0].replace(" slots,", " experts,").strip()
-                    say("cache", f"[strata] filling the GPU's expert cache ({n}) ...")
+                    say("cache", f"{log_prefix()} filling the GPU's expert cache ({n}) ...")
                 elif "session is up" in line:
-                    say("up", "[strata] almost ready ...")
+                    say("up", f"{log_prefix()} almost ready ...")
         if time.time() - last > heartbeat:
             last = time.time()
-            print(f"[strata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
+            print(f"{log_prefix()} still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
 class ConvCacheLog:
@@ -1652,7 +1698,7 @@ class StrataEngine:
         if nice:
             say_nice = pin.get("preexec_fn")
             pin["preexec_fn"] = lambda: (say_nice() if say_nice else None, os.nice(nice))[0]
-            print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
+            print(f"{log_prefix()} engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
         spawned_at = time.monotonic()
@@ -1714,12 +1760,12 @@ class StrataEngine:
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
                 exit_words = engine_exit_words(proc.returncode)
                 if start_log_marks(log, log_start):         # the runtime said so itself (hsa_exception ...)
-                    print(f"[strata] the engine stopped while the GPU runtime was starting (most often right after "
+                    print(f"{log_prefix()} the engine stopped while the GPU runtime was starting (most often right after "
                           f"another engine exited, whose GPU queues were still being released"
                           f"{'; ' + exit_words if exit_words else ''}): starting it again in {wait_s:.0f} s "
                           f"(try {_attempt + 2} of {START_RETRIES + 1})", flush=True)
                 else:                                       # an exit with nothing in the log: say only what is known
-                    print(f"[strata] the engine exited before it wrote anything to its log"
+                    print(f"{log_prefix()} the engine exited before it wrote anything to its log"
                           f"{' (' + exit_words + ')' if exit_words else ''}; it may be a GPU runtime that was not "
                           f"ready yet: starting it again in {wait_s:.0f} s (try {_attempt + 2} of {START_RETRIES + 1})",
                           flush=True)
@@ -2007,7 +2053,7 @@ class StrataEngine:
                         pass
                     if i == tries - 1:
                         raise
-                    print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
+                    print(f"{log_prefix()} the engine did not start (try {i + 1} of {tries}); again in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
                     time.sleep(self.RESTART_RETRY_S)
         finally:
@@ -2624,7 +2670,7 @@ class StrataEngine:
             else:
                 self._orphan_seen.pop(b, None)
         if freed:
-            print(f"[strata] parallel: slot(s) {', '.join(map(str, freed))} were marked busy with no request using them "
+            print(f"{log_prefix()} parallel: slot(s) {', '.join(map(str, freed))} were marked busy with no request using them "
                   "(issue #1603); freed, the waiting request goes on", flush=True)
             self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
             self.slot_cv.notify_all()
@@ -3067,7 +3113,7 @@ class StrataEngine:
                         if not self._latch_behind_full(cancel):
                             raise
                         full_ticket = self._full_join(len(prompt), refused=True)
-                        print(f"[strata] parallel: the engine refused admission ({e}); the request queues for the "
+                        print(f"{log_prefix()} parallel: the engine refused admission ({e}); the request queues for the "
                               f"next slot it frees (§487 M7-C)", flush=True)
                         continue
                     except ValueError as e:
@@ -3077,7 +3123,7 @@ class StrataEngine:
                         if not (self._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
                             raise
                         refused += 1
-                        print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot "
+                        print(f"{log_prefix()} parallel: the engine refused slot {slot} ({e}); trying another slot "
                               f"({refused}/{self.BGEN_REFUSALS_MAX}) (issue #1994)", flush=True)
                         if refused > self.BGEN_REFUSALS_MAX:
                             raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
@@ -3552,7 +3598,7 @@ class StrataEngine:
             state["base"], state["next"] = now, age + stall_s
             if not state.get("warned"):
                 state["warned"] = True
-                print(f"[strata] the engine has said nothing for {age:.0f} s but is still working; it is not ended (the "
+                print(f"{log_prefix()} the engine has said nothing for {age:.0f} s but is still working; it is not ended (the "
                       "limit is engine_silence_s). If it is stuck, \"engine_silence_s\" can be set lower.", flush=True)
         else:
             state["next"] = float("inf")   # no reading (psutil missing): nothing to decide on
@@ -3956,6 +4002,8 @@ class Vision:
             why = " ".join(str(e).split())[:240]
             again = " until it is idle" if getattr(self, "elastic", False) else ""
             self.cpu_note = self.no_room_note(e.room) if isinstance(e, VisionNoRoom) else self.not_started_note()
+            # the tag stays the historical one here: serve/test_vision_cpu_fallback.py quotes this line, and that test
+            # is outside what this change may touch (C4.2 keeps the prefixes a test pins; see test_v034_log_identity.py)
             print(f"[strata] the GPU picture reader did not start ({why}); pictures are read on the CPU{again}", flush=True)
             self.spawn, self.fallback, self.on_cpu = fallback, None, True
             self._start_reader()
@@ -4108,7 +4156,7 @@ class Vision:
                 del strays[:-self.STRAY_KEEP]
                 said += 1
                 if said <= self.STRAY_KEEP:
-                    print(f"[strata] the image encoder printed on its output, not an answer: {stray[:200]}", flush=True)
+                    print(f"{log_prefix()} the image encoder printed on its output, not an answer: {stray[:200]}", flush=True)
 
     def _readline(self, timeout: float, what: str) -> str:
         """One line from the encoder, waiting at most `timeout` s (#1317).  On a timeout the encoder is killed, so the
@@ -4301,7 +4349,7 @@ class Vision:
         stderr has the warm-up line).  A reader built before the limit was enforced inside it (strata-vision refuses these now) still lets them by."""
         limit = getattr(self, "max_tokens", 0)
         if limit and tokens > 4 * limit:
-            print(f"[strata] images: one picture became {tokens} image tokens, more than 4 times the limit of {limit} (vision.max_tokens); "
+            print(f"{log_prefix()} images: one picture became {tokens} image tokens, more than 4 times the limit of {limit} (vision.max_tokens); "
                   "the picture reader is not applying its limit. Update the engine, and send the line 'strata-vision: warmed up at N image "
                   "tokens' from the reader's log with the report", flush=True)
 
@@ -4371,8 +4419,10 @@ def card_roles_lines(cfg: dict) -> list[str]:
         if cfg.get("backend") in ("cpu", "metal") or sys.platform == "darwin":
             out.append("[strata] every graphics card is Off: " + gpu_roles.CPU_ONLY_LINE)
             return out
-        raise SystemExit("[strata] every graphics card is set to Off, and this engine cannot start without one. Turn a card on "
-                         "(Main or Helper) in the app or with strata launch --gpu-roles.")
+        # C4.2: the refusal names the stack that cannot start.  The lines this function returns keep the historical
+        # tag: serve/test_gpu_roles_server.py:48 compares the "card roles:" line in full.
+        raise SystemExit(f"{log_prefix()} every graphics card is set to Off, and this engine cannot start without one. "
+                         "Turn a card on (Main or Helper) in the app or with strata launch --gpu-roles.")
     word = {"main": "Main", "helper": "Helper", "off": "Off"}
     out.append("[strata] card roles: " + ", ".join(f"{word[r]} GPU {i}" for r in ("main", "helper", "off")
                                                     for i in sorted(roles) if roles[i] == r) + " (numbers as nvidia-smi gives them)")
@@ -5548,11 +5598,18 @@ def slot_save_dir(value, base: str | None = None) -> str:
         raise ValueError(f"slot_save_path {path} is not a directory")
     return path
 
+# v0.3.4 C4.1: the name this server answers with on /health, /api/health and /v1/status.  Both names, and the rule
+# for picking one, live with the log prefix above (HYDRAGEN_SERVICE_NAME, STRATA_SERVICE_NAME, service_identity()):
+# the field follows the engine the run chose - never the handler that answers - so a HydraGen run reports the
+# HydraGen name and a --engine strata run keeps reporting the Strata name.
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.service_name = HYDRAGEN_SERVICE_NAME       # C4.1: main() sets this from the run's --engine
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -5585,8 +5642,9 @@ class Service:
         # #321: origins that count as Strata's own page for /settings and MCP tools, e.g. the web app reached through a
         # reverse proxy or tunnel whose Host differs ("https://strata.example.com"); never a wildcard
         self.trusted_origins: list[str] = []
-        # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $STRATA_ALLOWED_HOSTS;
-        # "*" = any), and every name it answers to, which serve() works out from the address it listens on
+        # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $HG_ALLOWED_HOSTS,
+        # whose older $STRATA_ALLOWED_HOSTS spelling still resolves through serve.hg_env; "*" = any), and every name
+        # it answers to, which serve() works out from the address it listens on
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
@@ -5907,12 +5965,12 @@ class Service:
         try:
             if not vision.alive():
                 return False
-            print("[strata] the engine is not running but its picture encoder is: stopping the encoder to give its memory back", flush=True)
+            print(f"{log_prefix()} the engine is not running but its picture encoder is: stopping the encoder to give its memory back", flush=True)
             vision.unload()
             self.vision_held = False
             return True
         except Exception as e:                              # noqa: BLE001 - freeing memory never turns a request into a crash
-            print(f"[strata] the picture encoder could not be stopped: {e}", flush=True)
+            print(f"{log_prefix()} the picture encoder could not be stopped: {e}", flush=True)
             return False
 
     def _vision_down(self) -> bool:
@@ -5964,7 +6022,7 @@ class Service:
             try:
                 self.engine.vram(self._engine_reserve())
             except ValueError as e:
-                print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
+                print(f"{log_prefix()} images: the expert cache did not grow back ({e})", flush=True)
             self.vision_held = False
 
     def _vision_room_check(self, v, note: str):
@@ -5973,10 +6031,10 @@ class Service:
         free = self.free_vram_mib()
         need = min(v.elastic_mib, READER_NEEDS_MIB)
         if free is not None and free < need and getattr(v, "use_cpu", lambda: False)():
-            print(f"[strata] images: only {free} MiB of VRAM is free and the GPU reader needs about {need}{note}: this picture is "
+            print(f"{log_prefix()} images: only {free} MiB of VRAM is free and the GPU reader needs about {need}{note}: this picture is "
                   "read on the CPU", flush=True)
         elif note:
-            print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
+            print(f"{log_prefix()} images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
     def _vision_idle_down(self, force: bool = False) -> str:
         """An elastic encoder idle for elastic_idle_s (or force) stops, and the expert cache takes its VRAM back:
@@ -6017,7 +6075,7 @@ class Service:
                 try:
                     self._vision_idle_down()
                 except Exception as e:                 # tried again at the next turn; the thread keeps running
-                    print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
+                    print(f"{log_prefix()} images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
     def free_vram_mib(self) -> int | None:
@@ -6054,7 +6112,7 @@ class Service:
             seen.add(pid)
             times.append(now)
         times[:] = [t for t in times if now - t < self.FATAL_GPU_WINDOW_S]
-        print(f"[strata] the GPU reported a fatal error ({why[len('fatal GPU error:'):].strip()[:160]}); the engine ended "
+        print(f"{log_prefix()} the GPU reported a fatal error ({why[len('fatal GPU error:'):].strip()[:160]}); the engine ended "
               f"(exit code {code}) and is started again; the request that was running failed and can be sent again "
               f"({len(times)} of {self.FATAL_GPU_MAX} allowed in {self.FATAL_GPU_WINDOW_S / 60:g} minutes)", flush=True)
         if len(times) >= self.FATAL_GPU_MAX:
@@ -6088,18 +6146,18 @@ class Service:
                 # does not refuse: the card's free VRAM decides (min_free_vram_mib, checked just below); "strict" always
                 # refuses, "ignore" always loads.
                 if self.before_load_strict and not self.before_load_ignore_failure:
-                    print(f"[strata] the before_load command failed ({why}); the model stays unloaded and this "
+                    print(f"{log_prefix()} the before_load command failed ({why}); the model stays unloaded and this "
                           "request is answered 503 - try again (before_load_strict)", flush=True)
                     raise GpuBusy(f"the before_load command failed ({why}): the GPU was not given back, so the "
                                   "model was not loaded; try again in a moment", retry_after=15)
                 hook_failed = why
                 if self.before_load_ignore_failure or not self.min_free_vram_mib:
-                    print(f"[strata] the before_load command failed ({why}); loading anyway"
+                    print(f"{log_prefix()} the before_load command failed ({why}); loading anyway"
                           + ("" if self.before_load_ignore_failure else
                              " (set min_free_vram_mib to have the free VRAM checked, or before_load_strict to refuse)"),
                           flush=True)
                 else:
-                    print(f"[strata] the before_load command failed ({why}); checking the free VRAM", flush=True)
+                    print(f"{log_prefix()} the before_load command failed ({why}); checking the free VRAM", flush=True)
         if self.min_free_vram_mib and not (hook_failed and self.before_load_ignore_failure):
             free = self.free_vram_mib()
             if free is not None and free < self.min_free_vram_mib and self._release_orphan_encoder():
@@ -6110,18 +6168,18 @@ class Service:
                 free = self.free_vram_mib()
             if free is not None and free < self.min_free_vram_mib:
                 if hook_failed and not self.before_load_ignore_failure:
-                    print(f"[strata] the before_load command failed ({hook_failed}) and only {free} MiB of VRAM is "
+                    print(f"{log_prefix()} the before_load command failed ({hook_failed}) and only {free} MiB of VRAM is "
                           f"free (the model needs {self.min_free_vram_mib}): not loading; 503", flush=True)
                 raise GpuBusy(f"the GPU is in use by another program: {free} MiB of VRAM free, the model needs "
                               f"{self.min_free_vram_mib} (min_free_vram_mib) - it stays unloaded until that is free"
                               + (f"; the before_load command failed ({hook_failed})" if hook_failed else ""),
                               retry_after=15)
             if hook_failed and not self.before_load_ignore_failure:
-                print(f"[strata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
+                print(f"{log_prefix()} the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
                       "loading", flush=True)
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
+            print(f"{log_prefix()} starting the vision encoder ...", flush=True)   # the engine sizes its cache
             try:
                 self.vision.restart()
             except Exception as e:
@@ -6130,11 +6188,11 @@ class Service:
         if self.loaded():
             return
         if getattr(self.engine, "unloaded", False):
-            print("[strata] loading the model again (it was unloaded) ...", flush=True)
+            print(f"{log_prefix()} loading the model again (it was unloaded) ...", flush=True)
         else:
             code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
             self._note_fatal_gpu_exit(code)
-            print(f"[strata] the engine had stopped (exit code {code}); starting it again "
+            print(f"{log_prefix()} the engine had stopped (exit code {code}); starting it again "
                   "(a minute or two) ...", flush=True)
         try:
             self.engine.restart()
@@ -6146,14 +6204,14 @@ class Service:
             if isinstance(e, OSError):
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
-        print("[strata] the engine is running again", flush=True)
+        print(f"{log_prefix()} the engine is running again", flush=True)
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
             try:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
-                print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
+                print(f"{log_prefix()} the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
@@ -6195,7 +6253,7 @@ class Service:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
         log = getattr(self.engine, "log_path", None)
-        print(f"[strata] {e}. {note} The next request starts the engine again."
+        print(f"{log_prefix()} {e}. {note} The next request starts the engine again."
               f"{' Its log: ' + log if log else ''}", flush=True)
 
     def load(self):
@@ -6298,7 +6356,7 @@ class Service:
                 try:
                     self.unload(idle_for=self.idle_unload_s)
                 except EngineStuck as e:                # tried again at the next turn; the thread keeps running
-                    print(f"[strata] idle unload: {e}", flush=True)
+                    print(f"{log_prefix()} idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
     def set_shared(self, defaults) -> dict:
@@ -6311,7 +6369,7 @@ class Service:
                 else:
                     Path(self.shared_path).unlink(missing_ok=True)
             except OSError as e:
-                print(f"[strata] could not save the shared settings: {e}", flush=True)
+                print(f"{log_prefix()} could not save the shared settings: {e}", flush=True)
         return self.shared
 
     def effort_default(self) -> str | None:
@@ -6555,7 +6613,7 @@ class Service:
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.vision is not None
         return {
-            "service": "strata", "model": self.model,
+            "service": self.service_name, "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
@@ -7226,11 +7284,11 @@ class Service:
                             raise
                         except EngineOverloaded as e:         # §348 M3-2: the engine's admission gate tripped: a
                             finish = "error"                  # structured refusal - the engine stays alive and
-                            print(f"[strata] the engine refused (overloaded): {e}", flush=True)   # is not restarted
+                            print(f"{log_prefix()} the engine refused (overloaded): {e}", flush=True)   # is not restarted
                             raise
                         except ValueError as e:             # the engine's ERR line (it may have ended after it)
                             finish = "error"
-                            print(f"[strata] the engine reported an error: {e}", flush=True)
+                            print(f"{log_prefix()} the engine reported an error: {e}", flush=True)
                             raise
                         except GeneratorExit:               # the client went away: an engine that never acknowledges
                             leaving = True                  # the STOP below is ended, but no error replaces this
@@ -7255,17 +7313,17 @@ class Service:
                                 nf_retried = True
                                 # the retry reads from token 0: its DONE, not this one's, says what was reused
                                 del segments[segments_before:]
-                                print("[strata] the engine's logits became non-finite before the first token (#879); it "
+                                print(f"{log_prefix()} the engine's logits became non-finite before the first token (#879); it "
                                       "dropped its cached state: sending the request again once", flush=True)
                                 continue
                             if n == 0:
                                 finish = "error"
-                                print("[strata] the engine's logits became non-finite again on the retry (#879): the "
+                                print(f"{log_prefix()} the engine's logits became non-finite again on the retry (#879): the "
                                       "request ends with an error", flush=True)
                                 raise EngineNonFinite("the model's output became non-finite (NaN) twice in a row "
                                                       "(#879); the engine has dropped its cached state - send the "
                                                       "request again")
-                            print(f"[strata] the engine's logits became non-finite after {n} tokens (#879): the reply "
+                            print(f"{log_prefix()} the engine's logits became non-finite after {n} tokens (#879): the reply "
                                   "ends here as \"length\"; the engine dropped its cached state, so the next request "
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
@@ -7299,7 +7357,7 @@ class Service:
                             close_retried = True
                             extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
                             if max_new - n - len(extra) >= 1:
-                                print("[strata] the reply ended inside its thinking with no answer: closing the "
+                                print(f"{log_prefix()} the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 for t in extra:
                                     n += 1
@@ -7443,10 +7501,10 @@ class Service:
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
-                            print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
+                            print(f"{log_prefix()} done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
-                                print("[strata] the reply reached max tokens while still thinking, so it has no "
+                                print(f"{log_prefix()} the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
                             if hg_env.env("HG_DEBUG") and raw_ids:
@@ -7989,7 +8047,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         # Every admitted request ends with a "done" event that carries its finish reason. A run that simply stopped (a 200 with one chunk and no
         # finish_reason, in 0.2 s, while the engine never logged the request: #3961) used to read to the client as an empty answer that worked, and
         # /health stayed ok. It is an error now, counted in the log, so a client's retry can tell it from an answer.
-        print("[strata] a request ended without an answer and without a finish reason; it is answered as an error", flush=True)
+        print(f"{log_prefix()} a request ended without an answer and without a finish reason; it is answered as an error", flush=True)
         # the engine is ended so "the next request restarts it" is true - but only that engine process, and only while nobody is on it (the turn is taken
         # without waiting): this runs after the run released its turn, and a request admitted since must not be killed by it
         ended = svc.end_engine_if_unchanged(born)
@@ -8419,14 +8477,14 @@ def make_handler(svc: Service):
             host = self.headers.get("Host")
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
-            print(f"[strata] refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
-                  f"answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
+            print(f"{log_prefix()} refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
+                  f"answers to (add it to \"allowed_hosts\" in the config or to HG_ALLOWED_HOSTS, or set an API key)",
                   flush=True)
             self._json(403, {"error": {"type": "forbidden", "message":
                              f"Host {host!r} is not allowed (DNS rebinding protection). Reaching Strata under this "
                              f"name on purpose? Add it to \"allowed_hosts\" in the config (strata-<model>.json) or to "
-                             f"the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
-                             f"turns this check off"}})
+                             f"the HG_ALLOWED_HOSTS environment variable (the older STRATA_ALLOWED_HOSTS still "
+                             f"resolves), or set an API key (\"api_key\"), which turns this check off"}})
             return False
 
         def _foreign_page(self) -> bool:
@@ -8438,7 +8496,7 @@ def make_handler(svc: Service):
                 return False
             if not origin_allowed(origin, self.headers.get("Host"), svc.host_names,
                                   [*svc.trusted_origins, *svc.cors_origins]):
-                print(f"[strata] refused an API request from the web page {origin!r} (no API key; add its host to "
+                print(f"{log_prefix()} refused an API request from the web page {origin!r} (no API key; add its host to "
                       f"\"allowed_hosts\" or its origin to \"cors_origins\" in the config)", flush=True)
                 self._json(403, {"error": {"type": "forbidden", "message":
                                  f"web pages of {origin} may not use this server without an API key; set \"api_key\", "
@@ -8874,7 +8932,7 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata",
+                                 "loaded": svc.loaded(), "service": svc.service_name,
                                  # M6 (§436) 1: the v0.1.0 version cut - the engine's own INFO engine= figure,
                                  # the manifest version as fallback (older engines report no INFO version).
                                  "engine": str((getattr(svc.engine, "info", None) or {}).get("engine")
@@ -9086,11 +9144,11 @@ def make_handler(svc: Service):
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
-                print(f"[strata] 503: {e}", flush=True)
+                print(f"{log_prefix()} 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
             except ValueError as e:
-                print(f"[strata] 400 invalid request: {e}", flush=True)
+                print(f"{log_prefix()} 400 invalid request: {e}", flush=True)
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
                 else:
@@ -9122,7 +9180,7 @@ def make_handler(svc: Service):
                 if getattr(self, "answer_started", False):
                     raise
                 import traceback
-                print(f"[strata] 400 malformed request ({type(e).__name__}: {e}):\n" + traceback.format_exc(),
+                print(f"{log_prefix()} 400 malformed request ({type(e).__name__}: {e}):\n" + traceback.format_exc(),
                       flush=True)
                 body = {"error": {"type": "invalid_request_error",
                                   "message": f"the request is malformed ({type(e).__name__}: {e})"}}
@@ -9775,7 +9833,7 @@ def warn_tight_ram(arena_mib) -> None:
         return
     left = total / 2**30 - arena_mib / 1024
     if left < 6:
-        print(f"[strata] WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
+        print(f"{log_prefix()} WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
               f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
               + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
                  "Windows will slow down (paging to disk). ")
@@ -9801,7 +9859,7 @@ def warn_budget_over_ram(args) -> str | None:
     msg = (f"WARNING: the RAM budget for experts is {budget:g} GiB (--resident-budget-gib), but this PC has "
            f"{free:.0f} GiB free of {total:.0f} GiB: what does not fit goes to swap or is read from disk, which can make "
            "decoding very slow. Lower it (setup sizes it for this PC) or remove the argument to let the engine choose.")
-    print("[strata] " + msg, flush=True)
+    print(f"{log_prefix()} " + msg, flush=True)
     return msg
 
 
@@ -9886,9 +9944,10 @@ def _name_in(name: str, names) -> bool:
 
 
 def allowed_hosts_of(value, env: str = "") -> list[str]:
-    """The config's allowed_hosts (a name or a list) plus $STRATA_ALLOWED_HOSTS (comma-separated): host names, "*" or
-    ".example.com" (it and every name below it).  A scheme, port or path is dropped ("https://a.example.com:8443/"
-    -> "a.example.com"); a wrong entry stops the start (ValueError)."""
+    """The config's allowed_hosts (a name or a list) plus $HG_ALLOWED_HOSTS (comma-separated; the older
+    $STRATA_ALLOWED_HOSTS still resolves): host names, "*" or ".example.com" (it and every name below it).  A scheme,
+    port or path is dropped ("https://a.example.com:8443/" -> "a.example.com"); a wrong entry stops the start
+    (ValueError)."""
     items = [] if value in (None, "") else [value] if isinstance(value, str) else value
     if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
         raise ValueError("allowed_hosts: expected a host name or a list of them")
@@ -10200,7 +10259,7 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
                 f"{' '.join(f'{k} {v}' for k, v in changes.items()) or 'the standard settings (nothing to change)'}"
                 f"{'; ' + note if note and 'identical' not in note else ''}")
             for warning in applied.get("warnings") or []:   # #3844: outside the range the tuner tries, kept
-                say(f"[strata] warning: {warning}")
+                say(f"{log_prefix()} warning: {warning}")
             if applied.get("state") == "soft":
                 say("[strata] this PC or engine changed since it was saved (" + "; ".join(applied["reasons"]) +
                     "): a short re-check is available (strata presets recheck)")
@@ -10208,7 +10267,7 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
             say(f"[strata] saved tuning '{applied['preset']['name']}' {applied['why_not']}; re-tune with strata tune auto")
         return out
     except Exception as e:  # noqa: BLE001
-        say(f"[strata] saved tuning could not be read ({type(e).__name__}); starting with the configuration as it is")
+        say(f"{log_prefix()} saved tuning could not be read ({type(e).__name__}); starting with the configuration as it is")
         return cfg
 
 
@@ -10309,7 +10368,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
                 os.replace(log, str(log) + ".split-engine")
             except OSError:
                 pass
-        print(f"[strata] The all-cards split engine could not start ({why}). Starting the normal layer split instead.", flush=True)
+        print(f"{log_prefix()} The all-cards split engine could not start ({why}). Starting the normal layer split instead.", flush=True)
     cfg2 = {k: v for k, v in cfg.items() if k not in SPLIT_KEYS + ("exe", "args", "env", "layer_split", "replicas", "user_args", "drafting")}
     cfg2.update(fb)
     cfg2 = with_component_engine(cfg2)
@@ -10369,7 +10428,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         # once more on the same arena instead of giving up the sharing
         failed = sorted(i for i, _ in errors)
         errors.clear()
-        print(f"[strata] replica(s) {', '.join(map(str, failed))} did not start; starting again on the shared expert arena",
+        print(f"{log_prefix()} replica(s) {', '.join(map(str, failed))} did not start; starting again on the shared expert arena",
               flush=True)
         for i in failed:
             one(i)
@@ -10383,10 +10442,10 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         rp.remove_arena(arena)
         i, e = errors[0]
         if arena:       # a shared arena that could not be made (no room in /dev/shm, a file of another pack): as before
-            print(f"[strata] replica {i} did not start with the shared expert arena ({e}); starting every replica with "
+            print(f"{log_prefix()} replica {i} did not start with the shared expert arena ({e}); starting every replica with "
                   "its own copy of the experts instead", flush=True)
             return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
-        raise SystemExit(f"[strata] replica {i} did not start: {e}")
+        raise SystemExit(f"{log_prefix()} replica {i} did not start: {e}")
     load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
     eng = rp.ReplicaEngine(engines, load_tokens=load)
     if arena:
@@ -10652,7 +10711,7 @@ def _component_exe(reference: str, cfg: dict) -> str:
     try:
         return engine_component.expand(reference, cfg)
     except engine_component.EngineMissing as e:
-        print(f"[strata] {e}", file=sys.stderr, flush=True)
+        print(f"{log_prefix()} {e}", file=sys.stderr, flush=True)
         raise SystemExit(e.exit_code) from None
 
 
@@ -10898,10 +10957,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "{\"prefill_gpu\": 0, \"decode_gpu\": 1}; docs/SPLIT_SERVE.md)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
+    # C4.1/C4.2: the name this run answers as, settled from --engine here - before the product name is folded onto
+    # the Strata engine object a few lines below, so that fold cannot decide the name or the tag on the log lines.
+    set_service_identity(a.engine)
     if a.engine == "hydragen":
         a.engine = "strata"   # the product name selects the same vendored C++ engine
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
-        print("[strata] WARNING: " + _rt, flush=True)
+        print(f"{log_prefix()} WARNING: " + _rt, flush=True)
     global OPENS_BROWSER
     OPENS_BROWSER = bool(a.open)
     # Every ordinary way of being asked to stop takes Ctrl+C's path (QUIT to the engine, then exit): SIGTERM (#96 docker
@@ -10994,7 +11056,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if (_env_api_key is not None and not _env_api_key.strip()) or \
             any((x == "--api-key" and i + 1 < len(supplied_args) and not supplied_args[i + 1].strip()) or
                 x.strip() == "--api-key=" for i, x in enumerate(supplied_args)):
-        print("[strata] an API key was given but it is empty: set a key, or leave it out", file=sys.stderr)
+        print(f"{log_prefix()} an API key was given but it is empty: set a key, or leave it out", file=sys.stderr)
         return 2
     raw_key = a.api_key or cfg.get("api_key", "")
     no_key_chosen = bool(getattr(a, "no_api_key", False)) or explicit_no_key(raw_key)
@@ -11003,7 +11065,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     try:
         preflight_api_key = api_key_of(raw_key)
     except ValueError as e:
-        print(f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
+        print(f"{log_prefix()} {e}: set a key, or leave it out", file=sys.stderr)
         return 2
     # A key is recommended on a network, never required (owner decision 2026-10-20): the banner below warns once.
     try:                                                # before the minutes of loading: is the port free?
@@ -11148,6 +11210,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
+    svc.service_name = service_identity()   # C4.1: settled from --engine in main(), before the product name is folded
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
@@ -11184,15 +11247,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config: {e}")
         gone = svc.images.missing()
         if gone:
-            print(f"[strata] image generation: missing {', '.join(gone)} - requests fail until setup --images has run "
+            print(f"{log_prefix()} image generation: missing {', '.join(gone)} - requests fail until setup --images has run "
                   "again", flush=True)
         noise_problem = svc.images.noise_problem()
         if noise_problem:
-            print(f"[strata] image generation: {noise_problem}", flush=True)
+            print(f"{log_prefix()} image generation: {noise_problem}", flush=True)
         vae_problem = svc.images.vae_problem()
         if vae_problem:
-            print(f"[strata] image generation: {vae_problem}", flush=True)
-        print(f"[strata] image generation: {svc.images.model} {icfg.get('quant') or ''} on "
+            print(f"{log_prefix()} image generation: {vae_problem}", flush=True)
+        print(f"{log_prefix()} image generation: {svc.images.model} {icfg.get('quant') or ''} on "
               f"{icfg.get('backend') or '?'} (POST /v1/images/generations; GPU policy {svc.images.policy})", flush=True)
     if cfg.get("prevent_sleep") is not None and not isinstance(cfg["prevent_sleep"], bool):
         raise SystemExit(f"[strata] config \"prevent_sleep\" must be true or false, not {cfg['prevent_sleep']!r}")
@@ -11218,13 +11281,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     try:
         svc.telemetry_key = api_key_of(hg_env.env("HG_TELEMETRY_KEY") or cfg.get("telemetry_read_key", ""))
     except ValueError as e:
-        print(f"[strata] invalid telemetry_read_key: {e}", file=sys.stderr)
+        print(f"{log_prefix()} invalid telemetry_read_key: {e}", file=sys.stderr)
         return 2
     if set(key_list(svc.api_key)) & set(key_list(svc.telemetry_key)):
-        print("[strata] telemetry_read_key must differ from every inference API key", file=sys.stderr)
+        print(f"{log_prefix()} telemetry_read_key must differ from every inference API key", file=sys.stderr)
         return 2
     if not svc.api_key and "api_key" in cfg and not no_key_chosen:             # #569: written, but empty: the server has none (a warning, not a stop)
-        print("[strata] the api_key in the config is empty: this server has no API key (anyone who can reach it can "
+        print(f"{log_prefix()} the api_key in the config is empty: this server has no API key (anyone who can reach it can "
               "use it); set one, or leave api_key out", file=sys.stderr, flush=True)
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
     svc.trusted_origins = origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
@@ -11233,8 +11296,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     if svc.allowed_hosts:
-        print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
-              else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
+        print(f"{log_prefix()} Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
+              else f"{log_prefix()} also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
@@ -11381,7 +11444,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             try:
                 ready_file.publish(ready_path, record)
             except OSError as e:
-                print(f"[strata] could not write ready file ({type(e).__name__})", file=sys.stderr)
+                print(f"{log_prefix()} could not write ready file ({type(e).__name__})", file=sys.stderr)
                 return 6                                # the finally below closes everything once
         if event_sink is not None:
             notify_lifecycle("ready", record)
