@@ -35,12 +35,14 @@
 #include "hydragen/hg_env.hpp"      // M6 (§357): unified env lookup (HG_* > HYDRAGEN_V2_* > STRATA_*)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -964,6 +966,9 @@ void CompositionHook::bulk_free_buffers() {
     if (p.lora_tmp) { cudaFree(p.lora_tmp); p.lora_tmp = nullptr; }
     if (p.lora_sh_tmp) { cudaFree(p.lora_sh_tmp); p.lora_sh_tmp = nullptr; }
     if (p.lora_moe_tmp) { cudaFree(p.lora_moe_tmp); p.lora_moe_tmp = nullptr; }
+    // v0.3.5 V1.3: the chunk M-RoPE table is the pass's own device block, and the guard in
+    // bulk_prefill_multi_range has unbound it from mrope_table() by any chunk's end, so nothing can read it.
+    if (p.mrope_dev) { cudaFree(p.mrope_dev); p.mrope_dev = nullptr; p.mrope_dev_cap = 0; }
     if (!pf_pinring_) g(p.h_ring);   // §335-P2B(a): the shared ring is not this pass's to free
     for (int i = 1; i < pf_plan_depth_; ++i) g(p.h_plan_slot[i]);
     for (int i = 0; i < pf_plan_depth_; ++i)
@@ -1894,6 +1899,113 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     const bool ple_open = ple_table_.is_open();
     if (p.cublas) cublasSetStream((cublasHandle_t) p.cublas, s);
 
+    // ---- v0.3.5 V1.3: interleaved M-RoPE for the chunk ----------------------------------------------------
+    // An SVE1 image interleaves (t, h, w) rotary triples into the prompt's rows (the mtmd law: t = p,
+    // h = p + y, w = p + x) and the stream's rotary positions then run max(nx, ny) - nx*ny behind its cell
+    // indices for good.  Cells stay cells everywhere - relative_pos_device, h_step_, the page tables, the range
+    // checks and the pos_base % idx_block law all keep naming KV cells - and only the RoPE angle moves.  With no
+    // image span anywhere and every stream's mrope_delta 0 (the shipped pure-text pass) the block below arms
+    // nothing: mrope_table() stays null exactly as in 0.3.4, mrope_pos_base stays 0 at every
+    // native_qsa_indexer_append_batch call, the staging below keeps its shipped lines, and no delta moves.
+    //
+    // With an image (or a stream whose rotary positions are already shifted) the chunk needs a table: the rope
+    // kernels resolve the position they are given through strata::kernels::mrope_pos(tab, staged, pair), and the
+    // indexer's completed blocks through tab[pos_base + idx_block*b], so the staged values become KEYS into one
+    // chunk-local device table and the table holds the true rotary triples (the values the angles come from).
+    // Two streams in one chunk share cell indices, so the table is SLICED: every segment gets its own row region
+    // [mrope_row_off, mrope_row_off + n) and its own idx_block-aligned block region, all DISJOINT and all above
+    // index 0 - index 0 stays the (0, 0, 0) identity entry the p0 == 0 arm (append_first) reads for cell 0's zero
+    // angle.  A segment with no image inside a table chunk takes the table law too (mrope_table() is one global
+    // read host-side at launch, so the law can only be chunk-wide): its triples are (v, v, v) with v the cell of
+    // a row and the shifted base of a block, which resolves to exactly the angle the shipped pass computed, so a
+    // mixed chunk cannot move a pure-text stream's logits by one bit.
+    //
+    // The table travels on the one global pointer mrope_table(), armed for the duration of the chunk and unbound
+    // again by the guard below; a per-call table argument for the rope kernels is a later lane (native_rope.hpp
+    // is not this lane's file).  Every kernel the pass launches reads mrope_table() host-side at launch and takes
+    // the pointer as a kernel argument (native_rope.cu:137, native_qsa_indexer.cu:396), which is what makes the
+    // unbind race-free; the sync in the destructor is the order the mrope.hpp contract asks for.
+    struct MropeGuard {
+        explicit MropeGuard(cudaStream_t st) : st_(st) {}
+        void arm(const int32_t* tab) {
+            if (armed_) return;
+            strata::kernels::mrope_table_set(tab);
+            armed_ = true;
+        }
+        ~MropeGuard() {
+            if (!armed_) return;
+            if (cudaStreamSynchronize(st_) != cudaSuccess) cudaDeviceSynchronize();
+            strata::kernels::mrope_table_set(nullptr);
+        }
+        MropeGuard(const MropeGuard&) = delete;
+        MropeGuard& operator=(const MropeGuard&) = delete;
+      private:
+        cudaStream_t st_;
+        bool armed_ = false;
+    };
+    MropeGuard mrope_guard(s);
+    const int64_t RB = sh_.idx_block > 0 ? (int64_t) sh_.idx_block : 1;
+    bool mrope_table_mode = false;
+    for (const PfSeg& sg : segs) {
+        if (sg.n_img_spans < 0 || (sg.n_img_spans > 0 && sg.img_spans == nullptr)) {
+            err = "bulk_prefill: an image span list is missing"; return false;
+        }
+        int64_t span_cur = 0;
+        for (int64_t k = 0; k < sg.n_img_spans; ++k) {
+            const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
+            if (sp.seg_off < span_cur || sp.nx <= 0 || sp.ny <= 0 || sp.host_emb == nullptr ||
+                sp.seg_off + sp.nx * sp.ny > sg.n) {
+                err = "bulk_prefill: an image span is out of order, outside the segment, or missing its embedding";
+                return false;
+            }
+            span_cur = sp.seg_off + sp.nx * sp.ny;
+        }
+        if (sg.c->mrope_delta > 0) {
+            err = "bulk_prefill: stream " + std::to_string(sg.stream_id) + " has a positive mrope_delta " +
+                  "(the interleaved M-RoPE law only shifts rotary positions backwards)";
+            return false;
+        }
+        if (sg.n_img_spans > 0 || sg.c->mrope_delta != 0) mrope_table_mode = true;
+    }
+    int64_t mrope_len = 0;
+    if (mrope_table_mode) {
+        int64_t cur = 1;                       // index 0 stays the identity triple (append_first reads it)
+        for (PfSeg& sg : segs) {
+            sg.mrope_table = true;
+            sg.mrope_row_off = cur;
+            cur += sg.n;
+            int64_t p0s[2] = { sg.pos0, 0 }, ns[2] = { sg.n, 0 };
+            const int halves = sg.snap_on ? 2 : 1;   // the mid-chunk capture splits the indexer append in two
+            if (sg.snap_on) { ns[0] = sg.snap_at; p0s[1] = sg.pos0 + sg.snap_at; ns[1] = sg.n - sg.snap_at; }
+            for (int h = 0; h < halves; ++h) {
+                // native_qsa_indexer_append_batch's own block law (native_qsa_indexer.cu:416-417): the blocks it
+                // launches are the ones whose last cell idx_block*b + (idx_block-1) lies in [p0, p0 + n).
+                const int64_t first = p0s[h] <= RB - 1 ? 0 : p0s[h] / RB;
+                const int64_t hi = p0s[h] + ns[h] >= RB ? (p0s[h] + ns[h] - RB) / RB : -1;
+                if (hi < first) continue;                    // no completed block: its pos_base is never used
+                const int64_t off = ((std::max(cur, RB * first) + RB - 1) / RB) * RB;
+                int32_t& pb = h == 0 ? sg.mrope_pos_base : sg.mrope_pos_base_snap;
+                pb = (int32_t) (off - RB * first);           // >= 0, idx_block-divisible: the kernel's own law
+                sg.mrope_block_off[h] = off;
+                sg.mrope_first_block[h] = first;
+                cur = off + RB * (hi - first + 1);
+            }
+        }
+        mrope_len = cur;
+        if (mrope_len > (int64_t) INT32_MAX / 3) {
+            err = "bulk_prefill: the chunk's M-RoPE table is too large"; return false;
+        }
+        if (mrope_len > p.mrope_dev_cap) {
+            if (p.mrope_dev) cudaFree(p.mrope_dev);
+            p.mrope_dev = nullptr;
+            p.mrope_dev_cap = 0;
+            if (cudaMalloc((void**) &p.mrope_dev, (size_t) mrope_len * 3 * sizeof(int32_t)) != cudaSuccess) {
+                err = "bulk_prefill: the chunk's M-RoPE table failed to allocate"; return false;
+            }
+            p.mrope_dev_cap = mrope_len;
+        }
+    }
+
     // ---- §336-C2 (2), amended: the mid-chunk capture, assembled INSIDE this one pass ------------------------
     // At the row where the sealed page boundary falls, each layer lifts its own durable slice into the caller's
     // block at save_state's exact byte offsets, and the pass never stops.  One pass means one set of projections,
@@ -1951,9 +2063,20 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 sr[sk::kStepNBid] = 0;
                 sr[sk::kStepWidth] = (int32_t) (sg.pos0 + t + 1);
             }
-            for (int64_t h = 0; h < NH; ++h) p.h_pos[(size_t) r * NH + h] = (int32_t) (sg.pos0 + t);
-            for (int64_t h = 0; h < NKV; ++h) p.h_pos[(size_t) n * NH + (size_t) r * NKV + h] = (int32_t) (sg.pos0 + t);
-            for (int64_t h = 0; h < IQ; ++h) p.h_pos[(size_t) n * (NH + NKV) + (size_t) r * IQ + h] = (int32_t) (sg.pos0 + t);
+            // v0.3.5 V1.3: the three h_pos blocks carry RoPE positions (the shipped pass feeds them only to the
+            // rope kernels, and h_step_ above keeps naming KV cells).  Pure-text chunk: the cells, byte for byte.
+            // Table chunk: the row's KEY in the chunk table, which the rope kernels resolve to the row's true
+            // (t, h, w) triple - for a pure-text row that triple is the cell itself.
+            const int32_t hrow = sg.mrope_table ? (int32_t) (sg.mrope_row_off + t) : (int32_t) (sg.pos0 + t);
+            for (int64_t h = 0; h < NH; ++h) p.h_pos[(size_t) r * NH + h] = hrow;
+            for (int64_t h = 0; h < NKV; ++h) p.h_pos[(size_t) n * NH + (size_t) r * NKV + h] = hrow;
+            for (int64_t h = 0; h < IQ; ++h) p.h_pos[(size_t) n * (NH + NKV) + (size_t) r * IQ + h] = hrow;
+        }
+        // v0.3.5 V1.3: the images this chunk fed advance the stream's rotary positions behind its cells, so the
+        // decode windows and the drafter continue at cell + mrope_delta after the prompt.  No spans, no shift.
+        for (int64_t k = 0; k < sg.n_img_spans; ++k) {
+            const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
+            sg.c->mrope_delta += (sp.nx > sp.ny ? sp.nx : sp.ny) - sp.nx * sp.ny;
         }
     }
     if (ple_open) {
@@ -1992,6 +2115,59 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         cudaMemcpyAsync(p.pos, p.h_pos, (size_t) n * POSW * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         (ple_open && cudaMemcpyAsync(p.ple, p.h_ple, (size_t) n * (size_t) N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "bulk: the chunk's inputs failed to upload"; return false;
+    }
+    // v0.3.5 V1.3: the chunk table, built on the host in one sweep and uploaded whole before the table is armed
+    // (nothing that reads a position launches before this point: the staging above is host-side and the PLE
+    // gather below reads none).  Row region: the (t, h, w) triple of every row, at its key.  Block region: the
+    // rotary base of every completed block the kernel will name - the cell idx_block*b, shifted by the M-RoPE
+    // delta of the cells behind it - in all three slots, because a pooled block key is one vector rotated by one
+    // position (append_blocks reads pos_base + idx_block*b with no per-row look-up, which is the same rotary the
+    // window path's rope_pos_dev law produces for a single-row append: block base + delta).  Index 0 and every
+    // gap between the live regions stay (0, 0, 0), and no law looks them up.
+    if (mrope_table_mode) {
+        std::vector<int32_t> htab((size_t) mrope_len * 3, 0);
+        for (const PfSeg& sg : segs) {
+            // the rotary triple of segment row t: the mtmd law over the spans, on top of the delta the images
+            // behind this row contributed and the delta the stream carried in from the previous chunk.
+            auto triple = [&](int64_t t) -> std::array<int32_t, 3> {
+                int64_t d = sg.c->mrope_delta;
+                for (int64_t k = 0; k < sg.n_img_spans; ++k) {
+                    const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
+                    if (t < sp.seg_off) break;
+                    const int64_t i = t - sp.seg_off, nrow = sp.nx * sp.ny;
+                    if (i < nrow) {
+                        const int32_t v = (int32_t) (sg.pos0 + t + d);
+                        return { v, (int32_t) (v + i / sp.nx), (int32_t) (v + i % sp.nx) };
+                    }
+                    d += (sp.nx > sp.ny ? sp.nx : sp.ny) - nrow;
+                }
+                const int32_t v = (int32_t) (sg.pos0 + t + d);
+                return { v, v, v };
+            };
+            for (int64_t t = 0; t < sg.n; ++t) {
+                const auto tr = triple(t);
+                int32_t* e = htab.data() + (size_t) (sg.mrope_row_off + t) * 3;
+                e[0] = tr[0]; e[1] = tr[1]; e[2] = tr[2];
+            }
+            int64_t p0s[2] = { sg.pos0, 0 }, ns[2] = { sg.n, 0 };
+            const int halves = sg.snap_on ? 2 : 1;
+            if (sg.snap_on) { ns[0] = sg.snap_at; p0s[1] = sg.pos0 + sg.snap_at; ns[1] = sg.n - sg.snap_at; }
+            for (int h = 0; h < halves; ++h) {
+                if (sg.mrope_block_off[h] == 0) continue;
+                const int64_t hi = p0s[h] + ns[h] >= RB ? (p0s[h] + ns[h] - RB) / RB : -1;
+                for (int64_t b = sg.mrope_first_block[h]; b <= hi; ++b) {
+                    const auto tr = triple(RB * b - sg.pos0);   // the block's cell base, as the kernel names it
+                    int32_t* e = htab.data() +
+                                 (size_t) (sg.mrope_block_off[h] + RB * (b - sg.mrope_first_block[h])) * 3;
+                    e[0] = tr[0]; e[1] = tr[0]; e[2] = tr[0];
+                }
+            }
+        }
+        if (cudaMemcpyAsync(p.mrope_dev, htab.data(), (size_t) mrope_len * 3 * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "bulk: the chunk's M-RoPE table failed to upload"; return false;
+        }
+        mrope_guard.arm(p.mrope_dev);
     }
     const bool lora_active = (lora_ != nullptr && lora_->active() && p.h_row_lora != nullptr && p.row_lora != nullptr);
     if (lora_active) {
@@ -2844,16 +3020,19 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
                     const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
                     if (sg.snap_on) {
-                        sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.snap_at, sg.pos0, 0,
+                        sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.snap_at, sg.pos0,
+                                                            sg.mrope_pos_base,
                                                             (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
                                                             (void*) s);
                         if (!snap_qsa(sg, qsa_i)) { err = "bulk snapshot: the indexer state copy failed"; return false; }
                         sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) (sg.off + sg.snap_at) * ID,
-                                                            sg.n - sg.snap_at, sg.pos0 + sg.snap_at, 0,
+                                                            sg.n - sg.snap_at, sg.pos0 + sg.snap_at,
+                                                            sg.mrope_pos_base_snap,
                                                             (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
                                                             (void*) s);
                     } else {
-                        sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.n, sg.pos0, 0,
+                        sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.n, sg.pos0,
+                                                            sg.mrope_pos_base,
                                                             (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
                                                             (void*) s);
                     }

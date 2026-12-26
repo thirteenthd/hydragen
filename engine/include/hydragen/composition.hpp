@@ -1456,6 +1456,31 @@ private:
         // per-segment snapshot scratch (the pass validates the counts at the end, per segment)
         int64_t snap_ple_prev[2] = {-1, -1};
         int64_t snap_gdn_n = 0, snap_qsa_n = 0, snap_ple_n = 0;
+        // ---- v0.3.5 V1.3: interleaved M-RoPE over this segment's slice of the chunk -----------------------
+        /// One SVE1 image inside the segment's rows: `seg_off` image_pad rows, the grid the vision reader
+        /// reported (nx by ny), and the caller-owned embedding (float32 [nx*ny][n_embd], row-major, x = i % nx,
+        /// y = i / nx).  V1.3 stages the positions around the image; the embedding is what the SVE1 injection
+        /// hook (V1.4) writes the layer-0 input rows with.  A prompt with no images carries no spans, the
+        /// stream's mrope_delta is 0, and every law in the pass is the 0.3.4 line for line.
+        struct ImagePatchSpan {
+            int64_t seg_off = 0;                 ///< first image row, segment-relative
+            int64_t nx = 0, ny = 0;              ///< the SVE1 grid (mtmd law: t = p, h = p + y, w = p + x)
+            const float* host_emb = nullptr;     ///< [nx*ny][n_embd], caller-owned, live for the whole chunk
+        };
+        const ImagePatchSpan* img_spans = nullptr;   ///< n_img_spans entries, caller-owned, in row order
+        int64_t n_img_spans = 0;
+        // Computed by the pass (bulk_prefill.cpp) when the chunk needs a chunk-local M-RoPE table, which is
+        // exactly when some segment carries an image span or some stream has a non-zero mrope_delta: the staged
+        // positions become KEYS into that table and the table holds the true rotary triples.  Zero/false is the
+        // shipped staging and mrope_table() stays null.
+        bool mrope_table = false;                ///< this segment's rows take the chunk-table law
+        int64_t mrope_row_off = 0;               ///< where the segment's n row keys start in the table
+        int64_t mrope_block_off[2] = {0, 0};     ///< where each half's completed blocks start (0 = none)
+        int64_t mrope_first_block[2] = {0, 0};   ///< the first block index the kernel names in each half
+        int32_t mrope_pos_base = 0;              ///< pos_base for the native_qsa_indexer_append_batch over the
+                                                 ///< segment (or its snap_at head half): >= 0 and
+                                                 ///< idx_block-divisible, which is that kernel's own law
+        int32_t mrope_pos_base_snap = 0;         ///< ...and for its snap_at tail half
     };
     bool bulk_prefill_multi_range(const std::vector<PfSeg>& segs, cudaStream_t s, std::string& err,
                                   const BulkTapCapture* tap_cap);
@@ -1471,6 +1496,12 @@ private:
         float *R = nullptr, *xn = nullptr, *emb = nullptr, *mixed = nullptr, *bo = nullptr, *shared = nullptr;
         float *ple = nullptr, *inj = nullptr, *inj2 = nullptr, *rs = nullptr, *lo = nullptr;
         int32_t *tok = nullptr, *step = nullptr, *pos = nullptr;
+        // v0.3.5 V1.3: the chunk-local M-RoPE table, device int32 [cells][3] (t, h, w).  Bound with
+        // mrope_table_set for the duration of a chunk that carries image cells or shifted rotary positions and
+        // unbound again at the chunk's end (bulk_prefill.cpp); null with cap 0 unless a chunk ever needed it,
+        // grown on demand, freed by bulk_free_buffers.
+        int32_t* mrope_dev = nullptr;
+        int64_t mrope_dev_cap = 0;               ///< mrope_dev's capacity in triples
         float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *y = nullptr, *ab = nullptr;
         float *idx_raw = nullptr, *qfull = nullptr, *qidx = nullptr, *qcur = nullptr;
         float *attn = nullptr, *attn32 = nullptr, *kcur = nullptr, *vcur = nullptr;
