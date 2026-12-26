@@ -623,6 +623,17 @@ public:
     /// purpose: 63 MiB per entry in VRAM prices the cache in the same slots the expert tier is fighting for, and
     /// the copy costs ~3 ms either way.
     int64_t state_bytes(int64_t stream_id) const;
+    /// v0.3.5 V1.2 (concurrent-safe per-stream M-RoPE): the stream's rotary-position shift.  An interleaved M-RoPE
+    /// image contributes max(nx, ny) - nx*ny (always <= 0), and the delta ACCUMULATES: the stream's rotary position
+    /// is always `cell + mrope_delta`, so relative_pos_device, h_step_, the page tables, the range checks and the
+    /// pos_base % idx_block law keep naming KV cells byte for byte - only the RoPE angle moves.  It lives in the
+    /// in-memory StreamCtx only: the save_state/load_state block layout is frozen, so a parked stream restarts at
+    /// delta 0 (checkpointing the delta is a later lane).  A pure-text stream's delta is 0 and every consumer below
+    /// degenerates to the 0.3.4 expression; set_stream_mrope_delta on an unbound stream is a no-op, reading an
+    /// unbound stream reads 0.  Per-stream state, no hook-wide ordering: two streams with different deltas in the
+    /// same window each read their own.
+    void set_stream_mrope_delta(int64_t stream_id, int64_t delta);
+    int64_t stream_mrope_delta(int64_t stream_id) const;
     /// §334-B3 instrument: the field split of a saved block -
     /// [gdn_state][gdn_conv][ple_hist][idx_state][ple_prev][pos_next], the exact order
     /// CompositionHook::save_state writes.  A whole-block hash mismatch cannot say which field moved, and the
@@ -966,6 +977,12 @@ private:
         int64_t ple_prev[2] = {-1, -1};
         int64_t ple_token = -1;
         int64_t pos_next = 0;                   ///< the next cell this stream will write
+        /// v0.3.5 V1.2: this stream's accumulated M-RoPE rotary shift (see set_stream_mrope_delta).  0 unless a
+        /// vision segment has been fed; rotary position = cell + mrope_delta.  In-memory only: bind_stream,
+        /// free_stream and load_state reset it, and it is deliberately NOT part of the save_state block layout.
+        /// Set only between a stream's passes (the drafter's set_stream_mrope_delta or the bulk pass's per-segment
+        /// M-RoPE table), never mid-window, so no in-flight kernel can observe the change.
+        int64_t mrope_delta = 0;
         float* logits = nullptr;                ///< device: (n_vocab,)
         // §331d: this stream's own expert-tier counters.  The serve's DONE line reports the DELTA of the CUMULATIVE
         // engine counters between a request's admission and its completion, which is exact only while one stream is

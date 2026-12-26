@@ -991,6 +991,7 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     const sc::ModelGeometry& g = model_->geometry();
     StreamCtx c{};
     c.id = stream_id;
+    c.mrope_delta = 0;   // v0.3.5 V1.2: a fresh stream is a pure-text stream until a vision pass says otherwise
     c.handle = states_->acquire(stream_id);
     if (c.handle.stream_id < 0) { err = "CompositionHook: the state pool refused a handle"; return false; }
 
@@ -1182,6 +1183,7 @@ void CompositionHook::free_stream(StreamCtx& c) {
     free_spec_snap(c);   // §342 M4-A: null unless this stream ever rode a speculative window
     if (c.handle.stream_id >= 0 && states_) states_->release(c.handle);
     c.handle = StreamStatePool::Handle{};
+    c.mrope_delta = 0;   // v0.3.5 V1.2: the per-stream rotary shift dies with the stream
 }
 
 void CompositionHook::unbind_stream(int64_t stream_id) {
@@ -1195,6 +1197,25 @@ void CompositionHook::unbind_stream(int64_t stream_id) {
     invalidate_graph_sigs();
     free_stream(it->second);
     sm().erase(it);
+}
+
+// v0.3.5 V1.2 (concurrent-safe per-stream M-RoPE): the stream's rotary shift lives in the StreamCtx (composition
+// .hpp, StreamCtx::mrope_delta).  A stream whose prompt carried interleaved M-RoPE images rotates at
+// `cell + mrope_delta` while every cell index stays as it was, so the delta is consulted wherever a window stages
+// h_pos_/pos_dev_ or hands the indexer a row-position vector, and per-stream by construction: nothing here is
+// hook-wide state, two streams in the same window read their own.  The value is set only between a stream's passes
+// (never mid-window), so a captured graph never races it.  Reading an unbound stream reads 0; setting an unbound
+// stream is a no-op the caller may ignore (the binding is what owns the state).
+void CompositionHook::set_stream_mrope_delta(int64_t stream_id, int64_t delta) {
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) return;
+    it->second.mrope_delta = delta;
+}
+
+int64_t CompositionHook::stream_mrope_delta(int64_t stream_id) const {
+    const auto& m = *streams_p_;   // sm() is the mutable accessor; the const path reads the map directly
+    auto it = m.find(stream_id);
+    return it == m.end() ? 0 : it->second.mrope_delta;
 }
 
 // ---- §337 (2), Option A: the per-layer decode graph, captured once per (T, layer) and repatched ----------
@@ -1537,6 +1558,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     const bool gdn_silu = model_->runtime_geometry().gdn_silu_gate;
     const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads,
                   HK = g.ssm_k_heads, ID = g.idx_key_dim;
+    const int64_t NH = g.n_head;   // v0.3.5 V1.2: the kept rows' rope_pos_dev stride (the window's pos_dev_ Q block is row-major NH)
     const StreamStateBytes& sb = states_->bytes();
     // M11-A1 (M8 S2 b7014a4c law): n_keep ALWAYS rides the synchronous 4-byte upload ahead of cudaGraphLaunch.
     // M8 dbg9/dbg12 proved same-stream async H2D / captured memcpy nodes can race against graph kernel reads on ms01.
@@ -1697,7 +1719,13 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
                 const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
                 sk::native_qsa_indexer_append(raw + (size_t) j * ID,
                                               step_dev_ + (size_t) (first_row + j) * sk::kStepCount + sk::kStepPos, 0,
-                                              ikn_w, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
+                                              ikn_w, EPS, ib, sh_, sx.max_cells, rope_, (void*) s,
+                                              // v0.3.5 V1.1/V1.2: the kept rows' rotary positions ride the window's
+                                              // pos_dev_ Q block (begin_window staged cell + mrope_delta there);
+                                              // delta 0 staged exactly the cells, so the pure-text commit is bit-
+                                              // identical and the buffer is the window's own staging, valid through
+                                              // this commit (begin_window has not been called again).
+                                              pos_dev_ + (size_t) (first_row + j) * NH);
                 ++st_.spec_replay_rows;
             }
         }
@@ -2885,14 +2913,17 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             sr[sk::kStepNBid] = 0;
             sr[sk::kStepWidth] = (int32_t) (r.pos + 1);
         }
-        for (int64_t h = 0; h < NH; ++h) h_pos_[(size_t) t * NH + h] = (int32_t) r.pos;
+        // v0.3.5 V1.2: the three h_pos_ blocks carry ROTARY positions (cell + mrope_delta); h_step_ above keeps
+        // naming KV cells.  mrope_delta 0 (every pure-text stream) stages exactly what 0.3.4 staged.
+        const int32_t rope_pos = (int32_t) (r.pos + c.mrope_delta);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[(size_t) t * NH + h] = rope_pos;
         // §334-B2 BUG 1: the K block of h_pos_ starts at MT_*NH, not MT_*NKV (the buffer is pinned as
         // MT_*(NH+NKV+IQ) and the uploads below read h_pos_+MT_*NH for pos_k and h_pos_+MT_*(NH+NKV) for the
         // indexer heads - verify.cpp:3060 uses the same MT_*NH base).  With MT_*NKV the K positions were never
         // written at all (pos_k stayed zero, so every n>1 window RoPE-rotated K at position 0) and the writes
         // landed inside the Q block, clobbering the Q positions of rows t>=2.
-        for (int64_t h = 0; h < NKV; ++h) h_pos_[(size_t) MT_ * NH + t * NKV + h] = (int32_t) r.pos;
-        for (int64_t h = 0; h < IQ; ++h) h_pos_[(size_t) MT_ * (NH + NKV) + t * IQ + h] = (int32_t) r.pos;
+        for (int64_t h = 0; h < NKV; ++h) h_pos_[(size_t) MT_ * NH + t * NKV + h] = rope_pos;
+        for (int64_t h = 0; h < IQ; ++h) h_pos_[(size_t) MT_ * (NH + NKV) + t * IQ + h] = rope_pos;
         // The PLE token window advances before the stage: prev = the two tokens behind this one.  The row is
         // staged into the window's ple_ buffer (the Verifier's ple_ + t*N), the gather being the shipped
         // ple_issue_token + ple_finish_token pair (layer.cpp, transcribed: ngram_rows + table issue/collect).
@@ -3659,7 +3690,11 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             if (has_idx) {
                 const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
                 sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
-                                              (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
+                                              (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s,
+                                              // v0.3.5 V1.1/V1.2: the decode row's rotary position from the staged
+                                              // pos_dev_ Q block (row t, the NH stride begin_window uploaded at);
+                                              // delta 0 staged the cells, so the pure-text decode is bit-identical.
+                                              pos_dev_ + (size_t) t * NH);
                 sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_dev_ + t * sk::kStepCount,
                                      1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
                 sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,
@@ -4764,6 +4799,7 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
     std::memcpy(c.ple_prev, p, sizeof c.ple_prev);
     p += sizeof c.ple_prev;
     c.pos_next = saved_pos;
+    c.mrope_delta = 0;   // v0.3.5 V1.2: the saved block carries no delta (its layout is frozen), so an adopted stream restarts pure-text; persisting a stream's delta across parks is a later lane
     // §334-B3 root cause item 2 (msg_1705c439e7dc): the sync above is not enough.  host_src is a pinned
     // cudaHostAlloc block and these copies issue on the legacy default stream, while the window kernels run on
     // E.ex.stream() (cudaStreamNonBlocking) - so the copies return asynchronously against the stream that is
