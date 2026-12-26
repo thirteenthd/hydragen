@@ -1283,9 +1283,9 @@ static void test_m6_hg_env() {
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=0 disables F5");
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.3.3): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.3.4): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.3", "HYDRAGEN_VERSION is the v0.3.3 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.4", "HYDRAGEN_VERSION is the v0.3.4 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -10694,6 +10694,135 @@ static void test_mtp_transcript_and_ring_continuity() {
     }
 }
 
+// v0.3.4 C7(3): offline pure-predicate test for GDN fp32 scratch allocation mode and bind-retry outcome,
+// plus a GPU-arm bind_stream / unbind_stream VMM round-trip (compile-PENDING; runs at Stage 4).
+static void test_c7_gdn_scratch_policy() {
+    using hydragen::BindRetryAction;
+    using hydragen::GdnScratchAlloc;
+    using hydragen::V2GdnScratch;
+    const int f0 = g_failures;
+
+    const int64_t s = kCompiledGeometry.ssm_state_size;
+    const int64_t hv = kCompiledGeometry.ssm_v_heads;
+    const int64_t floats_per_layer = s * hv * s;
+    const int64_t n_gdn = kCompiledGeometry.n_layers - kCompiledGeometry.n_qsa_layers();
+    const size_t expected_bytes = (size_t) floats_per_layer * (size_t) n_gdn * 4u;
+
+    CHECK(V2GdnScratch::alloc_mode(true, n_gdn, floats_per_layer, true) == GdnScratchAlloc::kVmm,
+          "gdn_bf16 with vmm_available must choose VMM");
+    CHECK(V2GdnScratch::alloc_mode(true, n_gdn, floats_per_layer, false) == GdnScratchAlloc::kCudaMalloc,
+          "gdn_bf16 without vmm_available must fall back to cudaMalloc");
+    CHECK(V2GdnScratch::alloc_mode(false, n_gdn, floats_per_layer, true) == GdnScratchAlloc::kNone,
+          "Mode A (gdn_bf16=false) must allocate no scratch");
+    CHECK(V2GdnScratch::alloc_mode(true, 0, floats_per_layer, true) == GdnScratchAlloc::kNone,
+          "n_gdn==0 must allocate no scratch");
+    CHECK(V2GdnScratch::alloc_mode(true, n_gdn, 0, false) == GdnScratchAlloc::kNone,
+          "state_floats_per_layer==0 must allocate no scratch");
+
+    // Worst-case scratch at kCompiledGeometry (Flash-Next default: 36 GDN layers * 128 * 48 * 128 * 4 B = 108.0 MiB;
+    // compare against the 126.5 MiB field failure).
+    CHECK(V2GdnScratch::scratch_bytes(floats_per_layer, n_gdn) == expected_bytes,
+          "scratch_bytes mismatch: got %zu expected %zu",
+          V2GdnScratch::scratch_bytes(floats_per_layer, n_gdn), expected_bytes);
+    CHECK(V2GdnScratch::scratch_bytes(0, n_gdn) == 0u && V2GdnScratch::scratch_bytes(floats_per_layer, 0) == 0u,
+          "non-positive scratch dimensions must yield 0 bytes");
+
+    CHECK(V2GdnScratch::bind_outcome(true, false) == BindRetryAction::kOk,
+          "first bind success must return kOk");
+    CHECK(V2GdnScratch::bind_outcome(false, true) == BindRetryAction::kReclaimAndRetry,
+          "failed first bind with successful retry must classify as reclaim-and-retry");
+    CHECK(V2GdnScratch::bind_outcome(false, false) == BindRetryAction::kOverloaded,
+          "failed first bind and failed retry must classify as OVERLOADED");
+    CHECK(V2GdnScratch::should_evict_cached(0), "idle engine must allow evicting unpinned cached KV on bind retry");
+    CHECK(!V2GdnScratch::should_evict_cached(1), "active peer slot must block evicting cached KV on bind retry");
+    CHECK(V2GdnScratch::kBindRetryHeadroomBytes == ((512ll + 256ll) << 20),
+          "bind-retry headroom floor must stay 768 MiB");
+
+    if (g_failures == f0) {
+        OK("c7 gdn scratch policy: alloc_mode (VMM / cudaMalloc fallback / none), scratch_bytes=%.1f MiB (%zu B), "
+           "bind_outcome (ok / reclaim-retry / OVERLOADED)",
+           (double) expected_bytes / (1024.0 * 1024.0), expected_bytes);
+    }
+}
+
+// compile-PENDING GPU-arm subtest (Stage 4): bind_stream / unbind_stream round-trip with gdn_bf16=true
+// and zero VMM chunk / VramPool leaks.
+static void test_c7_gdn_vmm_roundtrip() {
+    const int f0 = g_failures;
+    std::error_code ec;
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "hydragen_c7_gdn_vmm_test";
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+    const std::filesystem::path gguf_path = tmp / "c7_qwen4_synth.gguf";
+
+    m10b_synth::CpuModel ref;
+    CHECK(m10b_synth::build_synth_model(gguf_path, false, ref, false), "c7 vmm: build_synth_model");
+    ModelCore mc;
+    ModelCore::Config mcfg;
+    mcfg.native_shards = {gguf_path.string()};
+    mcfg.threads = 4;
+    mcfg.include_ple_key = false;
+    mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+    std::string err;
+    CHECK(mc.open(mcfg, err), "c7 vmm: ModelCore::open failed: %s", err.c_str());
+    if (!mc.loaded()) {
+        std::filesystem::remove_all(tmp, ec);
+        return;
+    }
+
+    const auto& g = mc.geometry();
+    VramPool pool;
+    CHECK(pool.open(128ll << 20, 0, err), "c7 vmm: VramPool::open: %s", err.c_str());
+    const KvPageGeometry geo = KvPageGeometry::for_model(g, 64, err);
+    CHECK(err.empty(), "c7 vmm: KvPageGeometry::for_model: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 64, err), "c7 vmm: PagedKvPool::open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(g, pool, err, true), "c7 vmm: StreamStatePool::open: %s", err.c_str());
+
+    CompositionHook hook;
+    CompositionHook::Config hcfg;
+    hcfg.max_cells = 512;
+    hcfg.gdn_bf16 = true;
+    hcfg.use_hits = false;
+    hcfg.pool_threads = 4;
+    hcfg.native_gguf = gguf_path.string();
+    CHECK(hook.open(mc, kv, states, hcfg, err), "c7 vmm: CompositionHook::open: %s", err.c_str());
+
+    (void) cudaGetLastError();
+    CHECK(hook.bind_stream(0, {}, err), "c7 vmm: warmup bind_stream: %s", err.c_str());
+    hook.unbind_stream(0);
+    size_t free_warm = 0, total_b = 0;
+    const bool have_mem = (cudaMemGetInfo(&free_warm, &total_b) == cudaSuccess);
+
+    for (int iter = 0; iter < 4; ++iter) {
+        CHECK(hook.bind_stream(100 + iter, {}, err), "c7 vmm: bind_stream iter=%d: %s", iter, err.c_str());
+        hook.unbind_stream(100 + iter);
+    }
+    const cudaError_t le = cudaGetLastError();
+    CHECK(le == cudaSuccess, "c7 vmm: sticky CUDA error after round-trips: %s (%d)",
+          cudaGetErrorString(le), (int) le);
+    size_t free_after = 0;
+    if (have_mem && cudaMemGetInfo(&free_after, &total_b) == cudaSuccess) {
+        CHECK(free_after >= free_warm,
+              "c7 vmm: free VRAM shrank across bind/unbind round-trips (%zu -> %zu, delta %lld B)",
+              free_warm, free_after, (long long) free_after - (long long) free_warm);
+    }
+    CHECK(pool.leak_count() == 0, "c7 vmm: VramPool leak_count=%lld", (long long) pool.leak_count());
+
+    hook.close();
+    CHECK(states.close() == 0, "c7 vmm: StreamStatePool leaks");
+    CHECK(kv.close() == 0, "c7 vmm: PagedKvPool leaks");
+    CHECK(pool.leak_count() == 0, "c7 vmm: post-close VramPool leak_count=%lld", (long long) pool.leak_count());
+    pool.close();
+    mc.close();
+    std::filesystem::remove_all(tmp, ec);
+    if (g_failures == f0) {
+        OK("c7 gdn vmm round-trip: gdn_bf16=true bind/unbind (vmm=%d) leaves zero leaks and cudaSuccess",
+           (int) strata::core::vmm_available());
+    }
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -10758,6 +10887,8 @@ int unit_tests() {
     test_hybrid_neural_choice();   // v0.3.3 Stage B 4b: the hybrid's neural-member choice (pure CPU)
     test_mtp_stream_double_free();  // v0.3.3 Stage B Round 5: Defect 1 double cudaFree guard
     test_mtp_transcript_and_ring_continuity();  // v0.3.3 Stage B Round 5: Defects 2a-d & 3 guard
+    test_c7_gdn_scratch_policy();   // v0.3.4 C7(3): GDN scratch alloc/retry predicates (pure CPU)
+    test_c7_gdn_vmm_roundtrip();    // v0.3.4 C7(3): gdn_bf16=true VMM bind/unbind round-trip (compile-PENDING)
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
