@@ -465,6 +465,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "CMake build:"
   printf '  %q' "${CMAKE_BUILD_CMD[@]}"; echo
   echo "Service active: $SVC_ACTIVE (would_restart=$(( SVC_ACTIVE == 1 && NO_RESTART == 0 ? 1 : 0 )))"
+  clear_stale_strata_alias              # C4.3: the dry run must show the alias scrub a real run would do
   exit 0
 fi
 
@@ -508,6 +509,8 @@ if ! try_update_prebuilt "$REPO_DIR/.venv/bin/python"; then
   [ -x "$BIN" ] || { echo "update.sh: build completed but $BIN is missing" >&2; exit 1; }
   echo "update.sh: Built $BIN successfully."
 fi
+
+clear_stale_strata_alias              # C4.3: a normal upgrade must scrub the pre-v0.3.4 alias too, not just --reconfigure
 
 # ------------------------------------------------------------------ atomic restart & /health gate
 if [ "$SVC_ACTIVE" -eq 1 ] && [ "$NO_RESTART" -eq 0 ]; then
