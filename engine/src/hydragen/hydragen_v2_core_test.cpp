@@ -10949,6 +10949,80 @@ static void test_c10a_kv_pressure_policy() {
     }
 }
 
+// v0.3.4 C10b (compile-PENDING): offline unit coverage for the single-terminator wire law.
+// Mirrors emit_slot_err and end_slot's do_announce gate without a fake Engine (same pattern as C10a).
+struct C10bWireDecision {
+    bool err_to_stdout = false;
+    bool err_to_stderr = false;
+    bool sets_ctl_err_sent = false;
+    bool emit_done = false;
+    bool emit_bdone = false;
+};
+
+static C10bWireDecision c10b_wire_decision(bool solo, bool admission_done, bool ctl_err_sent_in,
+                                           bool announce, bool err_emitted) {
+    C10bWireDecision d;
+    bool ctl_err_sent = ctl_err_sent_in;
+    if (err_emitted) {
+        if (solo || !admission_done) {
+            d.err_to_stdout = true;
+            ctl_err_sent = true;
+            d.sets_ctl_err_sent = true;
+        } else {
+            d.err_to_stderr = true;
+        }
+    }
+    const bool do_announce = announce && !ctl_err_sent;
+    d.emit_done = solo && do_announce;
+    d.emit_bdone = !solo && do_announce;
+    return d;
+}
+
+static void test_c10b_wire_terminator_law() {
+    std::printf("[c10b wire_terminator_law]\n");
+    const int f0 = g_failures;
+
+    for (int mask = 0; mask < 32; ++mask) {
+        const bool solo = (mask & 1) != 0;
+        const bool admission_done = (mask & 2) != 0;
+        const bool ctl_err_sent_in = (mask & 4) != 0;
+        const bool announce = (mask & 8) != 0;
+        const bool err_emitted = (mask & 16) != 0;
+        const C10bWireDecision d =
+            c10b_wire_decision(solo, admission_done, ctl_err_sent_in, announce, err_emitted);
+
+        CHECK(!(d.emit_done && d.emit_bdone), "mask=%d must not emit both DONE and BDONE", mask);
+        CHECK(!(d.err_to_stdout && d.err_to_stderr), "mask=%d must not route ERR to both streams", mask);
+        CHECK(!(d.err_to_stdout && (d.emit_done || d.emit_bdone)),
+              "mask=%d stdout ERR must suppress DONE/BDONE", mask);
+        CHECK(!(ctl_err_sent_in && (d.emit_done || d.emit_bdone)),
+              "mask=%d prior ctl_err_sent must suppress DONE/BDONE", mask);
+
+        if (err_emitted && !solo && admission_done) {
+            CHECK(d.err_to_stderr && !d.sets_ctl_err_sent,
+                  "mask=%d admitted batch slot ERR must go to stderr without setting ctl_err_sent", mask);
+            CHECK(d.emit_bdone == (announce && !ctl_err_sent_in),
+                  "mask=%d admitted batch slot BDONE must follow announce && !ctl_err_sent_in", mask);
+        }
+        if (err_emitted && (solo || !admission_done)) {
+            CHECK(d.err_to_stdout && d.sets_ctl_err_sent && !d.emit_done && !d.emit_bdone,
+                  "mask=%d solo/unadmitted ERR must go to stdout and suppress terminator", mask);
+        }
+        if (!err_emitted) {
+            CHECK(!d.err_to_stdout && !d.err_to_stderr && !d.sets_ctl_err_sent,
+                  "mask=%d no-error case must not emit ERR", mask);
+            const bool want_term = announce && !ctl_err_sent_in;
+            CHECK(d.emit_done == (solo && want_term) && d.emit_bdone == (!solo && want_term),
+                  "mask=%d no-error terminator mismatch", mask);
+        }
+    }
+
+    if (g_failures == f0) {
+        OK("c10b wire terminator law: (solo, admission_done, ctl_err_sent, announce, err) -> "
+           "channel and single-terminator matrix (32 states)");
+    }
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -11016,6 +11090,7 @@ int unit_tests() {
     test_c7_gdn_scratch_policy();   // v0.3.4 C7(3): GDN scratch alloc/retry predicates (pure CPU)
     test_c7_gdn_vmm_roundtrip();    // v0.3.4 C7(3): gdn_bf16=true VMM bind/unbind round-trip (compile-PENDING)
     test_c10a_kv_pressure_policy(); // v0.3.4 C10a: staged reclaim ladder + claim_page unwind accounting (compile-PENDING)
+    test_c10b_wire_terminator_law(); // v0.3.4 C10b: single-terminator wire law (compile-PENDING)
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
