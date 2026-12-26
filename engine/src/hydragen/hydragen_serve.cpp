@@ -3826,8 +3826,8 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
                              (long long) want_open, rerr.c_str());
                 std::fflush(stderr);
                 trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
-                std::printf("ERR OVERLOADED bulk headroom (bulk open)\n");
-                std::fflush(stdout);
+                std::fprintf(stderr, "ERR OVERLOADED bulk headroom (bulk open)\n");
+                std::fflush(stderr);
                 ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                 for (Slot* r : pend) r->co_staged = false;
                 return false;
@@ -4678,7 +4678,7 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
         // captures its (nB, layer) keys on stream B, never at the same time.
         ++E.pp_capture_serial;
         if (!E.hook.begin_window(rowsA, sA, E.err)) {
-            std::printf("ERR pp begin_window A: %s\n", E.err.c_str()); return false; }
+            std::fprintf(stderr, "ERR pp begin_window A: %s\n", E.err.c_str()); return false; }
         for (int l = 0; l < L; ++l) {
             E.hook.execute(l, tbl, sA);
             if (!E.hook.all_resident(l)) {
@@ -4690,10 +4690,10 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
             }
         }
         if (!E.hook.finish_window(rowsA, sA, E.err)) {
-            std::printf("ERR pp finish_window A: %s\n", E.err.c_str()); return false; }
-        if (cudaStreamSynchronize(sA) != cudaSuccess) { std::printf("ERR pp sync A\n"); return false; }
+            std::fprintf(stderr, "ERR pp finish_window A: %s\n", E.err.c_str()); return false; }
+        if (cudaStreamSynchronize(sA) != cudaSuccess) { std::fprintf(stderr, "ERR pp sync A\n"); return false; }
         if (!E.hook_b.begin_window(rowsB, sB, E.err)) {
-            std::printf("ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
+            std::fprintf(stderr, "ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
         for (int l = 0; l < L; ++l) {
             E.hook_b.execute(l, tbl, sB);
             if (!E.hook_b.all_resident(l)) {
@@ -4705,21 +4705,21 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
             }
         }
         if (!E.hook_b.finish_window(rowsB, sB, E.err)) {
-            std::printf("ERR pp finish_window B: %s\n", E.err.c_str()); return false; }
-        if (cudaStreamSynchronize(sB) != cudaSuccess) { std::printf("ERR pp sync B\n"); return false; }
+            std::fprintf(stderr, "ERR pp finish_window B: %s\n", E.err.c_str()); return false; }
+        if (cudaStreamSynchronize(sB) != cudaSuccess) { std::fprintf(stderr, "ERR pp sync B\n"); return false; }
     } else {
         // The ping-pong itself: both begin_window calls first (they upload per-window state and gather the
         // indexer on their own streams), then the layer-by-layer interleave.
         const bool res_published = E.hook.residency_async_pending();
         if (!E.hook.begin_window(rowsA, sA, E.err)) {
-            std::printf("ERR pp begin_window A: %s\n", E.err.c_str()); return false; }
+            std::fprintf(stderr, "ERR pp begin_window A: %s\n", E.err.c_str()); return false; }
         // (b) A's begin_window polls the async publish at its front: if a pending batch went in, the
         // incoming slots are now in the table and lane B's view must reload before it plans a single layer.
         if (res_published && !E.hook.residency_async_pending()) {
             E.hook_b.refresh_residency(); ++E.pp_res_refreshes;
         }
         if (!E.hook_b.begin_window(rowsB, sB, E.err)) {
-            std::printf("ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
+            std::fprintf(stderr, "ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
         E.hook.execute(0, tbl, sA);
         E.hook_b.execute(0, tbl, sB);
         hg_query_take(cudaStreamQuery(sA)); hg_query_take(cudaStreamQuery(sB));   // the capture law in code
@@ -4743,12 +4743,12 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
         }
         // The epilogue order is the residency law: B first, event, then A's epoch.
         if (!E.hook_b.finish_window(rowsB, sB, E.err)) {
-            std::printf("ERR pp finish_window B: %s\n", E.err.c_str()); return false; }
+            std::fprintf(stderr, "ERR pp finish_window B: %s\n", E.err.c_str()); return false; }
         cudaEventRecord(E.pp_ev_b_done_, sB);
         cudaStreamWaitEvent(sA, E.pp_ev_b_done_, 0);
         if (!E.hook.finish_window(rowsA, sA, E.err)) {
-            std::printf("ERR pp finish_window A: %s\n", E.err.c_str()); return false; }
-        if (cudaStreamSynchronize(sA) != cudaSuccess) { std::printf("ERR pp sync A\n"); return false; }
+            std::fprintf(stderr, "ERR pp finish_window A: %s\n", E.err.c_str()); return false; }
+        if (cudaStreamSynchronize(sA) != cudaSuccess) { std::fprintf(stderr, "ERR pp sync A\n"); return false; }
         // (a) A's finish_window is where the single ResidencyService fires its epoch (or launches a swap
         // batch): whenever the epoch/swaps counters moved or an async batch is in flight, lane B reloads.
         const auto& hs = E.hook.stats();
@@ -4759,7 +4759,7 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
         E.pp_last_epochs = hs.res_epochs; E.pp_last_swaps = hs.res_swaps;
     }
     if (E.hook.failed() || E.hook_b.failed()) {
-        std::printf("ERR pp hook: %s\n", E.hook.failed() ? E.hook.error().c_str()
+        std::fprintf(stderr, "ERR pp hook: %s\n", E.hook.failed() ? E.hook.error().c_str()
                                                          : E.hook_b.error().c_str());
         return false;
     }
