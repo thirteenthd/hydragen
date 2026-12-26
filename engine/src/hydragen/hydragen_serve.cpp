@@ -2943,7 +2943,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         if (rq.slot < 0 || rq.slot >= (int) E.slots.size()) {
             trace_in("out BADM slot-out-of-range", line);
             // §349 (ruling 360): a BCO line skips staging silently - no stdout token, no counter.
-            if (v2_line_may_reply(rq.co)) { std::printf("BADM %d 1\n", rq.slot); std::fflush(stdout); ++E.refused; }
+            if (v2_line_may_reply(rq.co)) { std::printf("ERR BGEN: no such free slot %d (--batch %zu)\n", rq.slot, E.slots.size()); std::fflush(stdout); ++E.refused; }
             return true;
         }
         if (E.slots[(size_t) rq.slot].active) {
@@ -2972,7 +2972,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             trace_in("out BADM slot-busy", line);
             // §349 (ruling 360): a BCO arriving on a busy slot is skipped silently.  The follower's BGEN for
             // the same prompt arrives moments later and evaluates this gate with its one matched reply.
-            if (v2_line_may_reply(rq.co)) { std::printf("BADM %d 1\n", rq.slot); std::fflush(stdout); ++E.refused; }
+            if (v2_line_may_reply(rq.co)) { std::printf("ERR BGEN: slot %d is busy (--batch %zu)\n", rq.slot, E.slots.size()); std::fflush(stdout); ++E.refused; }
             return true;
         }
         slot = rq.slot;
