@@ -3591,9 +3591,9 @@ bool co_deferred(const Engine& E, const Slot& r) {
 // §349 M3-3 (ruling 360): `announce` is v2_wave_may_announce() for the wave this chunk belongs to.  A
 // coalesce wave's stdout tokens are replies, and a wave whose pending slots are ALL BCO holds has no reader
 // waiting for one: an unsolicited ERR there shifts server.py's _control() reader by one message and the
-// protocol desyncs exactly as in handle_line.  When announce is false the same text goes to stderr instead, so
+// protocol desyncs exactly as in handle_line.  When reader_slot is null the same text goes to stderr instead, so
 // the fault stays visible in the log without entering the paired channel.
-bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& takes, bool announce) {
+bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& takes, Slot* reader_slot) {
     const int64_t pt = E.geo.page_tokens;
     std::vector<CompositionHook::BulkSegment> bs;
     for (size_t i = 0; i < chunk.size(); ++i) {
@@ -3606,8 +3606,8 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         // fault: fail the wave loudly rather than read the slack.
         const int64_t bound = ((r.prompt_tokens - 1) / pt) * pt;
         if (takes[i] <= 0 || takes[i] % pt || r.pos + takes[i] > bound) {
-            if (announce) {
-                emit_slot_err(E, r, "co_chunk: slot %lld take %lld from pos %lld crosses boundary %lld",
+            if (reader_slot) {
+                emit_slot_err(E, *reader_slot, "co_chunk: slot %lld take %lld from pos %lld crosses boundary %lld",
                               (long long) r.id, (long long) takes[i], (long long) r.pos, (long long) bound);
             } else {
                 std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): co_chunk: slot %lld "
@@ -3631,8 +3631,8 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
                 if (pg == kNoPage) {
                     r.cur.clear();
                     trace_in("out ERR pool refused a KV page (coalesce)", "");
-                    if (announce) {
-                        emit_slot_err(E, r, "OVERLOADED the pool refused a KV page");
+                    if (reader_slot) {
+                        emit_slot_err(E, *reader_slot, "OVERLOADED the pool refused a KV page");
                     } else {   // §349 (ruling 360): no reader in an all-co_hold wave; keep it in stderr
                         std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): "
                                              "ERR OVERLOADED the pool refused a KV page\n");
@@ -3644,8 +3644,8 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
                 r.held_new.push_back(pg);
             }
         if (!push_tables(E, r)) {
-            if (announce) {
-                emit_slot_err(E, r, "tables: %s", E.err.c_str());
+            if (reader_slot) {
+                emit_slot_err(E, *reader_slot, "tables: %s", E.err.c_str());
             } else {   // §349 (ruling 360)
                 std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): ERR tables: %s\n",
                              E.err.c_str());
@@ -3661,16 +3661,8 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         bs.push_back(sg);
     }
     if (!E.hook.bulk_prefill_multi(bs, E.ex.stream(), E.err)) {
-        if (announce) {
-            Slot* err_slot = nullptr;
-            for (Slot* s : chunk) if (!s->co_hold) { err_slot = s; break; }
-            if (err_slot) {
-                emit_slot_err(E, *err_slot, "bulk_prefill_multi: %s", E.err.c_str());
-            } else {
-                std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): "
-                                     "ERR bulk_prefill_multi: %s\n", E.err.c_str());
-                std::fflush(stderr);
-            }
+        if (reader_slot) {
+            emit_slot_err(E, *reader_slot, "bulk_prefill_multi: %s", E.err.c_str());
         } else {   // §349 (ruling 360)
             std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): "
                                  "ERR bulk_prefill_multi: %s\n", E.err.c_str());
@@ -3709,8 +3701,8 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         // of the wave allocates.  Returns 0 and changes nothing when the switch is off.
         const int64_t basin_moved = basin_spill(E, r);
         if ((any_dedup || basin_moved > 0) && !push_tables(E, r)) {
-            if (announce) {
-                emit_slot_err(E, r, "tables: %s", E.err.c_str());
+            if (reader_slot) {
+                emit_slot_err(E, *reader_slot, "tables: %s", E.err.c_str());
             } else {   // §349 (ruling 360)
                 std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): ERR tables: %s\n",
                              E.err.c_str());
@@ -3761,6 +3753,11 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     int n_co_hold = 0;
     for (Slot* r : pend) if (r->co_hold) ++n_co_hold;
     const bool announce = v2_wave_may_announce((int) pend.size(), n_co_hold);
+    // C10b: which slot of this wave, if any, has a client blocked reading stdout?  A co_hold (BCO) slot has no
+    // reader of its own, so an ERR raised for ANY member of the wave must be charged to that lead slot: it is the
+    // only way the waiting client sees a terminator, and ctl_err_sent must land on the slot that suppresses it.
+    Slot* reader_slot = nullptr;
+    if (announce) for (Slot* r : pend) if (!r->co_hold) { reader_slot = r; break; }
     // ---- one open for the wave.  The width is asked for the whole pending total; the 12 GB fit retry
     // inside bulk_open may grant less, and the packing below adapts to the granted width.
     int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, total_need));
@@ -3828,8 +3825,12 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
                              (long long) want_open, rerr.c_str());
                 std::fflush(stderr);
                 trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
-                std::fprintf(stderr, "ERR OVERLOADED bulk headroom (bulk open)\n");
-                std::fflush(stderr);
+                if (reader_slot) {
+                    emit_slot_err(E, *reader_slot, "OVERLOADED bulk headroom (bulk open)");
+                } else {   // §349 (ruling 360): an all-co_hold wave has no reader on stdout
+                    std::fprintf(stderr, "ERR OVERLOADED bulk headroom (bulk open)\n");
+                    std::fflush(stderr);
+                }
                 ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                 for (Slot* r : pend) r->co_staged = false;
                 return false;
@@ -3872,7 +3873,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         for (const auto& c : pl.leader_prefix) {
             std::vector<Slot*> one{ pend[(size_t) c.seg[0]] };
             const double pr_l0 = pd ? now_ms() : 0.0;
-            if (!co_chunk(E, one, c.take, announce)) return false;
+            if (!co_chunk(E, one, c.take, reader_slot)) return false;
             if (pd) L->pr_chunks += now_ms() - pr_l0;
         }
         if (L->pos == lend && !L->keys.empty()) {
@@ -3915,7 +3916,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         std::vector<Slot*> chunk;
         for (int si : c.seg) chunk.push_back(pend[(size_t) si]);
         const double pr_l0 = pd ? now_ms() : 0.0;
-        if (!co_chunk(E, chunk, c.take, announce)) return false;
+        if (!co_chunk(E, chunk, c.take, reader_slot)) return false;
         const double chunk_ms = pd ? now_ms() - pr_l0 : 0.0;
         if (pd) for (Slot* r : chunk) r->pr_chunks += chunk_ms;   // a shared chunk's wall belongs to every member
         if (chunk.size() >= 2) {
@@ -5050,10 +5051,9 @@ bool run_window(Engine& E) {
         }
     }
     WideBatchExecutor::Stats st;
-    if (pp) {
-        if (!run_window_pingpong(E, wrows, nA, st.ms_window)) return false;
-    } else {
-    StepBatch batch; batch.rows = srows;
+    // C10b: defined before the ping-pong branch so a ping-pong failure can use it as well.  A window whose rows
+    // include a BGEN row that was never admitted has a client blocked in _control() waiting for a terminator on
+    // stdout; without this the ping-pong path returned false with no line on that channel and hung it for 300 s.
     auto emit_win_err = [&](const char* fmt, const char* msg) {
         Slot* target = nullptr;
         for (const auto& w : wrows) {
@@ -5070,6 +5070,13 @@ bool run_window(Engine& E) {
             std::fflush(stderr);
         }
     };
+    if (pp) {
+        if (!run_window_pingpong(E, wrows, nA, st.ms_window)) {
+            emit_win_err("pingpong: %s", E.err.empty() ? "window failed" : E.err.c_str());
+            return false;
+        }
+    } else {
+    StepBatch batch; batch.rows = srows;
     if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) {
         emit_win_err("begin_window: %s", E.err.c_str()); return false;
     }
