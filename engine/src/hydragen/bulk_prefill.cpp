@@ -1976,16 +1976,23 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     MropeGuard mrope_guard(s);
     const int64_t RB = sh_.idx_block > 0 ? (int64_t) sh_.idx_block : 1;
     bool mrope_table_mode = false;
-    // v0.3.5 V1 (the Architect's public-API ruling): one span of the caller's descriptor, resolved onto one
-    // segment's rows.  The descriptor may describe a whole prompt that runs over several chunks, so a span this
-    // chunk does not cover is skipped here (the chunk that covers it stages it, and its rotary advance already
-    // rode the stream's mrope_delta), while a span this chunk covers only PARTLY is a refusal: half an image in
-    // one chunk and half in the next has neither a legal rotary triple nor a legal embedding block.
+    // v0.3.5 V1 (the Architect's public-API ruling) + the chunk-split fixup: one slice of one span of the
+    // caller's descriptor, resolved onto one segment's rows.  The descriptor may describe a whole prompt that
+    // runs over several chunks, so a slice lying wholly in another chunk is skipped here (that chunk stages
+    // it), while a slice straddling this chunk's boundary is a refusal: the caller declares one span per chunk
+    // with a patch_start slice of the image.  row0 is the SLICE's first row inside this segment, so segment row
+    // t carries grid index patch_start + (t - row0), and the image's own cell - the rotary base every patch of
+    // it shares - is sg.pos0 + row0 - patch_start.  A completed block's base cell can name a negative row
+    // (cell_b = RB * b just below sg.pos0, t in [-(RB-1), -1]): when patch_start + t >= row0 that cell lies
+    // inside this same image in the chunk that staged it earlier, and the triple built here agrees with the
+    // triple that chunk staged for it.  Only a span completing its grid (patch_start + n_rows == t*h*w) moves
+    // the stream's rotary delta.
     struct MappedSpan {
-        int64_t row0 = 0;                    ///< the span's first row inside this segment
-        int64_t n_rows = 0;                  ///< its cells, = t*h*w from the descriptor's grid
+        int64_t row0 = 0;                    ///< the slice's first row inside this segment
+        int64_t n_rows = 0;                  ///< its staged cells (the validated eff_rows of the slice, > 0)
+        int64_t patch_start = 0;             ///< the grid index the slice starts at (0: whole image)
         int64_t t = 0, h = 0, w = 0;         ///< the vision reader's grid (the mtmd law's (t, h, w))
-        const float* host_emb = nullptr;     ///< the caller-owned embedding, [n_rows][N]
+        const float* host_emb = nullptr;     ///< the caller-owned embedding, the slice's [n_rows][N] rows
     };
     std::vector<std::vector<MappedSpan>> mspans(segs.size());
     for (size_t si = 0; si < segs.size(); ++si) {
@@ -1996,17 +2003,25 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         if (sg.mrope_base_cell < 0 || sg.mrope_span_cells < 0) {
             err = "bulk_prefill: a vision chunk declares a negative base_cell or span_cells"; return false;
         }
-        int64_t cov_cur = sg.mrope_base_cell;   // the descriptor is sorted: the cells it has covered so far
+        int64_t cov_cur = sg.mrope_base_cell;   // the descriptor is sorted: the cells its slices have covered
         for (int64_t k = 0; k < sg.n_img_spans; ++k) {
             const ImagePatchSpan& sp = sg.img_spans[k];
             const int64_t t = sg.mrope_thw[3 * k], h = sg.mrope_thw[3 * k + 1], w = sg.mrope_thw[3 * k + 2];
-            if (sp.seg_off < 0 || sp.n_rows <= 0 || sp.host_emb == nullptr || t <= 0 || h <= 0 || w <= 0 ||
-                t * h * w != sp.n_rows) {
+            const int64_t grid = (t > 0 && h > 0 && w > 0) ? t * h * w : 0;
+            if (sp.seg_off < 0 || sp.n_rows < 0 || sp.host_emb == nullptr || grid <= 0 ||
+                sp.patch_start < 0 || sp.patch_start >= grid) {
                 err = "bulk_prefill: an image span is missing its embedding, has a (t, h, w) entry that is not "
-                      "positive, or a row count that is not the grid's t*h*w";
+                      "positive, or a patch_start outside its grid";
                 return false;
             }
-            const int64_t b = sg.mrope_base_cell + sp.seg_off, e = b + sp.n_rows;
+            // the slice's cells: n_rows, or every grid row from patch_start when the caller declares 0.
+            const int64_t eff = sp.n_rows > 0 ? sp.n_rows : grid - sp.patch_start;
+            if (eff <= 0 || sp.patch_start + eff > grid) {
+                err = "bulk_prefill: an image span's row count runs past its grid (patch_start + n_rows must "
+                      "stay within t*h*w)";
+                return false;
+            }
+            const int64_t b = sg.mrope_base_cell + sp.seg_off, e = b + eff;   // the cells THIS slice covers
             if (b < cov_cur) {
                 err = "bulk_prefill: an image span is out of row order or overlaps the span before it";
                 return false;
@@ -2016,13 +2031,23 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 return false;
             }
             cov_cur = e;
-            if (e <= sg.pos0 || b >= sg.pos0 + sg.n) continue;   // another chunk's image: nothing to stage here
+            if (e <= sg.pos0 || b >= sg.pos0 + sg.n) continue;   // another chunk's slice: nothing to stage here
             if (b < sg.pos0 || e > sg.pos0 + sg.n) {
-                err = "bulk_prefill: an image span starts before this chunk's first cell or runs past its last "
-                      "cell - split the prompt at its image span boundaries";
+                err = "bulk_prefill: an image span slice starts before this chunk's first cell or runs past its "
+                      "last cell - declare one span per chunk with a patch_start slice of the image";
                 return false;
             }
-            mspans[si].push_back(MappedSpan{ b - sg.pos0, sp.n_rows, t, h, w, sp.host_emb });
+            if (sp.patch_start > 0 && b != sg.pos0) {
+                err = "bulk_prefill: an image span continuing from an earlier chunk must start its slice at "
+                      "this chunk's first cell (the patch_start rows before it belong to the chunk before it)";
+                return false;
+            }
+            if (sp.patch_start + eff < grid && e != sg.pos0 + sg.n) {
+                err = "bulk_prefill: an image span whose slice is incomplete must end at this chunk's last cell "
+                      "(the grid rows after it belong to the chunk after it)";
+                return false;
+            }
+            mspans[si].push_back(MappedSpan{ b - sg.pos0, eff, sp.patch_start, t, h, w, sp.host_emb });
         }
         if (sg.c->mrope_delta > 0) {
             err = "bulk_prefill: stream " + std::to_string(sg.stream_id) + " has a positive mrope_delta " +
@@ -2205,19 +2230,23 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             auto triple = [&](int64_t t) -> std::array<int32_t, 3> {
                 int64_t d = sg.c->mrope_delta;
                 for (const MappedSpan& sp : mspans[si]) {
-                    if (t < sp.row0) break;
-                    const int64_t i = t - sp.row0;
-                    if (i < sp.n_rows) {
+                    const int64_t i = sp.patch_start + (t - sp.row0);   // the grid index of segment row t
+                    if (i < 0) break;                        // the row lies before this span's image itself
+                    if (i < sp.patch_start + sp.n_rows) {
                         // patch i of the (t, h, w) grid (the mtmd law t = p, h = p + y, w = p + x): the image's
-                        // rotary base p is the image's own cell shifted by the carried delta and STAYS CONSTANT
-                        // across every patch of the image; the patch's frame, grid row and grid column add to it.
-                        // A single-frame grid (h*w rows) reduces to exactly (p, p + y, p + x), and frame f of a
-                        // multi-frame grid sits at rotary p + f, one cell behind its cell position for each frame.
-                        const int64_t p = sg.pos0 + sp.row0 + d, hw = sp.h * sp.w;
+                        // rotary base p - its own cell sg.pos0 + sp.row0 - sp.patch_start, shifted by the
+                        // carried delta - STAYS CONSTANT across every patch of the image; the patch's frame,
+                        // grid row and grid column add to it.  A single-frame grid (h*w rows) reduces to
+                        // exactly (p, p + y, p + x), and frame f of a multi-frame grid sits at rotary p + f,
+                        // one cell behind its cell position for each frame.  A row before this chunk's slice
+                        // (i < patch_start: a completed block's base cell naming image rows an earlier chunk
+                        // staged) resolves onto the same image, at the same base that chunk used.
+                        const int64_t p = sg.pos0 + sp.row0 - sp.patch_start + d, hw = sp.h * sp.w;
                         const int64_t frame = i / hw, y = (i / sp.w) % sp.h, x = i % sp.w;
                         return { (int32_t) (p + frame), (int32_t) (p + frame + y), (int32_t) (p + frame + x) };
                     }
-                    d += std::max(sp.t, std::max(sp.h, sp.w)) - sp.n_rows;   // one image's rotary advance (<= 0)
+                    if (sp.patch_start + sp.n_rows == sp.t * sp.h * sp.w)   // only a completed image advances
+                        d += std::max(sp.t, std::max(sp.h, sp.w)) - sp.t * sp.h * sp.w;   // the mtmd law (<= 0)
                 }
                 const int32_t v = (int32_t) (sg.pos0 + t + d);
                 return { v, v, v };
@@ -2254,15 +2283,18 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         }
         mrope_guard.arm(p.mrope_dev);
     }
-    // v0.3.5 V1.3 + the Architect's public-API amendment: the images THIS chunk staged advance the stream's
-    // rotary positions behind its cell indices - max(t, h, w) - t*h*w per image, the mtmd law, <= 0 - so the
-    // decode windows, the drafter and the next chunk of the same prompt continue at cell + mrope_delta.  It runs
-    // after the table above, which needed the delta the stream carried in, and a descriptor whose spans belong to
-    // other chunks contributes nothing here because those chunks counted them.  No mapped span: no change, the
-    // shipped pure-text pass.
+    // v0.3.5 V1.3 + the Architect's public-API amendment + the chunk-split fixup: the images THIS chunk
+    // COMPLETES advance the stream's rotary positions behind its cell indices - max(t, h, w) - t*h*w per image,
+    // the mtmd law, <= 0 - so the decode windows, the drafter and the next chunk of the same prompt continue at
+    // cell + mrope_delta.  It runs after the table above, which needed the delta the stream carried in.  A span
+    // is counted exactly once, in the chunk holding its final patch (patch_start + n_rows == t*h*w): a span that
+    // started in an earlier chunk contributes nothing here, and one whose slice is still incomplete passes its
+    // advance to the chunk that completes it; a descriptor whose spans all belong to other chunks changes
+    // nothing.  No mapped span: no change, the shipped pure-text pass.
     for (size_t si = 0; si < segs.size(); ++si)
         for (const MappedSpan& sp : mspans[si])
-            segs[si].c->mrope_delta += std::max(sp.t, std::max(sp.h, sp.w)) - sp.n_rows;
+            if (sp.patch_start + sp.n_rows == sp.t * sp.h * sp.w)
+                segs[si].c->mrope_delta += std::max(sp.t, std::max(sp.h, sp.w)) - sp.t * sp.h * sp.w;
     const bool lora_active = (lora_ != nullptr && lora_->active() && p.h_row_lora != nullptr && p.row_lora != nullptr);
     if (lora_active) {
         for (int64_t v = 0; v < n_visits_; ++v) {
@@ -2281,11 +2313,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     if (has_hc) {
         model_->embed().gather_dev(p.tok, n, p.emb, s);
         // v0.3.5 V1.4 (Layer-0 SVE1 injection): the gather put the image_pad token's own vector on every image row;
-        // the caller's SVE1 embedding replaces it row for row, ahead of the hyper-connection broadcast that copies
-        // the row into its HC streams.  Everything else about an image row stays the token's: p.tok, the PLE
-        // n-gram rows and the staged positions are the image_pad token's, because an image is one cell wide in the
-        // index and only the residual stream's content is replaced.  The embedding block is caller-owned host
-        // memory, live until the chunk ends.  No spans (every pure-text chunk) means no copy and no change.
+        // the caller's SVE1 embedding slice replaces it row for row (sp.host_emb holds exactly the span's staged
+        // rows - the [n_rows][N] block starting at grid row patch_start), ahead of the hyper-connection broadcast
+        // that copies the row into its HC streams.  Everything else about an image row stays the token's: p.tok,
+        // the PLE n-gram rows and the staged positions are the image_pad token's, because an image is one cell
+        // wide in the index and only the residual stream's content is replaced.  The embedding block is
+        // caller-owned host memory, live until the chunk ends.  No spans (every pure-text chunk) means no copy
+        // and no change.
         for (size_t si = 0; si < segs.size(); ++si)
             for (const MappedSpan& sp : mspans[si]) {
                 const PfSeg& sg = segs[si];

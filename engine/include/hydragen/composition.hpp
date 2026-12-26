@@ -392,28 +392,37 @@ public:
         int64_t n_rows = 0;         ///< rows to capture: [first_pos, first_pos + n_rows)
         float* host = nullptr;      ///< pinned host, n_rows * n_taps * N floats
     };
-    /// v0.3.5 V1 (the Architect's public-API ruling): one SVE1 image inside a bulk chunk.  `seg_off` counts
-    /// rows from the vision chunk's own `base_cell` (see BulkVisionChunk); the image occupies `n_rows` cells
-    /// [base_cell + seg_off, base_cell + seg_off + n_rows), and n_rows must equal the vision reader's grid
-    /// t*h*w from BulkVisionChunk::mrope_thw.  `host_emb` is the caller-owned embedding, float32
-    /// [n_rows][n_embd], row-major (patch i of the grid is at grid coordinates i/(h*w), (i/w)%h and i%w).
-    /// The pass stages the rows' (t, h, w) rotary triples around the image (the mtmd law) and writes host_emb
-    /// into the layer-0 input rows; the chunk must cover the span whole.  Null / 0 is the pure-text line.
+    /// v0.3.5 V1 (the Architect's public-API ruling) + the chunk-split fixup: one SLICE of one SVE1 image
+    /// inside a bulk chunk.  `seg_off` counts the slice's first row from the vision chunk's own `base_cell`
+    /// (see BulkVisionChunk); the slice occupies `eff` cells [base_cell + seg_off, base_cell + seg_off + eff),
+    /// where eff is `n_rows` or, when n_rows is 0, the grid rows t*h*w - patch_start remaining from
+    /// `patch_start`.  `patch_start` is the grid index the slice starts at: 0 for a whole image; when an image
+    /// runs across a chunk boundary the caller declares one span per chunk, each slice ending at its chunk's
+    /// last cell and starting patch_start rows into the grid, so the image's own cell - the rotary base its
+    /// patches share - is base_cell + seg_off - patch_start.  `host_emb` is the caller-owned embedding of the
+    /// SLICE, float32 [eff][n_embd], row-major, starting at patch_start (patch i of the grid is at grid
+    /// coordinates i/(h*w), (i/w)%h and i%w).  The pass stages the rows' (t, h, w) rotary triples around the
+    /// image (the mtmd law) and writes host_emb into the layer-0 input rows.  A slice must lie whole inside the
+    /// chunk carrying it.  Null / 0 is the pure-text line.
     struct ImagePatchSpan {
-        int64_t seg_off = 0;             ///< first image row, counted from BulkVisionChunk::base_cell
-        int64_t n_rows = 0;              ///< the span's cells: must equal its (t, h, w) product
-        const float* host_emb = nullptr; ///< [n_rows][n_embd], caller-owned, live until the chunk ends
+        int64_t seg_off = 0;             ///< first slice row, counted from BulkVisionChunk::base_cell
+        int64_t n_rows = 0;              ///< staged cells (0: every grid row from patch_start to t*h*w)
+        const float* host_emb = nullptr; ///< the slice's [n_rows][n_embd], caller-owned, live until the chunk ends
+        int64_t patch_start = 0;         ///< grid index the slice starts at (0: the image's first patch)
     };
     /// The caller-facing vision descriptor of a bulk chunk.  It may describe a whole prompt that spans several
     /// chunks: each chunk stages the spans its cells cover and ignores the rest, so the same descriptor can
     /// ride every slot of a chunked prompt (the spans of one prompt must never cover the same cell twice).
     /// `mrope_thw` is the vision reader's grid, int32 [n_img_spans][3], the k-th entry (t, h, w), required
-    /// whenever n_img_spans > 0; the spans must be sorted and must not overlap.  `base_cell` is the absolute
+    /// whenever n_img_spans > 0; the spans (their slices) must be sorted and must not overlap, and a slice that
+    /// straddles the boundary of the chunk carrying it is a refusal.  `base_cell` is the absolute
     /// cell the vision chunk's row 0 belongs to; `span_cells` is the cell range the descriptor covers from
-    /// base_cell (0: unspecified, only the spans themselves are checked).  Every span advances the stream's
-    /// rotary positions by max(t, h, w) - t*h*w behind its cell indices (the mtmd law; a single-frame image:
-    /// max(h, w) - h*w).  With a null descriptor and the stream's delta 0 the pass is the 4b95efad sequence
-    /// line for line, including no mrope_table() binding and no embedding copy.
+    /// base_cell (0: unspecified, only the spans themselves are checked).  A span whose slice completes its grid
+    /// (patch_start + eff == t*h*w) advances the stream's rotary positions by max(t, h, w) - t*h*w behind its
+    /// cell indices (the mtmd law; a single-frame image: max(h, w) - h*w); a slice that is still incomplete
+    /// advances nothing here and the chunk holding its final patches counts it once.  With a null descriptor and
+    /// the stream's delta 0 the pass is the 4b95efad sequence line for line, including no mrope_table() binding
+    /// and no embedding copy.
     struct BulkVisionChunk {
         const int32_t* mrope_thw = nullptr;          ///< [n_img_spans][3]: (t, h, w) per span, in span order
         int64_t base_cell = 0;                       ///< the absolute cell of vision chunk row 0
@@ -1493,13 +1502,14 @@ private:
         // per-segment snapshot scratch (the pass validates the counts at the end, per segment)
         int64_t snap_ple_prev[2] = {-1, -1};
         int64_t snap_gdn_n = 0, snap_qsa_n = 0, snap_ple_n = 0;
-        // ---- v0.3.5 V1.3 + the Architect's public-API ruling: interleaved M-RoPE over this segment's slice of
-        // the chunk.  The public bulk_prefill / bulk_prefill_multi entries copy the caller's BulkVisionChunk
-        // here (the serve lane never touches this private block): the spans stay the PUBLIC ImagePatchSpan ones
-        // counted from mrope_base_cell, and the grid comes from mrope_thw (t, h, w per span).  The pass maps
-        // every span's cells [base_cell + seg_off, + n_rows) onto this segment's rows and refuses a span the
-        // chunk only partly covers.  A null descriptor carries no spans, the stream's mrope_delta stays 0,
-        // and every law in the pass is the 0.3.4 line for line.
+        // ---- v0.3.5 V1.3 + the Architect's public-API ruling + the chunk-split fixup: interleaved M-RoPE over
+        // this segment's slice of the chunk.  The public bulk_prefill / bulk_prefill_multi entries copy the
+        // caller's BulkVisionChunk here (the serve lane never touches this private block): the spans stay the
+        // PUBLIC ImagePatchSpan ones counted from mrope_base_cell, and the grid comes from mrope_thw (t, h, w
+        // per span).  The pass maps each span's SLICE cells [base_cell + seg_off, + eff_rows) onto this
+        // segment's rows, skips slices that belong whole to another chunk, and refuses one this chunk only
+        // partly covers.  A null descriptor carries no spans, the stream's mrope_delta stays 0, and every law
+        // in the pass is the 0.3.4 line for line.
         const int32_t* mrope_thw = nullptr;          ///< [n_img_spans][3]: (t, h, w) per span, caller-owned
         int64_t mrope_base_cell = 0;                 ///< the absolute cell the vision chunk's row 0 belongs to
         int64_t mrope_span_cells = 0;                ///< cells the descriptor covers from base_cell (0: unchecked)
