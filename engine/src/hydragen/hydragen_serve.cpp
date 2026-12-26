@@ -2701,7 +2701,8 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     const long long hit_e = (long long) (st.hit_entries - r.start_stats.hit_entries);
     const long long look = (long long) ((st.hit_entries + st.miss_entries) -
                                         (r.start_stats.hit_entries + r.start_stats.miss_entries));
-    if (r.solo && announce) {
+    const bool do_announce = announce && !r.ctl_err_sent;
+    if (r.solo && do_announce) {
         // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered>
         //      <reused> <hits> <lookups> <ram_blobs> <file_blobs> <file_mb> <prompt_read>
         // §343 M4-2: the two draft fields carry this request's speculative counts (accepted = draft tokens
@@ -2713,7 +2714,7 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
                     (long long) r.df_taken, (long long) r.df_offered,
                     (long long) r.adopted_cells,
                     hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
-    } else if (announce) {
+    } else if (do_announce) {
         // v0.2.1 F3: keep f[4] as wall-clock decode ms for backwards compatibility, and append pure active decode
         // ms (excluding peer bulk_prefill + bulk_close pauses) and non-overlapping fleet share ms.
         const double wall_ms = (double) (now_ms() - (r.t_admission ? r.t_admission : r.t_start));
