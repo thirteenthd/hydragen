@@ -112,6 +112,21 @@ public:
     /// prefix is the hottest experts the VRAM tier could not seat.
     bool pin_host_expert_tier(std::string& err);
 
+    /// v0.3.4 C2: the elastic shrink guard's shape on a cache.  `guard_slots` comes back as the number of TAIL slots
+    /// `guard_mib` MiB of blob bytes covers (`ExpertCache::slots_within`, the same tail a VRAM shrink gives back),
+    /// and the function returns the lend region the guard asks `pin_cache_complement` to keep in RAM:
+    /// `max(slots / 2, slots - guard_slots)`, so a guard can never take more than half the tier.  A knob of 0 - or a
+    /// cache with no slots - returns `slots`, which the arm test `lend_from_slot < n_slots` refuses exactly as it
+    /// refuses today's `-1`: no guard, and every byte of today's behaviour is unchanged.
+    static int64_t shrink_guard_lend_from_slot(const strata::core::ExpertCache& cache, int64_t guard_mib,
+                                               int64_t& guard_slots);
+
+    /// The knob's shipped default, declared HERE so the call site and the [c2 shrink_guard] unit grade one number
+    /// (the same "the shipped default lives where the unit can read it" law hg_env.hpp:104-146 records).  2,048 MiB
+    /// of blob bytes - the tail a mid-run shrink takes back on a kHybrid boot; `HG_HYBRID_SHRINK_GUARD_MIB=0` is the
+    /// kill switch, and it is the only posture the guard never touches.
+    static constexpr int64_t kShrinkGuardDefaultMib = 2048;
+
     /// §355 M2-C: the host tier's live census - what mode is loaded, how much host RAM is pinned for
     /// experts, and the reads each tier has served.  All zeros in kArena mode (no FileExpertSource).
     struct HostExpertCensus {

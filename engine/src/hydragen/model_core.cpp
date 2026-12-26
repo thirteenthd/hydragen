@@ -479,6 +479,22 @@ bool ModelCore::fill_expert_tier(std::string& err) {
     return true;
 }
 
+// v0.3.4 C2: the shape of the elastic shrink guard on a cache (the header carries the law).  The tail slots
+// `guard_mib` MiB of blob bytes covers are the ones ExpertCache::shrink hands back first, counted with the cache's
+// own slot offsets; `max(slots / 2, slots - guard_slots)` keeps a guard from ever naming more than half the tier.
+// A knob of 0 - or a cache with no slots, or too little VRAM for the guard to cover one whole slot - returns
+// `slots`: an empty region, which pin_cache_complement refuses with the same `lend_from_slot < n_slots` test that
+// refused today's `-1`, and no guard slot is asked for.  That is v0.3.3's behaviour, byte for byte.
+int64_t ModelCore::shrink_guard_lend_from_slot(const strata::core::ExpertCache& cache, int64_t guard_mib,
+                                               int64_t& guard_slots) {
+    const int64_t slots = cache.slots();
+    guard_slots = 0;
+    if (slots <= 0 || guard_mib <= 0) return slots;
+    guard_slots = slots - cache.slots_within(std::max<int64_t>(0, cache.bytes() - (guard_mib << 20)));
+    if (guard_slots <= 0) return slots;
+    return std::max<int64_t>(slots / 2, slots - guard_slots);
+}
+
 bool ModelCore::pin_host_expert_tier(std::string& err) {
     // kArena keeps every expert in the arena already; kMmap is the pure-mmap posture with no pinned
     // complement.  Both are no-ops that report success, so the serve call site stays unconditional.
@@ -492,8 +508,26 @@ bool ModelCore::pin_host_expert_tier(std::string& err) {
     // the pinned prefix is the hottest experts the VRAM tier could not seat and the cold tail stays in
     // the mmap.  `pin = true`: page-locked, so the residency service's H2D and the prompt path's copies
     // go by DMA and `pinned()` answers true for exactly this prefix.
+    // v0.3.4 C2: the elastic shrink guard's ask, sized from the cache the tier really has.  A VRAM shrink hands
+    // back the cache's TAIL slots (ExpertCache::shrink, §533), and on a kHybrid boot the RAM budget bought the
+    // experts hottest-first, so exactly those tail slots' experts were the last bytes the complement bought - the
+    // ones a shrink then dropped back onto the mapped files.  The knob names the tail in MiB of blob bytes; the
+    // helper turns it into the tail's slot count and the lend region to hand the complement.  Both are set BEFORE
+    // the call, which is what the guard arm in pin_cache_complement's budget block (the
+    // `host_shrink_guard_slots_` test) honours, and only the kHybrid path reaches here at all.
+    // `HG_HYBRID_SHRINK_GUARD_MIB=0` - or a tier too small for the guard to
+    // cover one slot - asks for 0 slots and returns `cache_.slots()`, which that arm refuses with the same
+    // `lend_from_slot < n_slots` test that refused the `-1` below: no guard, and today's behaviour byte for byte.
+    int64_t guard_slots = 0;
+    const int64_t guard_mib = hg_env_i64("HG_HYBRID_SHRINK_GUARD_MIB", kShrinkGuardDefaultMib);
+    const int64_t guard_lend_from_slot = shrink_guard_lend_from_slot(cache_, guard_mib, guard_slots);
+    file_src_->set_host_shrink_guard(guard_slots);
+    if (guard_slots > 0)
+        std::fprintf(stderr, "hydragen v2 host tier: shrink guard sized to the last %lld of %lld tier slots "
+                             "(HG_HYBRID_SHRINK_GUARD_MIB=%lld MiB)\n",
+                     (long long) guard_slots, (long long) cache_.slots(), (long long) guard_mib);
     const bool pinned_ok = file_src_->pin_cache_complement(
-        cache_, err, /*pin=*/true, /*additional_gpu_pairs=*/{}, /*lend_from_slot=*/-1,
+        cache_, err, /*pin=*/true, /*additional_gpu_pairs=*/{}, guard_lend_from_slot,
         (uint64_t) host_expert_headroom_bytes_,
         host_expert_pin_bytes_ > 0 ? (uint64_t) host_expert_pin_bytes_
                                    : strata::core::FileExpertSource::kResidentWhatFits,

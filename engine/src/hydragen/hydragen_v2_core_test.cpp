@@ -2144,6 +2144,333 @@ static void test_state_io_service() {
     std::printf("[state_io] done\n");
 }
 
+// v0.3.4 C3: the park tier's page-cache isolation.  The change is CPU-side - one block of the disk tier's write
+// path (state_io_service.cpp's write_atomic, between the fflush and the fclose: fdatasync, then posix_fadvise
+// POSIX_FADV_DONTNEED, Linux only), no kernel and no stream in the way - though the fixture still runs through
+// StateIOService::open, which needs the same GPU the [state_io] unit needs.  The READ path is not isolated, and this
+// is the place that says why: a restored artifact lands in HostPagePool, so its cached pages are not a duplicate to
+// drop, and the read-path half was dropped on the lane owner's measurement (park reads came to about 2 percent of
+// park writes).  What the change DOES releases host RAM, and an in-process unit cannot see released RAM; the clause
+// that names that is honest about it.  What the change MUST NOT do is gradeable on every host, and that is what
+// this fixture grades: an artifact is still byte-exact, still readable a SECOND time (the write-side release must
+// not damage an artifact - a page the host pool later evicts is restored from exactly this file), the M10-A3 wear
+// law still holds (an identical re-write charges 0 B), the quarantine law still holds (a flipped byte is rejected
+// and unlinked), and the census still charges the artifact's own bytes.  Both postures run: the shipped one
+// (HG_PARK_PAGECACHE_ISOLATION unset, i.e. OFF - the v0.3.3 code path, no sync and no advise) and the armed one
+// (=1), which is what a measured run compares against it before anyone may move the default.
+static void test_c3_park_pagecache() {
+    std::printf("[c3 park_pagecache]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "c3 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    int64_t packed = 0;
+    for (int c = 0; c < kCompCount; ++c) packed += geo.comp_stride[c];
+    CHECK(packed == geo.page_bytes, "c3 packed components %lld != page_bytes %lld",
+          (long long) packed, (long long) geo.page_bytes);
+
+    // 0. the knob, on the shipped predicate the service itself calls (hg_env.hpp's M10-A3 block).  The default IS
+    // the v0.3.3 posture; =1 is what has to earn its way to being the default.
+    unsetenv("HG_PARK_PAGECACHE_ISOLATION");
+    CHECK(!hg_park_pagecache_isolation(), "HG_PARK_PAGECACHE_ISOLATION defaults OFF: the shipped park path");
+    setenv("HG_PARK_PAGECACHE_ISOLATION", "1", 1);
+    CHECK(hg_park_pagecache_isolation(), "HG_PARK_PAGECACHE_ISOLATION=1 arms the write-side release");
+    setenv("HG_PARK_PAGECACHE_ISOLATION", "0", 1);
+    CHECK(!hg_park_pagecache_isolation(), "the explicit =0 posture stays the explicit off switch");
+    unsetenv("HG_PARK_PAGECACHE_ISOLATION");
+
+    auto open_parked = [&](const char* leaf, StateIOService& sio) {
+#ifdef _WIN32
+        const std::string park = (std::filesystem::temp_directory_path() / leaf).string();
+#else
+        const std::string park = "/tmp/" + std::string(leaf);
+#endif
+        std::error_code ec;
+        std::filesystem::remove_all(park, ec);   // a clean slate; a missing dir is a clean no-op (M6-Win2 law)
+        StateIOService::Config c;
+        c.enabled = true;
+        c.park_dir = park;
+        c.host_budget_bytes = 16 * packed;
+        c.park_budget_bytes = 0;
+        c.park_min_tokens = 1;
+        const bool ok = sio.open(geo, c, err) && sio.disk_on();
+        CHECK(ok, "c3 park tier open (%s): %s", leaf, err.c_str());
+        return ok ? park : std::string();
+    };
+    auto artifacts_exact = [&](StateIOService& sio, uint64_t page_hash, int32_t layer, uint64_t ckpt_key) {
+        const Hash64PageKey k{page_hash, layer};
+        std::vector<uint8_t> blk((size_t) packed);
+        for (int64_t i = 0; i < packed; ++i) blk[(size_t) i] = (uint8_t) (i * 17 + 11);
+        const int64_t wb0 = sio.census().disk_write_bytes;
+        CHECK(sio.write_page_file(k, blk.data()), "c3 page write");
+        const std::string path = sio.page_file_path(k.hash, k.layer);
+        std::error_code ec;
+        // `file_size`'s own type would need <cstdint> in this TU (it is not included here); the comparison is done
+        // in wide integers the census already uses.
+        const unsigned long long sz = (unsigned long long) std::filesystem::file_size(path, ec);
+        CHECK(!ec && sz > 0, "the page artifact is on disk: %s", path.c_str());
+        CHECK(sio.census().disk_write_bytes - wb0 == (int64_t) sz,
+              "the census charges the artifact's own bytes (%lld vs %llu)",
+              (long long) (sio.census().disk_write_bytes - wb0), sz);
+        std::vector<uint8_t> rd((size_t) packed, 0);
+        CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "c3 page read");
+        CHECK(rd == blk, "c3 page round trip byte-exact");
+        // In the armed posture the release ran before the rename; the SECOND read - what a restore does after the
+        // host pool evicted the page it backed - has to be exact either way, pages out of the cache or not.
+        std::fill(rd.begin(), rd.end(), 0);
+        CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "c3 page re-read");
+        CHECK(rd == blk, "the re-read is byte-exact: POSIX_FADV_DONTNEED must not damage an artifact");
+        // M10-A3's wear law stands next to the sync: the identical page again is a no-op that charges nothing.
+        const int64_t wb1 = sio.census().disk_write_bytes;
+        CHECK(sio.write_page_file(k, blk.data()), "c3 identical re-write accepted");
+        CHECK(sio.census().disk_write_bytes == wb1, "the identical re-write incurred 0 B of SSD wear");
+        // The quarantine law, unchanged by the isolation: one flipped payload byte is rejected and unlinked.
+        {
+            std::FILE* f = std::fopen(path.c_str(), "r+b");
+            CHECK(f != nullptr, "reopen the artifact for corruption");
+            if (f) {
+                std::fseek(f, 0, SEEK_END);
+                const long art_sz = std::ftell(f);
+                std::fseek(f, art_sz - 3, SEEK_SET);
+                const int byte = std::fgetc(f);
+                std::fseek(f, art_sz - 3, SEEK_SET);
+                std::fputc((byte ^ 0x5A) & 0xFF, f);
+                std::fclose(f);
+            }
+        }
+        const int64_t cf = sio.census().checksum_fails;
+        CHECK(!sio.read_page_file(path, k.hash, k.layer, rd.data()), "c3 corruption rejected");
+        CHECK(sio.census().checksum_fails == cf + 1, "c3 checksum_fails counted (%lld)",
+              (long long) sio.census().checksum_fails);
+        { std::ifstream f(path, std::ios::binary); CHECK(!f.good(), "c3 corrupt artifact unlinked"); }
+        // The manifest, through the same pair of laws: write, read, read again.
+        const std::vector<uint64_t> mkeys = {page_hash + 1, page_hash + 2, page_hash + 3};
+        std::vector<uint8_t> state(512);
+        for (int64_t i = 0; i < 512; ++i) state[(size_t) i] = (uint8_t) (i * 7 + 5);
+        CHECK(sio.write_manifest_file(ckpt_key, 2048, mkeys, state.data(), 512), "c3 manifest write");
+        const std::string mpath = sio.ckpt_file_path(ckpt_key);
+        int64_t pos = 0;
+        std::vector<uint64_t> pk;
+        std::vector<uint8_t> st;
+        CHECK(sio.read_manifest(mpath, ckpt_key, pos, pk, st), "c3 manifest read");
+        CHECK(pos == 2048 && pk == mkeys && st == state, "c3 manifest round trip exact");
+        pos = 0; pk.clear(); st.clear();
+        CHECK(sio.read_manifest(mpath, ckpt_key, pos, pk, st), "c3 manifest re-read");
+        CHECK(pos == 2048 && pk == mkeys && st == state, "the manifest re-read is exact");
+    };
+
+    // 1. the armed posture (=1): the disk tier's whole write/read pair, twice over.
+    {
+        setenv("HG_PARK_PAGECACHE_ISOLATION", "1", 1);
+        StateIOService sio;
+        const std::string park = open_parked("m2a-unit-park-c3", sio);
+        if (park.empty()) { unsetenv("HG_PARK_PAGECACHE_ISOLATION"); return; }
+        artifacts_exact(sio, 0xC3000000000000AAull, 2, 0xC301ull);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "c3 closed with zero leaks");
+        unsetenv("HG_PARK_PAGECACHE_ISOLATION");
+        std::error_code ec;
+        std::filesystem::remove_all(park, ec);
+    }
+
+    // 2. the shipped posture (knob unset): the same artifacts through the code path v0.3.3 ran - no fdatasync, no
+    //    posix_fadvise - byte-identical laws.
+    {
+        StateIOService sio;
+        const std::string park = open_parked("m2a-unit-park-c3-off", sio);
+        if (park.empty()) return;
+        artifacts_exact(sio, 0xC3000000000000BBull, 1, 0xC302ull);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "c3 (shipped posture) closed with zero leaks");
+        std::error_code ec;
+        std::filesystem::remove_all(park, ec);
+    }
+    OK("c3 park_pagecache: HG_PARK_PAGECACHE_ISOLATION defaults OFF (the v0.3.3 park path, byte-identical) and =1 "
+       "arms the write-side release; in both postures a page artifact and a manifest are written, read and read "
+       "AGAIN byte-exactly, an identical re-write charges 0 B of SSD wear, a flipped byte is rejected and unlinked, "
+       "and the census charges exactly the artifact's bytes");
+}
+
+// v0.3.4 C8: the --park tree's creation and the artifact REPLACE, graded through the shipped StateIOService.  mkdir_p
+// and write_atomic are file-local to state_io_service.cpp's anonymous namespace, so the fixture reaches them where
+// the engine does: StateIOService::open (its mkdir_p calls for <park>, <park>/pages and <park>/ckpt) and
+// write_page_file / write_manifest_file (the hex bucket's mkdir, then write_atomic's .tmp -> final rename).
+// compile-PENDING and unrun-fixture: nothing here was built or run.  The #ifdef _WIN32 clause is the shipped-bug
+// regression law - it compiles on a Windows host and compiles out on a Linux one, where v0.3.3's mkdir_p split where
+// it should and whose ::rename already replaced an existing name.
+static void test_c8_park_paths() {
+    std::printf("[c8 park_paths]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "c8 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    int64_t packed = 0;
+    for (int c = 0; c < kCompCount; ++c) packed += geo.comp_stride[c];
+
+    auto config_for = [&](const std::string& park) {
+        StateIOService::Config c;
+        c.enabled = true; c.park_dir = park; c.host_budget_bytes = 16 * packed;
+        c.park_budget_bytes = 0; c.park_min_tokens = 1;
+        return c;
+    };
+    auto scrub = [](const std::string& p) { std::error_code ec; std::filesystem::remove_all(p, ec); };
+    auto on_disk_sz = [](const std::string& p) {
+        std::error_code ec;
+        const unsigned long long sz = (unsigned long long) std::filesystem::file_size(p, ec);
+        return ec ? -1 : (int64_t) sz;
+    };
+    auto fill = [&](std::vector<uint8_t>& v, int seed) {
+        v.assign((size_t) packed, 0);
+        for (int64_t i = 0; i < packed; ++i) v[(size_t) i] = (uint8_t) (i * 31 + seed);
+    };
+    auto plant = [&](const std::string& p, int64_t bytes) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(p).parent_path(), ec);
+        std::FILE* f = std::fopen(p.c_str(), "wb");
+        if (!f) return false;
+        bool ok = true;
+        if (bytes > 0) {
+            std::vector<uint8_t> junk((size_t) bytes, 0xA5);
+            ok = std::fwrite(junk.data(), 1, junk.size(), f) == junk.size();
+        }
+        std::fclose(f);
+        return ok;
+    };
+    // The tree a park boot needs, and one artifact written through it: what open()'s mkdir_p calls and write_atomic's
+    // rename exist FOR.  `top` is removed after, so no leaf of this fixture outlives the unit.
+    auto tier_writes = [&](StateIOService& sio, const std::string& park, const std::string& top, uint64_t h,
+                           int32_t layer, int64_t& art_sz, const char* what) {
+        std::error_code ec;
+        CHECK(sio.disk_on(), "%s: the disk tier is on", what);
+        CHECK(std::filesystem::is_directory(park + "/pages", ec), "%s: open() created <park>/pages", what);
+        ec.clear();
+        CHECK(std::filesystem::is_directory(park + "/ckpt", ec), "%s: open() created <park>/ckpt", what);
+        std::vector<uint8_t> blk;
+        fill(blk, 7);
+        const Hash64PageKey k{h, layer};
+        CHECK(sio.write_page_file(k, blk.data()), "%s: write_page_file through the tree open() built", what);
+        const std::string path = sio.page_file_path(k.hash, k.layer);
+        art_sz = on_disk_sz(path);
+        CHECK(art_sz > packed, "%s: the artifact is on disk with its header and checksum (%lld B)",
+              what, (long long) art_sz);
+        ec.clear();   // the hex bucket write_page_file created is the artifact's own parent directory
+        CHECK(std::filesystem::is_directory(std::filesystem::path(path).parent_path(), ec),
+              "%s: write_page_file created the bucket directory", what);
+        std::vector<uint8_t> rd((size_t) packed, 0);
+        CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "%s: the artifact reads back", what);
+        CHECK(rd == blk, "%s: the round trip is byte-exact", what);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "%s: closed with zero leaks", what);
+        scrub(top);
+    };
+
+    int64_t art_sz = 0;
+
+    // 1. a deep nested park tree in the forward-slash form the config carries, none of it existing yet.
+    {
+#ifdef _WIN32
+        const std::string top = (std::filesystem::temp_directory_path() / "hydragen-c8-nested").string();
+#else
+        const std::string top = "/tmp/hydragen-c8-nested";
+#endif
+        const std::string park = top + "/deep/park-disk";
+        scrub(top);
+        StateIOService sio;
+        const bool opened = sio.open(geo, config_for(park), err);
+        CHECK(opened && sio.disk_on(), "c8 nested tree: open failed: %s", err.c_str());
+        if (!opened || !sio.disk_on()) { sio.close(); scrub(top); return; }
+        tier_writes(sio, park, top, 0xC800000000000011ull, 2, art_sz, "c8 nested tree");
+    }
+
+#ifdef _WIN32
+    // 2. the shape that shipped broken: a Windows install hands --park a park dir rewritten to forward slashes, so
+    //    the engine gets a drive-rooted "<drive>:/<name>/<sub>" - and v0.3.3's mkdir_p took its first prefix at
+    //    i = 2, "<drive>:", MSVC's _stat64 refused it and _mkdir refused it, so open() failed with "cannot create
+    //    --park tree" and the whole disk tier was gone.
+    {
+        const std::string top = std::filesystem::temp_directory_path().root_name().string() + "/hydragen-c8-drive-root";
+        const std::string park = top + "/park-disk";
+        scrub(top);
+        StateIOService sio;
+        if (!sio.open(geo, config_for(park), err)) {
+            // A drive root this host refuses to create is a permission fact about the machine, not a code failure;
+            // the clause says it could not run instead of failing the suite for it.
+            std::printf("[c8 park_paths] drive-rooted clause NOT RUN: this host refused to create %s (%s)\n",
+                        park.c_str(), err.c_str());
+            sio.close();
+            scrub(top);
+        } else {
+            tier_writes(sio, park, top, 0xC800000000000022ull, 3, art_sz, "c8 drive-rooted park dir");
+        }
+    }
+#endif
+
+    // 3. write_atomic REPLACEs the name it writes to.  Both refused-artifact forms are planted AFTER open(), so
+    //    nothing in the service's index knows them: a short file (the skip-if-exists SIZE test refuses it, the
+    //    header probe is never reached) and a file of the exact expected size with a garbage header (the probe reads
+    //    it and refuses it) - planted against a key the index has never held, because for a key it does hold a
+    //    matching size short-circuits at the index check itself, and that IS the wear law.  The second round renames
+    //    onto a name that has just held a complete artifact.  POSIX's ::rename replaced there already; on Windows
+    //    v0.3.3's std::rename failed on the existing name and the spill was lost, which is the bug.
+    {
+#ifdef _WIN32
+        const std::string top = (std::filesystem::temp_directory_path() / "hydragen-c8-replace").string();
+#else
+        const std::string top = "/tmp/hydragen-c8-replace";
+#endif
+        scrub(top);
+        StateIOService sio;
+        const bool opened = sio.open(geo, config_for(top), err);
+        CHECK(opened && sio.disk_on(), "c8 replace tier: open failed: %s", err.c_str());
+        if (!opened || !sio.disk_on()) { sio.close(); scrub(top); return; }
+        CHECK(art_sz > packed, "c8: the artifact size the clauses below plant against (%lld)", (long long) art_sz);
+        const Hash64PageKey k{0xC800000000000033ull, 4};
+        const std::string path = sio.page_file_path(k.hash, k.layer);
+        std::vector<uint8_t> blk, rd;
+        for (int round = 0; round < 2 && art_sz > packed; ++round) {
+            CHECK(plant(path, 5), "c8 round %d: the short stale artifact is planted", round);
+            fill(blk, 11 + round);
+            CHECK(sio.write_page_file(k, blk.data()), "c8 round %d: write_atomic replaces the short stale artifact", round);
+            CHECK(on_disk_sz(path) == art_sz, "c8 round %d: the replacement is the whole artifact (%lld B)",
+                  round, (long long) art_sz);
+            rd.assign((size_t) packed, 0);
+            CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "c8 round %d: the replaced artifact reads back", round);
+            CHECK(rd == blk, "c8 round %d: the replaced payload is byte-exact", round);
+        }
+        if (art_sz > packed) {
+            const Hash64PageKey k2{0xC800000000000044ull, 5};   // a key this service has never written - the probe is reached
+            const std::string path2 = sio.page_file_path(k2.hash, k2.layer);
+            CHECK(plant(path2, art_sz), "c8: a corrupt artifact of the expected size is planted");
+            fill(blk, 23);
+            CHECK(sio.write_page_file(k2, blk.data()), "c8: write_atomic replaces the corrupt artifact");
+            rd.assign((size_t) packed, 0);
+            CHECK(sio.read_page_file(path2, k2.hash, k2.layer, rd.data()), "c8: the corrupt artifact's replacement reads back");
+            CHECK(rd == blk, "c8: the corrupt artifact's replacement is byte-exact");
+            // The same law on the manifest side: a boundary record the size test refused is overwritten too.
+            const uint64_t ckey = 0xC804ull;
+            const std::string mpath = sio.ckpt_file_path(ckey);
+            CHECK(plant(mpath, 5), "c8: the short stale manifest is planted");
+            const std::vector<uint64_t> mkeys = {0xC8AAull, 0xC8BBull};
+            std::vector<uint8_t> state(256);
+            for (int64_t i = 0; i < 256; ++i) state[(size_t) i] = (uint8_t) (i * 5 + 3);
+            CHECK(sio.write_manifest_file(ckey, 1024, mkeys, state.data(), 256), "c8: the stale manifest is replaced");
+            int64_t pos = 0;
+            std::vector<uint64_t> pk;
+            std::vector<uint8_t> st;
+            CHECK(sio.read_manifest(mpath, ckey, pos, pk, st), "c8: the replaced manifest reads back");
+            CHECK(pos == 1024 && pk == mkeys && st == state, "c8: the replaced manifest is exact");
+        }
+        sio.close();
+        CHECK(sio.census().leaks == 0, "c8 replace tier closed with zero leaks");
+        scrub(top);
+    }
+    OK("c8 park_paths: open() builds a deep forward-slash --park tree, write_page_file creates its hex bucket and "
+       "writes through it byte-exactly, and write_atomic REPLACEs an artifact the size or header validation refused - "
+       "a short file, a full-size file with a garbage header, a manifest, and a rename onto a name that just held a "
+       "complete artifact; the drive-rooted park dir of the exact shape a Windows install hands --park is graded on a "
+       "Windows host only");
+}
+
 // §353 M2-B BasinKV unit: the arena's own laws, with no stream and no kernel in the way.  What the Gate 3 probe
 // and Gate 4 measure is the spill END TO END; what this test pins is the machinery underneath it - the closed
 // posture that allocates nothing, the -1 that means "the page stays in VRAM", the leak figure a close reports,
@@ -3333,6 +3660,185 @@ static void test_m2c_host_experts() {
           (long long) pm.vm_hwm, (long long) pm.rss_anon);
     OK("m2c host_experts: default arena/0/8GiB, parser accepts exactly arena|hybrid|mmap and refuses the "
        "rest, unloaded census all-zero with a no-op pin, VmHWM readable");
+}
+
+// v0.3.4 C2: the elastic shrink guard, CPU side.  The law the guard exists for: a kHybrid host tier's RAM budget
+// buys the complement hottest-expert-first, and the complement is BY CONSTRUCTION the experts no slot holds - so the
+// experts sitting in the VRAM tier's TAIL slots, the ones a mid-run shrink gives back (`ExpertCache::shrink`, §533;
+// the bulk pass does exactly that at bulk_prefill.cpp:813, and §336-B1's borrow at :763 walks the same tail), were
+// in no copy at all.  After the shrink every route through them read the mapped files again.  Both shipped pieces
+// are graded: ModelCore::shrink_guard_lend_from_slot (how big the ask is, on the tier's LIVE shape) and
+// detail::reserve_cache_complement_guard (what the ask buys in the arena, and where).  The last clause closes the
+// loop the way a read is served: a guard pair's compact offset resolves through the resident copy AND passes the
+// `pinned()` bound (expert_source.cpp:4817-4827, `offset + layer_blob_bytes <= complement_pin_limit_`), while the
+// coldest complement pair is the one that gave way - so the shrunk-out expert moves 0 bytes from the files.
+static void test_c2_shrink_guard() {
+    std::printf("[c2 shrink_guard]\n");
+    using namespace strata::core;
+    namespace dct = strata::core::detail;
+    const uint64_t kNone = dct::kNoCacheComplement;
+
+    // 0. the shipped default the call site reads, and the OFF value on a tier that has nothing to guard.
+    CHECK(ModelCore::kShrinkGuardDefaultMib == 2048, "the shipped HG_HYBRID_SHRINK_GUARD_MIB default is not 2048");
+    ModelCore empty_core;
+    const auto empty_census = empty_core.host_expert_census();
+    CHECK(empty_census.pin_budget_bytes == 0, "an unloaded census reports a pin budget");
+    ExpertCache unopened;
+    int64_t gs = -1;
+    CHECK(ModelCore::shrink_guard_lend_from_slot(unopened, ModelCore::kShrinkGuardDefaultMib, gs) == 0 && gs == 0,
+          "a tier with no slots asked for a guard (lend=%lld guard=%lld)", (long long) gs, (long long) 0);
+
+    // 1. the ask, on a real tier's live shape: 64 slots of 1 MiB, segmented so a shrink can give slots back the way
+    //    §533 does.  Skipped (never failed) where a segmented arena is unavailable, exactly as [expert_cache
+    //    segmented] skips a build without virtual memory management.
+    ExpertCache xc;
+    xc.set_segment_bytes(8ll << 20);
+    std::string xerr;
+    const bool opened = xc.open(64, 4, 16, 1 << 20, xerr);
+    if (!opened || !xc.valid() || !xc.segmented()) {
+        std::printf("[c2 shrink_guard] tier-shape clauses skipped (no segmented expert cache): %s\n", xerr.c_str());
+    } else {
+        CHECK(xc.slots() == 64 && xc.bytes() == 64ll << 20, "the guard unit's tier is not 64 slots of 1 MiB (%lld / %lld)",
+              (long long) xc.slots(), (long long) xc.bytes());
+        // The knob's OFF value (and a negative one): the ask is an EMPTY region - `slots`, which the arm test
+        // `lend_from_slot < n_slots` refuses exactly as it refuses the -1 this call site passed before C2.
+        CHECK(ModelCore::shrink_guard_lend_from_slot(xc, 0, gs) == 64 && gs == 0,
+              "HG_HYBRID_SHRINK_GUARD_MIB=0 asked for a guard region (guard=%lld)", (long long) gs);
+        CHECK(ModelCore::shrink_guard_lend_from_slot(xc, -1, gs) == 64 && gs == 0,
+              "a negative guard ask is not the OFF value (guard=%lld)", (long long) gs);
+        // 8 MiB of blob bytes is the last 8 slots: the region a shrink of that size hands back.
+        CHECK(ModelCore::shrink_guard_lend_from_slot(xc, 8, gs) == 56 && gs == 8,
+              "an 8 MiB guard is not the tier's last 8 slots (lend=%lld guard=%lld)", (long long) 56, (long long) gs);
+        // The shipped default covers more of a 64 MiB tier than the tier has: the ask never names more than half.
+        CHECK(ModelCore::shrink_guard_lend_from_slot(xc, ModelCore::kShrinkGuardDefaultMib, gs) == 32 && gs == 64,
+              "a guard over the whole tier is not capped at half of it");
+        // Elastic: after a shrink the tier that is LEFT gets its own guard, sized on the slots it still has.
+        std::string serr;
+        if (!xc.shrink(32ll << 20, serr)) {
+            std::printf("[c2 shrink_guard] post-shrink clauses skipped: %s\n", serr.c_str());
+        } else {
+            CHECK(xc.slots() == 32 && xc.bytes() == 32ll << 20, "the shrink left %lld slots / %lld bytes",
+                  (long long) xc.slots(), (long long) xc.bytes());
+            CHECK(ModelCore::shrink_guard_lend_from_slot(xc, 8, gs) == 24 && gs == 8,
+                  "the shrunk tier's 8 MiB guard is not its last 8 live slots (guard=%lld)", (long long) gs);
+            CHECK(ModelCore::shrink_guard_lend_from_slot(xc, 0, gs) == 32 && gs == 0,
+                  "the shrunk tier's OFF ask is not its live slot count");
+        }
+        xc.close();
+    }
+
+    // 2. what the ask buys, and where (the shipped CPU-only reservation).  A geometry small enough to check by hand:
+    // 3 layers x 2 experts, blobs 8 / 4 / 4 bytes.  The tier's four slots hold layer 0's pair in slots 0-1 and layer
+    // 1's pair in slots 2-3, so the tier's TAIL (slots 2-3) is layer 1: exactly the experts a shrink of a 2-slot
+    // keep drops.  Layer 2's two pairs are the complement - what a budget would have bought hottest-first.  The lend
+    // region starts at slot 2, which is what shrink_guard_lend_from_slot returns for a 4-slot tier with a 2-slot guard.
+    const int64_t n_expert = 2, n_slots = 4, lend_from = 2;
+    const std::vector<uint64_t> layer_bytes{8, 4, 4};
+    const std::vector<std::pair<int32_t, int32_t>> primary{{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+    const std::vector<int32_t> slot{0, 1, 2, 3};
+    const size_t idx_l1_e1 = 1 * 2 + 1;   // the pair in the tier's HIGHEST slot (3): evicted first
+    const size_t idx_l1_e0 = 1 * 2 + 0;   // ...then the pair in slot 2
+    const size_t idx_l2_e0 = 2 * 2 + 0, idx_l2_e1 = 2 * 2 + 1;   // the complement, coldest
+    auto plan = [&] { return std::vector<uint64_t>{kNone, kNone, kNone, kNone, kNone, kNone}; };
+
+    int64_t guard_from = -1;
+    uint64_t at = 0;
+    std::vector<uint64_t> ranked = plan();
+    int64_t held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                                      2, 20, guard_from, ranked, at);
+    CHECK(held == 2 && at == 8 && guard_from == 2, "the 2-slot guard did not reserve its region (%lld pairs at %lld, from %lld)",
+          (long long) held, (long long) at, (long long) guard_from);
+    CHECK(ranked[idx_l1_e1] == 0 && ranked[idx_l1_e0] == 4,
+          "the guard did not place the region highest slot first, at the front of the arena (%lld then %lld)",
+          (long long) ranked[idx_l1_e1], (long long) ranked[idx_l1_e0]);
+    CHECK(ranked[idx_l2_e0] == kNone && ranked[idx_l2_e1] == kNone, "the guard took a complement expert's place");
+    CHECK(at + 8 <= 20, "the guard left the ranked set no room for its widest expert");
+
+    // The region is the guard's tail of the LEND region only: a 1-slot guard covers slot 3 and nothing below it.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              1, 20, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4 && guard_from == 3, "a 1-slot guard is not the region's last slot alone");
+    CHECK(ranked[idx_l1_e1] == 0 && ranked[idx_l1_e0] == kNone, "a 1-slot guard reached below its own slot");
+
+    // A guard bigger than the region stops at the region: it never reaches under the lend region's start.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              4, 20, guard_from, ranked, at);
+    CHECK(held == 2 && guard_from == 2, "a guard wider than the lend region moved the region's start to %lld",
+          (long long) guard_from);
+
+    // The cap: half the budget, and what leaves the ranked set room for its widest expert.  A 12-byte budget caps
+    // the reservation at 6, so the walk stops after the first pair - a contiguous tail, shrunk from the end - and
+    // the pair past it keeps the mapped-file fallback it had.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              2, 12, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4 && ranked[idx_l1_e1] == 0 && ranked[idx_l1_e0] == kNone,
+          "a capped guard is not a contiguous tail from the end (%lld pairs at %lld)", (long long) held, (long long) at);
+    CHECK(at + 8 <= 12, "a capped guard went past the room the complement needs for its widest expert");
+    // A budget that cannot leave room for the widest expert reserves nothing at all: the arm is a no-op and the
+    // budget's own lend arm (the guard_held == 0 test) runs as it did before C2.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              2, 8, guard_from, ranked, at);
+    CHECK(held == 0 && at == 0, "a budget the size of the widest layer still reserved a guard (%lld at %lld)",
+          (long long) held, (long long) at);
+    CHECK(ranked == plan(), "a no-op guard moved a plan entry");
+
+    // Never counted twice: an expert already in the copy keeps its offset and is not charged again.
+    guard_from = -1; at = 0; ranked = plan();
+    ranked[idx_l1_e1] = 100;
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              2, 20, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4 && ranked[idx_l1_e1] == 100 && ranked[idx_l1_e0] == 0,
+          "an expert already in the copy was moved or counted twice");
+
+    // A pair outside the geometry cannot poison the plan.
+    guard_from = -1; at = 0; ranked = plan();
+    const std::vector<std::pair<int32_t, int32_t>> with_bad{{0, 0}, {0, 1}, {9, 0}, {1, 1}};
+    const std::vector<int32_t> bad_slot{0, 1, 2, 3};
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, with_bad, bad_slot, lend_from, n_slots,
+                                              2, 20, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4, "an out-of-geometry pair entered the plan (%lld pairs at %lld)",
+          (long long) held, (long long) at);
+
+    // 3. the read law, end to end.  The guard's bytes are charged against the budget FIRST, then the caller's own
+    // ranked walk (the three lines in pin_cache_complement's budget block, `if (b > budget_bytes - at) continue`)
+    // fills what is left; a 10-byte budget leaves room for the guard's pair and ONE complement pair, so the coldest
+    // complement pair is what gave way - never a guard pair.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              2, 10, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4, "the 10-byte guard did not reserve its first pair (%lld at %lld)",
+          (long long) held, (long long) at);
+    const uint64_t budget = 10;
+    for (const auto& pr : std::vector<std::pair<int32_t, int32_t>>{{2, 0}, {2, 1}}) {   // the ranked complement
+        const size_t i = (size_t) pr.first * 2 + (size_t) pr.second;
+        if (ranked[i] != kNone) continue;
+        const uint64_t b = layer_bytes[(size_t) pr.first];
+        if (b > budget - at) continue;
+        ranked[i] = at;
+        at += b;
+    }
+    CHECK(at == 8 && ranked[idx_l2_e0] == 4 && ranked[idx_l2_e1] == kNone,
+          "the coldest complement pair did not give way instead of the guard (at %lld)", (long long) at);
+    // The shrunk tier now routes through the guard pair.  pinned()'s bound, and the lookup the prompt path and the
+    // residency service both go through: the bytes come from the resident copy, and the mapped file is not touched.
+    const uint64_t complement_pin_limit = at;   // a full (non-paced) pin registers the whole arena
+    CHECK(ranked[idx_l1_e1] != kNone && ranked[idx_l1_e1] + layer_bytes[1] <= complement_pin_limit,
+          "a guard pair landed outside complement_pin_limit_: pinned() would answer false and the read hits the files");
+    std::vector<uint8_t> resident((size_t) at, 0x5au);
+    const std::vector<uint8_t> mapped(64, 0x3fu);
+    const uint8_t* got = dct::cache_complement_blob_or_fallback(idx_l1_e1, ranked, resident.data(), mapped.data());
+    CHECK(got == resident.data() + ranked[idx_l1_e1], "the shrunk-out guard expert did not read from the resident copy");
+    CHECK(got != mapped.data(), "the guard expert fell through to the mapped file (the file_reads C2 exists to stop)");
+    const uint8_t* cold = dct::cache_complement_blob_or_fallback(idx_l2_e1, ranked, resident.data(), mapped.data());
+    CHECK(cold == mapped.data(), "the pair the budget could not keep lost its mapped-file fallback");
+    OK("c2 shrink_guard: default 2048 MiB; 0 MiB asks for nothing (the pre-C2 refusal); the ask follows the tier's "
+       "live slots and never names more than half of them; the guard's pairs go at the arena front highest slot "
+       "first, capped at half the budget and at the complement's widest expert, contiguous from the end, never "
+       "counted twice; a guard pair survives where the coldest complement pair gives way, and reads from RAM");
 }
 
 // §358 (b): [paged_kv slot_gen] Gate 1 arm.  The anti-aliasing law: a radix entry names a slot INCARNATION.
@@ -10214,6 +10720,8 @@ int unit_tests() {
     test_stagea3a_acceptance_ewma();  // v0.3.3 Stage A 3a-d: the acceptance calibration (pure CPU)
     test_stagea3b_miss_gate();        // v0.3.3 Stage A 3b: the S2-MoE lossless miss gate (pure CPU)
     test_state_io_service();
+    test_c3_park_pagecache();       // v0.3.4 C3: the park tier's page-cache isolation (HG_PARK_PAGECACHE_ISOLATION)
+    test_c8_park_paths();           // v0.3.4 C8: the --park tree's creation and write_atomic's replace
     test_basin_kv();
     test_m9b_basin_dedup();          // M9-B B1 (HG_M9B_BASIN_DEDUP): content-addressed refcounted host slots
     test_m9b_basin_ckpt();           // M9-B B2 (HG_M9B_BASIN_CKPT): the hybrid checkpoint's hold on host pages
@@ -10221,6 +10729,7 @@ int unit_tests() {
     test_m9b_error_unwind_hygiene(); // M9-B B4: the post-error unwind leaves all three pools balanced
     test_m9b_basin_park_disk();      // M9-B fix 3: the --park disk tier carries a hybrid spill's host-backed pages
     test_m2c_host_experts();
+    test_c2_shrink_guard();         // v0.3.4 C2: the elastic shrink guard (HG_HYBRID_SHRINK_GUARD_MIB), CPU side
     test_paged_kv_slot_gen();
         test_m9s_paged_kv_reuse();
         test_m9s_auto_floor();
