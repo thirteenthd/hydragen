@@ -2,6 +2,8 @@
 
 #include "strata/kernels/rope_scaling.hpp"
 
+#include <cstdint>
+
 namespace strata::kernels {
 void native_rope_set_enabled(bool enabled);
 bool native_rope_enabled();
@@ -17,6 +19,16 @@ bool native_rope_enabled();
 // The struct's knobs are process constants, so kernel arguments baked at graph capture stay valid.
 void native_rope_apply(const float* x, float* out, int rows, int head_dim,
                        int n_rot, const RopeScaling& scaling, const int* positions, void* stream);
+// v0.3.5 Lane 1b (V1c): the same call with the M-RoPE chunk table as an argument instead of a read of the
+// process-global slot mrope_table().  The table is the DEVICE int32 [cells][3] of mrope.hpp: null is the pure-text
+// law, and a non-null table must already hold this call's positions as keys.  Passing it per call is what lets a
+// rope launch on one stream ignore a table another stream's pass owns.
+// SEPARATE overload, never a defaulted trailing parameter: a default would drop the shipped arity the SYCL migrated
+// copy and the Metal stubs define - the same ruling v0.3.5 followed for rope_pos_dev in native_qsa_indexer.hpp.
+// The shipped form keeps its exact signature and forwards the global slot's value; the hydragen_v2 pass calls this one.
+void native_rope_apply(const float* x, float* out, int rows, int head_dim,
+                       int n_rot, const RopeScaling& scaling, const int* positions, void* stream,
+                       const int32_t* mrope_tab);
 
 /// (#783 PR-f, stuchapin909) native_qsa_rms_norm_weighted + native_rope_apply in one launch, bit-identical to the pair
 /// (rope_parity check 6): x rows are `in_stride` apart (2 * head_dim reads a q row out of a q|gate row), out rows are
@@ -24,6 +36,12 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
                               int rows, int head_dim, int n_rot, float epsilon,
                               const RopeScaling& scaling, const int* positions, void* stream);
+// v0.3.5 Lane 1b (V1c): the fused pair with the M-RoPE chunk table passed explicitly, exactly as native_rope_apply
+// above - a separate overload, the shipped arity untouched and forwarding the global slot's value.
+void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
+                              int rows, int head_dim, int n_rot, float epsilon,
+                              const RopeScaling& scaling, const int* positions, void* stream,
+                              const int32_t* mrope_tab);
 /// Whether callers should take the fused kernel (and the in-place rope's 32-thread launch) for this geometry. On the
 /// CUDA build it is on unless STRATA_NO_NORM_ROPE=1; on the HIP build it is off until the AMD parity check passes there
 /// (rope_parity check 6) and only STRATA_NORM_ROPE=1 turns it on.

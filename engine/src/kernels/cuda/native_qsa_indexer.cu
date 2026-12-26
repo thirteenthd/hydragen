@@ -399,9 +399,18 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
     native_qsa_indexer_append(raw, relative_pos_device, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream,
                               nullptr);
 }
+// v0.3.5 Lane 1b (V1c): the shipped eleven-parameter arity, unchanged symbol, a thin forwarder of the global slot's
+// value - what the core prefill lines and the parity suites called in 0.3.4, and the pure-text law they got.
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
                                      const RopeScaling& scaling, void* stream) {
+    native_qsa_indexer_append_batch(raw, n, p0, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream,
+                                    mrope_table());
+}
+
+void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
+                                     float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
+                                     const RopeScaling& scaling, void* stream, const int32_t* mrope_tab) {
     if (n <= 0) return;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         p0 < 0 || p0 + n > max_cells ||
@@ -412,7 +421,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const float fsf = k.freq_scale, cl = k.corr_low, ch = k.corr_high, ef = k.ext_factor, ms = k.attn_factor;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    const int32_t* mtab = mrope_table();
+    const int32_t* mtab = mrope_tab;   // v0.3.5 Lane 1b (V1c): the caller's chunk table, never the global slot
     const RopeTab rt = rope_table_for(scaling);
     if (p0 == 0) {
         if (rt.cos != nullptr) {

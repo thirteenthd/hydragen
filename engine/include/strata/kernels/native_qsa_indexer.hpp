@@ -37,6 +37,14 @@ bool native_qsa_indexer_enabled();
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
                                      const RopeScaling& scaling, void* stream);
+// v0.3.5 Lane 1b (V1c): the batch append with the M-RoPE chunk table (mrope.hpp: DEVICE int32 [cells][3]) as an
+// argument instead of a read of the process-global slot mrope_table(); null is the shipped pure-text law.  Same
+// separate-overload rule as rope_pos_dev above - the shipped eleven-parameter symbol stays declared and defined as a
+// thin forwarder of the slot's value, so the core prefill lines, the migrated SYCL copy and the Metal stubs are
+// untouched, while the bulk pass names its own chunk table per call.
+void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
+                                     float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
+                                     const RopeScaling& scaling, void* stream, const int32_t* mrope_tab);
 
 // v0.3.5 V1.1: rope_pos_dev (null = the shipped law, and the pure-text path never reads it) is a DEVICE int32
 // vector holding the RoPE position of every row relative_pos_device names as a CELL index, laid out at
