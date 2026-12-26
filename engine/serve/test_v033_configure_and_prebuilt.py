@@ -1167,6 +1167,8 @@ class ReconfigureAndPrebuiltTests(unittest.TestCase):
             REPO_ROOT / "install.ps1",
             REPO_ROOT / "update.sh",
             REPO_ROOT / "update.ps1",
+            REPO_ROOT / "docs" / "TUNING.md",
+            REPO_ROOT / "engine" / "serve" / "test_v034_configure_env_doctor.py",
             Path(__file__),
         )
         for path in owned:

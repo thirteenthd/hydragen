@@ -4,8 +4,11 @@
 Implements the v0.3.3 Stage C pinning law plus the v0.3.4 C1 amendment (a 64 GB
 class Linux dedicated server running an IQ3_XXS-class 100B model keeps the
 engine's own ``arena`` posture instead of a hybrid host-expert override),
-hardware/policy helpers, STRP validation, model-switching ``--reconfigure``, and
-``--verify`` health + 16-token chat completion smoke check.
+hardware/policy helpers, STRP validation, model-switching ``--reconfigure``,
+``--verify`` health + 16-token chat completion smoke check, and the v0.3.4 C9
+host-environment doctor (``--check-env`` / ``--doctor``): five advisory probes over
+the host the engine boots on, each one degrading to "no warning" when the tool or
+``/proc`` path it needs is absent, remediation in every warning, exit 0 always.
 
 Engine anchors (verified in this tree):
   - ``engine/include/hydragen/hg_env.hpp:132`` defaults ``HG_HOST_EXPERT_MODE``
@@ -836,6 +839,369 @@ def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[b
     return True, f"verify OK: {base_url} model={model_name} choices={len(choices)}"
 
 
+# --- v0.3.4 C9: host-environment doctor (--check-env / --doctor) ---------------
+#
+# Five advisory probes over the host the engine boots on.  Advisory only: a
+# warning never blocks, every probe degrades to a skip when the tool or /proc
+# path it needs is absent, and the doctor path exits 0.  All human diagnostics
+# go to stderr so install.sh command substitutions (--park-budget,
+# --vram-reserve) keep seeing pure stdout.
+
+DOCTOR_NVIDIA_TIMEOUT_SEC = 8.0
+DOCTOR_NVIDIA_FIELDS = ("index", "name", "persistence_mode")
+DOCTOR_RLIMIT_UNLIMITED = -1
+# engine/src/hydragen/hydragen_serve.cpp:181-184 keeps StateIO pinned at the
+# 2,048 MiB host tier, so a locked pinned host needs at least a 2 GiB memlock.
+DOCTOR_MEMLOCK_MIN_BYTES = 2 * 1024 * 1024 * 1024
+DOCTOR_SWAPPINESS_AT_RISK = 60
+
+_DOCTOR_CTX_DEFAULT = object()
+
+
+def _doctor_read_text(path: str) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _doctor_mount_table() -> list[str] | None:
+    """Normalized ``fstype mountpoint`` lines from /proc/self/mounts, else /proc/mounts."""
+    for candidate in ("/proc/self/mounts", "/proc/mounts"):
+        text = _doctor_read_text(candidate)
+        if text is None:
+            continue
+        rows: list[str] = []
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                rows.append(f"{parts[2]} {parts[1]}")
+            elif len(parts) == 2:
+                rows.append(f"{parts[0]} {parts[1]}")
+        if rows:
+            return rows
+    return None
+
+
+def _doctor_norm_path(raw: str) -> str:
+    return str(raw).replace("\\", "/").rstrip("/") or "/"
+
+
+def _doctor_mount_for(raw: str, mount_table: list[str]) -> str:
+    """Filesystem type of the longest mount point containing ``raw`` ("" when none)."""
+    target = _doctor_norm_path(raw)
+    best_mount = ""
+    best_fstype = ""
+    for line in mount_table:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        fstype, mount = parts[0], parts[1]
+        if target == mount or mount == "/" or target.startswith(mount.rstrip("/") + "/"):
+            if len(mount) > len(best_mount):
+                best_mount, best_fstype = mount, fstype
+    return best_fstype
+
+
+def _doctor_rlimit_memlock_bytes() -> int | None:
+    """Soft RLIMIT_MEMLOCK in bytes; ``import resource`` is deliberately lazy -
+    the Windows installer path runs this script and has no resource module."""
+    try:
+        import resource
+
+        return int(resource.getrlimit(resource.RLIMIT_MEMLOCK)[0])
+    except Exception:
+        return None
+
+
+def _doctor_swap_devices() -> list[str] | None:
+    text = _doctor_read_text("/proc/swaps")
+    if text is None:
+        return None
+    devices: list[str] = []
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if parts:
+            devices.append(parts[0])
+    return devices
+
+
+def _doctor_swappiness() -> int | None:
+    text = _doctor_read_text("/proc/sys/vm/swappiness")
+    if text is None:
+        return None
+    try:
+        return int(text.strip())
+    except ValueError:
+        return None
+
+
+def _doctor_nvidia_rows(timeout_sec: float = DOCTOR_NVIDIA_TIMEOUT_SEC) -> list[dict[str, str]] | None:
+    """nvidia-smi query rows, or None when nvidia-smi is absent/fails.  Bounded timeout."""
+    cmd = [
+        "nvidia-smi",
+        f"--query-gpu={','.join(DOCTOR_NVIDIA_FIELDS)}",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    rows: list[dict[str, str]] = []
+    for line in completed.stdout.splitlines():
+        values = [value.strip() for value in line.split(",")]
+        if len(values) != len(DOCTOR_NVIDIA_FIELDS):
+            continue
+        rows.append(dict(zip(DOCTOR_NVIDIA_FIELDS, values)))
+    return rows
+
+
+def _doctor_windows_commit_mib(timeout_sec: float = 10.0) -> int | None:
+    """Windows commit limit in MiB (Win32_OperatingSystem.TotalVirtualMemorySize, KiB)."""
+    command = "(Get-CimInstance Win32_OperatingSystem).TotalVirtualMemorySize"
+    for shell in ("powershell", "pwsh"):
+        try:
+            completed = subprocess.run(
+                [shell, "-NoProfile", "-Command", command],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if completed.returncode != 0:
+            continue
+        try:
+            return int(int(completed.stdout.strip()) // 1024)
+        except ValueError:
+            continue
+    return None
+
+
+def _doctor_ctx_value(ctx: dict[str, Any], key: str, reader) -> Any:
+    value = ctx.get(key, _DOCTOR_CTX_DEFAULT)
+    if value is _DOCTOR_CTX_DEFAULT:
+        return reader()
+    return value
+
+
+def probe_btrfs_park_cow(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Park dir on a btrfs mount: every park write is copy-on-write."""
+    mount_table = _doctor_ctx_value(ctx, "mount_table", _doctor_mount_table)
+    if not mount_table:
+        return "skipped: no readable mount table"
+    park_dir = str(ctx.get("park_dir") or cfg.get("park-dir") or "")
+    if not park_dir:
+        return "skipped: no park directory configured"
+    fstype = _doctor_mount_for(park_dir, mount_table)
+    if not fstype:
+        return f"skipped: no mount entry for park dir {park_dir}"
+    if fstype != "btrfs":
+        return None
+    return {
+        "id": "btrfs_park_cow",
+        "severity": "warning",
+        "summary": f"park dir {park_dir} sits on a btrfs mount, so every park write is copy-on-write",
+        "remediation": "place the park dir on a non-CoW filesystem, or run chattr +C on it before first park",
+    }
+
+
+def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Soft RLIMIT_MEMLOCK below the 2 GiB the arena/StateIO pinned posture asks for."""
+    if ctx.get("platform") != "linux":
+        return None
+    if ctx.get("host_expert_mode"):
+        return None
+    arena_pin_gib = ctx.get("arena_pin_gib", 2)
+    if arena_pin_gib is not None and arena_pin_gib <= 0:
+        return None
+    memlock = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
+    if memlock is None:
+        return "skipped: RLIMIT_MEMLOCK not readable on this host"
+    if memlock == DOCTOR_RLIMIT_UNLIMITED or memlock >= DOCTOR_MEMLOCK_MIN_BYTES:
+        return None
+    return {
+        "id": "linux_memlock_low",
+        "severity": "warning",
+        "summary": f"soft RLIMIT_MEMLOCK is {memlock} bytes, below the {DOCTOR_MEMLOCK_MIN_BYTES} the pinned posture asks for",
+        "remediation": "set LimitMEMLOCK=infinity in the systemd service (or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine",
+    }
+
+
+def probe_linux_swap_pressure(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Active swap plus vm.swappiness at or above the risk level on a pinned host."""
+    if ctx.get("platform") != "linux":
+        return "skipped: probe does not apply on windows"
+    swap_devices = _doctor_ctx_value(ctx, "swap_devices", _doctor_swap_devices)
+    if swap_devices is None:
+        return "skipped: /proc/swaps not readable"
+    if not swap_devices:
+        return None
+    swappiness = _doctor_ctx_value(ctx, "swappiness", _doctor_swappiness)
+    if swappiness is None:
+        return "skipped: /proc/sys/vm/swappiness not readable"
+    if swappiness < DOCTOR_SWAPPINESS_AT_RISK:
+        return None
+    return {
+        "id": "linux_swap_pressure",
+        "severity": "warning",
+        "summary": f"{len(swap_devices)} active swap device(s) with vm.swappiness={swappiness} put pinned pages at reclaim risk",
+        "remediation": "lower vm.swappiness (sysctl vm.swappiness=10) or disable swap while the pinned engine serves",
+    }
+
+
+def probe_gpu_persistence_mode_off(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """nvidia-smi reports persistence mode Disabled for the served GPU index."""
+    rows = _doctor_ctx_value(ctx, "nvidia_rows", _doctor_nvidia_rows)
+    if not rows:
+        return "skipped: nvidia-smi unavailable or returned no GPU rows"
+    gpu_index = str(ctx.get("gpu_index", 0))
+    selected = None
+    for row in rows:
+        if str(row.get("index")) == gpu_index:
+            selected = row
+            break
+    if selected is None:
+        return f"skipped: GPU index {gpu_index} not in nvidia-smi output"
+    if str(selected.get("persistence_mode", "")).strip().lower() not in ("disabled", "off"):
+        return None
+    return {
+        "id": "gpu_persistence_mode_off",
+        "severity": "warning",
+        "summary": f"persistence mode is {selected.get('persistence_mode')} on GPU {gpu_index} ({selected.get('name')})",
+        "remediation": "run nvidia-smi -pm 1 (or start nvidia-persistenced) so GPU state survives driver unloads between serve sessions",
+    }
+
+
+def probe_windows_commit_headroom(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Windows commit limit below RAM plus the host pin the posture writes."""
+    if ctx.get("platform") != "windows":
+        return None
+    commit_mib = _doctor_ctx_value(ctx, "windows_commit_mib", _doctor_windows_commit_mib)
+    if commit_mib is None:
+        return None
+    ram_mib = int(cfg.get("ram") or 0)
+    host_pin_mib = int(ctx.get("host_pin_mib") or 0)
+    required = ram_mib + host_pin_mib
+    if required <= 0 or commit_mib >= required:
+        return None
+    return {
+        "id": "windows_commit_headroom",
+        "severity": "warning",
+        "summary": f"commit limit {commit_mib} MiB is below RAM {ram_mib} MiB + host pin {host_pin_mib} MiB the posture reserves",
+        "remediation": "grow the paging file to at least RAM + the host pin (or lower HG_HOST_EXPERT_PIN_MIB / switch HG_HOST_EXPERT_MODE to mmap) before the commit charge peaks",
+    }
+
+
+ENV_DOCTOR_PROBES = (
+    probe_btrfs_park_cow,
+    probe_linux_memlock_low,
+    probe_linux_swap_pressure,
+    probe_gpu_persistence_mode_off,
+    probe_windows_commit_headroom,
+)
+
+
+def run_env_doctor(
+    platform: str | None = None,
+    ram_mib: int | None = None,
+    gpu_index: int = 0,
+    vram_mib: int = 0,
+    park_dir: str | None = None,
+    args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+    probes: list[Any] | None = None,
+    **injected: Any,
+) -> dict[str, Any]:
+    """Run the C9 doctor probes and return the JSON-safe report.
+
+    Posture comes from ``env`` (os.environ by default; the CLI overlays the
+    config's env map so probes see what the engine would boot with).  Tests
+    inject ``probes`` and any host read (mount_table, swap_devices, ...) to
+    stay offline.  Never raises: every probe outcome lands in warnings,
+    clear, or skipped.
+    """
+    plat = _current_platform(platform)
+    resolved_ram = detect_ram_mib(ram_mib)
+    posture_env = dict(os.environ if env is None else env)
+    mode = posture_env.get("HG_HOST_EXPERT_MODE")
+    tier = mode if mode and mode != "arena" else "full"
+    host_pin_mib = 0
+    try:
+        host_pin_mib = int(posture_env.get("HG_HOST_EXPERT_PIN_MIB") or 0)
+    except ValueError:
+        pass
+    arena_str = posture_env.get(ARENA_PIN_GIB_ENV_KEY) or posture_env.get("STRATA_ARENA_PIN_GIB")
+    if arena_str is not None:
+        try:
+            arena_pin_gib = int(arena_str)
+        except ValueError:
+            arena_pin_gib = 0
+    elif plat == "windows":
+        arena_pin_gib = int(WIN_ARENA_PIN_GIB) if resolved_ram >= WIN_ARENA_PIN_RAM_THRESHOLD_MIB else 0
+    else:
+        arena_pin_gib = 2
+    resolved_park = str(
+        park_dir
+        or posture_env.get("HG_PARK_DIR")
+        or _arg_value([str(a) for a in (args or [])], "--park")
+        or ""
+    )
+
+    cfg = {
+        "platform": plat,
+        "ram": resolved_ram,
+        "park-dir": resolved_park,
+        "args": [str(a) for a in (args or [])],
+    }
+    ctx: dict[str, Any] = {
+        "platform": plat,
+        "park_dir": resolved_park,
+        "gpu_index": gpu_index,
+        "vram_mib": vram_mib,
+        "host_expert_mode": mode,
+        "host_pin_mib": host_pin_mib,
+        "arena_pin_gib": arena_pin_gib,
+    }
+    ctx.update(injected)
+
+    warnings: list[dict[str, str]] = []
+    clear: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    for probe in (probes if probes is not None else list(ENV_DOCTOR_PROBES)):
+        probe_id = getattr(probe, "__name__", "probe")
+        try:
+            outcome = probe(cfg, **ctx)
+        except Exception as exc:  # advisory: a broken host read is a skip, never a crash
+            skipped.append({"id": probe_id, "reason": f"probe failed: {exc}"})
+            continue
+        if isinstance(outcome, dict):
+            warnings.append(outcome)
+        elif isinstance(outcome, str):
+            skipped.append({"id": probe_id, "reason": outcome.removeprefix("skipped: ")})
+        else:
+            clear.append({"id": probe_id})
+
+    return {
+        "check_env": True,
+        "platform": plat,
+        "ram_mib": resolved_ram,
+        "tier": tier,
+        "park_dir": resolved_park,
+        "gpu_index": gpu_index,
+        "vram_mib": vram_mib,
+        "host_expert_mode": mode,
+        "host_pin_mib": host_pin_mib,
+        "arena_pin_gib": arena_pin_gib,
+        "warning_count": len(warnings),
+        "warnings": warnings,
+        "clear": clear,
+        "skipped": skipped,
+    }
+
+
 def _format_output(decision: dict[str, Any], fmt: str) -> str:
     env_map: dict[str, str] = decision["env"]
     if fmt == "json":
@@ -879,6 +1245,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--display-active", action="store_true", help="Whether a display is attached to the GPU.")
     parser.add_argument("--check-glibc-floor", default=None, help="Validate GLIBC_FLOOR string against host glibc.")
     parser.add_argument("--host-glibc", default=None, help="Override host glibc version string (for testing).")
+    parser.add_argument("--check-env", "--doctor", dest="check_env", action="store_true",
+                        help="Run the C9 host-environment doctor: five advisory probes, JSON report on stdout, exit 0 always.")
     parser.add_argument("--config", default=None, help="Path to hydragen.json to update in place or verify.")
     parser.add_argument("--verify", action="store_true", help="Poll /health loaded=true and run 16-token chat smoke test.")
     parser.add_argument("--verify-timeout", type=float, default=60.0, help="Timeout in seconds for --verify (default: 60).")
@@ -900,6 +1268,47 @@ def main(argv: list[str] | None = None) -> int:
         ok, msg = check_glibc_floor(args.check_glibc_floor, host_text=args.host_glibc)
         print(msg, file=(sys.stdout if ok else sys.stderr))
         return 0 if ok else 1
+
+    if args.check_env:
+        cfg_args: list[str] = []
+        cfg_env: dict[str, str] = {}
+        cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG_PATH
+        if cfg_path.is_file():
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cfg_data = None
+                print("configure.py: doctor: config unreadable, probing the host environment only", file=sys.stderr)
+            if isinstance(cfg_data, dict):
+                raw_args = cfg_data.get("args")
+                if isinstance(raw_args, list):
+                    cfg_args = [str(a) for a in raw_args]
+                raw_env = cfg_data.get("env")
+                if isinstance(raw_env, dict):
+                    cfg_env = {str(k): str(v) for k, v in raw_env.items()}
+        posture_env: dict[str, str] = dict(os.environ)
+        posture_env.update(cfg_env)  # config wins: probes see what the engine would boot with
+        report = run_env_doctor(
+            platform=args.platform,
+            ram_mib=args.ram_mib,
+            gpu_index=args.gpu if args.gpu is not None else 0,
+            vram_mib=args.vram_mib,
+            park_dir=args.park_dir,
+            args=cfg_args,
+            env=posture_env,
+        )
+        for warning in report["warnings"]:
+            print(f"configure.py: doctor: warning {warning['id']}: {warning['summary']}", file=sys.stderr)
+            print(f"configure.py: doctor:   remediation: {warning['remediation']}", file=sys.stderr)
+        for item in report["skipped"]:
+            print(f"configure.py: doctor: skipped {item['id']}: {item['reason']}", file=sys.stderr)
+        print(
+            f"configure.py: doctor: {report['warning_count']} warning(s), "
+            f"{len(report['clear'])} clear, {len(report['skipped'])} skipped on {report['platform']}",
+            file=sys.stderr,
+        )
+        print(json.dumps(report, sort_keys=True))
+        return 0
 
     if args.park_budget:
         print(compute_park_budget_bytes(park_dir=args.park_dir))
