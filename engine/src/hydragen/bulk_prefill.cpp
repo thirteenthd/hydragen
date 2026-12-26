@@ -2208,11 +2208,14 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     if (t < sp.row0) break;
                     const int64_t i = t - sp.row0;
                     if (i < sp.n_rows) {
-                        // patch i of the (t, h, w) grid: its frame, grid row and grid column, as offsets on the
-                        // row's shifted cell (the mtmd law t = p, h = p + y, w = p + x).  A single-frame grid
-                        // (h*w rows) reduces to the shipped (v, v + y, v + x).
-                        const int64_t v = sg.pos0 + t + d, hw = sp.h * sp.w;
-                        return { (int32_t) v, (int32_t) (v + i / hw), (int32_t) (v + (i / sp.w) % sp.h) };
+                        // patch i of the (t, h, w) grid (the mtmd law t = p, h = p + y, w = p + x): the image's
+                        // rotary base p is the image's own cell shifted by the carried delta and STAYS CONSTANT
+                        // across every patch of the image; the patch's frame, grid row and grid column add to it.
+                        // A single-frame grid (h*w rows) reduces to exactly (p, p + y, p + x), and frame f of a
+                        // multi-frame grid sits at rotary p + f, one cell behind its cell position for each frame.
+                        const int64_t p = sg.pos0 + sp.row0 + d, hw = sp.h * sp.w;
+                        const int64_t frame = i / hw, y = (i / sp.w) % sp.h, x = i % sp.w;
+                        return { (int32_t) (p + frame), (int32_t) (p + frame + y), (int32_t) (p + frame + x) };
                     }
                     d += std::max(sp.t, std::max(sp.h, sp.w)) - sp.n_rows;   // one image's rotary advance (<= 0)
                 }
