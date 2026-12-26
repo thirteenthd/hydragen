@@ -897,7 +897,7 @@ def _doctor_mount_for(raw: str, mount_table: list[str]) -> str:
         if len(parts) < 2:
             continue
         fstype, mount = parts[0], parts[1]
-        if target == mount or (mount != "/" and target.startswith(mount.rstrip("/") + "/")):
+        if target == mount or mount == "/" or target.startswith(mount.rstrip("/") + "/"):
             if len(mount) > len(best_mount):
                 best_mount, best_fstype = mount, fstype
     return best_fstype
