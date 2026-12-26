@@ -38,16 +38,25 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
                                      const RopeScaling& scaling, void* stream);
 
+// v0.3.5 V1.1: rope_pos_dev (null = the shipped law, and the pure-text path never reads it) is a DEVICE int32
+// vector holding the RoPE position of every row relative_pos_device names as a CELL index, laid out at
+// relative_pos_device's own stride.  With it non-null the completed block's rotary base is taken from the row's
+// own position, eff_pos_base = pos_base + (rope_pos_dev[row] - pos), so a stream whose rotary positions are
+// shifted by interleaved M-RoPE (an image behind it) rotates its pooled keys at cell + mrope_delta while the cell
+// indices, the range checks and the pos_base % idx_block law stay the KV cells.  With it null the kernel runs the
+// expression it ran in 0.3.4, byte for byte.  The buffer is caller-owned and must stay valid through replay.
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device,
                                int32_t pos_base, const float* gamma, float epsilon,
                                const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
-                               int64_t max_cells, const RopeScaling& scaling, void* stream);
+                               int64_t max_cells, const RopeScaling& scaling, void* stream,
+                               const int32_t* rope_pos_dev = nullptr);
 
 void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
                                      int pos_stride, int n_steps, int32_t pos_base,
                                      const float* gamma, float epsilon,
                                      const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
-                                     int64_t max_cells, const RopeScaling& scaling, void* stream);
+                                     int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                     const int32_t* rope_pos_dev = nullptr);
 
 // engine-latency: the commit's append of the same window rows into several QSA layers in one launch.  Layer i reads
 // raw0 + i * raw_stride and its own gamma/buffers; with tail_src[i] set its tail is first restored from there (the

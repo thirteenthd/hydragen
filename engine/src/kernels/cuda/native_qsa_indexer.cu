@@ -59,7 +59,8 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         P* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, const RopeTab& rt) {
+                        const int32_t* __restrict__ mtab, const RopeTab& rt,
+                        const int32_t* __restrict__ rope_pos_dev) {
     __shared__ float values[D];
     __shared__ float partials[32];
     const int d = threadIdx.x;
@@ -98,7 +99,14 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                 __syncthreads();
                 if (d < D) {
                     const int b = pos / R;
-                    const int rope_pos = pos == 0 ? 0 : pos_base + R * b;
+                    // v0.3.5 V1.1 (interleaved M-RoPE): with rope_pos_dev the completed block's rotary base rides
+                    // on the row's own RoPE position - eff_pos_base = pos_base + (rope_pos_dev[row] - pos), the
+                    // row index following relative_pos_device's own stride, so a single-row append (the shipped
+                    // entry points: pos_stride 0, n_steps 1) reads rope_pos_dev[0].  The cell index, the range
+                    // check and the spare's zero angle are untouched, and with rope_pos_dev null the line below
+                    // is 0.3.4's exactly: the pure-text fast path never reads the buffer.
+                    int rope_pos = pos == 0 ? 0 : pos_base + R * b;
+                    if (rope_pos_dev && pos != 0) rope_pos = (pos_base + (rope_pos_dev[(std::size_t) step_idx * pos_stride] - pos)) + R * b;
                     float y = values[d];
                     if (d < ROT) {
                         const int pair = d % (ROT / 2);
@@ -130,9 +138,10 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         P* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt,
+                        const int32_t* __restrict__ rope_pos_dev) {
     append_body<TAB, P>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, rope_pos_dev);
 }
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
@@ -149,7 +158,8 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
     }
     append_body<TAB, P>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
                      L.dead[i], reinterpret_cast<P*>(L.pooled[i]), L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
-                     ext_factor, mscale, mtab, rt);
+                     ext_factor, mscale, mtab, rt,
+                     nullptr);   // v0.3.5 V1.1: append_steps_layers keeps its 0.3.4 signature: no per-row RoPE vector
 }
 // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
 // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
@@ -275,7 +285,8 @@ bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxe
 void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
                                      int pos_stride, int n_steps, int32_t pos_base,
                                      const float* gamma, float epsilon, const QsaIndexerBuffers& b,
-                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                     const int32_t* rope_pos_dev) {
     if (n_steps <= 0) return;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
@@ -297,20 +308,20 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
         if (s.idx_pool_f16)
             append<true,uint16_t><<<1,THREADS,0,st>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,reinterpret_cast<uint16_t*>(b.pooled),b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,rope_pos_dev);
         else
             append<true,float><<<1,THREADS,0,st>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,rope_pos_dev);
     } else {
         if (s.idx_pool_f16)
             append<false,uint16_t><<<1,THREADS,0,st>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,reinterpret_cast<uint16_t*>(b.pooled),b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,rope_pos_dev);
         else
             append<false,float><<<1,THREADS,0,st>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,rope_pos_dev);
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -364,8 +375,10 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
 
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
                                const float* gamma, float epsilon, const QsaIndexerBuffers& b,
-                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
-    native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream);
+                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                               const int32_t* rope_pos_dev) {
+    native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream,
+                                    rope_pos_dev);
 }
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
