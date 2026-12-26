@@ -2144,6 +2144,153 @@ static void test_state_io_service() {
     std::printf("[state_io] done\n");
 }
 
+// v0.3.4 C3: the park tier's page-cache isolation.  The change is CPU-side - one block of the disk tier's write
+// path (state_io_service.cpp's write_atomic, between the fflush and the fclose: fdatasync, then posix_fadvise
+// POSIX_FADV_DONTNEED, Linux only), no kernel and no stream in the way - though the fixture still runs through
+// StateIOService::open, which needs the same GPU the [state_io] unit needs.  The READ path is not isolated, and this
+// is the place that says why: a restored artifact lands in HostPagePool, so its cached pages are not a duplicate to
+// drop, and the read-path half was dropped on the lane owner's measurement (park reads came to about 2 percent of
+// park writes).  What the change DOES releases host RAM, and an in-process unit cannot see released RAM; the clause
+// that names that is honest about it.  What the change MUST NOT do is gradeable on every host, and that is what
+// this fixture grades: an artifact is still byte-exact, still readable a SECOND time (the write-side release must
+// not damage an artifact - a page the host pool later evicts is restored from exactly this file), the M10-A3 wear
+// law still holds (an identical re-write charges 0 B), the quarantine law still holds (a flipped byte is rejected
+// and unlinked), and the census still charges the artifact's own bytes.  Both postures run: the shipped one
+// (HG_PARK_PAGECACHE_ISOLATION unset, i.e. OFF - the v0.3.3 code path, no sync and no advise) and the armed one
+// (=1), which is what a measured run compares against it before anyone may move the default.
+static void test_c3_park_pagecache() {
+    std::printf("[c3 park_pagecache]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "c3 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    int64_t packed = 0;
+    for (int c = 0; c < kCompCount; ++c) packed += geo.comp_stride[c];
+    CHECK(packed == geo.page_bytes, "c3 packed components %lld != page_bytes %lld",
+          (long long) packed, (long long) geo.page_bytes);
+
+    // 0. the knob, on the shipped predicate the service itself calls (hg_env.hpp's M10-A3 block).  The default IS
+    // the v0.3.3 posture; =1 is what has to earn its way to being the default.
+    unsetenv("HG_PARK_PAGECACHE_ISOLATION");
+    CHECK(!hg_park_pagecache_isolation(), "HG_PARK_PAGECACHE_ISOLATION defaults OFF: the shipped park path");
+    setenv("HG_PARK_PAGECACHE_ISOLATION", "1", 1);
+    CHECK(hg_park_pagecache_isolation(), "HG_PARK_PAGECACHE_ISOLATION=1 arms the write-side release");
+    setenv("HG_PARK_PAGECACHE_ISOLATION", "0", 1);
+    CHECK(!hg_park_pagecache_isolation(), "the explicit =0 posture stays the explicit off switch");
+    unsetenv("HG_PARK_PAGECACHE_ISOLATION");
+
+    auto open_parked = [&](const char* leaf, StateIOService& sio) {
+#ifdef _WIN32
+        const std::string park = (std::filesystem::temp_directory_path() / leaf).string();
+#else
+        const std::string park = "/tmp/" + std::string(leaf);
+#endif
+        std::error_code ec;
+        std::filesystem::remove_all(park, ec);   // a clean slate; a missing dir is a clean no-op (M6-Win2 law)
+        StateIOService::Config c;
+        c.enabled = true;
+        c.park_dir = park;
+        c.host_budget_bytes = 16 * packed;
+        c.park_budget_bytes = 0;
+        c.park_min_tokens = 1;
+        const bool ok = sio.open(geo, c, err) && sio.disk_on();
+        CHECK(ok, "c3 park tier open (%s): %s", leaf, err.c_str());
+        return ok ? park : std::string();
+    };
+    auto artifacts_exact = [&](StateIOService& sio, uint64_t page_hash, int32_t layer, uint64_t ckpt_key) {
+        const Hash64PageKey k{page_hash, layer};
+        std::vector<uint8_t> blk((size_t) packed);
+        for (int64_t i = 0; i < packed; ++i) blk[(size_t) i] = (uint8_t) (i * 17 + 11);
+        const int64_t wb0 = sio.census().disk_write_bytes;
+        CHECK(sio.write_page_file(k, blk.data()), "c3 page write");
+        const std::string path = sio.page_file_path(k.hash, k.layer);
+        std::error_code ec;
+        // `file_size`'s own type would need <cstdint> in this TU (it is not included here); the comparison is done
+        // in wide integers the census already uses.
+        const unsigned long long sz = (unsigned long long) std::filesystem::file_size(path, ec);
+        CHECK(!ec && sz > 0, "the page artifact is on disk: %s", path.c_str());
+        CHECK(sio.census().disk_write_bytes - wb0 == (int64_t) sz,
+              "the census charges the artifact's own bytes (%lld vs %llu)",
+              (long long) (sio.census().disk_write_bytes - wb0), sz);
+        std::vector<uint8_t> rd((size_t) packed, 0);
+        CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "c3 page read");
+        CHECK(rd == blk, "c3 page round trip byte-exact");
+        // In the armed posture the release ran before the rename; the SECOND read - what a restore does after the
+        // host pool evicted the page it backed - has to be exact either way, pages out of the cache or not.
+        std::fill(rd.begin(), rd.end(), 0);
+        CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "c3 page re-read");
+        CHECK(rd == blk, "the re-read is byte-exact: POSIX_FADV_DONTNEED must not damage an artifact");
+        // M10-A3's wear law stands next to the sync: the identical page again is a no-op that charges nothing.
+        const int64_t wb1 = sio.census().disk_write_bytes;
+        CHECK(sio.write_page_file(k, blk.data()), "c3 identical re-write accepted");
+        CHECK(sio.census().disk_write_bytes == wb1, "the identical re-write incurred 0 B of SSD wear");
+        // The quarantine law, unchanged by the isolation: one flipped payload byte is rejected and unlinked.
+        {
+            std::FILE* f = std::fopen(path.c_str(), "r+b");
+            CHECK(f != nullptr, "reopen the artifact for corruption");
+            if (f) {
+                std::fseek(f, 0, SEEK_END);
+                const long art_sz = std::ftell(f);
+                std::fseek(f, art_sz - 3, SEEK_SET);
+                const int byte = std::fgetc(f);
+                std::fseek(f, art_sz - 3, SEEK_SET);
+                std::fputc((byte ^ 0x5A) & 0xFF, f);
+                std::fclose(f);
+            }
+        }
+        const int64_t cf = sio.census().checksum_fails;
+        CHECK(!sio.read_page_file(path, k.hash, k.layer, rd.data()), "c3 corruption rejected");
+        CHECK(sio.census().checksum_fails == cf + 1, "c3 checksum_fails counted (%lld)",
+              (long long) sio.census().checksum_fails);
+        { std::ifstream f(path, std::ios::binary); CHECK(!f.good(), "c3 corrupt artifact unlinked"); }
+        // The manifest, through the same pair of laws: write, read, read again.
+        const std::vector<uint64_t> mkeys = {page_hash + 1, page_hash + 2, page_hash + 3};
+        std::vector<uint8_t> state(512);
+        for (int64_t i = 0; i < 512; ++i) state[(size_t) i] = (uint8_t) (i * 7 + 5);
+        CHECK(sio.write_manifest_file(ckpt_key, 2048, mkeys, state.data(), 512), "c3 manifest write");
+        const std::string mpath = sio.ckpt_file_path(ckpt_key);
+        int64_t pos = 0;
+        std::vector<uint64_t> pk;
+        std::vector<uint8_t> st;
+        CHECK(sio.read_manifest(mpath, ckpt_key, pos, pk, st), "c3 manifest read");
+        CHECK(pos == 2048 && pk == mkeys && st == state, "c3 manifest round trip exact");
+        pos = 0; pk.clear(); st.clear();
+        CHECK(sio.read_manifest(mpath, ckpt_key, pos, pk, st), "c3 manifest re-read");
+        CHECK(pos == 2048 && pk == mkeys && st == state, "the manifest re-read is exact");
+    };
+
+    // 1. the armed posture (=1): the disk tier's whole write/read pair, twice over.
+    {
+        setenv("HG_PARK_PAGECACHE_ISOLATION", "1", 1);
+        StateIOService sio;
+        const std::string park = open_parked("m2a-unit-park-c3", sio);
+        if (park.empty()) { unsetenv("HG_PARK_PAGECACHE_ISOLATION"); return; }
+        artifacts_exact(sio, 0xC3000000000000AAull, 2, 0xC301ull);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "c3 closed with zero leaks");
+        unsetenv("HG_PARK_PAGECACHE_ISOLATION");
+        std::error_code ec;
+        std::filesystem::remove_all(park, ec);
+    }
+
+    // 2. the shipped posture (knob unset): the same artifacts through the code path v0.3.3 ran - no fdatasync, no
+    //    posix_fadvise - byte-identical laws.
+    {
+        StateIOService sio;
+        const std::string park = open_parked("m2a-unit-park-c3-off", sio);
+        if (park.empty()) return;
+        artifacts_exact(sio, 0xC3000000000000BBull, 1, 0xC302ull);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "c3 (shipped posture) closed with zero leaks");
+        std::error_code ec;
+        std::filesystem::remove_all(park, ec);
+    }
+    OK("c3 park_pagecache: HG_PARK_PAGECACHE_ISOLATION defaults OFF (the v0.3.3 park path, byte-identical) and =1 "
+       "arms the write-side release; in both postures a page artifact and a manifest are written, read and read "
+       "AGAIN byte-exactly, an identical re-write charges 0 B of SSD wear, a flipped byte is rejected and unlinked, "
+       "and the census charges exactly the artifact's bytes");
+}
+
 // §353 M2-B BasinKV unit: the arena's own laws, with no stream and no kernel in the way.  What the Gate 3 probe
 // and Gate 4 measure is the spill END TO END; what this test pins is the machinery underneath it - the closed
 // posture that allocates nothing, the -1 that means "the page stays in VRAM", the leak figure a close reports,
@@ -10393,6 +10540,7 @@ int unit_tests() {
     test_stagea3a_acceptance_ewma();  // v0.3.3 Stage A 3a-d: the acceptance calibration (pure CPU)
     test_stagea3b_miss_gate();        // v0.3.3 Stage A 3b: the S2-MoE lossless miss gate (pure CPU)
     test_state_io_service();
+    test_c3_park_pagecache();       // v0.3.4 C3: the park tier's page-cache isolation (HG_PARK_PAGECACHE_ISOLATION)
     test_basin_kv();
     test_m9b_basin_dedup();          // M9-B B1 (HG_M9B_BASIN_DEDUP): content-addressed refcounted host slots
     test_m9b_basin_ckpt();           // M9-B B2 (HG_M9B_BASIN_CKPT): the hybrid checkpoint's hold on host pages

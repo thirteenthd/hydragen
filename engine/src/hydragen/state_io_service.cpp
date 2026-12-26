@@ -2,6 +2,7 @@
 // the law.  Everything here is inert when Config::enabled is false: open() allocates nothing, entry points
 // return false, the census stays zero.
 #include "hydragen/state_io_service.hpp"
+#include "hydragen/hg_env.hpp"   // v0.3.4 C3: HG_PARK_PAGECACHE_ISOLATION, the park tier's page-cache knob
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -9,6 +10,12 @@
 // M6-Win (§358): MSVC's <sys/stat.h> has no two-arg mkdir and defines S_ISDIR as the mode BIT, not
 // the POSIX test macro; _mkdir/_stat64 with an explicit _S_IFMT test stand in below.
 #include <direct.h>
+#endif
+#if defined(__linux__)
+// v0.3.4 C3: fileno/fdatasync (<unistd.h>), posix_fadvise and the POSIX_FADV_* constants (<fcntl.h>).  Linux only:
+// macOS has neither fdatasync nor posix_fadvise, and the Windows page-cache laws live in FileExpertSource.
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -92,6 +99,21 @@ bool file_size(const std::string& path, int64_t& out) {
     return true;
 }
 
+#if defined(__linux__)
+/// v0.3.4 C3: release one park artifact's pages from the OS page cache through this fd - the WRITE path ONLY.  The
+/// park tier writes far more than it reads (the measurements this lane was briefed with put its reads at about 2
+/// percent of its writes), and an artifact written here was just built from bytes the host pool already holds, so
+/// its page-cache copy is a duplicate of RAM with no reader left in the boot.  The read path is deliberately NOT
+/// touched: a read artifact is restored INTO HostPagePool, and dropping the cached pages of data that gets read
+/// again is the pattern this repo already measured and rejected (ArenaExpertSource::release,
+/// core/expert_source.cpp:6544-6549: ~200 major faults a second, +8 ms a window).  POSIX_FADV_DONTNEED only drops
+/// CLEAN pages, which is why the caller fdatasync's first: on a still-dirty file the advise is a no-op.
+/// HG_PARK_PAGECACHE_ISOLATION is off by default, so the shipped posture never arrives here at all.
+void release_park_pages(int fd) {
+    if (fd >= 0) (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+}
+#endif
+
 /// Write bytes to <path>.tmp then rename() - a torn write can never present as a complete artifact.
 bool write_atomic(const std::string& path, const void* hdr, int64_t hdr_bytes,
                   const void* body, int64_t body_bytes, const void* tail, int64_t tail_bytes) {
@@ -104,6 +126,17 @@ bool write_atomic(const std::string& path, const void* hdr, int64_t hdr_bytes,
     if (ok && tail_bytes > 0)
         ok = std::fwrite(tail, 1, (size_t) tail_bytes, f) == (size_t) tail_bytes;
     if (ok) ok = std::fflush(f) == 0;
+#if defined(__linux__)
+    // v0.3.4 C3: hand the artifact to the device and let go of its pages (the helper carries the law).  The sync is
+    // also what makes the rename carry a COMPLETE artifact: today a power loss can land the new name ahead of the
+    // bytes.  A failed sync is NOT a write failure - the file is whole for every reader this process sees, and the
+    // artifact's own magic/version/geo-hash/checksum law is what rejects a torn one (read_page_file /
+    // read_manifest) - it only skips the release, so nothing here can fail a spill that v0.3.3 accepted.
+    if (ok && hg_park_pagecache_isolation()) {
+        const int fd = ::fileno(f);
+        if (fd >= 0 && ::fdatasync(fd) == 0) release_park_pages(fd);
+    }
+#endif
     if (ok) ok = std::fclose(f) == 0; else std::fclose(f);
     if (!ok) { std::remove(tmp.c_str()); return false; }
     if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
