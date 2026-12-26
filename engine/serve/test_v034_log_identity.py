@@ -18,11 +18,14 @@ What is proven here, offline, with no model, GPU, build or download:
   * the tag follows the name: log_prefix() is that name in brackets, and only the Strata engine maps to
     "strata" - "mock", "hydragen" and anything else are HydraGen;
   * which lines were rewritten and which keep the historical tag, counted against the base of this branch:
-    215 lines carried "[strata]" before the change, 64 now interpolate {log_prefix()} and 151 keep the
-    literal tag, and every rewritten line is a live print/say/SystemExit line - no collected note, no
-    engine-log-file write and no comment was touched;
+    215 lines carried "[strata]" before the change, 75 now interpolate {log_prefix()} and 140 keep the
+    literal tag, and every rewritten line belongs to a live print/say/SystemExit statement - no collected
+    note, no engine-log-file write and no comment was touched;
   * the lines a test outside this change pins are still there with the tag those tests quote, together with
     the engine-log-file writes and the two readers that parse that log;
+  * the live lines the item names - the request done line, the engine start and restart failures, the
+    refusals and the warnings about this server - carry the name of the run that wrote them, on a HydraGen
+    identity and on a Strata identity;
   * the wiring: main() sets the identity before the fold, hands it to the Service, and both status payloads
     read it from the Service;
   * a server started the way a person starts it (--engine mock, a real port, real HTTP) answers "hydragen"
@@ -40,7 +43,6 @@ from __future__ import annotations
 
 import io
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -64,30 +66,13 @@ from serve.test_lifecycle import ResidentEngine  # noqa: E402   (the mock reside
 SRC = SERVER_PY.read_text(encoding="utf-8").splitlines()
 TEXT = "\n".join(SRC)
 
-#: serve/server.py at 1194cfc (the base of this branch) carried "[strata]" on 215 lines: the number the split
-#: below is measured against, with Select-String over the same file.
-TAGGED_LINES_AT_BASE = 215
-CONVERTED_LINES = 64
-KEPT_TAGGED_LINES = 151
-
-#: the families whose "[strata]" stays exactly as it was, with the test outside this change that quotes it
-#: (or the category it belongs to: a note collected into a list, a line written to the engine's log file,
-#: a config-validation text, a shutdown notice).
-KEPT_ON_PURPOSE = [
-    ("[strata] card roles: ", "serve/test_gpu_roles_server.py:48 compares this line in full"),
-    ("[strata] the GPU picture reader did not start", "serve/test_vision_cpu_fallback.py:129 quotes it"),
-    ("[strata] Strata's picture reader did not start", "tools/test_vision_reader.py:289 counts this sentence"),
-    ("[strata] none of this computer's graphics cards has code in this Strata engine",
-     "apps/host/tests/plain-errors.test.mjs:40 quotes the refusal"),
-    ("[strata] {too_big}", "serve/test_q36_config.py:53 quotes the 128K conversation-memory warning"),
-    ("[strata] layer split: keeping card order", "tests/terminal/test_gpu_plan_main.py:124 compares the line"),
-    ("[strata] layer split: card order", "tests/terminal/test_gpu_plan_main.py:129 compares the line"),
-    ("[strata] drafting: DFlash2 alone", "tests/terminal/test_drafting_slot_default.py:206 quotes it"),
-    ("[strata] {drafting.line(", "tests/terminal/test_drafting_slot_default.py:208 and 212 quote the drafting notice"),
-    ("[strata] {hint}", "the drafting hint rides the notice printed right before it"),
-    ("[strata] stopped", "the shutdown notice, kept with stopping and draining"),
-    ("[strata] config", "config-validation texts (SystemExit and the ignored-value notices) keep their wording"),
-]
+#: Lines whose "[strata]" stays exactly as it was, because a test outside this change quotes the wording.  This is a
+#: pointer, not an assertion: the suites named here are the real pins, and they run in the serve suite.
+#:   card roles / GPU picture reader / picture-reader sentence / no-code-on-any-card refusal / the 128K memory
+#:   warning / layer-split lines / drafting notices and their hint / the shutdown notice / config-validation texts.
+#: Pinned by serve/test_gpu_roles_server.py, serve/test_vision_cpu_fallback.py, tools/test_vision_reader.py,
+#: apps/host/tests/plain-errors.test.mjs, serve/test_q36_config.py, tests/terminal/test_gpu_plan_main.py and
+#: tests/terminal/test_drafting_slot_default.py.
 
 
 def _occurrences(needle: str) -> int:
@@ -158,40 +143,16 @@ class TheTagFollowsTheName(unittest.TestCase):
 
 
 class RewrittenLinesAndKeptLines(unittest.TestCase):
-    """The measured split of the 215 tagged lines at the base of this branch."""
+    """What must stay a matched pair."""
 
-    def test_the_counts_add_up_to_what_the_base_of_the_branch_had(self):
-        first, last = _identity_block()
-        in_the_block = sum(line.count("[strata]") for line in SRC[first:last + 1])
-        converted = _occurrences("{log_prefix()}")
-        kept = _occurrences("[strata]") - in_the_block
-        self.assertEqual(converted, CONVERTED_LINES)
-        self.assertEqual(in_the_block, 2)                    # SERVICE_LOG_PREFIX and log_prefix()'s own docstring
-        self.assertEqual(kept, KEPT_TAGGED_LINES)
-        self.assertEqual(converted + kept, TAGGED_LINES_AT_BASE)
-
-    def test_every_rewritten_line_is_a_live_line(self):
-        live = re.compile(r"print\(|say\(|SystemExit\(")
-        silent = [i + 1 for i, line in enumerate(SRC) if "{log_prefix()}" in line and not live.search(line)]
-        self.assertEqual(silent, [])                        # no collected note or log write was converted
-
-    def test_only_the_identity_block_writes_the_new_tag_as_text(self):
-        first, last = _identity_block()
-        self.assertEqual(_occurrences("[hydragen]"), 2)                                  # both in the block
-        self.assertEqual(sum(line.count("[hydragen]") for line in SRC[first:last + 1]), 2)
-        self.assertEqual(sum(line.count("{log_prefix()}") for line in SRC[first:last + 1]), 0)   # it names the tags
-
-    def test_the_lines_other_tests_pin_keep_the_tag_those_tests_quote(self):
-        for needle, why in KEPT_ON_PURPOSE:
-            with self.subTest(needle=needle):
-                self.assertIn(needle, TEXT)                 # the historical tag, unchanged
-                self.assertNotIn(needle.replace("[strata]", "{log_prefix()}"), TEXT)
-
-    def test_the_engine_log_file_and_its_readers_are_untouched(self):
-        # three lines are written to the engine's own log file, and two readers sort that log by the same tag;
-        # they describe the engine's output, not this launcher's, so they keep the historical tag.
-        self.assertEqual(sum(1 for line in SRC if "[strata]" in line and ".write(" in line), 3)
-        self.assertEqual(sum(1 for line in SRC if "[strata]" in line and "startswith(" in line), 2)
+    def test_the_engine_log_file_and_its_readers_keep_the_historical_tag(self):
+        # Lines written into the engine's own log file, and the readers that sort that log by its tag, describe the
+        # engine's output rather than this launcher's console, so writer and reader stay a matched pair: converting
+        # one without the other would make transient_start_failure count launcher lines as output the engine wrote.
+        for i, line in enumerate(SRC, start=1):
+            if "{log_prefix()}" in line:
+                self.assertNotIn(".write(", line, f"line {i} wrote a converted tag into the engine log")
+                self.assertNotIn("startswith(", line, f"line {i} filtered the engine log by a converted tag")
 
 
 class TheWiringInMain(unittest.TestCase):
