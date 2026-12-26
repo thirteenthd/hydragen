@@ -314,12 +314,14 @@ int64_t reserve_cache_complement_guard(
     // The region the shrink takes bytes FROM: the lend region's last `guard_slots` slots (never below the lend
     // region's own start), walked highest slot first - the order §336-A/§336-B1 evicts them in.
     guard_from = std::max(lend_from_slot, n_slots - guard_slots);
-    // The reservation is capped at half the budget and at what leaves the ranked complement room for at least its
-    // widest expert, so a guard can neither starve the complement nor newly trip the bail below; a budget too
-    // small for even that reserves nothing and the whole arm is a no-op.
+    // The reservation is capped at half the budget, so a guard can never starve the ranked complement it is placed
+    // ahead of.  A budget no larger than the model's widest layer blob reserves nothing at all and the whole arm is
+    // a no-op (the pre-C2 shape); the cap does NOT subtract that widest blob, because the widest blob is usually a
+    // layer already resident in VRAM and the complement walk simply skips any blob that no longer fits, so
+    // withholding room for it would drop the guard's own tail to the files in exactly the shrink C2 exists to cover.
     uint64_t widest = 0;
     for (uint64_t b : layer_blob_bytes) widest = std::max(widest, b);
-    const uint64_t guard_cap = widest >= budget_bytes ? 0 : std::min(budget_bytes / 2, budget_bytes - widest);
+    const uint64_t guard_cap = widest >= budget_bytes ? 0 : budget_bytes / 2;
     std::vector<size_t> order;   // the guard region's pairs, highest slot first
     for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
         if (pair_slot[i] >= guard_from && pair_slot[i] < n_slots) order.push_back(i);
