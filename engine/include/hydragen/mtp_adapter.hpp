@@ -207,6 +207,12 @@ public:
 
     bool bind_stream(int64_t stream_id, std::string& err) override;
     void unbind_stream(int64_t stream_id) override;
+    // v0.3.5 V1.5 (interleaved M-RoPE hooks, the scope ruling's follow-up line): the serve lane hands the
+    // stream's accumulated rotary shift here after a vision prefill, alongside the same value it gives
+    // CompositionHook::set_stream_mrope_delta.  It lands on the StreamState the h_pos stagings read
+    // (rotary = cell + mrope_delta); the ring's cells, transcript and step rows keep naming cells.  An
+    // unbound stream is a no-op, and the invalidate/begin_turn resets zero the shift with the ring re-seed.
+    void set_stream_mrope_delta(int64_t stream_id, int64_t delta) override;
     // The dflash2 invalidate law (Dflash2Drafter::invalidate_ring): a multi-stream window interrupting
     // a single-stream draft lineage makes the bound streams' ring rows stale - reset the ring's
     // bookkeeping AND the transcript together (mtp_reset_stream_context, the sequence begin_turn's

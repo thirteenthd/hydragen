@@ -727,6 +727,11 @@ struct MtpAdapter::Impl {
         // the ring's bookkeeping (absolute cells; slot = cell % kMtpKvCap)
         int64_t ring_last = -1;  // the highest cell written (-1: the ring is empty)
         int64_t ring_valid = 0;  // the contiguous valid cells ending at ring_last, capped at kMtpKvCap
+        // v0.3.5 V1.5 (interleaved M-RoPE hooks): the stream's rotary shift (IDrafterAdapter::
+        // set_stream_mrope_delta).  Every cell of this ring stays a cell - h_step, the slot arithmetic and the
+        // transcript indexing keep naming cells - and only the staged h_pos rows rotate at cell + delta.  0
+        // unless a vision feed set it, and 0 is the 0.3.4 staging line for line.
+        int64_t mrope_delta = 0;
         // the tap feed staging: a PERSISTENT ring of kMtpAttnWindow rows indexed by cell % cap, so
         // every feed between two draft_launches lands (the window feed tiles the committed rows; the
         // cooldown feeds re-feed single rows; the pre-feed seeds the prompt tail).  [pre_base, pre_last]
@@ -1650,6 +1655,18 @@ void MtpAdapter::unbind_stream(int64_t stream_id) {
     impl_->states.erase(stream_id);
 }
 
+// v0.3.5 V1.5 (interleaved M-RoPE hooks): the drafter half of the shift handoff.  After a vision prefill the
+// serve lane sets the same accumulated shift on CompositionHook (which the bulk pass leaves on the stream
+// context) and here; HybridDrafterAdapter forwards it to both members.  The value only ever reads into the
+// h_pos staging (rotary = cell + mrope_delta, mtp_adapter.cpp's seed-ring and window-feed lines): the ring's
+// cells, the transcript and the step rows keep naming KV cells, and a stream that was never bound - or an
+// adapter that never sees a vision feed, delta 0 - stays on the shipped line for line.  An unbound stream is
+// a deliberate no-op: the adapter has no state to carry the shift, and bind_stream hands it a fresh 0.
+void MtpAdapter::set_stream_mrope_delta(int64_t stream_id, int64_t delta) {
+    auto it = impl_->states.find(stream_id);
+    if (it != impl_->states.end()) it->second.mrope_delta = delta;
+}
+
 // The dflash2 invalidate law (Dflash2Adapter::invalidate_stream -> Dflash2Drafter::invalidate_ring):
 // a multi-stream window interrupting a single-stream draft lineage makes the bound streams' ring rows
 // stale.  serve flips the draft mode through invalidate_all() (hydragen_serve.cpp) and cannot reset
@@ -1664,6 +1681,9 @@ void MtpAdapter::invalidate_stream(int64_t stream_id) {
         auto& st = it->second;
         mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty,
                                  st.transcript);
+        st.mrope_delta = 0;  // v0.3.5 V1.5: the re-seeded ring restarts the stream's cells at 0, and the old
+                             // prompt's rotary shift goes with them (the caller re-sets it after the new
+                             // prompt's prefill - the same law as CompositionHook's load_state reset).
     }
     impl_->ring_invalidations += 1;
 }
@@ -1674,6 +1694,7 @@ void MtpAdapter::invalidate_all() {
         auto& st = kv.second;
         mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty,
                                  st.transcript);
+        st.mrope_delta = 0;  // v0.3.5 V1.5: same re-seed reset as in invalidate_stream
     }
     impl_->ring_invalidations += 1;
 }
@@ -1710,6 +1731,8 @@ bool MtpAdapter::begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int
             if (lcp - 1 < ring_lo) {
                 mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty,
                                          st.transcript);
+                st.mrope_delta = 0;  // v0.3.5 V1.5: the transcript is replaced whole, so the stream's cells
+                                     // re-seed at 0 and the old prompt's rotary shift goes with the old transcript
                 st.transcript.assign(prompt_tokens, prompt_tokens + n_tokens);
                 impl_->turn_resets += 1;
                 return false;
@@ -1732,6 +1755,7 @@ bool MtpAdapter::begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int
         return true;
     }
     mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty, st.transcript);
+    st.mrope_delta = 0;  // v0.3.5 V1.5: the no-shared-prefix reset re-seeds the stream's cells at 0
     st.transcript.assign(prompt_tokens, prompt_tokens + n_tokens);
     impl_->turn_resets += 1;
     return false;
@@ -2082,7 +2106,9 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
                     st.h_step[(size_t)i * 4 + 1] = (int32_t)std::min<int64_t>(cell - lo + 1, kMtpKvCap);
                     st.h_step[(size_t)i * 4 + 2] = 0;
                     st.h_step[(size_t)i * 4 + 3] = (int32_t)std::min<int64_t>(cell - lo + 1, kMtpAttnWindow);
-                    for (int64_t h = 0; h < NH; ++h) st.h_pos[(size_t)i * NH + h] = (int32_t)cell;
+                    // v0.3.5 V1.5: the staged RoPE positions rotate at the stream's M-RoPE shift (the h_step
+                    // rows above keep naming cells; delta 0 is the shipped line for line).
+                    for (int64_t h = 0; h < NH; ++h) st.h_pos[(size_t)i * NH + h] = (int32_t) (cell + st.mrope_delta);
                 }
                 if (cudaMemcpyAsync(st.tok_dev, st.h_tok, (size_t)nc * 4, cudaMemcpyHostToDevice, cs) !=
                     cudaSuccess) {
@@ -2147,7 +2173,8 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
         st.h_step[(size_t)row * 4 + 1] = (int32_t)std::min<int64_t>(c - lo + 1, kMtpKvCap);
         st.h_step[(size_t)row * 4 + 2] = 0;
         st.h_step[(size_t)row * 4 + 3] = (int32_t)std::min<int64_t>(c - lo + 1, kMtpAttnWindow);
-        for (int64_t h = 0; h < NH; ++h) st.h_pos[(size_t)row * NH + h] = (int32_t)c;
+        // v0.3.5 V1.5: same shift as the seed-ring staging above - rotary = cell + mrope_delta, delta 0 shipped
+        for (int64_t h = 0; h < NH; ++h) st.h_pos[(size_t)row * NH + h] = (int32_t) (c + st.mrope_delta);
     }
     // The attention window per attended cell: the last min(valid, kMtpAttnWindow) cells, ids mod-normalized
     // onto the ring's slots (the shipped window_ids kernel writes linear indices - wrong for a ring).
