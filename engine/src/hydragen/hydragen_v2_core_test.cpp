@@ -2291,6 +2291,186 @@ static void test_c3_park_pagecache() {
        "and the census charges exactly the artifact's bytes");
 }
 
+// v0.3.4 C8: the --park tree's creation and the artifact REPLACE, graded through the shipped StateIOService.  mkdir_p
+// and write_atomic are file-local to state_io_service.cpp's anonymous namespace, so the fixture reaches them where
+// the engine does: StateIOService::open (its mkdir_p calls for <park>, <park>/pages and <park>/ckpt) and
+// write_page_file / write_manifest_file (the hex bucket's mkdir, then write_atomic's .tmp -> final rename).
+// compile-PENDING and unrun-fixture: nothing here was built or run.  The #ifdef _WIN32 clause is the shipped-bug
+// regression law - it compiles on a Windows host and compiles out on a Linux one, where v0.3.3's mkdir_p split where
+// it should and whose ::rename already replaced an existing name.
+static void test_c8_park_paths() {
+    std::printf("[c8 park_paths]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "c8 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    int64_t packed = 0;
+    for (int c = 0; c < kCompCount; ++c) packed += geo.comp_stride[c];
+
+    auto config_for = [&](const std::string& park) {
+        StateIOService::Config c;
+        c.enabled = true; c.park_dir = park; c.host_budget_bytes = 16 * packed;
+        c.park_budget_bytes = 0; c.park_min_tokens = 1;
+        return c;
+    };
+    auto scrub = [](const std::string& p) { std::error_code ec; std::filesystem::remove_all(p, ec); };
+    auto on_disk_sz = [](const std::string& p) {
+        std::error_code ec;
+        const unsigned long long sz = (unsigned long long) std::filesystem::file_size(p, ec);
+        return ec ? -1 : (int64_t) sz;
+    };
+    auto fill = [&](std::vector<uint8_t>& v, int seed) {
+        v.assign((size_t) packed, 0);
+        for (int64_t i = 0; i < packed; ++i) v[(size_t) i] = (uint8_t) (i * 31 + seed);
+    };
+    auto plant = [&](const std::string& p, int64_t bytes) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(p).parent_path(), ec);
+        std::FILE* f = std::fopen(p.c_str(), "wb");
+        if (!f) return false;
+        bool ok = true;
+        if (bytes > 0) {
+            std::vector<uint8_t> junk((size_t) bytes, 0xA5);
+            ok = std::fwrite(junk.data(), 1, junk.size(), f) == junk.size();
+        }
+        std::fclose(f);
+        return ok;
+    };
+    // The tree a park boot needs, and one artifact written through it: what open()'s mkdir_p calls and write_atomic's
+    // rename exist FOR.  `top` is removed after, so no leaf of this fixture outlives the unit.
+    auto tier_writes = [&](StateIOService& sio, const std::string& park, const std::string& top, uint64_t h,
+                           int32_t layer, int64_t& art_sz, const char* what) {
+        std::error_code ec;
+        CHECK(sio.disk_on(), "%s: the disk tier is on", what);
+        CHECK(std::filesystem::is_directory(park + "/pages", ec), "%s: open() created <park>/pages", what);
+        ec.clear();
+        CHECK(std::filesystem::is_directory(park + "/ckpt", ec), "%s: open() created <park>/ckpt", what);
+        std::vector<uint8_t> blk;
+        fill(blk, 7);
+        const Hash64PageKey k{h, layer};
+        CHECK(sio.write_page_file(k, blk.data()), "%s: write_page_file through the tree open() built", what);
+        const std::string path = sio.page_file_path(k.hash, k.layer);
+        art_sz = on_disk_sz(path);
+        CHECK(art_sz > packed, "%s: the artifact is on disk with its header and checksum (%lld B)",
+              what, (long long) art_sz);
+        ec.clear();   // the hex bucket write_page_file created is the artifact's own parent directory
+        CHECK(std::filesystem::is_directory(std::filesystem::path(path).parent_path(), ec),
+              "%s: write_page_file created the bucket directory", what);
+        std::vector<uint8_t> rd((size_t) packed, 0);
+        CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "%s: the artifact reads back", what);
+        CHECK(rd == blk, "%s: the round trip is byte-exact", what);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "%s: closed with zero leaks", what);
+        scrub(top);
+    };
+
+    int64_t art_sz = 0;
+
+    // 1. a deep nested park tree in the forward-slash form the config carries, none of it existing yet.
+    {
+#ifdef _WIN32
+        const std::string top = (std::filesystem::temp_directory_path() / "hydragen-c8-nested").string();
+#else
+        const std::string top = "/tmp/hydragen-c8-nested";
+#endif
+        const std::string park = top + "/deep/park-disk";
+        scrub(top);
+        StateIOService sio;
+        const bool opened = sio.open(geo, config_for(park), err);
+        CHECK(opened && sio.disk_on(), "c8 nested tree: open failed: %s", err.c_str());
+        if (!opened || !sio.disk_on()) { sio.close(); scrub(top); return; }
+        tier_writes(sio, park, top, 0xC800000000000011ull, 2, art_sz, "c8 nested tree");
+    }
+
+#ifdef _WIN32
+    // 2. the shape that shipped broken: a Windows install hands --park a park dir rewritten to forward slashes, so
+    //    the engine gets a drive-rooted "<drive>:/<name>/<sub>" - and v0.3.3's mkdir_p took its first prefix at
+    //    i = 2, "<drive>:", MSVC's _stat64 refused it and _mkdir refused it, so open() failed with "cannot create
+    //    --park tree" and the whole disk tier was gone.
+    {
+        const std::string top = std::filesystem::temp_directory_path().root_name().string() + "/hydragen-c8-drive-root";
+        const std::string park = top + "/park-disk";
+        scrub(top);
+        StateIOService sio;
+        if (!sio.open(geo, config_for(park), err)) {
+            // A drive root this host refuses to create is a permission fact about the machine, not a code failure;
+            // the clause says it could not run instead of failing the suite for it.
+            std::printf("[c8 park_paths] drive-rooted clause NOT RUN: this host refused to create %s (%s)\n",
+                        park.c_str(), err.c_str());
+            sio.close();
+            scrub(top);
+        } else {
+            tier_writes(sio, park, top, 0xC800000000000022ull, 3, art_sz, "c8 drive-rooted park dir");
+        }
+    }
+#endif
+
+    // 3. write_atomic REPLACEs the name it writes to.  Both refused-artifact forms are planted AFTER open(), so
+    //    nothing in the service's index knows them: a short file (the skip-if-exists SIZE test refuses it, the
+    //    header probe is never reached) and a file of the exact expected size with a garbage header (the probe reads
+    //    it and refuses it) - planted against a key the index has never held, because for a key it does hold a
+    //    matching size short-circuits at the index check itself, and that IS the wear law.  The second round renames
+    //    onto a name that has just held a complete artifact.  POSIX's ::rename replaced there already; on Windows
+    //    v0.3.3's std::rename failed on the existing name and the spill was lost, which is the bug.
+    {
+#ifdef _WIN32
+        const std::string top = (std::filesystem::temp_directory_path() / "hydragen-c8-replace").string();
+#else
+        const std::string top = "/tmp/hydragen-c8-replace";
+#endif
+        scrub(top);
+        StateIOService sio;
+        const bool opened = sio.open(geo, config_for(top), err);
+        CHECK(opened && sio.disk_on(), "c8 replace tier: open failed: %s", err.c_str());
+        if (!opened || !sio.disk_on()) { sio.close(); scrub(top); return; }
+        CHECK(art_sz > packed, "c8: the artifact size the clauses below plant against (%lld)", (long long) art_sz);
+        const Hash64PageKey k{0xC800000000000033ull, 4};
+        const std::string path = sio.page_file_path(k.hash, k.layer);
+        std::vector<uint8_t> blk, rd;
+        for (int round = 0; round < 2 && art_sz > packed; ++round) {
+            CHECK(plant(path, 5), "c8 round %d: the short stale artifact is planted", round);
+            fill(blk, 11 + round);
+            CHECK(sio.write_page_file(k, blk.data()), "c8 round %d: write_atomic replaces the short stale artifact", round);
+            CHECK(on_disk_sz(path) == art_sz, "c8 round %d: the replacement is the whole artifact (%lld B)",
+                  round, (long long) art_sz);
+            rd.assign((size_t) packed, 0);
+            CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "c8 round %d: the replaced artifact reads back", round);
+            CHECK(rd == blk, "c8 round %d: the replaced payload is byte-exact", round);
+        }
+        if (art_sz > packed) {
+            const Hash64PageKey k2{0xC800000000000044ull, 5};   // a key this service has never written - the probe is reached
+            const std::string path2 = sio.page_file_path(k2.hash, k2.layer);
+            CHECK(plant(path2, art_sz), "c8: a corrupt artifact of the expected size is planted");
+            fill(blk, 23);
+            CHECK(sio.write_page_file(k2, blk.data()), "c8: write_atomic replaces the corrupt artifact");
+            rd.assign((size_t) packed, 0);
+            CHECK(sio.read_page_file(path2, k2.hash, k2.layer, rd.data()), "c8: the corrupt artifact's replacement reads back");
+            CHECK(rd == blk, "c8: the corrupt artifact's replacement is byte-exact");
+            // The same law on the manifest side: a boundary record the size test refused is overwritten too.
+            const uint64_t ckey = 0xC804ull;
+            const std::string mpath = sio.ckpt_file_path(ckey);
+            CHECK(plant(mpath, 5), "c8: the short stale manifest is planted");
+            const std::vector<uint64_t> mkeys = {0xC8AAull, 0xC8BBull};
+            std::vector<uint8_t> state(256);
+            for (int64_t i = 0; i < 256; ++i) state[(size_t) i] = (uint8_t) (i * 5 + 3);
+            CHECK(sio.write_manifest_file(ckey, 1024, mkeys, state.data(), 256), "c8: the stale manifest is replaced");
+            int64_t pos = 0;
+            std::vector<uint64_t> pk;
+            std::vector<uint8_t> st;
+            CHECK(sio.read_manifest(mpath, ckey, pos, pk, st), "c8: the replaced manifest reads back");
+            CHECK(pos == 1024 && pk == mkeys && st == state, "c8: the replaced manifest is exact");
+        }
+        sio.close();
+        CHECK(sio.census().leaks == 0, "c8 replace tier closed with zero leaks");
+        scrub(top);
+    }
+    OK("c8 park_paths: open() builds a deep forward-slash --park tree, write_page_file creates its hex bucket and "
+       "writes through it byte-exactly, and write_atomic REPLACEs an artifact the size or header validation refused - "
+       "a short file, a full-size file with a garbage header, a manifest, and a rename onto a name that just held a "
+       "complete artifact; the drive-rooted park dir of the exact shape a Windows install hands --park is graded on a "
+       "Windows host only");
+}
+
 // §353 M2-B BasinKV unit: the arena's own laws, with no stream and no kernel in the way.  What the Gate 3 probe
 // and Gate 4 measure is the spill END TO END; what this test pins is the machinery underneath it - the closed
 // posture that allocates nothing, the -1 that means "the page stays in VRAM", the leak figure a close reports,
@@ -10541,6 +10721,7 @@ int unit_tests() {
     test_stagea3b_miss_gate();        // v0.3.3 Stage A 3b: the S2-MoE lossless miss gate (pure CPU)
     test_state_io_service();
     test_c3_park_pagecache();       // v0.3.4 C3: the park tier's page-cache isolation (HG_PARK_PAGECACHE_ISOLATION)
+    test_c8_park_paths();           // v0.3.4 C8: the --park tree's creation and write_atomic's replace
     test_basin_kv();
     test_m9b_basin_dedup();          // M9-B B1 (HG_M9B_BASIN_DEDUP): content-addressed refcounted host slots
     test_m9b_basin_ckpt();           // M9-B B2 (HG_M9B_BASIN_CKPT): the hybrid checkpoint's hold on host pages
