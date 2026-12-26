@@ -2303,6 +2303,16 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
+    def _pp_prefill_tok_s(self, f: list[str]) -> float | None:
+        """Field 5 of a PP line: the engine's rate over the cells it read fresh.  An engine that prints four
+        fields gets the same figure from the tokens it actually read over the read time it reports."""
+        if len(f) >= 5:
+            return float(f[4])
+        fresh = int(f[1]) - int(getattr(self, "reused", 0) or 0)
+        if len(f) == 4 and float(f[3]) >= 1.0 and fresh > 0:
+            return fresh * 1000.0 / float(f[3])
+        return None
+
     def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
@@ -2367,7 +2377,7 @@ class StrataEngine:
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    self.prefill_tok_s_mean = self._pp_prefill_tok_s(f)
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
@@ -3063,8 +3073,8 @@ class StrataEngine:
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"BGEN {slot} {left}{leg_keys()}{pf}"
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
-                            "started": time.time(), "first_token": None}
+                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "reused": 0,
+                            "prefill_tok_s": None, "generated": 0, "started": time.time(), "first_token": None}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
@@ -3095,6 +3105,8 @@ class StrataEngine:
                         # the terminal layer's live prompt counter (the batch admission path)
                         if self.progress and live["state"] == "reading":
                             live["prompt_read"] = self.progress[0]
+                            live["reused"] = self.reused
+                            live["prefill_tok_s"] = self.prefill_tok_s_mean
                     try:
                         for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress()),
                                                want_lp=want_lp, lines_q=lines_q):
@@ -3390,6 +3402,8 @@ class StrataEngine:
             ft = r.get("first_token")
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                         "reused": r.get("reused") if r["state"] == "reading" else None,
+                         "prefill_tok_s": r.get("prefill_tok_s") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
@@ -3492,7 +3506,7 @@ class StrataEngine:
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        self.prefill_tok_s_mean = self._pp_prefill_tok_s(f)
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
                         if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
@@ -6450,10 +6464,22 @@ class Service:
         return sum(s["generated"] / max(1e-6, time.time() - s["first_token"]) for s in many
                    if s.get("busy") and s.get("first_token"))
 
+    def _slot_prefill_tok_s(self, slots=None):
+        """The mean prompt-reading rate the reading batch slots report; None when no reading slot reports one."""
+        if slots is None:
+            par = int(getattr(self.engine, "batch", 0) or 0)
+            slots = self.engine.slots_view() if par and hasattr(self.engine, "slots_view") else []
+        rates = [x.get("prefill_tok_s") for x in slots if x.get("state") == "reading" and x.get("prefill_tok_s")]
+        return sum(rates) / len(rates) if rates else None
+
     def _prefill_tok_s_mean(self):
-        """Engine-reported mean over newly read tokens, excluding the cached prefix."""
+        """Engine-reported mean over newly read tokens, excluding the cached prefix.  A reading batch slot's own
+        rate is the closer figure, so it wins over the engine-wide one."""
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
+        rate = self._slot_prefill_tok_s()
+        if rate is not None:
+            return rate
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     def begin_request(self, path, req):
@@ -6529,8 +6555,20 @@ class Service:
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
-            if running and state == "idle":
+            # the slots say what the server is doing, and how fast it reads: decoding anywhere is generating,
+            # nothing but reading everywhere is reading, and the prefill rate is the mean of the reading slots.
+            reading = [x for x in slots if x["state"] == "reading"]
+            if any(x["state"] == "decoding" for x in slots):
                 live["state"] = "generating"
+            elif reading:
+                live["state"] = "reading"
+            elif running and state == "idle":
+                live["state"] = "generating"
+            rate = self._slot_prefill_tok_s(slots)
+            if rate is not None:
+                live["prefill_tok_s_mean"] = rate
+            elif reading and live["prefill_tok_s_mean"] is None:
+                live["prefill_tok_s_mean"] = getattr(self.engine, "prefill_tok_s_mean", None)
         if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
             live["replicas"] = self.engine.replica_view()
         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
