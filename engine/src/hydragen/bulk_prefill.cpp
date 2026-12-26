@@ -1953,7 +1953,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // The table travels on the one global pointer mrope_table(), armed for the duration of the chunk and unbound
     // again by the guard below; a per-call table argument for the rope kernels is a later lane (native_rope.hpp
     // is not this lane's file).  Every kernel the pass launches reads mrope_table() host-side at launch and takes
-    // the pointer as a kernel argument (native_rope.cu:137, native_qsa_indexer.cu:396), which is what makes the
+    // the pointer as a kernel argument (native_rope.cu:137, native_qsa_indexer.cu:415), which is what makes the
     // unbind race-free; the sync in the destructor is the order the mrope.hpp contract asks for.
     struct MropeGuard {
         explicit MropeGuard(cudaStream_t st) : st_(st) {}
@@ -2050,11 +2050,14 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             const int halves = sg.snap_on ? 2 : 1;   // the mid-chunk capture splits the indexer append in two
             if (sg.snap_on) { ns[0] = sg.snap_at; p0s[1] = sg.pos0 + sg.snap_at; ns[1] = sg.n - sg.snap_at; }
             for (int h = 0; h < halves; ++h) {
-                // native_qsa_indexer_append_batch's own block law (native_qsa_indexer.cu:416-417): the blocks it
+                // native_qsa_indexer_append_batch's own block law (native_qsa_indexer.cu:434): the blocks it
                 // launches are the ones whose last cell idx_block*b + (idx_block-1) lies in [p0, p0 + n).
                 const int64_t first = p0s[h] <= RB - 1 ? 0 : p0s[h] / RB;
                 const int64_t hi = p0s[h] + ns[h] >= RB ? (p0s[h] + ns[h] - RB) / RB : -1;
                 if (hi < first) continue;                    // no completed block: its pos_base is never used
+                // off is round_up(max(cur, RB * first), RB), so it is idx_block-divisible by construction and >=
+                // both terms of the clamp; pb = off - RB * first is therefore >= 0 and pb % RB == 0 - exactly the
+                // pos_base law append_batch throws on (native_qsa_indexer.cu:408) - for every block of every half.
                 const int64_t off = ((std::max(cur, RB * first) + RB - 1) / RB) * RB;
                 int32_t& pb = h == 0 ? sg.mrope_pos_base : sg.mrope_pos_base_snap;
                 pb = (int32_t) (off - RB * first);           // >= 0, idx_block-divisible: the kernel's own law

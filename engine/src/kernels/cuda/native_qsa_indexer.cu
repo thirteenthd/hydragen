@@ -327,6 +327,18 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+// v0.3.5 scope ruling (SYCL/Metal link safety): the shipped 12-parameter arity stays a distinct symbol - the
+// core decode/verify/prefill lines and the migrated copies reference exactly it - defined here as a thin
+// forwarder on a null rope_pos_dev, which leaves the kernel's eff_pos_base = pos_base - the law 0.3.4 ran,
+// byte for byte.
+void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
+                                     int pos_stride, int n_steps, int32_t pos_base,
+                                     const float* gamma, float epsilon, const QsaIndexerBuffers& b,
+                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+    native_qsa_indexer_append_steps(raw, relative_pos_device, pos_stride, n_steps, pos_base, gamma, epsilon,
+                                    b, s, max_cells, scaling, stream, nullptr);
+}
+
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& s,
@@ -379,6 +391,13 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
                                const int32_t* rope_pos_dev) {
     native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream,
                                     rope_pos_dev);
+}
+// v0.3.5 scope ruling: the shipped 10-parameter arity, same thin null forwarder as the 12-parameter one above.
+void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
+                               const float* gamma, float epsilon, const QsaIndexerBuffers& b,
+                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+    native_qsa_indexer_append(raw, relative_pos_device, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream,
+                              nullptr);
 }
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
