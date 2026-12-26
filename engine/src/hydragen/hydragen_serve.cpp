@@ -752,6 +752,7 @@ void maybe_emit_live_census(Engine& E, double min_interval_ms = -1.0, bool force
 // §351 (351 M5-A2): tier-mutation refresh for the borrowing lane; defined next to run_window_pingpong,
 // declared here so the admission/coalesce/grow-back sites can call it.
 void pp_refresh_b(Engine& E);
+void ck_drop(Engine& E, uint64_t key, bool spill = false);
 
 // ------------------------------------------------------------------ sampling
 // The sampled path keeps at most 64 candidates, exactly as the shipped engine's does: one pass over the row
@@ -846,7 +847,14 @@ bool claim_page(Engine& E, Slot& r) {
     r.cur.assign((size_t) E.n_qsa, kNoPage);
     for (int64_t q = 0; q < E.n_qsa; ++q) {
         r.cur[(size_t) q] = E.kv.alloc_page((int) q);
-        if (r.cur[(size_t) q] == kNoPage) return false;
+        if (r.cur[(size_t) q] == kNoPage) {
+            for (int64_t k = 0; k < q; ++k) {
+                E.kv.release_page(r.cur[(size_t) k]);
+                if (!r.held_new.empty()) r.held_new.pop_back();
+            }
+            r.cur.clear();
+            return false;
+        }
         r.held_new.push_back(r.cur[(size_t) q]);
     }
     return true;
@@ -966,11 +974,27 @@ int64_t basin_spill(Engine& E, Slot& r) {
         long long h = -1;
         uint64_t gen = 0;
         bool hit = false;
+        // Live spilled pages hold direct r.basin_host refs in E.basin, so dropping an earlier checkpoint keeps them alive.
+        const size_t max_evict = E.ckpt_lru.size();
         if (keyed) {
-            if (!E.basin.find_or_alloc(r.keys[(size_t) i], h, gen, hit))
-                break;                                    // arena full: stop, keep what already moved
+            bool got = E.basin.find_or_alloc(r.keys[(size_t) i], h, gen, hit);
+            for (size_t tries = 0; !got && !E.ckpt_lru.empty() && tries < max_evict; ++tries) {
+                const size_t before = E.ckpt_lru.size();
+                ck_drop(E, E.ckpt_lru.front(), true);
+                if (E.ckpt_lru.size() == before) { E.ckpt_lru.pop_front(); continue; }
+                ++E.prefix_pressure;
+                got = E.basin.find_or_alloc(r.keys[(size_t) i], h, gen, hit);
+            }
+            if (!got) break;                              // arena full: stop, keep what already moved
         } else {
             h = E.basin.alloc();
+            for (size_t tries = 0; h < 0 && !E.ckpt_lru.empty() && tries < max_evict; ++tries) {
+                const size_t before = E.ckpt_lru.size();
+                ck_drop(E, E.ckpt_lru.front(), true);
+                if (E.ckpt_lru.size() == before) { E.ckpt_lru.pop_front(); continue; }
+                ++E.prefix_pressure;
+                h = E.basin.alloc();
+            }
             if (h < 0) break;                             // arena full: stop, keep what already moved
         }
         std::string cerr;
@@ -1156,7 +1180,7 @@ void state_io_reap(Engine& E) {
 // eviction traffic on the live C4 waves (ck_save_ms 31.2 vs ctl 8.6).  Whole-conversation eviction spills
 // ONLY the deepest boundary of the evicted owner - the one its next turn's chain walk reaches first; the
 // shallower ones of the same owner are dead weight the adopt path never asks for.
-void ck_drop(Engine& E, uint64_t key, bool spill = false) {
+void ck_drop(Engine& E, uint64_t key, bool spill) {
     state_io_reap(E);                                   // §358 (c)
     auto it = E.ckpt.find(key);
     if (it == E.ckpt.end()) return;
@@ -1274,6 +1298,57 @@ void ck_drop(Engine& E, uint64_t key, bool spill = false) {
         if (s.adopted_key == key) s.adopted_key = 0;   // §336-A: a dead key must leave the adopted marker too
     }
     E.live_census_dirty = true;
+}
+
+// Staged KV-page pressure reclaim. Returns 1 if the stage reclaimed or shrank anything worth a retry, 0 otherwise.
+static int reclaim_kv_on_pressure(Engine& E, Slot* active_slot, int stage) {
+    auto spill_prune_evict_release = [&]() -> int {
+        const int64_t spilled = active_slot ? basin_spill(E, *active_slot) : 0;
+        E.radix.prune(E.kv);
+        const int64_t evicted = E.kv.evict_cached(E.kv.slots_free_cached());
+        const auto ps = E.pool.stats();
+        const int64_t released = E.pool.release_free(ps.free_chunks * ps.chunk_bytes);
+        return (spilled > 0 || evicted > 0 || released > 0) ? 1 : 0;
+    };
+    if (stage == 1) {
+        const int64_t cached_before = E.kv.slots_free_cached();
+        state_io_reap(E);
+        const int64_t reaped = E.kv.slots_free_cached() - cached_before;
+        const int nd = spill_prune_evict_release();
+        return (reaped > 0 || nd) ? 1 : 0;
+    }
+    if (stage == 2) {
+        int did = 0;
+        if (!E.ckpt.empty()) {
+            while (!E.ckpt_lru.empty()) {
+                const size_t before = E.ckpt_lru.size();
+                ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
+                if (E.ckpt_lru.size() == before) E.ckpt_lru.pop_front();
+            }
+            E.ckpt.clear();
+            ++E.prefix_pressure;
+            did = 1;
+        }
+        if (E.state_io_on) {
+            E.state_io.drain();
+            did = 1;
+        }
+        state_io_reap(E);
+        const int nd = spill_prune_evict_release();
+        return (did || nd) ? 1 : 0;
+    }
+    if (stage == 3) {
+        if (!E.hook.tier_released() && vram_guard()) {
+            std::string gerr;
+            const int64_t before = E.mc.experts().valid() ? E.mc.experts().mapped_bytes() : 0;
+            const bool ok = E.hook.ensure_vram_headroom(128ll << 20, gerr);
+            pp_refresh_b(E);
+            const int64_t after = E.mc.experts().valid() ? E.mc.experts().mapped_bytes() : 0;
+            return (ok && after < before) ? 1 : 0;
+        }
+        return 0;
+    }
+    return 0;
 }
 
 // Give back every boundary one conversation holds.  The budget is priced per conversation, not per entry: at C4
@@ -3315,11 +3390,9 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         for (int64_t j = 0; j < n_alloc; ++j) {
             for (int64_t q = 0; q < E.n_qsa; ++q) {
                 PageId pg = E.kv.alloc_page((int) q);
-                if (pg == kNoPage && !E.ckpt.empty()) {
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
-                    E.ckpt.clear();
-                    ++E.prefix_pressure;
-                    pg = E.kv.alloc_page((int) q);
+                for (int stage = 1; pg == kNoPage && stage <= 2; ++stage) {
+                    if (reclaim_kv_on_pressure(E, &r, stage))
+                        pg = E.kv.alloc_page((int) q);
                 }
                 if (pg == kNoPage) {
                     r.cur.clear();
@@ -3538,11 +3611,9 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         for (int64_t j = 0; j < n_pages; ++j)
             for (int64_t q = 0; q < E.n_qsa; ++q) {
                 PageId pg = E.kv.alloc_page((int) q);
-                if (pg == kNoPage && !E.ckpt.empty()) {
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
-                    E.ckpt.clear();
-                    ++E.prefix_pressure;
-                    pg = E.kv.alloc_page((int) q);
+                for (int stage = 1; pg == kNoPage && stage <= 2; ++stage) {
+                    if (reclaim_kv_on_pressure(E, &r, stage))
+                        pg = E.kv.alloc_page((int) q);
                 }
                 if (pg == kNoPage) {
                     r.cur.clear();
@@ -3965,11 +4036,9 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             basin_spill(E, r);
         }
         bool got = claim_page(E, r);
-        if (!got && !E.ckpt.empty()) {
-            while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
-            E.ckpt.clear();
-            ++E.prefix_pressure;
-            got = claim_page(E, r);
+        for (int stage = 1; !got && stage <= 3; ++stage) {
+            if (reclaim_kv_on_pressure(E, &r, stage))
+                got = claim_page(E, r);
         }
         if (!got) {
             std::printf("ERR OVERLOADED the pool refused a KV page\n");
@@ -4365,11 +4434,9 @@ int run_spec_window_multi(Engine& E) {
             // below publishes the host encoding, and the spill runs on this lane before claim_page.
             basin_spill(E, r);
             bool got = claim_page(E, r);
-            if (!got && !E.ckpt.empty()) {
-                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
-                E.ckpt.clear();
-                ++E.prefix_pressure;
-                got = claim_page(E, r);
+            for (int stage = 1; !got && stage <= 3; ++stage) {
+                if (reclaim_kv_on_pressure(E, &r, stage))
+                    got = claim_page(E, r);
             }
             if (!got) {
                 std::printf("ERR OVERLOADED the pool refused a KV page\n");
@@ -4881,15 +4948,9 @@ bool run_window(Engine& E) {
             }
             if (p % E.geo.page_tokens == 0) {
                 bool got = claim_page(E, r);
-                if (!got && !E.ckpt.empty()) {
-                    // The cache's pins are the one KV hold this process can give back on the spot.  Hand them all
-                    // back and try once before declaring the pool full: a conversation cache that starves the
-                    // streams actually running is worse than no cache, and the alternative is the whole window
-                    // erroring out.
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
-                    E.ckpt.clear();
-                    ++E.prefix_pressure;
-                    got = claim_page(E, r);
+                for (int stage = 1; !got && stage <= 3; ++stage) {
+                    if (reclaim_kv_on_pressure(E, &r, stage))
+                        got = claim_page(E, r);
                 }
                 if (!got) {
                     trace_in("out ERR pool refused a KV page", "");

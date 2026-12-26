@@ -10823,6 +10823,132 @@ static void test_c7_gdn_vmm_roundtrip() {
     }
 }
 
+// v0.3.4 C10a (compile-PENDING): offline unit coverage for the staged KV-page pressure reclaim ladder and
+// claim_page partial-layer unwind accounting.  hydragen_serve.cpp is an executable TU (not linked into
+// hydragen_v2_core_test), so the local replicas below mirror reclaim_kv_on_pressure and claim_page without
+// inventing a fake Engine (same pattern as test_m3_batch_auto_guard (7)).
+struct C10aStageActions {
+    bool reap = false;
+    bool evict_ckpt = false;
+    bool drain_state_io = false;
+    bool spill_prune_evict_release = false;
+    bool shrink_expert_tier = false;
+};
+
+static C10aStageActions c10a_stage_actions(int stage, bool bulk_path, bool ckpt_empty,
+                                           bool state_io_on, bool tier_released, bool vram_guard_on) {
+    C10aStageActions a;
+    if (stage == 1) {
+        a.reap = true;
+        a.spill_prune_evict_release = true;
+    } else if (stage == 2) {
+        a.evict_ckpt = !ckpt_empty;
+        a.drain_state_io = state_io_on;
+        a.reap = true;
+        a.spill_prune_evict_release = true;
+    } else if (stage == 3 && !bulk_path && !tier_released && vram_guard_on) {
+        a.shrink_expert_tier = true;
+    }
+    return a;
+}
+
+static bool c10a_claim_page_model(int64_t n_qsa, int64_t fail_at, int64_t& next_id,
+                                  int64_t& claimed, int64_t& released,
+                                  std::vector<PageId>& cur, std::vector<PageId>& held_new,
+                                  std::vector<PageId>& released_ids) {
+    cur.assign((size_t) n_qsa, kNoPage);
+    for (int64_t q = 0; q < n_qsa; ++q) {
+        if (q == fail_at) {
+            for (int64_t k = 0; k < q; ++k) {
+                released_ids.push_back(cur[(size_t) k]);
+                ++released;
+                if (!held_new.empty()) held_new.pop_back();
+            }
+            cur.clear();
+            return false;
+        }
+        const PageId pg = (PageId) next_id++;
+        ++claimed;
+        cur[(size_t) q] = pg;
+        held_new.push_back(pg);
+    }
+    return true;
+}
+
+static void test_c10a_kv_pressure_policy() {
+    std::printf("[c10a kv_pressure_policy]\n");
+    const int f0 = g_failures;
+
+    for (int stage = 0; stage <= 4; ++stage) {
+        for (int mask = 0; mask < 32; ++mask) {
+            const bool bulk_path = (mask & 1) != 0;
+            const bool ckpt_empty = (mask & 2) != 0;
+            const bool state_io_on = (mask & 4) != 0;
+            const bool tier_released = (mask & 8) != 0;
+            const bool vram_guard_on = (mask & 16) != 0;
+            const C10aStageActions a =
+                c10a_stage_actions(stage, bulk_path, ckpt_empty, state_io_on, tier_released, vram_guard_on);
+            const bool want_reap = (stage == 1 || stage == 2);
+            const bool want_evict = (stage == 2 && !ckpt_empty);
+            const bool want_drain = (stage == 2 && state_io_on);
+            const bool want_nd = (stage == 1 || stage == 2);
+            const bool want_shrink = (stage == 3 && !bulk_path && !tier_released && vram_guard_on);
+            CHECK(a.reap == want_reap && a.evict_ckpt == want_evict && a.drain_state_io == want_drain &&
+                      a.spill_prune_evict_release == want_nd && a.shrink_expert_tier == want_shrink,
+                  "stage=%d mask=%d ladder mismatch", stage, mask);
+        }
+    }
+
+    constexpr int64_t kQ = 12;
+    {
+        int64_t next_id = 100, claimed = 0, released = 0;
+        std::vector<PageId> cur, held_new = {7, 8}, released_ids;
+        CHECK(!c10a_claim_page_model(kQ, 0, next_id, claimed, released, cur, held_new, released_ids),
+              "fail_at=0 must fail");
+        CHECK(claimed == 0 && released == 0 && cur.empty() && held_new.size() == 2 &&
+                  held_new[0] == 7 && held_new[1] == 8,
+              "fail_at=0 must leave prior held_new intact and cur empty");
+    }
+    {
+        int64_t next_id = 100, claimed = 0, released = 0;
+        std::vector<PageId> cur, held_new = {7, 8}, released_ids;
+        CHECK(!c10a_claim_page_model(kQ, 5, next_id, claimed, released, cur, held_new, released_ids),
+              "fail_at=5 must fail");
+        CHECK(claimed == 5 && released == 5 && released_ids.size() == 5 && cur.empty() &&
+                  held_new.size() == 2 && held_new[0] == 7 && held_new[1] == 8,
+              "fail_at=5 must release exactly the 5 partial pages and restore held_new");
+        for (int64_t k = 0; k < 5; ++k)
+            CHECK(released_ids[(size_t) k] == (PageId) (100 + k), "released id order mismatch at %lld",
+                  (long long) k);
+        CHECK(c10a_claim_page_model(kQ, -1, next_id, claimed, released, cur, held_new, released_ids),
+              "retry must succeed");
+        CHECK(claimed == 17 && released == 5 && claimed - released == kQ &&
+                  cur.size() == (size_t) kQ && held_new.size() == 2 + (size_t) kQ,
+              "retry accounting must leave exactly %lld live new pages", (long long) kQ);
+    }
+    {
+        int64_t next_id = 200, claimed = 0, released = 0;
+        std::vector<PageId> cur, held_new, released_ids;
+        CHECK(!c10a_claim_page_model(kQ, kQ - 1, next_id, claimed, released, cur, held_new, released_ids),
+              "fail_at=11 must fail");
+        CHECK(claimed == kQ - 1 && released == kQ - 1 && cur.empty() && held_new.empty(),
+              "fail_at=11 must unwind all %lld partial pages", (long long) (kQ - 1));
+    }
+    {
+        int64_t next_id = 300, claimed = 0, released = 0;
+        std::vector<PageId> cur, held_new, released_ids;
+        CHECK(c10a_claim_page_model(kQ, -1, next_id, claimed, released, cur, held_new, released_ids),
+              "success path must return true");
+        CHECK(claimed == kQ && released == 0 && cur == held_new && cur.size() == (size_t) kQ,
+              "success path must retain all %lld pages", (long long) kQ);
+    }
+
+    if (g_failures == f0) {
+        OK("c10a kv pressure policy: stage ladder (0..4 x 32 flags) and claim_page unwind accounting "
+           "(fail at 0/5/11, retry, success)");
+    }
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -10889,6 +11015,7 @@ int unit_tests() {
     test_mtp_transcript_and_ring_continuity();  // v0.3.3 Stage B Round 5: Defects 2a-d & 3 guard
     test_c7_gdn_scratch_policy();   // v0.3.4 C7(3): GDN scratch alloc/retry predicates (pure CPU)
     test_c7_gdn_vmm_roundtrip();    // v0.3.4 C7(3): gdn_bf16=true VMM bind/unbind round-trip (compile-PENDING)
+    test_c10a_kv_pressure_policy(); // v0.3.4 C10a: staged reclaim ladder + claim_page unwind accounting (compile-PENDING)
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
