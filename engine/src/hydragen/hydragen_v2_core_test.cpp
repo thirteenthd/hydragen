@@ -10695,7 +10695,7 @@ static void test_mtp_transcript_and_ring_continuity() {
 }
 
 // v0.3.4 C7(3): offline pure-predicate test for GDN fp32 scratch allocation mode and bind-retry outcome,
-// plus a GPU-arm bind_stream / unbind_stream VMM round-trip (compile-PENDING; runs on ms01 at Stage 4).
+// plus a GPU-arm bind_stream / unbind_stream VMM round-trip (compile-PENDING; runs at Stage 4).
 static void test_c7_gdn_scratch_policy() {
     using hydragen::BindRetryAction;
     using hydragen::GdnScratchAlloc;
@@ -10745,7 +10745,7 @@ static void test_c7_gdn_scratch_policy() {
     }
 }
 
-// compile-PENDING GPU-arm subtest (Stage 4 on ms01): bind_stream / unbind_stream round-trip with gdn_bf16=true
+// compile-PENDING GPU-arm subtest (Stage 4): bind_stream / unbind_stream round-trip with gdn_bf16=true
 // and zero VMM chunk / VramPool leaks.
 static void test_c7_gdn_vmm_roundtrip() {
     const int f0 = g_failures;
