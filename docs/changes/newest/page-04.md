@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§510 → §485`)
+> Entries on this page: **25** (`§511 → §486`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-511 label=§511 -->
+<a id="entry-511"></a>
+## §511 — Architect forensic catch on ARM 1a harness + two control arms approved and dispatched ctx_97ffa2d9f62a
+
+ARM 1a r1!=r2 explained by same-process cold/warm state, adapt_law seating despite swaps 0, and batch-shape jitter
+
+Architect forensics from live3/serve-legA-hit1.log: (1) '--residency-swaps 0' did NOT stop seating - 'swaps_per_epoch 0 | adapt_law 1 (cadence 1)' seated 3,549 experts (6,635 MiB) mid-run; (2) r1 and r2 ran in the SAME server process (requests 11, prefix cache hits 5 cells 1984) - r1 cold vs r2 warm, stateful comparison cannot be byte-identical; (3) arrival jitter shifted batch shapes (legA 54 pingpong windows rows 108/108 vs legB 46/92/92) flipping NativeArithmetic::Default (native_gu_mt_min=2, composition.cpp:3692) between T=1/T=2 GEMM paths - the known v0.1.0 batch-invariance property (Tester measured 2/64 at C=16). COORD FLAG VERIFICATION (static, m7 tree): hydragen_v2_serve.cpp:244 '--no-residency' and :291 '--no-prefix-cache' are the real CLI flags (prefix-cache-tokens 0 is NOT the knob); residency_service.hpp:122 HG_RES_ADAPT_LAW=0 restores pre-flip epoch rule. APPROVED PLAN (zero rebuild, ARM 2/3 stay queued): CONTROL 1 = exact live3 C=4 probe on v0.1.1 f9fc8156 (~5 min, pre-existence check, numbers only); CONTROL 2 = clean discriminator on b112777f: FRESH process per run (R1/R2 hit1, R3/R4 hit0), --no-residency --no-prefix-cache with per-run proof swaps 0 / seated 0 / prefix hits 0, barrier-synchronized simultaneous dispatch of 4 EQUAL-LENGTH ~300-token prompts (enable_thinking=false temp=0 seed=42 max_new=128), identical pingpong windows + rows_a/rows_b across runs REQUIRED else discriminator dirty; bars R1==R2, R3==R4, R1==R3 cross-leg byte-identical + graph_b_replays>0 + dev_plan_active=1 + 0 spin/eager/leaks. Decision rule: all bars met OR Control 1 shows same drift on v0.1.1 with coherent outputs + clean census -> Architect releases ARM 2/3; Control 2 still nondeterministic under full freeze -> HARD STOP engine-level investigation. DISPATCH ctx_97ffa2d9f62a (follow-up of ctx_046fc20311d1, same terminal structworker_f03ad15e, spec m7cert_controls_spec.md, evidence /var/tmp/m7-logs/live4/). Counter 360.
+
+<!-- entry:end -->
 
 ---
 
@@ -293,15 +305,5 @@ Worker ctx_3802b39daa8c (5th session of the m9s chain): census clean (boot-id li
 
 ---
 
-<!-- entry:start id=entry-485 label=§485 -->
-<a id="entry-485"></a>
-## §485 — M9-S FLOOD-ARM FAILURE = ARM CONTAMINATION, NOT ENGINE VERDICT; full remaining board re-dispatched under single-runner law
-
-Worker ctx_6d5046ccbeb5 reported flood arm FAILED (connection refused, HEALTH-RC=1, ALL-DONE failed=1) and needle payload empty. Coord forensics on ms01: flood-g365-flood.json wall 447.7s counts 200=32 503=3(code overloaded) 429=0 400=7 null=30 - the 30 nulls start ~18:27:45 exactly when the natural-leg serve log ends at 18:27; the .boot archive shows a CLEAN SIGINT stop (teardown), zero crash signatures (no FATAL/SIGSEGV/terminate/CUDA error) in any serve log, zero kernel OOM lines in dmesg, no hang-cycle signatures. Root cause: two runner sessions on the same slug/port 8181 - ctx_7b0a834ba1f7's detached runner (alive at 18:25, flood boot chat-probe 200) collided with ctx_6d5046ccbeb5's runner, which tore down the other's serve mid-payload. Needle arm likewise lost payload capture (CENSUS-MISSING + VS-YARDSTICK legs missing). Verdict from contaminated arms is void; re-dispatched ctx_6d5046ccbeb5 (handoff) to run G3.1-G3.4 + G4 needle/flood under SINGLE-RUNNER LAW: census empty + lock free first, one runner at a time, chat-probe 200 + serve PID alive + md5 b983e664 re-verified before every payload, payload files verified non-empty before teardown, null-status requests or mid-payload serve death = preserve evidence + hard stop. Boot-id file re-pinned to live 046119cf (was stale 42ceeb65; no power event, uptime since Dec 17 16:44). Watcher proc_31781c617f8e retired. Counter 335.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

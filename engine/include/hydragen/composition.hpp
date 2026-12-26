@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -956,6 +957,7 @@ private:
 
         // per-stream device staging the kernels read at fixed addresses
         float* gdn_state_f32 = nullptr;         ///< fp32 scratch the GDN kernels run on (bf16 mode)
+        std::unique_ptr<strata::core::VmmRange> gdn_state_vmm;  ///< VMM-backed scratch when vmm_available()
         uint16_t* gdn_state_bf16 = nullptr;     ///< the StreamStatePool's bf16 state block
         int32_t* ple_token_host = nullptr;      ///< pinned: the token being decoded
         int32_t* ple_prev_host = nullptr;       ///< pinned: (2,) predecessors, oldest first
@@ -1643,6 +1645,33 @@ struct V2Admit {
         need_bytes_out = (kv_bytes > pool_free_bytes ? kv_bytes - pool_free_bytes : 0) + state_block_bytes;
         return min_tier_mib > 0 && active_non_hold >= 1
             && tier_bytes - need_bytes_out < min_tier_mib * (1ll << 20);
+    }
+};
+
+enum class GdnScratchAlloc : uint8_t { kNone = 0, kVmm = 1, kCudaMalloc = 2 };
+enum class BindRetryAction : uint8_t { kOk = 0, kReclaimAndRetry = 1, kOverloaded = 2 };
+
+struct V2GdnScratch {
+    static constexpr int64_t kBindRetryHeadroomBytes = (512ll + 256ll) << 20;
+
+    static size_t scratch_bytes(int64_t state_floats_per_layer, int64_t n_gdn) {
+        if (state_floats_per_layer <= 0 || n_gdn <= 0) return 0;
+        return (size_t) state_floats_per_layer * (size_t) n_gdn * 4u;
+    }
+
+    static GdnScratchAlloc alloc_mode(bool gdn_bf16, int64_t n_gdn,
+                                      int64_t state_floats_per_layer, bool vmm_avail) {
+        if (!gdn_bf16 || n_gdn <= 0 || state_floats_per_layer <= 0) return GdnScratchAlloc::kNone;
+        return vmm_avail ? GdnScratchAlloc::kVmm : GdnScratchAlloc::kCudaMalloc;
+    }
+
+    static BindRetryAction bind_outcome(bool first_ok, bool retry_ok) {
+        if (first_ok) return BindRetryAction::kOk;
+        return retry_ok ? BindRetryAction::kReclaimAndRetry : BindRetryAction::kOverloaded;
+    }
+
+    static bool should_evict_cached(int other_active_slots) {
+        return other_active_slots == 0;
     }
 };
 

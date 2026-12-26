@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§585 → §561`)
+> Entries on this page: **25** (`§586 → §562`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-586 label=§586 -->
+<a id="entry-586"></a>
+## §586 — HYDRAGEN v0.3.4 BUG-FIX RELEASE (C1–C10) FROZEN AT 9e9f342f AND CERTIFIED ON A LINUX RTX 3080 Ti 12 GB @ 260 W / RYZEN 9 5900X / 64 GB HOST — C10 12/12 128K ARM, C3 DEFAULT HELD OFF ON MEASURED NUMBERS
+
+Seven-lane patch campaign off v0.3.3 (1194cfc) landed C1–C10 on feat/v034-host-tier-cache-naming and froze at 9e9f342faa6d1c8a12031a76f6e2feb896271b6f after a line-by-line delta audit (35 files, +4001/−247, zero defects) and one adjudicated fix. Scope: C1 config identity; C2 host-tier complement shrink-guard cap (`widest >= budget_bytes ? 0 : budget_bytes / 2` — the previous `min(budget/2, budget − widest)` withheld the guard's own tail and pushed it to `file_reads`, and shipped defaults are unchanged); C3 opt-in park page-cache isolation (`fdatasync` + `POSIX_FADV_DONTNEED` on the write path only, read path untouched); C4 config and identity plumbing; C5 SpecPilot multi-stream tap budget; C6 coalesce-prefill ordering and the bulk-open refusal routing that could hang the control stream for 300 s; C7 VMM-backed GDN fp32 scratch with bounded reclaim and a named `ERR OVERLOADED vram bind` refusal; C8 state-IO line-ending integrity; C9 `configure.py --check-env` doctor (five advisory probes, stdout stays a pure data channel, exit 0 always); C10 the KV-pressure reclaim ladder plus the single-terminator wire law (`BGEN`/`BDONE` on one slot queue, `ERR pingpong:` on the window path).
+
+Certification on the frozen binary (Linux RTX 3080 Ti 12 GB @ 260 W, Ryzen 9 5900X, 64 GB RAM, kernel 7.0, core clock capped at 4.65 GHz): `T=16` Release build 715/715 with zero warnings in the serve translation unit; `hydragen_v2_core_test --unit` twice with `HG_RES_ASYNC=0` — PASS, 0 failures; `ctest -L cpu` 162/162; Gate 1 PASS (registered 282, gpu 120, cpu 162, slow_kernel 16, failing set exactly `{cuda_spill_guard, ple_parity}`); Gate 2 8/8 greedy parity against the banked pinned `8c14097c…` and unpinned `5994c3dc…` hashes with `bank_match` true on both banks. The C10 live certification ran four legs of three back-to-back ~128K disjoint-prefix requests at `max_tokens=48` (127,957 / 128,593 / 128,732 prompt tokens): **12/12 HTTP 200, zero 503s, zero hangs, zero `arena full`, zero `kNoPage`, zero `ERR`, zero `OVERLOADED`**, census `leaks=0` and `checksum_fails=0`, BasinKV `peak_host_kv_mib=2047.5` with `ckpt_refused=0`, and the C=2 probe drove multi-stream SpecPilot windows (`multi_spec_win 4`, `multi_draft_launches 25`, `multi_accepted 13`). `configure.py --check-env` exited 0 with JSON on stdout.
+
+C3 was measured rather than assumed: two independent `HG_PARK_PAGECACHE_ISOLATION=0` vs `=1` pairs at identical workload on the same binary. With the knob on, engine park writes fell from 3,508 / 3,272 MiB to 1,269 / 1,223 MiB and the final census held the whole 2,048 MiB host tier live (`host_pages_live` 0 → 29,959, `spills_disk` 2 → 1), while physical device writes rose 30× (74 → 2,667 / 2,445 MiB) and `MemAvailable`, `Cached` and `VmSwap` showed no gain. Architect ruling: keep the default **OFF** in v0.3.4 and leave the knob opt-in; checkpoint-batched sync plus advise is banked for v0.4.0. Two further findings are approved as-is for this release and banked for v0.3.5: the serve still emits legacy-branded progress lines (19 new-prefix against 72 legacy lines per leg, 85 hardcoded emit sites against 6 identity references), and the doctor's memlock probe returns clear whenever a host expert mode is set, so it cannot warn on the pinned posture its own docstring describes.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +261,5 @@ FRESH-BOOT --PARK HYBRID RESTORE 99.96 PCT IN 1.0s + L2c BIT-EXACT AT 32.5K/65K/
 
 ---
 
-<!-- entry:start id=entry-561 label=§561 -->
-<a id="entry-561"></a>
-## §561 — M9-B FIX 5 LIVE PROOF (FIRST B3 HYBRID DISK RESTORES!) + FFRESH HARNESS BUG ROOT-CAUSED -> STEP 2 HARNESS-FIXED RE-RUN DISPATCHED (Fix 5 tip 3153bc0b,
-
-frozen binary eaafbcfaf9c1acc3b305c81335196fa4, report addendum P12 pushed 4efb027d, worker ctx_16641b486799 released, replacement launching via task-338): FIX 5 ALREADY GATED & WORKING LIVE: Windows W1-Rel RC=0 zero owned warnings + --unit PASS; Windows terminal-suite parity 36/36 NEW=[] GONE=[] (m9b_term_head.log vs m9b_term_ctrl2.log); ms01 T=16 G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit rep-diff 0; toggle-OFF G2 PASS 8/8 banks 8c14097c/5994c3dc; AND f126k PROVED LIVE B3 HYBRID DISK RESTORE (restores_disk=3, restored_host_arena=5,328, pages_restored=9,216 = 364.2 MiB off --park disk into BasinKvHostArena + hot VRAM, 0 leaks, 0 errors; f126k.eng.log:1020,1023,1805 prefix state_io hit from_host 0 from_disk 6096/6096/5376 + line 1026 elastic reclaim guard fired safely). FFRESH 224-PAGE MISS ROOT-CAUSED 100 PCT TO HARNESS BUG (ZERO ENGINE BUG): m9b3_board.py:149-152 passed top-level payload[enable_thinking]=False + reasoning_budget_tokens=64, but serve/server.py:6073-6076 ignores top-level enable_thinking and reads chat_template_kwargs.enable_thinking / reasoning_effort=none! So every leg ran thinking-ON with a 2-pass +66-token thinking loop (f65k 65068 -> 65134), baking 64 ephemeral <think> tokens into page 1,016 (65024..65087) of the deepest spilled manifest (65088/65152); Turn 2 OpenAI history dropped thinking tokens so page 1,016 diverged and lookup_prefix fell back to k=224 (14,336 < SPILL_AFTER=24,576 -> shipped-fundable pool_free=0). Also explains P11.3 wall-time caveat (Pass 1 re-prefilled, Pass 2 hit). DISPATCHED HARNESS-ONLY FIX (ZERO ENGINE EDITS, REUSING ALREADY-G1/G2-CERTIFIED eaafbcfa): fix post() to pass chat_template_kwargs={enable_thinking:False}, reasoning_effort=none, reasoning_budget_tokens=0; l3a Turn 1 max_tokens=16 so deepest spilled manifest is pre-<think> prompt boundary (65,024 / 126,016); ffresh runs 126K first against empty E.ckpt -> m9b3_chain2.sh (l3fix/l3par/pair/l2cpin/c16fix) -> conditional Step 3 default-ON flip & post-flip re-gate (keeping HG_M9B_* names) -> HOLD for coord --no-ff merge to main. Counter 410.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

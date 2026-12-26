@@ -87,6 +87,18 @@ class Detect(unittest.TestCase):
         d = EP.detect(StubClient({"/v1/status": {"service": "somebody-else"}}))
         self.assertEqual(d["profile"], "openai-compatible")
 
+    def test_hydra_gen_marker_is_the_same_family(self):
+        """v0.3.4 C4.1: engine/serve/server.py answers with "hydragen"; the suite must still see
+        the same protocol family, and must record the name the server actually used."""
+        self.assertEqual(EP.STRATA_FAMILY_SERVICES, ("hydragen", "strata"))
+        status = dict(STRATA_STATUS, service="hydragen")
+        d = EP.detect(StubClient({"/v1/status": status, "/props": {"total_slots": 1},
+                                  "/slots": [{"id": 0}]}))
+        self.assertEqual(d["profile"], "strata")
+        self.assertEqual(d["service"], "hydragen")
+        self.assertEqual(EP.resolve("auto", d).name, "strata")      # auto resolves the family, not the name
+        self.assertEqual(EP.resolve("hydragen", d).name, "hydragen")
+
     def test_malformed_status_is_generic(self):
         d = EP.detect(StubClient({"/v1/status": "not-a-dict"}))
         self.assertEqual(d["profile"], "openai-compatible")

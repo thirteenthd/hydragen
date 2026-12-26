@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§472 → §497`)
 
-[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](../newest/page-01.md#entry-586) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
 
 ---
@@ -298,5 +298,5 @@ Tester (session on §494 reassignment) ran the three remaining arms strictly seq
 
 ---
 
-[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](../newest/page-01.md#entry-586) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

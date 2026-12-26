@@ -80,16 +80,52 @@ def _make_strp_bytes(version: int = 1, n_layers: int = 40, n_expert: int = 256,
 class PinningLawTests(unittest.TestCase):
     """Verify the v0.3.3 Stage C pinning law with injected RAM values."""
 
-    def test_100b_at_61440_is_hybrid_32768(self):
+    def test_100b_at_61440_keeps_arena_on_dedicated_linux(self):
+        # v0.3.4 C1: a Linux host in the 64 GB class with an IQ3_XXS-class 100B model gets
+        # no HG_HOST_EXPERT_MODE at all, so the engine's own arena default stands.
         d = configure.compute_config(model_id=MODEL_100B, ram_mib=61440, platform_name="linux")
         self.assertEqual(d["tier"], "100b")
-        self.assertEqual(d["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
+        self.assertEqual(d["env"], {})
+        self.assertIsNone(d["mode"])
+        self.assertIsNone(d["pin_mib"])
+        self.assertTrue(d["dedicated_exempt"])
+        # Both sides of the 58000 MiB line, same model and platform: below is still hybrid + pin.
+        below = configure.compute_config(model_id=MODEL_100B, ram_mib=57999, platform_name="linux")
+        self.assertFalse(below["dedicated_exempt"])
+        self.assertEqual(below["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "29327"})
+        at = configure.compute_config(model_id=MODEL_100B, ram_mib=58000, platform_name="linux")
+        self.assertTrue(at["dedicated_exempt"])
+        self.assertEqual(at["env"], {})
 
-    def test_100b_at_measured_62139_is_hybrid_32768(self):
+    def test_100b_at_measured_62139_keeps_arena_unless_cohosted(self):
         d = configure.compute_config(model_id=MODEL_100B, ram_mib=62139, platform_name="linux")
         self.assertEqual(d["tier"], "100b")
         self.assertEqual(d["ram_mib"], 62139)
-        self.assertEqual(d["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
+        self.assertEqual(d["env"], {})
+        # A co-hosted desktop (--cohosted) keeps the v0.3.3 hybrid pin at the same RAM.
+        co = configure.compute_config(model_id=MODEL_100B, ram_mib=62139, platform_name="linux", cohosted=True)
+        self.assertEqual(co["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
+        # IQ3_XXS-class shards (45 GiB) are exempt; a heavier quant (47 GiB) is not.
+        light = configure.compute_config(model_id=MODEL_100B, ram_mib=62139, platform_name="linux",
+                                         total_shard_bytes=45 * GIB)
+        self.assertEqual(light["env"], {})
+        heavy = configure.compute_config(model_id=MODEL_100B, ram_mib=62139, platform_name="linux",
+                                         total_shard_bytes=47 * GIB)
+        self.assertEqual(heavy["gguf_total_bytes"], 47 * GIB)
+        self.assertEqual(heavy["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
+        # The exemption is a Linux law: the same 62139 MiB on Windows keeps hybrid + pin.
+        win = configure.compute_config(model_id=MODEL_100B, ram_mib=62139, platform_name="windows")
+        self.assertEqual(win["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
+        # An explicit --host-expert-mode overrides the law in both directions.
+        forced = configure.compute_config(model_id=MODEL_100B, ram_mib=62139, platform_name="linux",
+                                          host_expert_mode="hybrid")
+        self.assertEqual(forced["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
+        self.assertEqual(configure.compute_config(model_id=MODEL_100B, ram_mib=98304, platform_name="linux",
+                                                  host_expert_mode="arena")["env"], {})
+        # Explicit hybrid with unreadable RAM emits the mode only (a mode without a pin is legal).
+        self.assertEqual(configure.compute_host_expert_env(0, "100b", platform_name="linux",
+                                                           host_expert_mode="hybrid"),
+                         {"HG_HOST_EXPERT_MODE": "hybrid"})
 
     def test_100b_at_98304_is_full_pinned_no_override_linux(self):
         d = configure.compute_config(model_id=MODEL_100B, ram_mib=98304, platform_name="linux")
@@ -101,20 +137,37 @@ class PinningLawTests(unittest.TestCase):
     def test_windows_arena_pin_gib_16_at_90000_plus(self):
         self.assertEqual(
             configure.compute_config(model_id=MODEL_100B, ram_mib=90000, platform_name="windows")["env"],
-            {"STRATA_ARENA_PIN_GIB": "16"},
+            {"HG_ARENA_PIN_GIB": "16"},
         )
         self.assertEqual(
             configure.compute_config(model_id=MODEL_100B, ram_mib=130685, platform_name="windows")["env"],
-            {"STRATA_ARENA_PIN_GIB": "16"},
+            {"HG_ARENA_PIN_GIB": "16"},
         )
         self.assertNotIn(
-            "STRATA_ARENA_PIN_GIB",
+            "HG_ARENA_PIN_GIB",
             configure.compute_config(model_id=MODEL_100B, ram_mib=89999, platform_name="windows")["env"],
         )
         self.assertNotIn(
-            "STRATA_ARENA_PIN_GIB",
+            "HG_ARENA_PIN_GIB",
             configure.compute_config(model_id=MODEL_100B, ram_mib=130685, platform_name="linux")["env"],
         )
+        # C4.4: rewriting a config written under the old spelling leaves one key, not two.
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "hydragen.json"
+            cfg_path.write_text(json.dumps({
+                "exe": "./build-release/hydragen_serve",
+                "args": [],
+                "model_name": MODEL_100B,
+                "env": {"STRATA_ARENA_PIN_GIB": "16", "HG_HOST_EXPERT_MODE": "hybrid",
+                        "HG_HOST_EXPERT_PIN_MIB": "32768"},
+            }, indent=2), encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "configure.py"), "--config", str(cfg_path),
+                 "--ram-mib", "130685", "--platform", "windows"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["env"],
+                             {"HG_ARENA_PIN_GIB": "16"})
 
     def test_ram_24575_any_tier_is_mmap_with_no_pin_line(self):
         for model in (MODEL_100B, MODEL_35B_Q4, MODEL_35B_Q36, "custom-model"):
@@ -148,19 +201,33 @@ class PinningLawTests(unittest.TestCase):
             gguf = Path(td) / "Custom-Big.gguf"
             gguf.write_bytes(b"GGUF")
             real_stat = Path.stat
+            sizes = {gguf: 60 * GIB}
 
             def fake_stat(self_path, *args, **kwargs):
                 st = real_stat(self_path, *args, **kwargs)
-                if self_path == gguf:
+                if self_path in sizes:
                     return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
-                                           32 * GIB, st.st_atime, st.st_mtime, st.st_ctime))
+                                           sizes[self_path], st.st_atime, st.st_mtime, st.st_ctime))
                 return st
 
             with mock.patch.object(Path, "stat", fake_stat):
                 d = configure.compute_config(model_id="custom-big", gguf_path=gguf, ram_mib=62139, platform_name="linux")
+                # Above IQ3_XXS_MAX_TOTAL_SHARD_BYTES the hybrid pin stays even on a 64 GB Linux host.
+                sizes[gguf] = 32 * GIB
+                d_small = configure.compute_config(model_id="custom-big", gguf_path=gguf, ram_mib=62139,
+                                                   platform_name="linux")
+                d_small_low = configure.compute_config(model_id="custom-big", gguf_path=gguf, ram_mib=57999,
+                                                       platform_name="linux")
             self.assertEqual(d["tier"], "100b")
-            self.assertEqual(d["gguf_total_bytes"], 32 * GIB)
+            self.assertEqual(d["gguf_total_bytes"], 60 * GIB)
+            self.assertFalse(d["dedicated_exempt"])
             self.assertEqual(d["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
+            # An IQ3_XXS-sized custom gguf (32 GiB, still 100B tier) is exempt at 62139 ...
+            self.assertEqual(d_small["tier"], "100b")
+            self.assertEqual(d_small["gguf_total_bytes"], 32 * GIB)
+            self.assertEqual(d_small["env"], {})
+            # ... and still gets hybrid + pin just below the 58000 MiB line.
+            self.assertEqual(d_small_low["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "29327"})
 
     def test_split_gguf_small_first_shard_sums_all_shards_to_100b(self):
         with tempfile.TemporaryDirectory() as td:
@@ -185,10 +252,21 @@ class PinningLawTests(unittest.TestCase):
                 return st
 
             with mock.patch.object(Path, "stat", fake_stat):
-                d = configure.compute_config(model_id="custom-split", gguf_path=s1, ram_mib=62139, platform_name="linux")
+                d = configure.compute_config(model_id="custom-split", gguf_path=s1, ram_mib=57999, platform_name="linux")
+                d_dedicated = configure.compute_config(model_id="custom-split", gguf_path=s1, ram_mib=62139,
+                                                       platform_name="linux")
+                sizes[s3] = 30 * GIB            # 47 GiB in total: no longer an IQ3_XXS-class weight set
+                d_heavy = configure.compute_config(model_id="custom-split", gguf_path=s1, ram_mib=62139,
+                                                   platform_name="linux")
             self.assertEqual(d["tier"], "100b")
             self.assertEqual(d["gguf_total_bytes"], 33 * GIB)
-            self.assertEqual(d["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
+            self.assertEqual(d["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "29327"})
+            # The summed size is what C1 judges: 33 GiB is exempt on a 64 GB Linux host ...
+            self.assertEqual(d_dedicated["gguf_total_bytes"], 33 * GIB)
+            self.assertEqual(d_dedicated["env"], {})
+            # ... 47 GiB is not, even at the same RAM.
+            self.assertEqual(d_heavy["gguf_total_bytes"], 47 * GIB)
+            self.assertEqual(d_heavy["env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "32768"})
 
     def test_mode_line_always_present_when_pin_line_present_and_valid(self):
         for plat in ("linux", "windows"):
@@ -210,38 +288,73 @@ class PinningLawTests(unittest.TestCase):
                 "model_name": MODEL_100B,
                 "env": {
                     "CUDA_MODULE_LOADING": "LAZY",
+                    "HG_SPECPILOT": "1",
                     "HG_HOST_EXPERT_MODE": "hybrid",
                     "HG_HOST_EXPERT_PIN_MIB": "16384",
+                    "HG_ARENA_PIN_GIB": "8",
+                    "STRATA_ARENA_PIN_GIB": "16",
                 },
             }
             cfg_path.write_text(json.dumps(base, indent=2), encoding="utf-8")
 
-            r = subprocess.run(
-                [sys.executable, str(TOOLS_DIR / "configure.py"), "--config", str(cfg_path),
-                 "--ram-mib", "62139", "--platform", "linux"],
-                capture_output=True, text=True, check=True,
-            )
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-            self.assertEqual(loaded["env"]["CUDA_MODULE_LOADING"], "LAZY")
-            self.assertEqual(loaded["env"]["HG_HOST_EXPERT_MODE"], "hybrid")
-            self.assertEqual(loaded["env"]["HG_HOST_EXPERT_PIN_MIB"], "32768")
-            self.assertTrue(json.loads(r.stdout)["changed"])
+            def run(*extra):
+                r = subprocess.run(
+                    [sys.executable, str(TOOLS_DIR / "configure.py"), "--config", str(cfg_path),
+                     "--platform", "linux", *extra],
+                    capture_output=True, text=True, check=True,
+                )
+                return json.loads(cfg_path.read_text(encoding="utf-8"))["env"]
 
-            subprocess.run(
-                [sys.executable, str(TOOLS_DIR / "configure.py"), "--config", str(cfg_path),
-                 "--ram-mib", "24575", "--platform", "linux"],
-                capture_output=True, text=True, check=True,
-            )
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-            self.assertEqual(loaded["env"], {"CUDA_MODULE_LOADING": "LAZY", "HG_HOST_EXPERT_MODE": "mmap"})
+            def decision_of(*extra):
+                return _extract_json(subprocess.run(
+                    [sys.executable, str(TOOLS_DIR / "configure.py"), "--config", str(cfg_path),
+                     "--platform", "linux", *extra],
+                    capture_output=True, text=True, check=True,
+                ).stdout)
 
-            subprocess.run(
-                [sys.executable, str(TOOLS_DIR / "configure.py"), "--config", str(cfg_path),
-                 "--ram-mib", "98304", "--platform", "linux"],
+            # Below the C1 line the v0.3.3 pin law stands, and every managed key - both
+            # arena-pin spellings included - is rewritten rather than left behind.
+            env = run("--ram-mib", "57999")
+            self.assertEqual(env, {
+                "CUDA_MODULE_LOADING": "LAZY",
+                "HG_SPECPILOT": "1",
+                "HG_HOST_EXPERT_MODE": "hybrid",
+                "HG_HOST_EXPERT_PIN_MIB": "29327",
+            })
+            # On the dedicated side no managed key survives, and the operator's keys do.
+            d = decision_of("--ram-mib", "62139")
+            self.assertTrue(d["dedicated_exempt"])
+            self.assertEqual(d["previous_env"], {"HG_HOST_EXPERT_MODE": "hybrid", "HG_HOST_EXPERT_PIN_MIB": "29327"})
+            self.assertTrue(d["changed"])
+            self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["env"],
+                             {"CUDA_MODULE_LOADING": "LAZY", "HG_SPECPILOT": "1"})
+            # --cohosted puts the pin back through the same rewrite path.
+            self.assertEqual(run("--ram-mib", "62139", "--cohosted")["HG_HOST_EXPERT_PIN_MIB"], "32768")
+            # --no-specpilot removes the key it names; --specpilot writes it back.  Neither
+            # touches an unrelated operator entry.
+            self.assertEqual(run("--ram-mib", "62139", "--no-specpilot"), {"CUDA_MODULE_LOADING": "LAZY"})
+            self.assertEqual(run("--ram-mib", "62139", "--specpilot"),
+                             {"CUDA_MODULE_LOADING": "LAZY", "HG_SPECPILOT": "1"})
+            # 16 GB class: mode without a pin line (unchanged from v0.3.3).
+            self.assertEqual(run("--ram-mib", "24575"),
+                             {"CUDA_MODULE_LOADING": "LAZY", "HG_SPECPILOT": "1", "HG_HOST_EXPERT_MODE": "mmap"})
+            # At the tier ceiling: nothing managed remains.
+            self.assertEqual(run("--ram-mib", "98304"), {"CUDA_MODULE_LOADING": "LAZY", "HG_SPECPILOT": "1"})
+            # --format env of an exempt decision prints no HG_HOST_EXPERT_* line at all ...
+            r_env = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "configure.py"), "--model", MODEL_100B, "--ram-mib", "62139",
+                 "--platform", "linux", "--format", "env"],
                 capture_output=True, text=True, check=True,
             )
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-            self.assertEqual(loaded["env"], {"CUDA_MODULE_LOADING": "LAZY"})
+            self.assertEqual(r_env.stdout.split(), [])
+            # ... while the same host just below the C1 line prints mode and pin.
+            r_env_low = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "configure.py"), "--model", MODEL_100B, "--ram-mib", "57999",
+                 "--platform", "linux", "--format", "env"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(r_env_low.stdout.split(),
+                             ["HG_HOST_EXPERT_MODE=hybrid", "HG_HOST_EXPERT_PIN_MIB=29327"])
 
 
 class HardwarePolicyAndValidationTests(unittest.TestCase):
@@ -618,17 +731,18 @@ class ReconfigureAndPrebuiltTests(unittest.TestCase):
             }
             cfg_path.write_text(json.dumps(initial, indent=2), encoding="utf-8")
 
-            # Omitted --model preserves model_name and paths while updating env.
-            d_keep = configure.update_config_file(cfg_path, ram_mib=62139, platform_name="linux")
+            # Omitted --model preserves model_name and paths while updating env.  57999 MiB sits
+            # just below the v0.3.4 C1 line, so this rewrite still has a pin to refresh.
+            d_keep = configure.update_config_file(cfg_path, ram_mib=57999, platform_name="linux")
             self.assertTrue(d_keep["changed"])
             c_keep = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(c_keep["model_name"], MODEL_100B)
             self.assertIn("--pack", c_keep["args"])
             self.assertIn("tokenizer", c_keep)
-            self.assertEqual(c_keep["env"]["HG_HOST_EXPERT_PIN_MIB"], "32768")
+            self.assertEqual(c_keep["env"]["HG_HOST_EXPERT_PIN_MIB"], "29327")
 
             # Explicit --model switches pack -> direct GGUF and recomputes env for 35B tier.
-            d_sw = configure.update_config_file(cfg_path, model_id=MODEL_35B_Q4, ram_mib=62139, platform_name="linux")
+            d_sw = configure.update_config_file(cfg_path, model_id=MODEL_35B_Q4, ram_mib=57999, platform_name="linux")
             self.assertTrue(d_sw["changed"])
             c_sw = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(c_sw["model_name"], MODEL_35B_Q4)
@@ -639,13 +753,20 @@ class ReconfigureAndPrebuiltTests(unittest.TestCase):
             self.assertNotIn("HG_HOST_EXPERT_MODE", c_sw["env"])
 
             # Switching back to 100B pack restores pack args + tokenizer + 100B env.
-            configure.update_config_file(cfg_path, model_id="qwen3.8-flash-next-iq3_s", ram_mib=62139, platform_name="linux")
+            configure.update_config_file(cfg_path, model_id="qwen3.8-flash-next-iq3_s", ram_mib=57999, platform_name="linux")
             c_back = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(c_back["model_name"], "qwen3.8-flash-next-iq3_s")
             self.assertIn("--pack", c_back["args"])
             self.assertIn("--ple-gguf", c_back["args"])
             self.assertIn("tokenizer", c_back)
-            self.assertEqual(c_back["env"]["HG_HOST_EXPERT_PIN_MIB"], "32768")
+            self.assertEqual(c_back["env"]["HG_HOST_EXPERT_PIN_MIB"], "29327")
+
+            # The same switch on a dedicated 64 GB Linux host refreshes the model and writes no
+            # host-expert override at all (C1), leaving the previous pin scrubbed.
+            configure.update_config_file(cfg_path, model_id=MODEL_100B, ram_mib=62139, platform_name="linux")
+            c_ded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(c_ded["model_name"], MODEL_100B)
+            self.assertEqual(c_ded["env"], {"CUDA_MODULE_LOADING": "LAZY"})
 
     def test_install_and_update_reconfigure_no_rebuild(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1046,6 +1167,8 @@ class ReconfigureAndPrebuiltTests(unittest.TestCase):
             REPO_ROOT / "install.ps1",
             REPO_ROOT / "update.sh",
             REPO_ROOT / "update.ps1",
+            REPO_ROOT / "docs" / "TUNING.md",
+            REPO_ROOT / "engine" / "serve" / "test_v034_configure_env_doctor.py",
             Path(__file__),
         )
         for path in owned:

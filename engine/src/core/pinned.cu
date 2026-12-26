@@ -578,13 +578,18 @@ void set_held_address_space(std::vector<uint64_t> bases) {
 }
 
 bool arena_no_register() {
-    const char* e = std::getenv("STRATA_ARENA_PIN_GIB");
+    // v0.3.4 C4.4: HG_ARENA_PIN_GIB is the HydraGen name; the old STRATA_ARENA_PIN_GIB still resolves, so a
+    // config or an operator environment written before the rename keeps working.
+    const char* e = std::getenv("HG_ARENA_PIN_GIB");
+    if (e == nullptr || *e == '\0') e = std::getenv("STRATA_ARENA_PIN_GIB");
     if (e != nullptr && *e != '\0') return std::string(e) == "none";   // an explicit setting wins over the engine's flag
     return arena_uma_no_register_flag().load(std::memory_order_relaxed);
 }
 
 int arena_pin_cap_gib() {
-    const char* e = std::getenv("STRATA_ARENA_PIN_GIB");
+    // v0.3.4 C4.4: HG_ARENA_PIN_GIB first, STRATA_ARENA_PIN_GIB as the fallback (same reason as above).
+    const char* e = std::getenv("HG_ARENA_PIN_GIB");
+    if (e == nullptr || *e == '\0') e = std::getenv("STRATA_ARENA_PIN_GIB");
     if (e == nullptr || *e == '\0') return -1;
     if (std::string(e) == "none") return -1;   // 153-igpu: handled by arena_no_register(); no cap otherwise
     if (std::string(e) == "auto") return -2;   // #243: the Windows shared-memory budget sets the sliced pin's cap

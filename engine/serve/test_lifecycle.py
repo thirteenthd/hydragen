@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, EngineDied, EngineStuck, MockEngine, Service, StrataEngine, serve
+from serve.server import ByteTokenizer, EngineDied, EngineStuck, MockEngine, STRATA_SERVICE_NAME, Service, StrataEngine, serve
 
 
 class ResidentEngine(StrataEngine):
@@ -148,7 +148,10 @@ class Lifecycle(unittest.TestCase):
             return response.status, data if "event-stream" in response.headers.get("Content-Type", "") else json.loads(data)
 
     def test_discover_chat_unload_and_stream_reload(self):
-        self.assertEqual(self.request("/api/health")[1]["service"], "strata")
+        # C4.1 (v0.3.4): the serve/server.py family names itself after the engine the run chose.  A
+        # Service with no --engine strata (this test's mock, and every HydraGen start) says "hydragen".
+        self.assertEqual(self.request("/api/health")[1]["service"], "hydragen")
+        self.assertEqual(self.request("/v1/status")[1]["service"], "hydragen")
         self.assertFalse(self.request("/v1/status")[1]["loaded"])
         self.assertEqual(self.request("/v1/models")[1]["data"][0]["status"]["value"], "unloaded")
         self.assertTrue(self.request("/props")[1]["models_autoload"])
@@ -164,6 +167,12 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("data: [DONE]", stream)
         self.assertEqual(self.engine.starts, 2)
+        # The other side of C4.1: the same two handlers report "strata" for a run that chose the
+        # Strata engine, which is what main() sets from --engine strata.
+        self.svc.service_name = STRATA_SERVICE_NAME
+        self.assertEqual(self.request("/health")[1]["service"], "strata")
+        self.assertEqual(self.request("/api/health")[1]["service"], "strata")
+        self.assertEqual(self.request("/v1/status")[1]["service"], "strata")
 
     def test_busy_auth_and_foreign_origin_cannot_unload(self):
         self.engine.loaded = True

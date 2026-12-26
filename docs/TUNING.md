@@ -134,10 +134,36 @@ An explicit `HG_HOST_EXPERT_MODE` in `hydragen.json`'s `"env"` block overrides t
 
 ### Engine (`hydragen_serve`)
 - **Concurrency & Scheduling:** `HG_PINGPONG`, `HG_PINGPONG_MIN_T`, `HG_COALESCE_PREFILL`, `HG_COALESCE_DEFER`, `HG_COALESCE_DEFER_MS`, `HG_COALESCE_DEFER_TOKS`, `HG_ADMIT_MIN_TIER_MIB`, `HG_BULK_MIN_FREE_MIB`, `HG_SCHED_PREFILL_SHARE`.
-- **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_M9B_BASIN_DEDUP`, `HG_M9B_BASIN_CKPT`, `HG_M9B_BASIN_HYBRID_RESTORE`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`.
+- **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_M9B_BASIN_DEDUP`, `HG_M9B_BASIN_CKPT`, `HG_M9B_BASIN_HYBRID_RESTORE`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`, `HG_HYBRID_SHRINK_GUARD_MIB` (default `2048`, `hybrid` only: MiB of elastic VRAM tail reserved so a shrink or a `bulk_prefill` borrow cannot strand its hot experts outside the pinned complement; `0` = today's behaviour), `HG_PARK_PAGECACHE_ISOLATION` (default `0`, Linux only: `1` releases a `--park` artifact's page-cache pages after the write is flushed and synced, so spills cannot crowd the arena into swap; the read path is deliberately untouched).
 - **CPU Pool, Speculation & Adapters:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_COMMIT_GRAPH`, `HG_DRAFT_VOCAB`, `HG_HYBRID_NGRAM_MIN_MATCH` (default `3`, minimum n-gram match for async neural consensus), `HG_HYBRID_NGRAM_SKIP_MIN` (default `8`, minimum verbatim match length to skip neural draft launch; `0` = always require consensus), `HG_DEC_GRAPH`, `HG_PARK_WRITE_THROUGH`, `HG_LOOP_SCHEDULE`, `HG_LAYER_SCHEDULE`, `HG_VISIT_LORA`.
 - **Residency & Diagnostics:** `HG_RESIDENCY`, `HG_RES_ASYNC`, `HG_RES_ADAPT_LAW`, `HG_DECODE_TELE`, `HG_SERVE_TRACE`.
 
 ### HTTP Server (`engine/serve/server.py`)
 - **Admission & Coalescing:** `HG_COALESCE_PREFILL`, `HG_COALESCE_WAIT_MS`, `HG_COALESCE_BURST_MS`, `HG_COALESCE_TOKENS`, `HG_ADMIT_SHORT_FIRST`, `HG_ADMIT_MAX_WAIT_S`.
 - **Operations & Security:** `HG_API_KEY`, `HG_ALLOWED_HOSTS`, `HG_ENGINE_NICE`, `HG_HTTP_BACKLOG`, `HG_MAX_BODY_MIB`, `HG_STREAM_WRITE_TIMEOUT_S`, `HG_ENGINE_READY_S`, `HG_ENGINE_STALL_S`, `HG_REPLICA_SHARED_ARENA`.
+
+---
+
+## 6. Host Environment Doctor (`engine/tools/configure.py --check-env`)
+
+v0.3.4 C9 adds a purely advisory host check: `python engine/tools/configure.py --check-env`
+(alias `--doctor`) runs five probes over the host the engine would boot on and prints one JSON
+report on stdout; human-readable warning lines go to stderr, so installer captures such as
+`--park-budget` keep seeing pure stdout. The doctor **never blocks**: exit status is always 0, a
+probe whose tool or `/proc` path is missing reports a skip, and posture comes from the config's
+env map overlaid on the process environment. Honoured flags: `--config`, `--park-dir` (legacy
+`--park` config entries are used when no explicit park dir is given), `--gpu`, `--vram-mib`,
+`--platform`, `--ram-mib`.
+
+| Probe id | Fires when | Remediation it suggests |
+| --- | --- | --- |
+| `btrfs_park_cow` | the park dir sits on a btrfs mount, so every park write is copy-on-write | move the park dir off CoW, or `chattr +C` it before first park |
+| `linux_memlock_low` | soft `RLIMIT_MEMLOCK` is below 2 GiB while the arena/StateIO pinned posture is live (engine keeps StateIO pinned at the 2,048 MiB host tier) | `LimitMEMLOCK=infinity` in the service unit, `ulimit -l unlimited`, or `--ulimit memlock=-1` in containers; or opt out of pinning with `HG_PF_PINRING=0` |
+| `linux_swap_pressure` | swap devices are active **and** `vm.swappiness` ≥ 60 while the host pins | `sysctl vm.swappiness=10` or disable swap while serving; `HG_PARK_PAGECACHE_ISOLATION=1` keeps park spills out of the page cache |
+| `gpu_persistence_mode_off` | `nvidia-smi` reports persistence mode Disabled/Off for the served GPU index | `nvidia-smi -pm 1` or run `nvidia-persistenced` |
+| `windows_commit_headroom` | the Windows commit limit is below RAM + `HG_HOST_EXPERT_PIN_MIB` | grow the paging file to at least RAM + the host pin, lower `HG_HOST_EXPERT_PIN_MIB` / `HG_HOST_EXPERT_HEADROOM_MIB`, or switch `HG_HOST_EXPERT_MODE` to `mmap` |
+
+Every warning entry carries `id`, `severity`, `summary`, and a non-empty `remediation`; the report
+also lists `clear` and `skipped` probe ids. All five conditions are graded offline by
+`engine/serve/test_v034_configure_env_doctor.py`, which injects the probe list and every host
+read, so the tests need no GPU, no root, and no `nvidia-smi`.

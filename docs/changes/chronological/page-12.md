@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **13** (`§573 → §585`)
+> Entries on this page: **14** (`§573 → §586`)
 
-[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](../newest/page-01.md#entry-586) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -137,5 +137,19 @@ Architect ruling msg_9b80aa4debdb coupled the MTP round-5 fixes and the Linux hy
 
 ---
 
-[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-586 label=§586 -->
+<a id="entry-586"></a>
+## §586 — HYDRAGEN v0.3.4 BUG-FIX RELEASE (C1–C10) FROZEN AT 9e9f342f AND CERTIFIED ON A LINUX RTX 3080 Ti 12 GB @ 260 W / RYZEN 9 5900X / 64 GB HOST — C10 12/12 128K ARM, C3 DEFAULT HELD OFF ON MEASURED NUMBERS
+
+Seven-lane patch campaign off v0.3.3 (1194cfc) landed C1–C10 on feat/v034-host-tier-cache-naming and froze at 9e9f342faa6d1c8a12031a76f6e2feb896271b6f after a line-by-line delta audit (35 files, +4001/−247, zero defects) and one adjudicated fix. Scope: C1 config identity; C2 host-tier complement shrink-guard cap (`widest >= budget_bytes ? 0 : budget_bytes / 2` — the previous `min(budget/2, budget − widest)` withheld the guard's own tail and pushed it to `file_reads`, and shipped defaults are unchanged); C3 opt-in park page-cache isolation (`fdatasync` + `POSIX_FADV_DONTNEED` on the write path only, read path untouched); C4 config and identity plumbing; C5 SpecPilot multi-stream tap budget; C6 coalesce-prefill ordering and the bulk-open refusal routing that could hang the control stream for 300 s; C7 VMM-backed GDN fp32 scratch with bounded reclaim and a named `ERR OVERLOADED vram bind` refusal; C8 state-IO line-ending integrity; C9 `configure.py --check-env` doctor (five advisory probes, stdout stays a pure data channel, exit 0 always); C10 the KV-pressure reclaim ladder plus the single-terminator wire law (`BGEN`/`BDONE` on one slot queue, `ERR pingpong:` on the window path).
+
+Certification on the frozen binary (Linux RTX 3080 Ti 12 GB @ 260 W, Ryzen 9 5900X, 64 GB RAM, kernel 7.0, core clock capped at 4.65 GHz): `T=16` Release build 715/715 with zero warnings in the serve translation unit; `hydragen_v2_core_test --unit` twice with `HG_RES_ASYNC=0` — PASS, 0 failures; `ctest -L cpu` 162/162; Gate 1 PASS (registered 282, gpu 120, cpu 162, slow_kernel 16, failing set exactly `{cuda_spill_guard, ple_parity}`); Gate 2 8/8 greedy parity against the banked pinned `8c14097c…` and unpinned `5994c3dc…` hashes with `bank_match` true on both banks. The C10 live certification ran four legs of three back-to-back ~128K disjoint-prefix requests at `max_tokens=48` (127,957 / 128,593 / 128,732 prompt tokens): **12/12 HTTP 200, zero 503s, zero hangs, zero `arena full`, zero `kNoPage`, zero `ERR`, zero `OVERLOADED`**, census `leaks=0` and `checksum_fails=0`, BasinKV `peak_host_kv_mib=2047.5` with `ckpt_refused=0`, and the C=2 probe drove multi-stream SpecPilot windows (`multi_spec_win 4`, `multi_draft_launches 25`, `multi_accepted 13`). `configure.py --check-env` exited 0 with JSON on stdout.
+
+C3 was measured rather than assumed: two independent `HG_PARK_PAGECACHE_ISOLATION=0` vs `=1` pairs at identical workload on the same binary. With the knob on, engine park writes fell from 3,508 / 3,272 MiB to 1,269 / 1,223 MiB and the final census held the whole 2,048 MiB host tier live (`host_pages_live` 0 → 29,959, `spills_disk` 2 → 1), while physical device writes rose 30× (74 → 2,667 / 2,445 MiB) and `MemAvailable`, `Cached` and `VmSwap` showed no gain. Architect ruling: keep the default **OFF** in v0.3.4 and leave the knob opt-in; checkpoint-batched sync plus advise is banked for v0.4.0. Two further findings are approved as-is for this release and banked for v0.3.5: the serve still emits legacy-branded progress lines (19 new-prefix against 72 legacy lines per leg, 85 hardcoded emit sites against 6 identity references), and the doctor's memlock probe returns clear whenever a host expert mode is set, so it cannot warn on the pinned posture its own docstring describes.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§586)](../newest/page-01.md#entry-586) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

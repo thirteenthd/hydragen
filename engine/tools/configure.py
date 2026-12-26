@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Host-RAM-aware expert-tier configurator for HydraGen (Python stdlib only).
 
-Implements the v0.3.3 Stage C pinning law, hardware/policy helpers, STRP
-validation, model-switching ``--reconfigure``, and ``--verify`` health + 16-token
-chat completion smoke check.
+Implements the v0.3.3 Stage C pinning law plus the v0.3.4 C1 amendment (a 64 GB
+class Linux dedicated server running an IQ3_XXS-class 100B model keeps the
+engine's own ``arena`` posture instead of a hybrid host-expert override),
+hardware/policy helpers, STRP validation, model-switching ``--reconfigure``,
+``--verify`` health + 16-token chat completion smoke check, and the v0.3.4 C9
+host-environment doctor (``--check-env`` / ``--doctor``): five advisory probes over
+the host the engine boots on, each one degrading to "no warning" when the tool or
+``/proc`` path it needs is absent, remediation in every warning, exit 0 always.
 
 Engine anchors (verified in this tree):
   - ``engine/include/hydragen/hg_env.hpp:132`` defaults ``HG_HOST_EXPERT_MODE``
@@ -43,6 +48,20 @@ MMAP_CEILING_MIB = 24576
 CEILING_35B_MIB = 56000
 CEILING_100B_MIB = 88000
 
+# v0.3.4 C1: a dedicated Linux server in the 64 GB class (58000 MiB measured RAM
+# or more) running an IQ3_XXS-class 100B model keeps the engine's own ``arena``
+# posture: the weights plus the expert cache fit alongside the host's own work, so
+# a hybrid pin would only move work the engine was never short of.  A co-hosted
+# desktop (a display, other services) is below this line for a reason, so it keeps
+# the v0.3.3 hybrid override; --cohosted says so explicitly.
+LINUX_DEDICATED_100B_MIN_RAM_MIB = 58000
+# IQ3_XXS-class 100B shards on disk: 100B parameters at ~3.5 bytes-per-weight lands
+# near 45 GiB (Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS is 2 shards).  Above this cap the
+# quantization is heavier (IQ3_S and up), the model does not fit in a 64 GB host
+# alongside anything else, and the hybrid pin stays.  0 means "weights not on disk
+# at configure time": tier is decided from the model id, as it always has been.
+IQ3_XXS_MAX_TOTAL_SHARD_BYTES = 46 * GIB_BYTES
+
 PIN_HEADROOM_35B_MIB = 16384
 PIN_FLOOR_35B_MIB = 8192
 PIN_CAP_35B_MIB = 24576
@@ -59,7 +78,23 @@ PARK_BUDGET_MAX_BYTES = 16 * GIB_BYTES
 PARK_BUDGET_DEFAULT_BYTES = 16 * GIB_BYTES  # 17179869184
 
 VALID_HOST_EXPERT_MODES = ("arena", "hybrid", "mmap")
-MANAGED_ENV_KEYS = ("HG_HOST_EXPERT_MODE", "HG_HOST_EXPERT_PIN_MIB", "STRATA_ARENA_PIN_GIB")
+# v0.3.4 C4.4: HG_ARENA_PIN_GIB is the HydraGen spelling of the Windows arena pin.
+ARENA_PIN_GIB_ENV_KEY = "HG_ARENA_PIN_GIB"
+LEGACY_ARENA_PIN_GIB_ENV_KEY = "STRATA_ARENA_PIN_GIB"
+# Managed keys are scrubbed from a config on every reconfigure and rewritten from the
+# decision that reconfigure just made, so a posture the hardware no longer earns cannot
+# survive into the next boot.  The legacy arena-pin spelling is managed too: clearing it
+# is what keeps an old entry from sitting next to the new one.  HG_SPECPILOT is
+# deliberately NOT managed: configure.py writes or removes it only when --specpilot or
+# --no-specpilot is on the command line, so an operator's own HG_SPECPILOT survives an
+# unrelated reconfigure.
+MANAGED_ENV_KEYS = (
+    "HG_HOST_EXPERT_MODE",
+    "HG_HOST_EXPERT_PIN_MIB",
+    ARENA_PIN_GIB_ENV_KEY,
+    LEGACY_ARENA_PIN_GIB_ENV_KEY,
+)
+SPECPILOT_ENV_KEY = "HG_SPECPILOT"
 
 _SPLIT_GGUF_RE = re.compile(r"^(?P<prefix>.+)-(?P<idx>\d+)-of-(?P<total>\d+)\.gguf$", re.IGNORECASE)
 
@@ -399,41 +434,82 @@ def classify_model_tier(
     return "35b", shard_bytes
 
 
+def _dedicated_linux_100b_exempt(
+    ram_mib: int,
+    tier: str,
+    shard_bytes: int,
+    plat: str,
+    cohosted: bool,
+) -> bool:
+    """True when the v0.3.4 C1 law leaves the engine's own ``arena`` posture in place.
+
+    All four conditions must hold: Linux, the 100B tier, RAM in the 64 GB class
+    (``LINUX_DEDICATED_100B_MIN_RAM_MIB`` or above) and an IQ3_XXS-class weight set
+    (``shard_bytes`` at or below ``IQ3_XXS_MAX_TOTAL_SHARD_BYTES``, or 0 when the
+    weights are not on disk yet).  A co-hosted host is exempt from the exemption: it
+    shares its RAM with a display and other services, which is exactly the situation
+    the v0.3.3 hybrid pin was measured for.
+    """
+    if cohosted or plat != "linux" or tier != "100b":
+        return False
+    if ram_mib < LINUX_DEDICATED_100B_MIN_RAM_MIB:
+        return False
+    return shard_bytes == 0 or shard_bytes <= IQ3_XXS_MAX_TOTAL_SHARD_BYTES
+
+
 def compute_host_expert_env(
     ram_mib: int,
     tier: str,
     platform_name: str | None = None,
+    shard_bytes: int = 0,
+    cohosted: bool = False,
+    host_expert_mode: str | None = None,
 ) -> dict[str, str]:
-    """Compute ``HG_HOST_EXPERT_*`` (and Windows ``STRATA_ARENA_PIN_GIB``) overrides.
+    """Compute ``HG_HOST_EXPERT_*`` (and Windows ``HG_ARENA_PIN_GIB``) overrides.
 
-    Returns no ``HG_HOST_EXPERT_*`` override when host RAM is unreadable (<= 0)
-    or at/above the tier ceiling (full-pinned posture, leaving the engine's
-    default ``arena`` behavior untouched).  On Windows with ``ram_mib >= 90000``,
-    emits ``STRATA_ARENA_PIN_GIB=16``.
+    Returns no ``HG_HOST_EXPERT_*`` override when host RAM is unreadable (<= 0), when
+    RAM is at or above the tier ceiling (full-pinned posture), or when the v0.3.4 C1
+    dedicated-Linux law applies - all three leave the engine's default ``arena``
+    behavior untouched.  On Windows with ``ram_mib >= 90000``, emits
+    ``HG_ARENA_PIN_GIB=16``.  An explicit ``host_expert_mode`` wins over the RAM law
+    and over the C1 exemption; a mode without a pin is legal (the mmap case shows the
+    engine accepts it), so an explicit ``hybrid`` with unreadable RAM emits the mode
+    only.
     """
     if tier not in ("35b", "100b"):
         raise ValueError(f"unsupported model tier: {tier!r}")
+    if host_expert_mode is not None and host_expert_mode not in VALID_HOST_EXPERT_MODES:
+        raise ValueError(f"unsupported host expert mode: {host_expert_mode!r}")
 
     plat = _current_platform(platform_name)
     result: dict[str, str] = {}
 
-    if ram_mib > 0:
+    if tier == "35b":
+        headroom, pin_floor, pin_cap = PIN_HEADROOM_35B_MIB, PIN_FLOOR_35B_MIB, PIN_CAP_35B_MIB
+    else:
+        headroom, pin_floor, pin_cap = PIN_HEADROOM_100B_MIB, PIN_FLOOR_100B_MIB, PIN_CAP_100B_MIB
+
+    if host_expert_mode is not None:
+        if host_expert_mode != "arena":
+            result["HG_HOST_EXPERT_MODE"] = host_expert_mode
+            if host_expert_mode == "hybrid" and ram_mib > 0:
+                result["HG_HOST_EXPERT_PIN_MIB"] = str(_clamp(ram_mib - headroom, pin_floor, pin_cap))
+    elif ram_mib > 0:
         if ram_mib < MMAP_CEILING_MIB:
             # on a 16 GB host an 8 GiB pin floor would lock half of physical RAM.
             result["HG_HOST_EXPERT_MODE"] = "mmap"
         elif tier == "35b":
             if ram_mib < CEILING_35B_MIB:
-                pin_mib = _clamp(ram_mib - PIN_HEADROOM_35B_MIB, PIN_FLOOR_35B_MIB, PIN_CAP_35B_MIB)
                 result["HG_HOST_EXPERT_MODE"] = "hybrid"
-                result["HG_HOST_EXPERT_PIN_MIB"] = str(pin_mib)
-        else:
-            if ram_mib < CEILING_100B_MIB:
-                pin_mib = _clamp(ram_mib - PIN_HEADROOM_100B_MIB, PIN_FLOOR_100B_MIB, PIN_CAP_100B_MIB)
-                result["HG_HOST_EXPERT_MODE"] = "hybrid"
-                result["HG_HOST_EXPERT_PIN_MIB"] = str(pin_mib)
+                result["HG_HOST_EXPERT_PIN_MIB"] = str(_clamp(ram_mib - headroom, pin_floor, pin_cap))
+        elif ram_mib < CEILING_100B_MIB and not _dedicated_linux_100b_exempt(
+            ram_mib, tier, shard_bytes, plat, cohosted
+        ):
+            result["HG_HOST_EXPERT_MODE"] = "hybrid"
+            result["HG_HOST_EXPERT_PIN_MIB"] = str(_clamp(ram_mib - headroom, pin_floor, pin_cap))
 
     if plat == "windows" and ram_mib >= WIN_ARENA_PIN_RAM_THRESHOLD_MIB:
-        result["STRATA_ARENA_PIN_GIB"] = WIN_ARENA_PIN_GIB
+        result[ARENA_PIN_GIB_ENV_KEY] = WIN_ARENA_PIN_GIB
 
     # Invariants matching engine/src/hydragen/hydragen_serve.cpp:5287-5294.
     mode = result.get("HG_HOST_EXPERT_MODE")
@@ -450,15 +526,24 @@ def compute_config(
     ram_mib: int | None = None,
     total_shard_bytes: int | None = None,
     platform_name: str | None = None,
+    cohosted: bool = False,
+    host_expert_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve RAM, model tier, and ``HG_HOST_EXPERT_*`` / ``STRATA_ARENA_PIN_GIB`` overrides."""
+    """Resolve RAM, model tier, and ``HG_HOST_EXPERT_*`` / ``HG_ARENA_PIN_GIB`` overrides."""
     resolved_ram = detect_ram_mib(ram_mib)
     tier, shard_bytes = classify_model_tier(
         model_id=model_id,
         gguf_path=gguf_path,
         total_shard_bytes=total_shard_bytes,
     )
-    env_overrides = compute_host_expert_env(resolved_ram, tier, platform_name=platform_name)
+    env_overrides = compute_host_expert_env(
+        resolved_ram,
+        tier,
+        platform_name=platform_name,
+        shard_bytes=shard_bytes,
+        cohosted=cohosted,
+        host_expert_mode=host_expert_mode,
+    )
     mode = env_overrides.get("HG_HOST_EXPERT_MODE")
     pin_str = env_overrides.get("HG_HOST_EXPERT_PIN_MIB")
     pin_mib = int(pin_str) if pin_str is not None else None
@@ -469,6 +554,9 @@ def compute_config(
         "mode": mode,
         "pin_mib": pin_mib,
         "env": env_overrides,
+        "dedicated_exempt": _dedicated_linux_100b_exempt(
+            resolved_ram, tier, shard_bytes, _current_platform(platform_name), cohosted
+        ),
     }
 
 
@@ -581,12 +669,19 @@ def apply_to_config_dict(
     model_dir: str | Path | None = None,
     gpu_index: int | None = None,
     platform_name: str | None = None,
+    cohosted: bool = False,
+    host_expert_mode: str | None = None,
+    specpilot: bool | None = None,
 ) -> dict[str, Any]:
     """Compute host-expert overrides for ``cfg`` and apply them to ``cfg['env']``.
 
     When ``model_id`` is explicitly provided, also switches ``model_name``,
     ``aliases``, model path ``args``, and ``tokenizer``.  When ``model_id`` is
-    omitted, preserves existing ``model_name`` and paths.
+    omitted, preserves existing ``model_name`` and paths.  Keys configure.py owns
+    (``MANAGED_ENV_KEYS``) are dropped and rewritten from this decision; every other
+    entry - an operator's ``HG_SPECPILOT``, ``CUDA_MODULE_LOADING``, anything else -
+    is left exactly as it was.  ``specpilot`` is applied only when set: ``True``
+    writes ``HG_SPECPILOT=1``, ``False`` removes it, ``None`` leaves the key alone.
     """
     if model_id is not None and model_id.strip():
         eff_model, eff_gguf = _apply_model_switch(
@@ -609,6 +704,8 @@ def apply_to_config_dict(
         gguf_path=eff_gguf,
         ram_mib=ram_mib,
         platform_name=platform_name,
+        cohosted=cohosted,
+        host_expert_mode=host_expert_mode,
     )
 
     env_map = cfg.get("env")
@@ -620,6 +717,11 @@ def apply_to_config_dict(
     for key in MANAGED_ENV_KEYS:
         env_map.pop(key, None)
     env_map.update(decision["env"])
+    if specpilot is not None:
+        if specpilot:
+            env_map[SPECPILOT_ENV_KEY] = "1"
+        else:
+            env_map.pop(SPECPILOT_ENV_KEY, None)
     cfg["env"] = env_map
     return decision
 
@@ -634,6 +736,9 @@ def update_config_file(
     gpu_index: int | None = None,
     platform_name: str | None = None,
     dry_run: bool = False,
+    cohosted: bool = False,
+    host_expert_mode: str | None = None,
+    specpilot: bool | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -645,6 +750,8 @@ def update_config_file(
     before_args = list(cfg.get("args", [])) if isinstance(cfg.get("args"), list) else []
     before_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
     before = {k: before_env[k] for k in MANAGED_ENV_KEYS if k in before_env}
+    if specpilot is not None and SPECPILOT_ENV_KEY in before_env:
+        before[SPECPILOT_ENV_KEY] = before_env[SPECPILOT_ENV_KEY]
 
     decision = apply_to_config_dict(
         cfg,
@@ -655,8 +762,13 @@ def update_config_file(
         model_dir=model_dir,
         gpu_index=gpu_index,
         platform_name=platform_name,
+        cohosted=cohosted,
+        host_expert_mode=host_expert_mode,
+        specpilot=specpilot,
     )
     after = dict(decision["env"])
+    if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
+        after[SPECPILOT_ENV_KEY] = cfg["env"][SPECPILOT_ENV_KEY]
     decision["config_path"] = str(path)
     decision["model_name"] = cfg.get("model_name")
     decision["previous_env"] = before
@@ -727,6 +839,369 @@ def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[b
     return True, f"verify OK: {base_url} model={model_name} choices={len(choices)}"
 
 
+# --- v0.3.4 C9: host-environment doctor (--check-env / --doctor) ---------------
+#
+# Five advisory probes over the host the engine boots on.  Advisory only: a
+# warning never blocks, every probe degrades to a skip when the tool or /proc
+# path it needs is absent, and the doctor path exits 0.  All human diagnostics
+# go to stderr so install.sh command substitutions (--park-budget,
+# --vram-reserve) keep seeing pure stdout.
+
+DOCTOR_NVIDIA_TIMEOUT_SEC = 8.0
+DOCTOR_NVIDIA_FIELDS = ("index", "name", "persistence_mode")
+DOCTOR_RLIMIT_UNLIMITED = -1
+# engine/src/hydragen/hydragen_serve.cpp:181-184 keeps StateIO pinned at the
+# 2,048 MiB host tier, so a locked pinned host needs at least a 2 GiB memlock.
+DOCTOR_MEMLOCK_MIN_BYTES = 2 * 1024 * 1024 * 1024
+DOCTOR_SWAPPINESS_AT_RISK = 60
+
+_DOCTOR_CTX_DEFAULT = object()
+
+
+def _doctor_read_text(path: str) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _doctor_mount_table() -> list[str] | None:
+    """Normalized ``fstype mountpoint`` lines from /proc/self/mounts, else /proc/mounts."""
+    for candidate in ("/proc/self/mounts", "/proc/mounts"):
+        text = _doctor_read_text(candidate)
+        if text is None:
+            continue
+        rows: list[str] = []
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                rows.append(f"{parts[2]} {parts[1]}")
+            elif len(parts) == 2:
+                rows.append(f"{parts[0]} {parts[1]}")
+        if rows:
+            return rows
+    return None
+
+
+def _doctor_norm_path(raw: str) -> str:
+    return str(raw).replace("\\", "/").rstrip("/") or "/"
+
+
+def _doctor_mount_for(raw: str, mount_table: list[str]) -> str:
+    """Filesystem type of the longest mount point containing ``raw`` ("" when none)."""
+    target = _doctor_norm_path(raw)
+    best_mount = ""
+    best_fstype = ""
+    for line in mount_table:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        fstype, mount = parts[0], parts[1]
+        if target == mount or mount == "/" or target.startswith(mount.rstrip("/") + "/"):
+            if len(mount) > len(best_mount):
+                best_mount, best_fstype = mount, fstype
+    return best_fstype
+
+
+def _doctor_rlimit_memlock_bytes() -> int | None:
+    """Soft RLIMIT_MEMLOCK in bytes; ``import resource`` is deliberately lazy -
+    the Windows installer path runs this script and has no resource module."""
+    try:
+        import resource
+
+        return int(resource.getrlimit(resource.RLIMIT_MEMLOCK)[0])
+    except Exception:
+        return None
+
+
+def _doctor_swap_devices() -> list[str] | None:
+    text = _doctor_read_text("/proc/swaps")
+    if text is None:
+        return None
+    devices: list[str] = []
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if parts:
+            devices.append(parts[0])
+    return devices
+
+
+def _doctor_swappiness() -> int | None:
+    text = _doctor_read_text("/proc/sys/vm/swappiness")
+    if text is None:
+        return None
+    try:
+        return int(text.strip())
+    except ValueError:
+        return None
+
+
+def _doctor_nvidia_rows(timeout_sec: float = DOCTOR_NVIDIA_TIMEOUT_SEC) -> list[dict[str, str]] | None:
+    """nvidia-smi query rows, or None when nvidia-smi is absent/fails.  Bounded timeout."""
+    cmd = [
+        "nvidia-smi",
+        f"--query-gpu={','.join(DOCTOR_NVIDIA_FIELDS)}",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    rows: list[dict[str, str]] = []
+    for line in completed.stdout.splitlines():
+        values = [value.strip() for value in line.split(",")]
+        if len(values) != len(DOCTOR_NVIDIA_FIELDS):
+            continue
+        rows.append(dict(zip(DOCTOR_NVIDIA_FIELDS, values)))
+    return rows
+
+
+def _doctor_windows_commit_mib(timeout_sec: float = 10.0) -> int | None:
+    """Windows commit limit in MiB (Win32_OperatingSystem.TotalVirtualMemorySize, KiB)."""
+    command = "(Get-CimInstance Win32_OperatingSystem).TotalVirtualMemorySize"
+    for shell in ("powershell", "pwsh"):
+        try:
+            completed = subprocess.run(
+                [shell, "-NoProfile", "-Command", command],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if completed.returncode != 0:
+            continue
+        try:
+            return int(int(completed.stdout.strip()) // 1024)
+        except ValueError:
+            continue
+    return None
+
+
+def _doctor_ctx_value(ctx: dict[str, Any], key: str, reader) -> Any:
+    value = ctx.get(key, _DOCTOR_CTX_DEFAULT)
+    if value is _DOCTOR_CTX_DEFAULT:
+        return reader()
+    return value
+
+
+def probe_btrfs_park_cow(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Park dir on a btrfs mount: every park write is copy-on-write."""
+    mount_table = _doctor_ctx_value(ctx, "mount_table", _doctor_mount_table)
+    if not mount_table:
+        return "skipped: no readable mount table"
+    park_dir = str(ctx.get("park_dir") or cfg.get("park-dir") or "")
+    if not park_dir:
+        return "skipped: no park directory configured"
+    fstype = _doctor_mount_for(park_dir, mount_table)
+    if not fstype:
+        return f"skipped: no mount entry for park dir {park_dir}"
+    if fstype != "btrfs":
+        return None
+    return {
+        "id": "btrfs_park_cow",
+        "severity": "warning",
+        "summary": f"park dir {park_dir} sits on a btrfs mount, so every park write is copy-on-write",
+        "remediation": "place the park dir on a non-CoW filesystem, or run chattr +C on it before first park",
+    }
+
+
+def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Soft RLIMIT_MEMLOCK below the 2 GiB the arena/StateIO pinned posture asks for."""
+    if ctx.get("platform") != "linux":
+        return None
+    if ctx.get("host_expert_mode"):
+        return None
+    arena_pin_gib = ctx.get("arena_pin_gib", 2)
+    if arena_pin_gib is not None and arena_pin_gib <= 0:
+        return None
+    memlock = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
+    if memlock is None:
+        return "skipped: RLIMIT_MEMLOCK not readable on this host"
+    if memlock == DOCTOR_RLIMIT_UNLIMITED or memlock >= DOCTOR_MEMLOCK_MIN_BYTES:
+        return None
+    return {
+        "id": "linux_memlock_low",
+        "severity": "warning",
+        "summary": f"soft RLIMIT_MEMLOCK is {memlock} bytes, below the {DOCTOR_MEMLOCK_MIN_BYTES} the pinned posture asks for",
+        "remediation": "set LimitMEMLOCK=infinity in the systemd service (or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine",
+    }
+
+
+def probe_linux_swap_pressure(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Active swap plus vm.swappiness at or above the risk level on a pinned host."""
+    if ctx.get("platform") != "linux":
+        return "skipped: probe does not apply on windows"
+    swap_devices = _doctor_ctx_value(ctx, "swap_devices", _doctor_swap_devices)
+    if swap_devices is None:
+        return "skipped: /proc/swaps not readable"
+    if not swap_devices:
+        return None
+    swappiness = _doctor_ctx_value(ctx, "swappiness", _doctor_swappiness)
+    if swappiness is None:
+        return "skipped: /proc/sys/vm/swappiness not readable"
+    if swappiness < DOCTOR_SWAPPINESS_AT_RISK:
+        return None
+    return {
+        "id": "linux_swap_pressure",
+        "severity": "warning",
+        "summary": f"{len(swap_devices)} active swap device(s) with vm.swappiness={swappiness} put pinned pages at reclaim risk",
+        "remediation": "lower vm.swappiness (sysctl vm.swappiness=10) or disable swap while the pinned engine serves",
+    }
+
+
+def probe_gpu_persistence_mode_off(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """nvidia-smi reports persistence mode Disabled for the served GPU index."""
+    rows = _doctor_ctx_value(ctx, "nvidia_rows", _doctor_nvidia_rows)
+    if not rows:
+        return "skipped: nvidia-smi unavailable or returned no GPU rows"
+    gpu_index = str(ctx.get("gpu_index", 0))
+    selected = None
+    for row in rows:
+        if str(row.get("index")) == gpu_index:
+            selected = row
+            break
+    if selected is None:
+        return f"skipped: GPU index {gpu_index} not in nvidia-smi output"
+    if str(selected.get("persistence_mode", "")).strip().lower() not in ("disabled", "off"):
+        return None
+    return {
+        "id": "gpu_persistence_mode_off",
+        "severity": "warning",
+        "summary": f"persistence mode is {selected.get('persistence_mode')} on GPU {gpu_index} ({selected.get('name')})",
+        "remediation": "run nvidia-smi -pm 1 (or start nvidia-persistenced) so GPU state survives driver unloads between serve sessions",
+    }
+
+
+def probe_windows_commit_headroom(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Windows commit limit below RAM plus the host pin the posture writes."""
+    if ctx.get("platform") != "windows":
+        return None
+    commit_mib = _doctor_ctx_value(ctx, "windows_commit_mib", _doctor_windows_commit_mib)
+    if commit_mib is None:
+        return None
+    ram_mib = int(cfg.get("ram") or 0)
+    host_pin_mib = int(ctx.get("host_pin_mib") or 0)
+    required = ram_mib + host_pin_mib
+    if required <= 0 or commit_mib >= required:
+        return None
+    return {
+        "id": "windows_commit_headroom",
+        "severity": "warning",
+        "summary": f"commit limit {commit_mib} MiB is below RAM {ram_mib} MiB + host pin {host_pin_mib} MiB the posture reserves",
+        "remediation": "grow the paging file to at least RAM + the host pin (or lower HG_HOST_EXPERT_PIN_MIB / switch HG_HOST_EXPERT_MODE to mmap) before the commit charge peaks",
+    }
+
+
+ENV_DOCTOR_PROBES = (
+    probe_btrfs_park_cow,
+    probe_linux_memlock_low,
+    probe_linux_swap_pressure,
+    probe_gpu_persistence_mode_off,
+    probe_windows_commit_headroom,
+)
+
+
+def run_env_doctor(
+    platform: str | None = None,
+    ram_mib: int | None = None,
+    gpu_index: int = 0,
+    vram_mib: int = 0,
+    park_dir: str | None = None,
+    args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+    probes: list[Any] | None = None,
+    **injected: Any,
+) -> dict[str, Any]:
+    """Run the C9 doctor probes and return the JSON-safe report.
+
+    Posture comes from ``env`` (os.environ by default; the CLI overlays the
+    config's env map so probes see what the engine would boot with).  Tests
+    inject ``probes`` and any host read (mount_table, swap_devices, ...) to
+    stay offline.  Never raises: every probe outcome lands in warnings,
+    clear, or skipped.
+    """
+    plat = _current_platform(platform)
+    resolved_ram = detect_ram_mib(ram_mib)
+    posture_env = dict(os.environ if env is None else env)
+    mode = posture_env.get("HG_HOST_EXPERT_MODE")
+    tier = mode if mode and mode != "arena" else "full"
+    host_pin_mib = 0
+    try:
+        host_pin_mib = int(posture_env.get("HG_HOST_EXPERT_PIN_MIB") or 0)
+    except ValueError:
+        pass
+    arena_str = posture_env.get(ARENA_PIN_GIB_ENV_KEY) or posture_env.get("STRATA_ARENA_PIN_GIB")
+    if arena_str is not None:
+        try:
+            arena_pin_gib = int(arena_str)
+        except ValueError:
+            arena_pin_gib = 0
+    elif plat == "windows":
+        arena_pin_gib = int(WIN_ARENA_PIN_GIB) if resolved_ram >= WIN_ARENA_PIN_RAM_THRESHOLD_MIB else 0
+    else:
+        arena_pin_gib = 2
+    resolved_park = str(
+        park_dir
+        or posture_env.get("HG_PARK_DIR")
+        or _arg_value([str(a) for a in (args or [])], "--park")
+        or ""
+    )
+
+    cfg = {
+        "platform": plat,
+        "ram": resolved_ram,
+        "park-dir": resolved_park,
+        "args": [str(a) for a in (args or [])],
+    }
+    ctx: dict[str, Any] = {
+        "platform": plat,
+        "park_dir": resolved_park,
+        "gpu_index": gpu_index,
+        "vram_mib": vram_mib,
+        "host_expert_mode": mode,
+        "host_pin_mib": host_pin_mib,
+        "arena_pin_gib": arena_pin_gib,
+    }
+    ctx.update(injected)
+
+    warnings: list[dict[str, str]] = []
+    clear: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    for probe in (probes if probes is not None else list(ENV_DOCTOR_PROBES)):
+        probe_id = getattr(probe, "__name__", "probe")
+        try:
+            outcome = probe(cfg, **ctx)
+        except Exception as exc:  # advisory: a broken host read is a skip, never a crash
+            skipped.append({"id": probe_id, "reason": f"probe failed: {exc}"})
+            continue
+        if isinstance(outcome, dict):
+            warnings.append(outcome)
+        elif isinstance(outcome, str):
+            skipped.append({"id": probe_id, "reason": outcome.removeprefix("skipped: ")})
+        else:
+            clear.append({"id": probe_id})
+
+    return {
+        "check_env": True,
+        "platform": plat,
+        "ram_mib": resolved_ram,
+        "tier": tier,
+        "park_dir": resolved_park,
+        "gpu_index": gpu_index,
+        "vram_mib": vram_mib,
+        "host_expert_mode": mode,
+        "host_pin_mib": host_pin_mib,
+        "arena_pin_gib": arena_pin_gib,
+        "warning_count": len(warnings),
+        "warnings": warnings,
+        "clear": clear,
+        "skipped": skipped,
+    }
+
+
 def _format_output(decision: dict[str, Any], fmt: str) -> str:
     env_map: dict[str, str] = decision["env"]
     if fmt == "json":
@@ -747,6 +1222,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--validate-expert-profile", default=None, help="Validate a STRP expert-profile file and exit.")
     parser.add_argument("--ram-mib", type=int, default=None, help="Override detected host RAM in MiB.")
     parser.add_argument("--platform", choices=("linux", "windows"), default=None, help="Override target platform.")
+    parser.add_argument(
+        "--cohosted",
+        action="store_true",
+        help="This host also runs a display or other services: never take the v0.3.4 dedicated-server exemption.",
+    )
+    parser.add_argument(
+        "--host-expert-mode",
+        choices=VALID_HOST_EXPERT_MODES,
+        default=None,
+        help="Write HG_HOST_EXPERT_MODE this way instead of the RAM law (arena writes no override at all).",
+    )
+    parser.add_argument("--specpilot", dest="specpilot", action="store_true", default=None,
+                        help="With --config, write HG_SPECPILOT=1 into the config's env map.")
+    parser.add_argument("--no-specpilot", dest="specpilot", action="store_false",
+                        help="With --config, remove HG_SPECPILOT from the config's env map.")
     parser.add_argument("--gpu", type=int, default=None, help="GPU index to write when updating --config.")
     parser.add_argument("--park-budget", action="store_true", help="Print computed --park-budget in bytes and exit.")
     parser.add_argument("--park-dir", default=None, help="Directory whose free disk space bounds --park-budget.")
@@ -755,6 +1245,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--display-active", action="store_true", help="Whether a display is attached to the GPU.")
     parser.add_argument("--check-glibc-floor", default=None, help="Validate GLIBC_FLOOR string against host glibc.")
     parser.add_argument("--host-glibc", default=None, help="Override host glibc version string (for testing).")
+    parser.add_argument("--check-env", "--doctor", dest="check_env", action="store_true",
+                        help="Run the C9 host-environment doctor: five advisory probes, JSON report on stdout, exit 0 always.")
     parser.add_argument("--config", default=None, help="Path to hydragen.json to update in place or verify.")
     parser.add_argument("--verify", action="store_true", help="Poll /health loaded=true and run 16-token chat smoke test.")
     parser.add_argument("--verify-timeout", type=float, default=60.0, help="Timeout in seconds for --verify (default: 60).")
@@ -776,6 +1268,47 @@ def main(argv: list[str] | None = None) -> int:
         ok, msg = check_glibc_floor(args.check_glibc_floor, host_text=args.host_glibc)
         print(msg, file=(sys.stdout if ok else sys.stderr))
         return 0 if ok else 1
+
+    if args.check_env:
+        cfg_args: list[str] = []
+        cfg_env: dict[str, str] = {}
+        cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG_PATH
+        if cfg_path.is_file():
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cfg_data = None
+                print("configure.py: doctor: config unreadable, probing the host environment only", file=sys.stderr)
+            if isinstance(cfg_data, dict):
+                raw_args = cfg_data.get("args")
+                if isinstance(raw_args, list):
+                    cfg_args = [str(a) for a in raw_args]
+                raw_env = cfg_data.get("env")
+                if isinstance(raw_env, dict):
+                    cfg_env = {str(k): str(v) for k, v in raw_env.items()}
+        posture_env: dict[str, str] = dict(os.environ)
+        posture_env.update(cfg_env)  # config wins: probes see what the engine would boot with
+        report = run_env_doctor(
+            platform=args.platform,
+            ram_mib=args.ram_mib,
+            gpu_index=args.gpu if args.gpu is not None else 0,
+            vram_mib=args.vram_mib,
+            park_dir=args.park_dir,
+            args=cfg_args,
+            env=posture_env,
+        )
+        for warning in report["warnings"]:
+            print(f"configure.py: doctor: warning {warning['id']}: {warning['summary']}", file=sys.stderr)
+            print(f"configure.py: doctor:   remediation: {warning['remediation']}", file=sys.stderr)
+        for item in report["skipped"]:
+            print(f"configure.py: doctor: skipped {item['id']}: {item['reason']}", file=sys.stderr)
+        print(
+            f"configure.py: doctor: {report['warning_count']} warning(s), "
+            f"{len(report['clear'])} clear, {len(report['skipped'])} skipped on {report['platform']}",
+            file=sys.stderr,
+        )
+        print(json.dumps(report, sort_keys=True))
+        return 0
 
     if args.park_budget:
         print(compute_park_budget_bytes(park_dir=args.park_dir))
@@ -820,6 +1353,9 @@ def main(argv: list[str] | None = None) -> int:
                 gpu_index=args.gpu,
                 platform_name=args.platform,
                 dry_run=args.dry_run,
+                cohosted=args.cohosted,
+                host_expert_mode=args.host_expert_mode,
+                specpilot=args.specpilot,
             )
         except ValueError as exc:
             print(f"configure.py: {exc}", file=sys.stderr)
@@ -830,6 +1366,8 @@ def main(argv: list[str] | None = None) -> int:
             gguf_path=args.gguf,
             ram_mib=args.ram_mib,
             platform_name=args.platform,
+            cohosted=args.cohosted,
+            host_expert_mode=args.host_expert_mode,
         )
 
     out = _format_output(decision, args.format)

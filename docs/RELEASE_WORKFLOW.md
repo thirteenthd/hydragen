@@ -1,4 +1,4 @@
-# HydraGen Release Workflow (v0.3.3)
+# HydraGen Release Workflow (v0.3.4)
 
 The steps below are exactly what `tools/package_release.py` implements, and
 `engine/serve/test_v033_package_release.py` pins them against the tool. The asset
@@ -10,7 +10,7 @@ until every archive has passed the pre-publish gate.
 ## 1. Version source
 
 The release version is read from `engine/CMakeLists.txt`
-(`set(HYDRAGEN_VERSION "0.3.3")`). The packager reads it from the tree; it is never
+(`set(HYDRAGEN_VERSION "0.3.4")`). The packager reads it from the tree; it is never
 hand-typed into an asset name, a checksum line, or a document. The version is not in
 the asset names: installers resolve it through the release tag in the download URL.
 

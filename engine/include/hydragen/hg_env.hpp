@@ -178,6 +178,18 @@ inline bool hg_v021_pf_stage_basin() { return hg_env_bool("HG_V021_PF_STAGE_BASI
 // Setting HG_PARK_WRITE_THROUGH=1 opts back into immediate eager write-through on every spill.
 inline bool hg_park_write_through() { return hg_env_bool("HG_PARK_WRITE_THROUGH", false); }
 
+// ------------------------------------------------------------------ v0.3.4 C3 (park-tier page-cache isolation)
+// A --park spill writes its artifacts (page .bin files, checkpoint manifests) through StateIOService's write_atomic.
+// On Linux the bytes it just wrote stay in the OS page cache afterwards: a duplicate of RAM the engine has no reason
+// to keep warm, sitting beside the pinned expert complement and the host KV pools, and the park tier writes far
+// more than it reads.  OFF by default - AGENTS.md changes a default only where it measured one, and this landed
+// with no measurement in this phase.  HG_PARK_PAGECACHE_ISOLATION=1 arms it: once the write is flushed and synced
+// the file's pages are released (posix_fadvise POSIX_FADV_DONTNEED).  The READ path is deliberately not isolated: a
+// restored artifact lands in HostPagePool, and dropping the cache of data that gets read again is the pattern
+// core/expert_source.cpp's ArenaExpertSource::release measured and rejected (~200 major faults a second, +8 ms a
+// window).  Knob unset or =0 - the shipped posture - every call is v0.3.3 byte-identical: no sync, no advise.
+inline bool hg_park_pagecache_isolation() { return hg_env_bool("HG_PARK_PAGECACHE_ISOLATION", false); }
+
 // ------------------------------------------------------------------ v0.3.0 M11-A1 (M8 S2 GDN commit CUDA graph)
 // Captures the n_gdn_ layers' commit pass (gdn_conv_commit + gdn_step_norm_multi + gdn_state_out) in
 // CompositionHook::commit_speculative into per-stream commit_graph[spec_k], keeping synchronous H2D

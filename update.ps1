@@ -11,7 +11,7 @@ logs\, or models\.
 
 .EXAMPLE
 .\update.ps1
-.\update.ps1 -Tag v0.3.3
+.\update.ps1 -Tag v0.3.4
 .\update.ps1 -Main -ForceRebuild
 .\update.ps1 -Reconfigure
 .\update.ps1 -DryRun
@@ -43,6 +43,22 @@ if (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path 
 
 if ($Main -and $Tag) {
   Write-Error "update.ps1: -Main and -Tag are mutually exclusive"
+}
+
+# ------------------------------------------------------------------ stale service alias (v0.3.4 C4.3)
+# install.sh used to end its systemd user unit with "Alias=strata.service", and update.sh --reconfigure
+# strips that leftover - the Alias= line and the strata.service symlink beside the unit - from a tree
+# installed before the rename, because the server now answers as HydraGen.  Windows has no equivalent
+# artifact: install.ps1 and update.ps1 never created a service, a scheduled task or any other named
+# handle for HydraGen (the server here is a process the operator starts), so there is no alias to strip
+# and nothing here is renamed, stopped or deleted.  What these scripts can do safely is say so: a
+# service actually named "strata" on this machine was not created by them, and it is left alone.
+function Show-StaleStrataServiceNote {
+  $legacy = Get-Service -Name "strata" -ErrorAction SilentlyContinue
+  if ($legacy) {
+    Write-Host "update.ps1: a Windows service named 'strata' exists here (state: $($legacy.Status)); it was not created by install.ps1 or update.ps1."
+    Write-Host "update.ps1: nothing is renamed or removed - HydraGen on Windows is the server process you start (or your own service around it)."
+  }
 }
 
 # ------------------------------------------------------------------ -Reconfigure (no rebuild)
@@ -79,6 +95,7 @@ if ($Reconfigure) {
   if ($LASTEXITCODE -ne 0) {
     Write-Error "update.ps1: configure.py failed with exit code $LASTEXITCODE"
   }
+  Show-StaleStrataServiceNote             # C4.3: the Windows side of the alias scrub has nothing to strip
   Write-Host "update.ps1: Reconfigure complete."
   if ((-not $DryRun) -and (-not $NoRestart)) {
     Write-Host "update.ps1: If HydraGen is running, restart your server process (or its Windows service) to apply the updated config."
