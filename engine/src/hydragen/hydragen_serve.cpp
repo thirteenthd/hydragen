@@ -65,6 +65,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -444,6 +445,7 @@ struct Slot {
     // a BGEN-origin slot answers its read and its first token on the CONTROL stream (T + DONE), exactly as a solo
     // request does; only the tokens after that travel as BT/BDONE.  The wrapper's batch path is built on that.
     bool admission_done = false;
+    bool ctl_err_sent = false;         // C10b: true once ERR went to stdout; suppresses trailing DONE/BDONE
     double t_admission = 0;
     // v0.2.1 F3: pure active decode timing separated from peer bulk_prefill pauses and concurrent fleet share.
     double bulk_pause_ms = 0.0;
@@ -2657,6 +2659,23 @@ static void warn_vram_pressure() {
     std::fflush(stderr);
 }
 
+static void emit_slot_err(Engine& E, Slot& r, const char* fmt, ...) {
+    (void) E;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (r.solo || !r.admission_done) {
+        std::printf("ERR %s\n", buf);
+        std::fflush(stdout);
+        r.ctl_err_sent = true;
+    } else {
+        std::fprintf(stderr, "v2 batch slot %d: ERR %s\n", r.id, buf);
+        std::fflush(stderr);
+    }
+}
+
 void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     if (!r.active) return;
     if (E.draft_on && E.drafter && E.df_inflight) {
@@ -3161,8 +3180,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // re-reading the same tokens from scratch.
     if (r.pos == 0 && r.keys.empty() && r.cur.empty() && ck_adopt(E, r)) {
         if (!push_tables(E, r)) {
-            std::printf("ERR tables: %s\n", E.err.c_str());
-            std::fflush(stdout);
+            emit_slot_err(E, r, "tables: %s", E.err.c_str());
             return false;
         }
         if (r.prompt_tokens - r.pos <= 256) return true;
@@ -3240,8 +3258,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
                          (long long) want_open, rerr.c_str());
             std::fflush(stderr);
             trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
-            std::printf("ERR OVERLOADED bulk headroom (bulk open)\n");
-            std::fflush(stdout);
+            emit_slot_err(E, r, "OVERLOADED bulk headroom (bulk open)");
             ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
             return false;
         }
@@ -3256,9 +3273,8 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         if (cudaMemGetInfo(&f_h, &t_h) != cudaSuccess) f_h = 0;
         const int64_t need_mib = v2_bulk_min_free_mib();
         trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
-        std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
-                    f_h >> 20, (long long) need_mib);
-        std::fflush(stdout);
+        emit_slot_err(E, r, "OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)",
+                      f_h >> 20, (long long) need_mib);
         ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                 return false;
             }
@@ -3362,9 +3378,8 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
                     if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
                     if (v2_bulk_kv_chunk_trip(active_non_hold, (int64_t)(f_k >> 20), chunk_kv_mib)) {
                         trace_in("out ERR OVERLOADED bulk headroom (kv chunk)", "");
-                        std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
-                                    f_k >> 20, (long long) (chunk_kv_mib + 384));
-                        std::fflush(stdout);
+                        emit_slot_err(E, r, "OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)",
+                                      f_k >> 20, (long long) (chunk_kv_mib + 384));
                         ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                         return false;
                     }
@@ -3397,8 +3412,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
                 if (pg == kNoPage) {
                     r.cur.clear();
                     trace_in("out ERR pool refused a KV page (bulk)", "");
-                    std::printf("ERR OVERLOADED the pool refused a KV page\n");
-                    std::fflush(stdout);
+                    emit_slot_err(E, r, "OVERLOADED the pool refused a KV page");
                     return false;
                 }
                 r.cur.push_back(pg);
@@ -3406,8 +3420,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             }
         }
         if (!push_tables(E, r)) {
-            std::printf("ERR tables: %s\n", E.err.c_str());
-            std::fflush(stdout);
+            emit_slot_err(E, r, "tables: %s", E.err.c_str());
             return false;
         }
         // §336-C2 (2), amended: `take + tail` rows in ONE pass, with the sealed boundary at `take` captured from
@@ -3419,8 +3432,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
                                  0, nullptr, nullptr, tail > 0 ? take : -1, snap,
                                  cap_on ? &cap : nullptr)) {
             if (snap) ck_retire_block(E, snap, snap_bytes, true);
-            std::printf("ERR bulk_prefill: %s\n", E.err.c_str());
-            std::fflush(stdout);
+            emit_slot_err(E, r, "bulk_prefill: %s", E.err.c_str());
             return false;
         }
         // §337 (1): the pass wrote indexer block keys into the arena (and into the dense copy for the rows it
@@ -3462,8 +3474,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // the shipped dedup push, character for character.
         const int64_t basin_moved = basin_spill(E, r);
         if ((any_dedup || basin_moved > 0) && !push_tables(E, r)) {
-            std::printf("ERR tables: %s\n", E.err.c_str());
-            std::fflush(stdout);
+            emit_slot_err(E, r, "tables: %s", E.err.c_str());
             return false;
         }
         r.pos += take + tail;
@@ -3593,9 +3604,8 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         const int64_t bound = ((r.prompt_tokens - 1) / pt) * pt;
         if (takes[i] <= 0 || takes[i] % pt || r.pos + takes[i] > bound) {
             if (announce) {
-                std::printf("ERR co_chunk: slot %lld take %lld from pos %lld crosses boundary %lld\n",
-                            (long long) r.id, (long long) takes[i], (long long) r.pos, (long long) bound);
-                std::fflush(stdout);
+                emit_slot_err(E, r, "co_chunk: slot %lld take %lld from pos %lld crosses boundary %lld",
+                              (long long) r.id, (long long) takes[i], (long long) r.pos, (long long) bound);
             } else {
                 std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): co_chunk: slot %lld "
                                      "take %lld from pos %lld crosses boundary %lld\n",
@@ -3619,8 +3629,7 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
                     r.cur.clear();
                     trace_in("out ERR pool refused a KV page (coalesce)", "");
                     if (announce) {
-                        std::printf("ERR OVERLOADED the pool refused a KV page\n");
-                        std::fflush(stdout);
+                        emit_slot_err(E, r, "OVERLOADED the pool refused a KV page");
                     } else {   // §349 (ruling 360): no reader in an all-co_hold wave; keep it in stderr
                         std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): "
                                              "ERR OVERLOADED the pool refused a KV page\n");
@@ -3633,8 +3642,7 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
             }
         if (!push_tables(E, r)) {
             if (announce) {
-                std::printf("ERR tables: %s\n", E.err.c_str());
-                std::fflush(stdout);
+                emit_slot_err(E, r, "tables: %s", E.err.c_str());
             } else {   // §349 (ruling 360)
                 std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): ERR tables: %s\n",
                              E.err.c_str());
@@ -3651,8 +3659,15 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
     }
     if (!E.hook.bulk_prefill_multi(bs, E.ex.stream(), E.err)) {
         if (announce) {
-            std::printf("ERR bulk_prefill_multi: %s\n", E.err.c_str());
-            std::fflush(stdout);
+            Slot* err_slot = nullptr;
+            for (Slot* s : chunk) if (!s->co_hold) { err_slot = s; break; }
+            if (err_slot) {
+                emit_slot_err(E, *err_slot, "bulk_prefill_multi: %s", E.err.c_str());
+            } else {
+                std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): "
+                                     "ERR bulk_prefill_multi: %s\n", E.err.c_str());
+                std::fflush(stderr);
+            }
         } else {   // §349 (ruling 360)
             std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): "
                                  "ERR bulk_prefill_multi: %s\n", E.err.c_str());
@@ -3691,8 +3706,13 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         // of the wave allocates.  Returns 0 and changes nothing when the switch is off.
         const int64_t basin_moved = basin_spill(E, r);
         if ((any_dedup || basin_moved > 0) && !push_tables(E, r)) {
-            std::printf("ERR tables: %s\n", E.err.c_str());
-            std::fflush(stdout);
+            if (announce) {
+                emit_slot_err(E, r, "tables: %s", E.err.c_str());
+            } else {   // §349 (ruling 360)
+                std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): ERR tables: %s\n",
+                             E.err.c_str());
+                std::fflush(stderr);
+            }
             return false;
         }
         r.pos += take;
@@ -4041,11 +4061,10 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
                 got = claim_page(E, r);
         }
         if (!got) {
-            std::printf("ERR OVERLOADED the pool refused a KV page\n");
-            std::fflush(stdout);
+            emit_slot_err(E, r, "OVERLOADED the pool refused a KV page");
             return false;
         }
-        if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
+        if (!push_tables(E, r)) { emit_slot_err(E, r, "tables: %s", E.err.c_str()); return false; }
     }
     std::vector<CompositionHook::WindowRow> wrows;
     std::vector<StepRow> srows;
@@ -4081,16 +4100,16 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     }
     StepBatch batch; batch.rows = srows;
     if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) {
-        std::printf("ERR begin_window: %s\n", E.err.c_str()); return false;
+        emit_slot_err(E, r, "begin_window: %s", E.err.c_str()); return false;
     }
     WideBatchExecutor::Stats st;
     if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
-        std::printf("ERR run: %s\n", E.err.c_str()); return false;
+        emit_slot_err(E, r, "run: %s", E.err.c_str()); return false;
     }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) {
-        std::printf("ERR finish_window: %s\n", E.err.c_str()); return false;
+        emit_slot_err(E, r, "finish_window: %s", E.err.c_str()); return false;
     }
-    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { std::printf("ERR sync\n"); return false; }
+    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { emit_slot_err(E, r, "sync"); return false; }
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
@@ -4115,8 +4134,8 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         const float* lg = E.hook.logits_row((size_t) j);
         const float* tv = gtopk ? E.hook.topk_val_row((size_t) j) : nullptr;
         const int32_t* ti = gtopk ? E.hook.topk_id_row((size_t) j) : nullptr;
-        if (gtopk) { if (!tv || !ti) { std::printf("ERR no logits for slot %d\n", r.id); return false; } }
-        else if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
+        if (gtopk) { if (!tv || !ti) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; } }
+        else if (!lg) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; }
         int32_t t;
         if (gtopk) {
             if (j == 0) { std::memcpy(first_val, tv, sizeof first_val); std::memcpy(first_id, ti, sizeof first_id); }
@@ -4168,9 +4187,9 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         }
     }
     if (!E.hook.commit_speculative((int64_t) r.id, n_keep, E.ex.stream(), E.err)) {
-        std::printf("ERR commit_speculative: %s\n", E.err.c_str()); return false;
+        emit_slot_err(E, r, "commit_speculative: %s", E.err.c_str()); return false;
     }
-    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { std::printf("ERR sync\n"); return false; }
+    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { emit_slot_err(E, r, "sync"); return false; }
     // Census, transcript, and the source rows for the next draft.
     ++E.df_rounds;
     E.df_proposed += kd;
@@ -4439,11 +4458,10 @@ int run_spec_window_multi(Engine& E) {
                     got = claim_page(E, r);
             }
             if (!got) {
-                std::printf("ERR OVERLOADED the pool refused a KV page\n");
-                std::fflush(stdout);
+                emit_slot_err(E, r, "OVERLOADED the pool refused a KV page");
                 return -1;
             }
-            if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return -1; }
+            if (!push_tables(E, r)) { emit_slot_err(E, r, "tables: %s", E.err.c_str()); return -1; }
         }
     }
     // ---- rows in CANONICAL descending-k_i order (load-bearing: the §344 spec-graph key names the
@@ -4473,11 +4491,16 @@ int run_spec_window_multi(Engine& E) {
         StepRow sr; sr.stream_id = r.id; sr.tokens = k + 1; sr.prefix_cells = pos0; sr.decode = true;
         srows.push_back(sr);
     }
-    if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR begin_window: %s\n", E.err.c_str()); return -1; }
+    auto emit_multi_err = [&](const char* fmt, const char* msg) {
+        Slot* target = act[pl.order[0]];
+        for (Slot* s : act) if (s->solo || !s->admission_done) { target = s; break; }
+        emit_slot_err(E, *target, fmt, msg);
+    };
+    if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) { emit_multi_err("begin_window: %s", E.err.c_str()); return -1; }
     StepBatch batch; batch.rows = srows;
     WideBatchExecutor::Stats st;
-    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) { std::printf("ERR run: %s\n", E.err.c_str()); return -1; }
-    if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR finish_window: %s\n", E.err.c_str()); return -1; }
+    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) { emit_multi_err("run: %s", E.err.c_str()); return -1; }
+    if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) { emit_multi_err("finish_window: %s", E.err.c_str()); return -1; }
     if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { E.err = "ex sync"; return -1; }
     // v0.2.1 Phase 1b F3: mirror run_window's 1/C fleet_decode_ms credit for multi-slot speculative windows.
     {
@@ -4578,7 +4601,7 @@ int run_spec_window_multi(Engine& E) {
         }
         if (k >= 1) {
             if (!E.hook.commit_speculative((int64_t) r.id, n_keep, E.ex.stream(), E.err)) {
-                std::printf("ERR commit_speculative: %s\n", E.err.c_str()); return -1;
+                emit_slot_err(E, r, "commit_speculative: %s", E.err.c_str()); return -1;
             }
         }
         if (k >= 1) {
@@ -4818,7 +4841,17 @@ bool run_window(Engine& E) {
             }
             if (n_act >= 2 && n_act <= sp_max_c && pure_decode) {
                 const int ran = run_spec_window_multi(E);
-                if (ran < 0) { std::printf("ERR spec window multi: %s\n", E.err.c_str()); return false; }
+                if (ran < 0) {
+                    Slot* err_slot = nullptr;
+                    for (auto& s : E.slots) {
+                        if (!s.active || s.co_hold) continue;
+                        if (!err_slot) err_slot = &s;
+                        if (s.solo || !s.admission_done) { err_slot = &s; break; }
+                    }
+                    if (err_slot && !err_slot->ctl_err_sent)
+                        emit_slot_err(E, *err_slot, "spec window multi: %s", E.err.c_str());
+                    return false;
+                }
                 if (ran > 0) return true;
             }
             // §v0.3.3 Stage A 3a-b (Architect ruling msg_f617ff109b2f): the C = 1 DRAFTED arm stays under
@@ -4954,8 +4987,7 @@ bool run_window(Engine& E) {
                 }
                 if (!got) {
                     trace_in("out ERR pool refused a KV page", "");
-                    std::printf("ERR OVERLOADED the pool refused a KV page\n");
-                    std::fflush(stdout);
+                    emit_slot_err(E, r, "OVERLOADED the pool refused a KV page");
                     return false;
                 }
                 claimed = true;
@@ -4978,7 +5010,7 @@ bool run_window(Engine& E) {
             // attends to nothing and the head answers from local GDN/PLE state alone: wrong logits, from token
             // one.  The standalone harness has always pushed on claim (`if (claimed && !push_tables(s))`); the
             // serve loop claimed the same law in words and gated it on a flag nothing ever set.
-            if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
+            if (!push_tables(E, r)) { emit_slot_err(E, r, "tables: %s", E.err.c_str()); return false; }
         }
     }
     if (v2_trace()) {
@@ -5019,16 +5051,32 @@ bool run_window(Engine& E) {
         if (!run_window_pingpong(E, wrows, nA, st.ms_window)) return false;
     } else {
     StepBatch batch; batch.rows = srows;
+    auto emit_win_err = [&](const char* fmt, const char* msg) {
+        Slot* target = nullptr;
+        for (const auto& w : wrows) {
+            Slot& cand = E.slots[(size_t) w.stream_id];
+            if (!target) target = &cand;
+            if (cand.solo || !cand.admission_done) { target = &cand; break; }
+        }
+        if (target) {
+            emit_slot_err(E, *target, fmt, msg);
+        } else {
+            std::fprintf(stderr, "v2 window: ERR ");
+            std::fprintf(stderr, fmt, msg);
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        }
+    };
     if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) {
-        std::printf("ERR begin_window: %s\n", E.err.c_str()); return false;
+        emit_win_err("begin_window: %s", E.err.c_str()); return false;
     }
     if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
-        std::printf("ERR run: %s\n", E.err.c_str()); return false;
+        emit_win_err("run: %s", E.err.c_str()); return false;
     }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) {
-        std::printf("ERR finish_window: %s\n", E.err.c_str()); return false;
+        emit_win_err("finish_window: %s", E.err.c_str()); return false;
     }
-    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { std::printf("ERR sync\n"); return false; }
+    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { emit_win_err("%s", "sync"); return false; }
     }
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
@@ -5198,8 +5246,8 @@ bool run_window(Engine& E) {
         // advanced exactly as before - so the only thing left for it is the slot's position.  With
         // SKIP_PROMPT_LOGITS=0 the flag is true on every row and this is the dc5b2a0e path verbatim.
         if (!w.need_logits) { ++r.pos; continue; }
-        if (gtopk) { if (!tv || !ti) { std::printf("ERR no logits for slot %d\n", r.id); return false; } }
-        else if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
+        if (gtopk) { if (!tv || !ti) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; } }
+        else if (!lg) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; }
         const double tele_l0 = v2_tele() ? now_ms() : 0.0;
         if (!gtopk) cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
         if (!gtopk && v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
