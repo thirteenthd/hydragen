@@ -847,7 +847,14 @@ bool claim_page(Engine& E, Slot& r) {
     r.cur.assign((size_t) E.n_qsa, kNoPage);
     for (int64_t q = 0; q < E.n_qsa; ++q) {
         r.cur[(size_t) q] = E.kv.alloc_page((int) q);
-        if (r.cur[(size_t) q] == kNoPage) return false;
+        if (r.cur[(size_t) q] == kNoPage) {
+            for (int64_t k = 0; k < q; ++k) {
+                E.kv.release_page(r.cur[(size_t) k]);
+                if (!r.held_new.empty()) r.held_new.pop_back();
+            }
+            r.cur.clear();
+            return false;
+        }
         r.held_new.push_back(r.cur[(size_t) q]);
     }
     return true;
