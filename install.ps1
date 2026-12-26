@@ -310,7 +310,7 @@ if (-not $ReleaseTag) {
   if ($env:HYDRAGEN_RELEASE_TAG) {
     $ReleaseTag = $env:HYDRAGEN_RELEASE_TAG
   } else {
-    $hgVer = "0.3.3"
+    $hgVer = "0.3.4"
     $cmPath = Join-Path $RepoDir "engine\CMakeLists.txt"
     if (Test-Path $cmPath) {
       $verLine = Get-Content $cmPath | Where-Object { $_ -match '^set\(HYDRAGEN_VERSION "([^"]+)"\)' } | Select-Object -First 1

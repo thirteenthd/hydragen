@@ -376,7 +376,7 @@ LOG_FILE="$LOG_DIR/hydragen-serve.log"
 # Prebuilt release asset naming (matches docs/archive/CHANGES-pre-rewrite.md §171 and release SOP).
 if [ -z "$RELEASE_TAG" ]; then
   HG_VER="$(sed -n 's/^set(HYDRAGEN_VERSION "\([^"]*\)").*/\1/p' "$REPO_DIR/engine/CMakeLists.txt" 2>/dev/null | head -n 1 || true)"
-  [ -n "$HG_VER" ] || HG_VER="0.3.3"
+  [ -n "$HG_VER" ] || HG_VER="0.3.4"
   RELEASE_TAG="v${HG_VER}"
 fi
 PREBUILT_ASSET="hydragen-linux-cuda-x86_64.tar.gz"
