@@ -306,6 +306,40 @@ int64_t choose_resident_keep_from(const std::vector<uint64_t>& slot_bytes, uint6
     return keep;
 }
 
+int64_t reserve_cache_complement_guard(
+    int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
+    const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs, const std::vector<int32_t>& pair_slot,
+    int64_t lend_from_slot, int64_t n_slots, int64_t guard_slots, uint64_t budget_bytes, int64_t& guard_from,
+    std::vector<uint64_t>& ranked, uint64_t& at) {
+    // The region the shrink takes bytes FROM: the lend region's last `guard_slots` slots (never below the lend
+    // region's own start), walked highest slot first - the order §336-A/§336-B1 evicts them in.
+    guard_from = std::max(lend_from_slot, n_slots - guard_slots);
+    // The reservation is capped at half the budget and at what leaves the ranked complement room for at least its
+    // widest expert, so a guard can neither starve the complement nor newly trip the bail below; a budget too
+    // small for even that reserves nothing and the whole arm is a no-op.
+    uint64_t widest = 0;
+    for (uint64_t b : layer_blob_bytes) widest = std::max(widest, b);
+    const uint64_t guard_cap = widest >= budget_bytes ? 0 : std::min(budget_bytes / 2, budget_bytes - widest);
+    std::vector<size_t> order;   // the guard region's pairs, highest slot first
+    for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
+        if (pair_slot[i] >= guard_from && pair_slot[i] < n_slots) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
+    int64_t held = 0;
+    for (size_t i : order) {
+        const auto& pr = primary_gpu_pairs[i];
+        if (pr.first < 0 || pr.first >= (int64_t) layer_blob_bytes.size() || pr.second < 0 || pr.second >= n_expert)
+            continue;   // the caller's pairs come from the geometry; a test's may not
+        const size_t idx = (size_t) pr.first * (size_t) n_expert + (size_t) pr.second;
+        const uint64_t b = layer_blob_bytes[(size_t) pr.first];
+        if (b > guard_cap - at) break;   // a contiguous tail of the region, shrunk from the end
+        if (ranked[idx] != kNoCacheComplement) continue;   // already in the copy: never counted twice
+        ranked[idx] = at;   // the FRONT of the arena, so a partial (paced) pin registers the guard with its prefix
+        at += b;
+        ++held;
+    }
+    return held;
+}
+
 int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
                                   std::vector<uint64_t>& offsets, uint64_t& bytes, uint64_t cap_bytes,
                                   const std::vector<std::vector<std::pair<int32_t, int32_t>>>& regions,
@@ -3667,32 +3701,18 @@ bool FileExpertSource::pin_cache_complement(
         // Precedence: the guard tail's pairs are placed FIRST, highest slot down - the order §336-A/§336-B1 evicts
         // them in - and the ranked complement fills what is left, so the coldest tail of the ranked set gives way,
         // never a guard pair.  They go at the FRONT of the arena because a partial (paced) pin registers a prefix and
-        // pinned() below only trusts an offset inside complement_pin_limit_; the guard must be inside it.
-        // The reservation is capped at half the budget and at what leaves the ranked set room for at least its widest
-        // expert, so a guard can neither starve the complement nor newly trip the bail below; a budget too small for
-        // even that reserves nothing and the whole arm is a no-op.
+        // pinned() below only trusts an offset inside complement_pin_limit_; the guard must be inside it.  The
+        // reservation itself - the region, its cap, the placement - is detail::reserve_cache_complement_guard, kept
+        // CPU-only for the same reason make_cache_complement_plan is: the selection and the byte accounting are
+        // testable without a GPU, and the [c2 shrink_guard] unit grades exactly that shipped code.
         int64_t guard_held = 0;
         if (host_shrink_guard_slots_ > 0 && lend_from_slot >= 0 && lend_from_slot < n_slots &&
             additional_gpu_pairs.empty()) {
-            const int64_t guard_from = std::max(lend_from_slot, n_slots - host_shrink_guard_slots_);
-            uint64_t widest = 0;
-            for (uint64_t b : layer_blob_bytes_) widest = std::max(widest, b);
-            uint64_t guard_cap = widest >= budget_bytes ? 0 : std::min(budget_bytes / 2, budget_bytes - widest);
-            std::vector<size_t> guard_order;   // the guard region's pairs, highest slot first
-            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
-                if (pair_slot[i] >= guard_from && pair_slot[i] < n_slots) guard_order.push_back(i);
-            std::sort(guard_order.begin(), guard_order.end(),
-                      [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
-            for (size_t i : guard_order) {
-                const auto& pr = primary_gpu_pairs[i];
-                const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
-                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
-                if (b > guard_cap - at) break;   // a contiguous tail of the region, shrunk from the end
-                if (ranked[idx] != kNoComplement) continue;
-                ranked[idx] = at;
-                at += b;
-                ++guard_held;
-            }
+            int64_t guard_from = lend_from_slot;
+            guard_held = detail::reserve_cache_complement_guard(n_expert_, layer_blob_bytes_, primary_gpu_pairs,
+                                                                pair_slot, lend_from_slot, n_slots,
+                                                                host_shrink_guard_slots_, budget_bytes, guard_from,
+                                                                ranked, at);
             if (guard_held > 0) {
                 budget_lent = guard_held;   // they are the lend region's slots a budget kept (see the census below)
                 budget_lendable = n_slots - guard_from;

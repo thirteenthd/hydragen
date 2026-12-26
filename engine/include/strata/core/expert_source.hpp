@@ -161,6 +161,24 @@ const uint8_t* cache_complement_blob_or_fallback(
 int64_t choose_resident_keep_from(const std::vector<uint64_t>& slot_bytes, uint64_t base_bytes, uint64_t budget,
                                   int64_t lend_from);
 
+/// v0.3.4 C2: the elastic shrink guard's reservation, on the plan the budget arm is building.  A VRAM shrink gives
+/// back the cache's TAIL slots (`ExpertCache::shrink`, §533), and a budget buys the complement hottest-expert-first,
+/// so the experts the shrink is about to drop were the LAST bytes the budget bought and none of them were in the plan
+/// at all (the plan is the experts no slot holds).  `ranked` is that plan (`kNoCacheComplement` = not in the copy,
+/// an offset = in it) and `at` the arena offset the next expert goes to: the guard's pairs - the `guard_slots` last
+/// slots at or above `lend_from_slot`, highest slot first - are placed at the FRONT (offsets from `at` up, before
+/// anything ranked is placed) so a partial (paced) pin still registers them, and `at` comes back advanced by what
+/// was reserved.  `guard_from` comes back as the first slot the guard covers.  The reservation is capped at half
+/// `budget_bytes` and at what leaves the ranked set room for its widest expert, and its walk stops at the first pair
+/// that no longer fits, so the region stays contiguous and the guard can never starve the complement.  Returns the
+/// pairs reserved (0: the region kept the mapped-file fallback it had).  Kept CPU-only for the same reason
+/// `make_cache_complement_plan` is: the selection and the byte accounting are graded without a GPU.
+int64_t reserve_cache_complement_guard(
+    int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
+    const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs, const std::vector<int32_t>& pair_slot,
+    int64_t lend_from_slot, int64_t n_slots, int64_t guard_slots, uint64_t budget_bytes, int64_t& guard_from,
+    std::vector<uint64_t>& ranked, uint64_t& at);
+
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out);

@@ -121,6 +121,12 @@ public:
     static int64_t shrink_guard_lend_from_slot(const strata::core::ExpertCache& cache, int64_t guard_mib,
                                                int64_t& guard_slots);
 
+    /// The knob's shipped default, declared HERE so the call site and the [c2 shrink_guard] unit grade one number
+    /// (the same "the shipped default lives where the unit can read it" law hg_env.hpp:104-146 records).  2,048 MiB
+    /// of blob bytes - the tail a mid-run shrink takes back on a kHybrid boot; `HG_HYBRID_SHRINK_GUARD_MIB=0` is the
+    /// kill switch, and it is the only posture the guard never touches.
+    static constexpr int64_t kShrinkGuardDefaultMib = 2048;
+
     /// §355 M2-C: the host tier's live census - what mode is loaded, how much host RAM is pinned for
     /// experts, and the reads each tier has served.  All zeros in kArena mode (no FileExpertSource).
     struct HostExpertCensus {

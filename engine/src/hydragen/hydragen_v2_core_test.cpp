@@ -3335,6 +3335,185 @@ static void test_m2c_host_experts() {
        "rest, unloaded census all-zero with a no-op pin, VmHWM readable");
 }
 
+// v0.3.4 C2: the elastic shrink guard, CPU side.  The law the guard exists for: a kHybrid host tier's RAM budget
+// buys the complement hottest-expert-first, and the complement is BY CONSTRUCTION the experts no slot holds - so the
+// experts sitting in the VRAM tier's TAIL slots, the ones a mid-run shrink gives back (`ExpertCache::shrink`, §533;
+// the bulk pass does exactly that at bulk_prefill.cpp:813, and §336-B1's borrow at :763 walks the same tail), were
+// in no copy at all.  After the shrink every route through them read the mapped files again.  Both shipped pieces
+// are graded: ModelCore::shrink_guard_lend_from_slot (how big the ask is, on the tier's LIVE shape) and
+// detail::reserve_cache_complement_guard (what the ask buys in the arena, and where).  The last clause closes the
+// loop the way a read is served: a guard pair's compact offset resolves through the resident copy AND passes the
+// `pinned()` bound (expert_source.cpp:4817-4827, `offset + layer_blob_bytes <= complement_pin_limit_`), while the
+// coldest complement pair is the one that gave way - so the shrunk-out expert moves 0 bytes from the files.
+static void test_c2_shrink_guard() {
+    std::printf("[c2 shrink_guard]\n");
+    using namespace strata::core;
+    namespace dct = strata::core::detail;
+    const uint64_t kNone = dct::kNoCacheComplement;
+
+    // 0. the shipped default the call site reads, and the OFF value on a tier that has nothing to guard.
+    CHECK(ModelCore::kShrinkGuardDefaultMib == 2048, "the shipped HG_HYBRID_SHRINK_GUARD_MIB default is not 2048");
+    ModelCore empty_core;
+    const auto empty_census = empty_core.host_expert_census();
+    CHECK(empty_census.pin_budget_bytes == 0, "an unloaded census reports a pin budget");
+    ExpertCache unopened;
+    int64_t gs = -1;
+    CHECK(ModelCore::shrink_guard_lend_from_slot(unopened, ModelCore::kShrinkGuardDefaultMib, gs) == 0 && gs == 0,
+          "a tier with no slots asked for a guard (lend=%lld guard=%lld)", (long long) gs, (long long) 0);
+
+    // 1. the ask, on a real tier's live shape: 64 slots of 1 MiB, segmented so a shrink can give slots back the way
+    //    §533 does.  Skipped (never failed) where a segmented arena is unavailable, exactly as [expert_cache
+    //    segmented] skips a build without virtual memory management.
+    ExpertCache xc;
+    xc.set_segment_bytes(8ll << 20);
+    std::string xerr;
+    const bool opened = xc.open(64, 4, 16, 1 << 20, xerr);
+    if (!opened || !xc.valid() || !xc.segmented()) {
+        std::printf("[c2 shrink_guard] tier-shape clauses skipped (no segmented expert cache): %s\n", xerr.c_str());
+    } else {
+        CHECK(xc.slots() == 64 && xc.bytes() == 64ll << 20, "the guard unit's tier is not 64 slots of 1 MiB (%lld / %lld)",
+              (long long) xc.slots(), (long long) xc.bytes());
+        // The knob's OFF value (and a negative one): the ask is an EMPTY region - `slots`, which the arm test
+        // `lend_from_slot < n_slots` refuses exactly as it refuses the -1 this call site passed before C2.
+        CHECK(ModelCore::shrink_guard_lend_from_slot(xc, 0, gs) == 64 && gs == 0,
+              "HG_HYBRID_SHRINK_GUARD_MIB=0 asked for a guard region (guard=%lld)", (long long) gs);
+        CHECK(ModelCore::shrink_guard_lend_from_slot(xc, -1, gs) == 64 && gs == 0,
+              "a negative guard ask is not the OFF value (guard=%lld)", (long long) gs);
+        // 8 MiB of blob bytes is the last 8 slots: the region a shrink of that size hands back.
+        CHECK(ModelCore::shrink_guard_lend_from_slot(xc, 8, gs) == 56 && gs == 8,
+              "an 8 MiB guard is not the tier's last 8 slots (lend=%lld guard=%lld)", (long long) 56, (long long) gs);
+        // The shipped default covers more of a 64 MiB tier than the tier has: the ask never names more than half.
+        CHECK(ModelCore::shrink_guard_lend_from_slot(xc, ModelCore::kShrinkGuardDefaultMib, gs) == 32 && gs == 64,
+              "a guard over the whole tier is not capped at half of it");
+        // Elastic: after a shrink the tier that is LEFT gets its own guard, sized on the slots it still has.
+        std::string serr;
+        if (!xc.shrink(32ll << 20, serr)) {
+            std::printf("[c2 shrink_guard] post-shrink clauses skipped: %s\n", serr.c_str());
+        } else {
+            CHECK(xc.slots() == 32 && xc.bytes() == 32ll << 20, "the shrink left %lld slots / %lld bytes",
+                  (long long) xc.slots(), (long long) xc.bytes());
+            CHECK(ModelCore::shrink_guard_lend_from_slot(xc, 8, gs) == 24 && gs == 8,
+                  "the shrunk tier's 8 MiB guard is not its last 8 live slots (guard=%lld)", (long long) gs);
+            CHECK(ModelCore::shrink_guard_lend_from_slot(xc, 0, gs) == 32 && gs == 0,
+                  "the shrunk tier's OFF ask is not its live slot count");
+        }
+        xc.close();
+    }
+
+    // 2. what the ask buys, and where (the shipped CPU-only reservation).  A geometry small enough to check by hand:
+    // 3 layers x 2 experts, blobs 8 / 4 / 4 bytes.  The tier's four slots hold layer 0's pair in slots 0-1 and layer
+    // 1's pair in slots 2-3, so the tier's TAIL (slots 2-3) is layer 1: exactly the experts a shrink of a 2-slot
+    // keep drops.  Layer 2's two pairs are the complement - what a budget would have bought hottest-first.  The lend
+    // region starts at slot 2, which is what shrink_guard_lend_from_slot returns for a 4-slot tier with a 2-slot guard.
+    const int64_t n_expert = 2, n_slots = 4, lend_from = 2;
+    const std::vector<uint64_t> layer_bytes{8, 4, 4};
+    const std::vector<std::pair<int32_t, int32_t>> primary{{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+    const std::vector<int32_t> slot{0, 1, 2, 3};
+    const size_t idx_l1_e1 = 1 * 2 + 1;   // the pair in the tier's HIGHEST slot (3): evicted first
+    const size_t idx_l1_e0 = 1 * 2 + 0;   // ...then the pair in slot 2
+    const size_t idx_l2_e0 = 2 * 2 + 0, idx_l2_e1 = 2 * 2 + 1;   // the complement, coldest
+    auto plan = [&] { return std::vector<uint64_t>{kNone, kNone, kNone, kNone, kNone, kNone}; };
+
+    int64_t guard_from = -1;
+    uint64_t at = 0;
+    std::vector<uint64_t> ranked = plan();
+    int64_t held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                                      2, 20, guard_from, ranked, at);
+    CHECK(held == 2 && at == 8 && guard_from == 2, "the 2-slot guard did not reserve its region (%lld pairs at %lld, from %lld)",
+          (long long) held, (long long) at, (long long) guard_from);
+    CHECK(ranked[idx_l1_e1] == 0 && ranked[idx_l1_e0] == 4,
+          "the guard did not place the region highest slot first, at the front of the arena (%lld then %lld)",
+          (long long) ranked[idx_l1_e1], (long long) ranked[idx_l1_e0]);
+    CHECK(ranked[idx_l2_e0] == kNone && ranked[idx_l2_e1] == kNone, "the guard took a complement expert's place");
+    CHECK(at + 8 <= 20, "the guard left the ranked set no room for its widest expert");
+
+    // The region is the guard's tail of the LEND region only: a 1-slot guard covers slot 3 and nothing below it.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              1, 20, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4 && guard_from == 3, "a 1-slot guard is not the region's last slot alone");
+    CHECK(ranked[idx_l1_e1] == 0 && ranked[idx_l1_e0] == kNone, "a 1-slot guard reached below its own slot");
+
+    // A guard bigger than the region stops at the region: it never reaches under the lend region's start.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              4, 20, guard_from, ranked, at);
+    CHECK(held == 2 && guard_from == 2, "a guard wider than the lend region moved the region's start to %lld",
+          (long long) guard_from);
+
+    // The cap: half the budget, and what leaves the ranked set room for its widest expert.  A 12-byte budget caps
+    // the reservation at 6, so the walk stops after the first pair - a contiguous tail, shrunk from the end - and
+    // the pair past it keeps the mapped-file fallback it had.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              2, 12, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4 && ranked[idx_l1_e1] == 0 && ranked[idx_l1_e0] == kNone,
+          "a capped guard is not a contiguous tail from the end (%lld pairs at %lld)", (long long) held, (long long) at);
+    CHECK(at + 8 <= 12, "a capped guard went past the room the complement needs for its widest expert");
+    // A budget that cannot leave room for the widest expert reserves nothing at all: the arm is a no-op and the
+    // budget's own lend arm (the guard_held == 0 test) runs as it did before C2.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              2, 8, guard_from, ranked, at);
+    CHECK(held == 0 && at == 0, "a budget the size of the widest layer still reserved a guard (%lld at %lld)",
+          (long long) held, (long long) at);
+    CHECK(ranked == plan(), "a no-op guard moved a plan entry");
+
+    // Never counted twice: an expert already in the copy keeps its offset and is not charged again.
+    guard_from = -1; at = 0; ranked = plan();
+    ranked[idx_l1_e1] = 100;
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              2, 20, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4 && ranked[idx_l1_e1] == 100 && ranked[idx_l1_e0] == 0,
+          "an expert already in the copy was moved or counted twice");
+
+    // A pair outside the geometry cannot poison the plan.
+    guard_from = -1; at = 0; ranked = plan();
+    const std::vector<std::pair<int32_t, int32_t>> with_bad{{0, 0}, {0, 1}, {9, 0}, {1, 1}};
+    const std::vector<int32_t> bad_slot{0, 1, 2, 3};
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, with_bad, bad_slot, lend_from, n_slots,
+                                              2, 20, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4, "an out-of-geometry pair entered the plan (%lld pairs at %lld)",
+          (long long) held, (long long) at);
+
+    // 3. the read law, end to end.  The guard's bytes are charged against the budget FIRST, then the caller's own
+    // ranked walk (the three lines in pin_cache_complement's budget block, `if (b > budget_bytes - at) continue`)
+    // fills what is left; a 10-byte budget leaves room for the guard's pair and ONE complement pair, so the coldest
+    // complement pair is what gave way - never a guard pair.
+    guard_from = -1; at = 0; ranked = plan();
+    held = dct::reserve_cache_complement_guard(n_expert, layer_bytes, primary, slot, lend_from, n_slots,
+                                              2, 10, guard_from, ranked, at);
+    CHECK(held == 1 && at == 4, "the 10-byte guard did not reserve its first pair (%lld at %lld)",
+          (long long) held, (long long) at);
+    const uint64_t budget = 10;
+    for (const auto& pr : std::vector<std::pair<int32_t, int32_t>>{{2, 0}, {2, 1}}) {   // the ranked complement
+        const size_t i = (size_t) pr.first * 2 + (size_t) pr.second;
+        if (ranked[i] != kNone) continue;
+        const uint64_t b = layer_bytes[(size_t) pr.first];
+        if (b > budget - at) continue;
+        ranked[i] = at;
+        at += b;
+    }
+    CHECK(at == 8 && ranked[idx_l2_e0] == 4 && ranked[idx_l2_e1] == kNone,
+          "the coldest complement pair did not give way instead of the guard (at %lld)", (long long) at);
+    // The shrunk tier now routes through the guard pair.  pinned()'s bound, and the lookup the prompt path and the
+    // residency service both go through: the bytes come from the resident copy, and the mapped file is not touched.
+    const uint64_t complement_pin_limit = at;   // a full (non-paced) pin registers the whole arena
+    CHECK(ranked[idx_l1_e1] != kNone && ranked[idx_l1_e1] + layer_bytes[1] <= complement_pin_limit,
+          "a guard pair landed outside complement_pin_limit_: pinned() would answer false and the read hits the files");
+    std::vector<uint8_t> resident((size_t) at, 0x5au);
+    const std::vector<uint8_t> mapped(64, 0x3fu);
+    const uint8_t* got = dct::cache_complement_blob_or_fallback(idx_l1_e1, ranked, resident.data(), mapped.data());
+    CHECK(got == resident.data() + ranked[idx_l1_e1], "the shrunk-out guard expert did not read from the resident copy");
+    CHECK(got != mapped.data(), "the guard expert fell through to the mapped file (the file_reads C2 exists to stop)");
+    const uint8_t* cold = dct::cache_complement_blob_or_fallback(idx_l2_e1, ranked, resident.data(), mapped.data());
+    CHECK(cold == mapped.data(), "the pair the budget could not keep lost its mapped-file fallback");
+    OK("c2 shrink_guard: default 2048 MiB; 0 MiB asks for nothing (the pre-C2 refusal); the ask follows the tier's "
+       "live slots and never names more than half of them; the guard's pairs go at the arena front highest slot "
+       "first, capped at half the budget and at the complement's widest expert, contiguous from the end, never "
+       "counted twice; a guard pair survives where the coldest complement pair gives way, and reads from RAM");
+}
+
 // §358 (b): [paged_kv slot_gen] Gate 1 arm.  The anti-aliasing law: a radix entry names a slot INCARNATION.
 // This walks the exact 352 Gate 4 sequence: seal, BARE release (the shipped end_slot bug leaves the key filed
 // against a mapped cached slot), alloc_page recycles the slot for another conversation, and every read site
@@ -10221,6 +10400,7 @@ int unit_tests() {
     test_m9b_error_unwind_hygiene(); // M9-B B4: the post-error unwind leaves all three pools balanced
     test_m9b_basin_park_disk();      // M9-B fix 3: the --park disk tier carries a hybrid spill's host-backed pages
     test_m2c_host_experts();
+    test_c2_shrink_guard();         // v0.3.4 C2: the elastic shrink guard (HG_HYBRID_SHRINK_GUARD_MIB), CPU side
     test_paged_kv_slot_gen();
         test_m9s_paged_kv_reuse();
         test_m9s_auto_floor();
