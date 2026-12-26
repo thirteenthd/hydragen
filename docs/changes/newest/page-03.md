@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§535 → §511`)
+> Entries on this page: **25** (`§536 → §512`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-536 label=§536 -->
+<a id="entry-536"></a>
+## §536 — M9-A B0 RE-CUT PRE-RULING (Architect msg_f3dba0582039, relayed to worker msg_bfda1d4f6bfc)
+
+MECHANISM CONFIRMED - HG_TELE=1 hot-loop timing shifts wall-clock vs HG_RES_ASYNC=1 residency swap thread; 1-window shift moves an expert between GPU CUDA and CPU AVX2 (different FP accumulation order) flipping near-tie greedy argmax on longer runs (same race signature as M8). TREE: (A) identical-posture re-cut byte-identical -> B0 PASS + HG_TELE drift disclosed -> Stages 4-5. (B) still drifts -> 2-boot control HG_RES_ASYNC=0 (--no-residency fallback only if that moves); if identical -> SUBSTRATE FINDING (c) boot-level async-residency GPU-vs-CPU placement race banked, future self-repro/parity legs locked to HG_RES_ASYNC=0 while shipped HG_RES_ASYNC=1 stays for perf/PRIME/needle/C4 legs, B0 PASS -> Stages 4-5; if even that drifts -> HARD STOP genuine non-residency determinism defect. B0 perf numbers praised rock-solid (PRIME 2012.6/2010.8/1973.6, 12/12 needles, 0 refused/vram/leaks). Phase 1 closes with ONE worker_done (B0 table + A-GI root-cause + §389 count + report commit) for Phase 2 GO. Counter 385.
+
+<!-- entry:end -->
 
 ---
 
@@ -316,17 +326,5 @@ ctx_97ffa2d9f62a ran both §511 controls clean (zero rebuild/edits, ceremony ful
 
 ---
 
-<!-- entry:start id=entry-511 label=§511 -->
-<a id="entry-511"></a>
-## §511 — Architect forensic catch on ARM 1a harness + two control arms approved and dispatched ctx_97ffa2d9f62a
-
-ARM 1a r1!=r2 explained by same-process cold/warm state, adapt_law seating despite swaps 0, and batch-shape jitter
-
-Architect forensics from live3/serve-legA-hit1.log: (1) '--residency-swaps 0' did NOT stop seating - 'swaps_per_epoch 0 | adapt_law 1 (cadence 1)' seated 3,549 experts (6,635 MiB) mid-run; (2) r1 and r2 ran in the SAME server process (requests 11, prefix cache hits 5 cells 1984) - r1 cold vs r2 warm, stateful comparison cannot be byte-identical; (3) arrival jitter shifted batch shapes (legA 54 pingpong windows rows 108/108 vs legB 46/92/92) flipping NativeArithmetic::Default (native_gu_mt_min=2, composition.cpp:3692) between T=1/T=2 GEMM paths - the known v0.1.0 batch-invariance property (Tester measured 2/64 at C=16). COORD FLAG VERIFICATION (static, m7 tree): hydragen_v2_serve.cpp:244 '--no-residency' and :291 '--no-prefix-cache' are the real CLI flags (prefix-cache-tokens 0 is NOT the knob); residency_service.hpp:122 HG_RES_ADAPT_LAW=0 restores pre-flip epoch rule. APPROVED PLAN (zero rebuild, ARM 2/3 stay queued): CONTROL 1 = exact live3 C=4 probe on v0.1.1 f9fc8156 (~5 min, pre-existence check, numbers only); CONTROL 2 = clean discriminator on b112777f: FRESH process per run (R1/R2 hit1, R3/R4 hit0), --no-residency --no-prefix-cache with per-run proof swaps 0 / seated 0 / prefix hits 0, barrier-synchronized simultaneous dispatch of 4 EQUAL-LENGTH ~300-token prompts (enable_thinking=false temp=0 seed=42 max_new=128), identical pingpong windows + rows_a/rows_b across runs REQUIRED else discriminator dirty; bars R1==R2, R3==R4, R1==R3 cross-leg byte-identical + graph_b_replays>0 + dev_plan_active=1 + 0 spin/eager/leaks. Decision rule: all bars met OR Control 1 shows same drift on v0.1.1 with coherent outputs + clean census -> Architect releases ARM 2/3; Control 2 still nondeterministic under full freeze -> HARD STOP engine-level investigation. DISPATCH ctx_97ffa2d9f62a (follow-up of ctx_046fc20311d1, same terminal structworker_f03ad15e, spec m7cert_controls_spec.md, evidence /var/tmp/m7-logs/live4/). Counter 360.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

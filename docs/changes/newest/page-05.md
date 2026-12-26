@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§484 → §460`)
+> Entries on this page: **25** (`§485 → §461`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-485 label=§485 -->
+<a id="entry-485"></a>
+## §485 — M9-S FLOOD-ARM FAILURE = ARM CONTAMINATION, NOT ENGINE VERDICT; full remaining board re-dispatched under single-runner law
+
+Worker ctx_6d5046ccbeb5 reported flood arm FAILED (connection refused, HEALTH-RC=1, ALL-DONE failed=1) and needle payload empty. Coord forensics on ms01: flood-g365-flood.json wall 447.7s counts 200=32 503=3(code overloaded) 429=0 400=7 null=30 - the 30 nulls start ~18:27:45 exactly when the natural-leg serve log ends at 18:27; the .boot archive shows a CLEAN SIGINT stop (teardown), zero crash signatures (no FATAL/SIGSEGV/terminate/CUDA error) in any serve log, zero kernel OOM lines in dmesg, no hang-cycle signatures. Root cause: two runner sessions on the same slug/port 8181 - ctx_7b0a834ba1f7's detached runner (alive at 18:25, flood boot chat-probe 200) collided with ctx_6d5046ccbeb5's runner, which tore down the other's serve mid-payload. Needle arm likewise lost payload capture (CENSUS-MISSING + VS-YARDSTICK legs missing). Verdict from contaminated arms is void; re-dispatched ctx_6d5046ccbeb5 (handoff) to run G3.1-G3.4 + G4 needle/flood under SINGLE-RUNNER LAW: census empty + lock free first, one runner at a time, chat-probe 200 + serve PID alive + md5 b983e664 re-verified before every payload, payload files verified non-empty before teardown, null-status requests or mid-payload serve death = preserve evidence + hard stop. Boot-id file re-pinned to live 046119cf (was stale 42ceeb65; no power event, uptime since Dec 17 16:44). Watcher proc_31781c617f8e retired. Counter 335.
+
+<!-- entry:end -->
 
 ---
 
@@ -303,18 +313,5 @@ MERGE & TAG PRE-AUTHORIZATION (STRICT ZERO-FAIL ONLY, zero code delta over fe001
 
 ---
 
-<!-- entry:start id=entry-460 label=§460 -->
-<a id="entry-460"></a>
-## §460 — M10-A-Scaffold (§364, 8f9269c4) ACCEPTED by Architect + LIVE RTX 3090 --unit PASS on BOTH lane builds beside idle Strata
-
-8080 (zero disruption, loaded=true): all three v-lanes clean and verified; HOLD for owner direction on Items 4 and 5, no new worker dispatch until owner rules
-
-LIVE --unit RESULTS: (1) build-m10-win-rel core_test @ 8f9269c4 PASS 0 failures incl [m10 arch_adapter] (Flash-Next byte-exact vs KvPageGeometry/StreamStateBytes, Qwen4-35B-A3B 40=30+10, qwen35moe idx=0/ple=0, pure-attention total=0, registry) + [m12 layer_schedule] (linear + looped 48 visits/24). (2) build-m7-win-rel core_test @ 4e00dafc PASS 0 failures incl [m7a combine_guard], [m7b dev_hit_plan] (1-warp CUDA kernel == host ref + graph capture 0 wait nodes), [m7b integration_invariants] - the --unit half of the §363 live trio is now DONE.
-LANE STATE: v0.1.0-rc feat/m6-v010-release-357 @ fe0012dc (frozen, awaiting ms01 Phase-B M6-B1/B2/B3); v0.2.0 feat/m7-decode-v020-362 @ 4e00dafc (OPEN live gates: HG_DEV_HIT_PLAN=1 vs 0 bit-exact parity 0.000e+00 + perf benchmark; M7-A serve A/B also open - both need quiet-GPU window vs :8080 auto-reload, owner-side); v0.3.0 feat/m10-arch-adapter-v030-364 @ 8f9269c4 (scaffold certified, integration stages future). hydragen-v2 = af06395f untouched. Counter 310.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

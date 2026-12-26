@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§560 → §536`)
+> Entries on this page: **25** (`§561 → §537`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-561 label=§561 -->
+<a id="entry-561"></a>
+## §561 — M9-B FIX 5 LIVE PROOF (FIRST B3 HYBRID DISK RESTORES!) + FFRESH HARNESS BUG ROOT-CAUSED -> STEP 2 HARNESS-FIXED RE-RUN DISPATCHED (Fix 5 tip 3153bc0b,
+
+frozen binary eaafbcfaf9c1acc3b305c81335196fa4, report addendum P12 pushed 4efb027d, worker ctx_16641b486799 released, replacement launching via task-338): FIX 5 ALREADY GATED & WORKING LIVE: Windows W1-Rel RC=0 zero owned warnings + --unit PASS; Windows terminal-suite parity 36/36 NEW=[] GONE=[] (m9b_term_head.log vs m9b_term_ctrl2.log); ms01 T=16 G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit rep-diff 0; toggle-OFF G2 PASS 8/8 banks 8c14097c/5994c3dc; AND f126k PROVED LIVE B3 HYBRID DISK RESTORE (restores_disk=3, restored_host_arena=5,328, pages_restored=9,216 = 364.2 MiB off --park disk into BasinKvHostArena + hot VRAM, 0 leaks, 0 errors; f126k.eng.log:1020,1023,1805 prefix state_io hit from_host 0 from_disk 6096/6096/5376 + line 1026 elastic reclaim guard fired safely). FFRESH 224-PAGE MISS ROOT-CAUSED 100 PCT TO HARNESS BUG (ZERO ENGINE BUG): m9b3_board.py:149-152 passed top-level payload[enable_thinking]=False + reasoning_budget_tokens=64, but serve/server.py:6073-6076 ignores top-level enable_thinking and reads chat_template_kwargs.enable_thinking / reasoning_effort=none! So every leg ran thinking-ON with a 2-pass +66-token thinking loop (f65k 65068 -> 65134), baking 64 ephemeral <think> tokens into page 1,016 (65024..65087) of the deepest spilled manifest (65088/65152); Turn 2 OpenAI history dropped thinking tokens so page 1,016 diverged and lookup_prefix fell back to k=224 (14,336 < SPILL_AFTER=24,576 -> shipped-fundable pool_free=0). Also explains P11.3 wall-time caveat (Pass 1 re-prefilled, Pass 2 hit). DISPATCHED HARNESS-ONLY FIX (ZERO ENGINE EDITS, REUSING ALREADY-G1/G2-CERTIFIED eaafbcfa): fix post() to pass chat_template_kwargs={enable_thinking:False}, reasoning_effort=none, reasoning_budget_tokens=0; l3a Turn 1 max_tokens=16 so deepest spilled manifest is pre-<think> prompt boundary (65,024 / 126,016); ffresh runs 126K first against empty E.ckpt -> m9b3_chain2.sh (l3fix/l3par/pair/l2cpin/c16fix) -> conditional Step 3 default-ON flip & post-flip re-gate (keeping HG_M9B_* names) -> HOLD for coord --no-ff merge to main. Counter 410.
+
+<!-- entry:end -->
 
 ---
 
@@ -249,15 +259,5 @@ identical-posture greedy regate STILL drifts (env {} both boots, binary fb97e722
 
 ---
 
-<!-- entry:start id=entry-536 label=§536 -->
-<a id="entry-536"></a>
-## §536 — M9-A B0 RE-CUT PRE-RULING (Architect msg_f3dba0582039, relayed to worker msg_bfda1d4f6bfc)
-
-MECHANISM CONFIRMED - HG_TELE=1 hot-loop timing shifts wall-clock vs HG_RES_ASYNC=1 residency swap thread; 1-window shift moves an expert between GPU CUDA and CPU AVX2 (different FP accumulation order) flipping near-tie greedy argmax on longer runs (same race signature as M8). TREE: (A) identical-posture re-cut byte-identical -> B0 PASS + HG_TELE drift disclosed -> Stages 4-5. (B) still drifts -> 2-boot control HG_RES_ASYNC=0 (--no-residency fallback only if that moves); if identical -> SUBSTRATE FINDING (c) boot-level async-residency GPU-vs-CPU placement race banked, future self-repro/parity legs locked to HG_RES_ASYNC=0 while shipped HG_RES_ASYNC=1 stays for perf/PRIME/needle/C4 legs, B0 PASS -> Stages 4-5; if even that drifts -> HARD STOP genuine non-residency determinism defect. B0 perf numbers praised rock-solid (PRIME 2012.6/2010.8/1973.6, 12/12 needles, 0 refused/vram/leaks). Phase 1 closes with ONE worker_done (B0 table + A-GI root-cause + §389 count + report commit) for Phase 2 GO. Counter 385.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

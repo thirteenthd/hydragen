@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§358 → §382`)
 
-[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](../newest/page-01.md#entry-586) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
 
 ---
@@ -417,5 +417,5 @@ STAGE & MERGE SEQUENCE: (1) worker clones the Round-2 scorer with exactly the th
 
 ---
 
-[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](../newest/page-01.md#entry-586) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

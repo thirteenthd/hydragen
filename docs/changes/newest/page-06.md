@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§459 → §435`)
+> Entries on this page: **25** (`§460 → §436`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-460 label=§460 -->
+<a id="entry-460"></a>
+## §460 — M10-A-Scaffold (§364, 8f9269c4) ACCEPTED by Architect + LIVE RTX 3090 --unit PASS on BOTH lane builds beside idle Strata
+
+8080 (zero disruption, loaded=true): all three v-lanes clean and verified; HOLD for owner direction on Items 4 and 5, no new worker dispatch until owner rules
+
+LIVE --unit RESULTS: (1) build-m10-win-rel core_test @ 8f9269c4 PASS 0 failures incl [m10 arch_adapter] (Flash-Next byte-exact vs KvPageGeometry/StreamStateBytes, Qwen4-35B-A3B 40=30+10, qwen35moe idx=0/ple=0, pure-attention total=0, registry) + [m12 layer_schedule] (linear + looped 48 visits/24). (2) build-m7-win-rel core_test @ 4e00dafc PASS 0 failures incl [m7a combine_guard], [m7b dev_hit_plan] (1-warp CUDA kernel == host ref + graph capture 0 wait nodes), [m7b integration_invariants] - the --unit half of the §363 live trio is now DONE.
+LANE STATE: v0.1.0-rc feat/m6-v010-release-357 @ fe0012dc (frozen, awaiting ms01 Phase-B M6-B1/B2/B3); v0.2.0 feat/m7-decode-v020-362 @ 4e00dafc (OPEN live gates: HG_DEV_HIT_PLAN=1 vs 0 bit-exact parity 0.000e+00 + perf benchmark; M7-A serve A/B also open - both need quiet-GPU window vs :8080 auto-reload, owner-side); v0.3.0 feat/m10-arch-adapter-v030-364 @ 8f9269c4 (scaffold certified, integration stages future). hydragen-v2 = af06395f untouched. Counter 310.
+
+<!-- entry:end -->
 
 ---
 
@@ -384,17 +397,5 @@ PHASE-A OFFLINE GATES (PASS locally Windows, ZERO ms01): M6-A1 static & hygiene 
 
 ---
 
-<!-- entry:start id=entry-435 label=§435 -->
-<a id="entry-435"></a>
-## §435 — §356 Stage M5-B CLOSED as INCONCLUSIVE-BUT-MECHANISM-PROVEN per ratified Option (c)
-
-report tip 864be664 verified report-only, exp branch parked unmerged as banked evidence, hydragen-v2 clean at af06395f, worker release queued on worker_done
-
-REPORT VERIFIED at origin: 864be664 on exp/m5b-lookahead-probe-356 = docs/reports/report-m5b-probe.md ONLY (+167, zero code). Branch chain final: af06395f -> 694ecc7c -> dc748205 -> e0c38d26 -> a2c1ec1e -> ff32b6e5 -> 7b2fc3f1 -> 56b11c95 -> 43b83fae -> a06df57b -> 99f204ef -> 864be664. NEVER merged per §416 Phase-1 law + owner exp/ rule; hydragen-v2 untouched at af06395f. BANKED FINAL STATE: Gate 1 PASS (99f204ef); Gate 2A PASS bit-exact 0.000e+00 (async residency swap race root-caused to the cudaEventQuery poll and eliminated); Gate 2B PASS (oracle_route_match 1.0000 non-vacuous via fetch() h_ids_-vs-staging, pin_over 0, plan_rejects 0, live_slots 3744 equal, mechanism counters engaged, rel_L2 2.26-3.22e-2 within amended 5e-2); Step 3a INCOMPLETE - three power events (two at 260/1650, one under Posture-3 210W/1200-1500/boost=0), kill bar NEVER reached, throughput upper bound NEVER measured; four completed arm logs survive on /var/tmp/m5b-logs for read-only inspection after hardware repair; hit_rate_L42_47 replay-only census gap banked. Findings chain §416-§434. ms01 GPU work stands down pending owner hardware remediation (750 W SFX PSU confirmed + dual-cable wiring + Posture-3 test all failed to prevent the third drop -> failing/overheating PSU, PSU fan/OTP, VRM thermal, or UPS/outlet per Architect). Worker ctx_21d9ac08c121 release queued on worker_done. Counter 285.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
