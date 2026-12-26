@@ -6464,10 +6464,22 @@ class Service:
         return sum(s["generated"] / max(1e-6, time.time() - s["first_token"]) for s in many
                    if s.get("busy") and s.get("first_token"))
 
+    def _slot_prefill_tok_s(self, slots=None):
+        """The mean prompt-reading rate the reading batch slots report; None when no reading slot reports one."""
+        if slots is None:
+            par = int(getattr(self.engine, "batch", 0) or 0)
+            slots = self.engine.slots_view() if par and hasattr(self.engine, "slots_view") else []
+        rates = [x.get("prefill_tok_s") for x in slots if x.get("state") == "reading" and x.get("prefill_tok_s")]
+        return sum(rates) / len(rates) if rates else None
+
     def _prefill_tok_s_mean(self):
-        """Engine-reported mean over newly read tokens, excluding the cached prefix."""
+        """Engine-reported mean over newly read tokens, excluding the cached prefix.  A reading batch slot's own
+        rate is the closer figure, so it wins over the engine-wide one."""
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
+        rate = self._slot_prefill_tok_s()
+        if rate is not None:
+            return rate
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     def begin_request(self, path, req):
@@ -6543,8 +6555,20 @@ class Service:
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
-            if running and state == "idle":
+            # the slots say what the server is doing, and how fast it reads: decoding anywhere is generating,
+            # nothing but reading everywhere is reading, and the prefill rate is the mean of the reading slots.
+            reading = [x for x in slots if x["state"] == "reading"]
+            if any(x["state"] == "decoding" for x in slots):
                 live["state"] = "generating"
+            elif reading:
+                live["state"] = "reading"
+            elif running and state == "idle":
+                live["state"] = "generating"
+            rate = self._slot_prefill_tok_s(slots)
+            if rate is not None:
+                live["prefill_tok_s_mean"] = rate
+            elif reading and live["prefill_tok_s_mean"] is None:
+                live["prefill_tok_s_mean"] = getattr(self.engine, "prefill_tok_s_mean", None)
         if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
             live["replicas"] = self.engine.replica_view()
         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
