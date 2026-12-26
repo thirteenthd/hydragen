@@ -966,8 +966,8 @@ void CompositionHook::bulk_free_buffers() {
     if (p.lora_tmp) { cudaFree(p.lora_tmp); p.lora_tmp = nullptr; }
     if (p.lora_sh_tmp) { cudaFree(p.lora_sh_tmp); p.lora_sh_tmp = nullptr; }
     if (p.lora_moe_tmp) { cudaFree(p.lora_moe_tmp); p.lora_moe_tmp = nullptr; }
-    // v0.3.5 V1.3: the chunk M-RoPE table is the pass's own device block, and the guard in
-    // bulk_prefill_multi_range has unbound it from mrope_table() by any chunk's end, so nothing can read it.
+    // v0.3.5 V1.3 + Lane 1b (V1c): the chunk M-RoPE table is the pass's own device block.  Every launch that used it
+    // named it as an argument, so this free drops the engine's last reference to it - there is no slot to unbind.
     if (p.mrope_dev) { cudaFree(p.mrope_dev); p.mrope_dev = nullptr; p.mrope_dev_cap = 0; }
     if (!pf_pinring_) g(p.h_ring);   // §335-P2B(a): the shared ring is not this pass's to free
     for (int i = 1; i < pf_plan_depth_; ++i) g(p.h_plan_slot[i]);
@@ -1925,8 +1925,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // h = p + y, w = p + x) and the stream's rotary positions then run max(t, h, w) - t*h*w behind its cell
     // indices for good (a single-frame (1, h, w) grid: max(h, w) - h*w).  Cells stay cells everywhere - relative_pos_device, h_step_, the page tables, the range
     // checks and the pos_base % idx_block law all keep naming KV cells - and only the RoPE angle moves.  With no
-    // image span anywhere and every stream's mrope_delta 0 (the shipped pure-text pass) the block below arms
-    // nothing: mrope_table() stays null exactly as in 0.3.4, mrope_pos_base stays 0 at every
+    // image span anywhere and every stream's mrope_delta 0 (the shipped pure-text pass) the block below builds
+    // nothing: the chunk's table pointer stays null exactly as in 0.3.4, mrope_pos_base stays 0 at every
     // native_qsa_indexer_append_batch call, the staging below keeps its shipped lines, and no delta moves.
     //
     // With an image (or a stream whose rotary positions are already shifted) the chunk needs a table: the rope
@@ -1937,8 +1937,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // [mrope_row_off, mrope_row_off + n) and its own idx_block-aligned block region, all DISJOINT and all above
     // index 0 - index 0 stays the (0, 0, 0) identity entry the p0 == 0 arm (append_first) reads for cell 0's zero
     // angle, which is also why a chunk that STARTS at cell 0 while its stream already carries a shift is refused.
-    // A segment with no image inside a table chunk takes the table law too (mrope_table() is one global
-    // read host-side at launch, so the law can only be chunk-wide): its triples are (v, v, v) with v the cell of
+    // A segment with no image inside a table chunk takes the table law too (the chunk names one table to every
+    // launch it enqueues, so the law can only be chunk-wide): its triples are (v, v, v) with v the cell of
     // a row and the shifted base of a block, which resolves to exactly the angle the shipped pass computed, so a
     // mixed chunk cannot move a pure-text stream's logits by one bit.
     //
@@ -1950,30 +1950,12 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // stream's mrope_delta), and refuses a span it covers only partly - so a chunked prompt is chunked at its
     // image span boundaries.
     //
-    // The table travels on the one global pointer mrope_table(), armed for the duration of the chunk and unbound
-    // again by the guard below; a per-call table argument for the rope kernels is a later lane (native_rope.hpp
-    // is not this lane's file).  Every kernel the pass launches reads mrope_table() host-side at launch and takes
-    // the pointer as a kernel argument (native_rope.cu:137, native_qsa_indexer.cu:415), which is what makes the
-    // unbind race-free; the sync in the destructor is the order the mrope.hpp contract asks for.
-    struct MropeGuard {
-        explicit MropeGuard(cudaStream_t st) : st_(st) {}
-        void arm(const int32_t* tab) {
-            if (armed_) return;
-            strata::kernels::mrope_table_set(tab);
-            armed_ = true;
-        }
-        ~MropeGuard() {
-            if (!armed_) return;
-            if (cudaStreamSynchronize(st_) != cudaSuccess) cudaDeviceSynchronize();
-            strata::kernels::mrope_table_set(nullptr);
-        }
-        MropeGuard(const MropeGuard&) = delete;
-        MropeGuard& operator=(const MropeGuard&) = delete;
-      private:
-        cudaStream_t st_;
-        bool armed_ = false;
-    };
-    MropeGuard mrope_guard(s);
+    // v0.3.5 Lane 1b (V1c): the table travels as an argument.  chunk_mtab below is the pointer every rope and
+    // indexer launch of THIS chunk names, so a kernel this pass enqueues can never read the table another stream's
+    // pass owns, and nothing has to be armed or unbound: the pass never touches the process-global slot
+    // mrope_table(), and a pure-text chunk is simply chunk_mtab == nullptr - the shipped law.  Dropping MropeGuard
+    // (the slot write, its arm() bookkeeping and its destructor sync) is the point of this lane: the guard existed
+    // only to keep one stream's binding off another stream's launches, which an explicit argument settles.
     const int64_t RB = sh_.idx_block > 0 ? (int64_t) sh_.idx_block : 1;
     bool mrope_table_mode = false;
     // v0.3.5 V1 (the Architect's public-API ruling) + the chunk-split fixup: one slice of one span of the
@@ -2273,16 +2255,19 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         // v0.3.5 fixup (htab lifetime): a BLOCKING copy, not cudaMemcpyAsync.  htab is a local vector that dies
         // at the end of this block, and the async form from pageable host memory only guarantees the driver has
         // staged the bytes into its internal pinned buffer by the time it returns - not that the table landed -
-        // while every arm below reads the device table.  The table is small (mrope_len * 3 int32s), the
-        // synchronous copy has fully completed before mrope_guard.arm() and before any kernel this pass launches
-        // after it, and the legacy default stream a synchronous copy runs on is implicitly ordered with the
-        // engine's blocking streams, so the chunk's kernels see the finished table.
+        // while every launch below names the device table.  The table is small (mrope_len * 3 int32s), the
+        // synchronous copy has fully completed before any kernel this pass launches after it, and the legacy
+        // default stream a synchronous copy runs on is implicitly ordered with the engine's blocking streams, so
+        // the chunk's kernels see the finished table.
         if (cudaMemcpy(p.mrope_dev, htab.data(), (size_t) mrope_len * 3 * sizeof(int32_t),
                        cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "bulk: the chunk's M-RoPE table failed to upload"; return false;
         }
-        mrope_guard.arm(p.mrope_dev);
     }
+    // v0.3.5 Lane 1b (V1c): the table the pass names.  Every rope and indexer launch below takes this pointer as an
+    // argument: null is the shipped pure-text law, and a non-null value is THIS chunk's device table, finished by the
+    // copy above before any of those launches was enqueued.
+    const int32_t* chunk_mtab = mrope_table_mode ? p.mrope_dev : nullptr;
     // v0.3.5 V1.3 + the Architect's public-API amendment + the chunk-split fixup: the images THIS chunk
     // COMPLETES advance the stream's rotary positions behind its cell indices - max(t, h, w) - t*h*w per image,
     // the mtmd law, <= 0 - so the decode windows, the drafter and the next chunk of the same prompt continue at
@@ -2580,13 +2565,15 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     constexpr int kNrMaxRows = 65535;
     auto norm_rope = [&](float* data, const sc::WeightRef* norm, int rows, int cols, const int32_t* pos,
                          const float* cos_tab, const float* sin_tab) {
+        // v0.3.5 Lane 1b (V1c): every launch here names chunk_mtab - this chunk's table, null on a pure-text chunk -
+        // so the fallback arms rotate with the same table the fused arm does, and none of them reads the global slot.
         for (int r0 = 0; r0 < rows; r0 += kNrMaxRows) {
             const int nb = rows - r0 < kNrMaxRows ? rows - r0 : kNrMaxRows;
             const int32_t* pp = pos ? pos + r0 : nullptr;
             float* d = data + (int64_t) r0 * cols;
             if (fuse_nr && sk::native_norm_rope_usable(cols, (int) sh_.n_rot)) {
                 sk::native_qsa_rms_norm_rope(d, cols, (const float*) norm->data, d, nb, cols, (int) sh_.n_rot,
-                                             EPS, rope_, pp, (void*) s);
+                                             EPS, rope_, pp, (void*) s, chunk_mtab);
                 continue;
             }
             if (sk::native_qsa_enabled())
@@ -2594,9 +2581,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             else
                 sk::rms_norm_weighted(d, (const float*) norm->data, nb, cols, EPS, (void*) s);
             if (sk::native_rope_enabled())
-                sk::native_rope_apply(d, d, nb, cols, (int) sh_.n_rot, rope_, pp, (void*) s);
+                sk::native_rope_apply(d, d, nb, cols, (int) sh_.n_rot, rope_, pp, (void*) s, chunk_mtab);
             else
-                sk::rope_neox_apply(d, d, nb, cols, (int) sh_.n_rot, cos_tab, sin_tab, pp, (void*) s);
+                sk::rope_neox_apply(d, d, nb, cols, (int) sh_.n_rot, cos_tab, sin_tab, pp, (void*) s, chunk_mtab);
         }
     };
     // §353 M2-B BasinKV: the lambda gained the QSA ordinal and the stream context (the three call sites below
@@ -3175,18 +3162,18 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                         sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.snap_at, sg.pos0,
                                                             sg.mrope_pos_base,
                                                             (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
-                                                            (void*) s);
+                                                            (void*) s, chunk_mtab);
                         if (!snap_qsa(sg, qsa_i)) { err = "bulk snapshot: the indexer state copy failed"; return false; }
                         sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) (sg.off + sg.snap_at) * ID,
                                                             sg.n - sg.snap_at, sg.pos0 + sg.snap_at,
                                                             sg.mrope_pos_base_snap,
                                                             (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
-                                                            (void*) s);
+                                                            (void*) s, chunk_mtab);
                     } else {
                         sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.n, sg.pos0,
                                                             sg.mrope_pos_base,
                                                             (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
-                                                            (void*) s);
+                                                            (void*) s, chunk_mtab);
                     }
                 }
             }
@@ -3198,7 +3185,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     const int nb = (int) (n * NH - r0 < kNrMaxRows ? n * NH - r0 : kNrMaxRows);
                     sk::native_qsa_rms_norm_rope(p.qfull + r0 * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
                                                  p.qcur + r0 * HD, nb, (int) HD, (int) sh_.n_rot, eps, rope_,
-                                                 p.pos + r0, (void*) s);
+                                                 p.pos + r0, (void*) s, chunk_mtab);
                 }
             }
             else {
