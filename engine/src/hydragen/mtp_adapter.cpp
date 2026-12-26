@@ -1655,6 +1655,18 @@ void MtpAdapter::unbind_stream(int64_t stream_id) {
     impl_->states.erase(stream_id);
 }
 
+// v0.3.5 V1.5 (interleaved M-RoPE hooks): the drafter half of the shift handoff.  After a vision prefill the
+// serve lane sets the same accumulated shift on CompositionHook (which the bulk pass leaves on the stream
+// context) and here; HybridDrafterAdapter forwards it to both members.  The value only ever reads into the
+// h_pos staging (rotary = cell + mrope_delta, mtp_adapter.cpp's seed-ring and window-feed lines): the ring's
+// cells, the transcript and the step rows keep naming KV cells, and a stream that was never bound - or an
+// adapter that never sees a vision feed, delta 0 - stays on the shipped line for line.  An unbound stream is
+// a deliberate no-op: the adapter has no state to carry the shift, and bind_stream hands it a fresh 0.
+void MtpAdapter::set_stream_mrope_delta(int64_t stream_id, int64_t delta) {
+    auto it = impl_->states.find(stream_id);
+    if (it != impl_->states.end()) it->second.mrope_delta = delta;
+}
+
 // The dflash2 invalidate law (Dflash2Adapter::invalidate_stream -> Dflash2Drafter::invalidate_ring):
 // a multi-stream window interrupting a single-stream draft lineage makes the bound streams' ring rows
 // stale.  serve flips the draft mode through invalidate_all() (hydragen_serve.cpp) and cannot reset
