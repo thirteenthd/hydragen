@@ -13,7 +13,8 @@
 //         PP <done> <total> <ms> <tok/s>      (prompt-read progress, solo requests)
 //         BCOK <slot> <tokens>                (§347 M3-1: a BCO-staged prompt is read to its page boundary)
 //         BSTAT <windows> <rows> 0 <elapsed_ms>                     (idle heartbeat; never during a request)
-//         BADM <slot> 1                       (the slot was busy: the server tries another one, #1994)
+//         ERR BGEN: slot <n> is busy (--batch <n>)   (the slot was busy: the server tries another one, #1994)
+//         ERR BGEN: no such free slot <n> (--batch <n>)  (the slot index is out of range)
 //         ERR <reason>                        (this request is refused; no DONE follows)
 //   in:   GEN <max_new> [k=v ...] <ids ...> / BGEN <slot> <max_new> [k=v ...] <ids ...>
 //         BCO <slot> <ids ...>                (§347 M3-1: stage a waiting request's prompt into a reserved slot)
@@ -22,7 +23,7 @@
 // THE SCHEDULER (M1b item 1, first form): every in-flight request owns one slot; every window is ONE wide
 // batch with one row per active slot, so C concurrent streams cost one window, not C.  A slot that finishes
 // leaves the next window; a request that arrives joins it.  T <= 16 is the executor's law, so --batch is
-// capped at kWindowMaxT and a BGEN onto a busy slot is refused with BADM rather than queued behind a full
+// capped at kWindowMaxT and a BGEN onto a busy slot is refused with an ERR BGEN line rather than queued behind a full
 // window - the refusal is what the server turns into a structured OVERLOADED answer.
 //
 // WHAT IS NOT HERE YET, SAID PLAINLY: the prompt is read one cell per window (BulkPrefillPass, M1b item 1c,
