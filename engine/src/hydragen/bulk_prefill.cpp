@@ -2241,8 +2241,15 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 }
             }
         }
-        if (cudaMemcpyAsync(p.mrope_dev, htab.data(), (size_t) mrope_len * 3 * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        // v0.3.5 fixup (htab lifetime): a BLOCKING copy, not cudaMemcpyAsync.  htab is a local vector that dies
+        // at the end of this block, and the async form from pageable host memory only guarantees the driver has
+        // staged the bytes into its internal pinned buffer by the time it returns - not that the table landed -
+        // while every arm below reads the device table.  The table is small (mrope_len * 3 int32s), the
+        // synchronous copy has fully completed before mrope_guard.arm() and before any kernel this pass launches
+        // after it, and the legacy default stream a synchronous copy runs on is implicitly ordered with the
+        // engine's blocking streams, so the chunk's kernels see the finished table.
+        if (cudaMemcpy(p.mrope_dev, htab.data(), (size_t) mrope_len * 3 * sizeof(int32_t),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "bulk: the chunk's M-RoPE table failed to upload"; return false;
         }
         mrope_guard.arm(p.mrope_dev);
