@@ -752,6 +752,7 @@ void maybe_emit_live_census(Engine& E, double min_interval_ms = -1.0, bool force
 // §351 (351 M5-A2): tier-mutation refresh for the borrowing lane; defined next to run_window_pingpong,
 // declared here so the admission/coalesce/grow-back sites can call it.
 void pp_refresh_b(Engine& E);
+void ck_drop(Engine& E, uint64_t key, bool spill = false);
 
 // ------------------------------------------------------------------ sampling
 // The sampled path keeps at most 64 candidates, exactly as the shipped engine's does: one pass over the row
@@ -966,11 +967,27 @@ int64_t basin_spill(Engine& E, Slot& r) {
         long long h = -1;
         uint64_t gen = 0;
         bool hit = false;
+        // Live spilled pages hold direct r.basin_host refs in E.basin, so dropping an earlier checkpoint keeps them alive.
+        const size_t max_evict = E.ckpt_lru.size();
         if (keyed) {
-            if (!E.basin.find_or_alloc(r.keys[(size_t) i], h, gen, hit))
-                break;                                    // arena full: stop, keep what already moved
+            bool got = E.basin.find_or_alloc(r.keys[(size_t) i], h, gen, hit);
+            for (size_t tries = 0; !got && !E.ckpt_lru.empty() && tries < max_evict; ++tries) {
+                const size_t before = E.ckpt_lru.size();
+                ck_drop(E, E.ckpt_lru.front(), true);
+                if (E.ckpt_lru.size() == before) { E.ckpt_lru.pop_front(); continue; }
+                ++E.prefix_pressure;
+                got = E.basin.find_or_alloc(r.keys[(size_t) i], h, gen, hit);
+            }
+            if (!got) break;                              // arena full: stop, keep what already moved
         } else {
             h = E.basin.alloc();
+            for (size_t tries = 0; h < 0 && !E.ckpt_lru.empty() && tries < max_evict; ++tries) {
+                const size_t before = E.ckpt_lru.size();
+                ck_drop(E, E.ckpt_lru.front(), true);
+                if (E.ckpt_lru.size() == before) { E.ckpt_lru.pop_front(); continue; }
+                ++E.prefix_pressure;
+                h = E.basin.alloc();
+            }
             if (h < 0) break;                             // arena full: stop, keep what already moved
         }
         std::string cerr;
@@ -1156,7 +1173,7 @@ void state_io_reap(Engine& E) {
 // eviction traffic on the live C4 waves (ck_save_ms 31.2 vs ctl 8.6).  Whole-conversation eviction spills
 // ONLY the deepest boundary of the evicted owner - the one its next turn's chain walk reaches first; the
 // shallower ones of the same owner are dead weight the adopt path never asks for.
-void ck_drop(Engine& E, uint64_t key, bool spill = false) {
+void ck_drop(Engine& E, uint64_t key, bool spill) {
     state_io_reap(E);                                   // §358 (c)
     auto it = E.ckpt.find(key);
     if (it == E.ckpt.end()) return;
