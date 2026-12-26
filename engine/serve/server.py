@@ -2303,6 +2303,16 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
+    def _pp_prefill_tok_s(self, f: list[str]) -> float | None:
+        """Field 5 of a PP line: the engine's rate over the cells it read fresh.  An engine that prints four
+        fields gets the same figure from the tokens it actually read over the read time it reports."""
+        if len(f) >= 5:
+            return float(f[4])
+        fresh = int(f[1]) - int(getattr(self, "reused", 0) or 0)
+        if len(f) == 4 and float(f[3]) >= 1.0 and fresh > 0:
+            return fresh * 1000.0 / float(f[3])
+        return None
+
     def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
@@ -2367,7 +2377,7 @@ class StrataEngine:
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    self.prefill_tok_s_mean = self._pp_prefill_tok_s(f)
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
@@ -3492,7 +3502,7 @@ class StrataEngine:
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        self.prefill_tok_s_mean = self._pp_prefill_tok_s(f)
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
                         if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
