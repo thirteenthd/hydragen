@@ -5595,8 +5595,9 @@ class Service:
         # #321: origins that count as Strata's own page for /settings and MCP tools, e.g. the web app reached through a
         # reverse proxy or tunnel whose Host differs ("https://strata.example.com"); never a wildcard
         self.trusted_origins: list[str] = []
-        # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $STRATA_ALLOWED_HOSTS;
-        # "*" = any), and every name it answers to, which serve() works out from the address it listens on
+        # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $HG_ALLOWED_HOSTS,
+        # whose older $STRATA_ALLOWED_HOSTS spelling still resolves through serve.hg_env; "*" = any), and every name
+        # it answers to, which serve() works out from the address it listens on
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
@@ -8430,13 +8431,13 @@ def make_handler(svc: Service):
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
             print(f"[strata] refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
-                  f"answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
+                  f"answers to (add it to \"allowed_hosts\" in the config or to HG_ALLOWED_HOSTS, or set an API key)",
                   flush=True)
             self._json(403, {"error": {"type": "forbidden", "message":
                              f"Host {host!r} is not allowed (DNS rebinding protection). Reaching Strata under this "
                              f"name on purpose? Add it to \"allowed_hosts\" in the config (strata-<model>.json) or to "
-                             f"the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
-                             f"turns this check off"}})
+                             f"the HG_ALLOWED_HOSTS environment variable (the older STRATA_ALLOWED_HOSTS still "
+                             f"resolves), or set an API key (\"api_key\"), which turns this check off"}})
             return False
 
         def _foreign_page(self) -> bool:
@@ -9896,9 +9897,10 @@ def _name_in(name: str, names) -> bool:
 
 
 def allowed_hosts_of(value, env: str = "") -> list[str]:
-    """The config's allowed_hosts (a name or a list) plus $STRATA_ALLOWED_HOSTS (comma-separated): host names, "*" or
-    ".example.com" (it and every name below it).  A scheme, port or path is dropped ("https://a.example.com:8443/"
-    -> "a.example.com"); a wrong entry stops the start (ValueError)."""
+    """The config's allowed_hosts (a name or a list) plus $HG_ALLOWED_HOSTS (comma-separated; the older
+    $STRATA_ALLOWED_HOSTS still resolves): host names, "*" or ".example.com" (it and every name below it).  A scheme,
+    port or path is dropped ("https://a.example.com:8443/" -> "a.example.com"); a wrong entry stops the start
+    (ValueError)."""
     items = [] if value in (None, "") else [value] if isinstance(value, str) else value
     if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
         raise ValueError("allowed_hosts: expected a host name or a list of them")
