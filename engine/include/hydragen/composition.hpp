@@ -421,8 +421,8 @@ public:
     /// (patch_start + eff == t*h*w) advances the stream's rotary positions by max(t, h, w) - t*h*w behind its
     /// cell indices (the mtmd law; a single-frame image: max(h, w) - h*w); a slice that is still incomplete
     /// advances nothing here and the chunk holding its final patches counts it once.  With a null descriptor and
-    /// the stream's delta 0 the pass is the 4b95efad sequence line for line, including no mrope_table() binding
-    /// and no embedding copy.
+    /// the stream's delta 0 the pass is the 4b95efad sequence line for line, including a null M-RoPE table on
+    /// every rope and indexer launch and no embedding copy.
     struct BulkVisionChunk {
         const int32_t* mrope_thw = nullptr;          ///< [n_img_spans][3]: (t, h, w) per span, in span order
         int64_t base_cell = 0;                       ///< the absolute cell of vision chunk row 0
@@ -1518,7 +1518,8 @@ private:
         // Computed by the pass (bulk_prefill.cpp) when the chunk needs a chunk-local M-RoPE table, which is
         // exactly when some segment carries an image span or some stream has a non-zero mrope_delta: the staged
         // positions become KEYS into that table and the table holds the true rotary triples.  Zero/false is the
-        // shipped staging and mrope_table() stays null.
+        // shipped staging, and such a chunk passes a null table to every launch it makes - v0.3.5 Lane 1b (V1c)
+        // carries the table as an argument, never as the process-global slot mrope_table().
         bool mrope_table = false;                ///< this segment's rows take the chunk-table law
         int64_t mrope_row_off = 0;               ///< where the segment's n row keys start in the table
         int64_t mrope_block_off[2] = {0, 0};     ///< where each half's completed blocks start (0 = none)
@@ -1542,12 +1543,16 @@ private:
         float *R = nullptr, *xn = nullptr, *emb = nullptr, *mixed = nullptr, *bo = nullptr, *shared = nullptr;
         float *ple = nullptr, *inj = nullptr, *inj2 = nullptr, *rs = nullptr, *lo = nullptr;
         int32_t *tok = nullptr, *step = nullptr, *pos = nullptr;
-        // v0.3.5 V1.3: the chunk-local M-RoPE table, device int32 [cells][3] (t, h, w).  Bound with
-        // mrope_table_set for the duration of a chunk that carries image cells or shifted rotary positions and
-        // unbound again at the chunk's end (bulk_prefill.cpp); null with cap 0 unless a chunk ever needed it,
+        // v0.3.5 V1.3 + Lane 1b (V1c): the chunk-local M-RoPE table, device int32 [cells][3] (t, h, w), plus the
+        // pinned host block the pass stages it through.  The pass fills h_mrope, copies it into mrope_dev on the
+        // chunk's own stream, and then names mrope_dev to every rope and indexer launch of that chunk: nothing is
+        // bound globally, so the host block only has to hold its bytes until those launches have read the copy,
+        // which the pass's end-of-chunk stream sync guarantees.  Null with cap 0 unless a chunk ever needed one,
         // grown on demand, freed by bulk_free_buffers.
         int32_t* mrope_dev = nullptr;
         int64_t mrope_dev_cap = 0;               ///< mrope_dev's capacity in triples
+        int32_t* h_mrope = nullptr;              ///< pinned host staging of the table (cudaHostAlloc)
+        int64_t h_mrope_cap = 0;                 ///< h_mrope's capacity in triples
         float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *y = nullptr, *ab = nullptr;
         float *idx_raw = nullptr, *qfull = nullptr, *qidx = nullptr, *qcur = nullptr;
         float *attn = nullptr, *attn32 = nullptr, *kcur = nullptr, *vcur = nullptr;

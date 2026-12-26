@@ -966,9 +966,11 @@ void CompositionHook::bulk_free_buffers() {
     if (p.lora_tmp) { cudaFree(p.lora_tmp); p.lora_tmp = nullptr; }
     if (p.lora_sh_tmp) { cudaFree(p.lora_sh_tmp); p.lora_sh_tmp = nullptr; }
     if (p.lora_moe_tmp) { cudaFree(p.lora_moe_tmp); p.lora_moe_tmp = nullptr; }
-    // v0.3.5 V1.3 + Lane 1b (V1c): the chunk M-RoPE table is the pass's own device block.  Every launch that used it
-    // named it as an argument, so this free drops the engine's last reference to it - there is no slot to unbind.
+    // v0.3.5 V1.3 + Lane 1b (V1c): the chunk M-RoPE table is the pass's own pair of blocks - the device table and
+    // the pinned host staging it is uploaded through.  Every launch that used the table named it as an argument, so
+    // these frees drop the engine's last reference to it; there is no slot to unbind.
     if (p.mrope_dev) { cudaFree(p.mrope_dev); p.mrope_dev = nullptr; p.mrope_dev_cap = 0; }
+    g(p.h_mrope); p.h_mrope = nullptr; p.h_mrope_cap = 0;   // g(): cudaFreeHost on a non-null block
     if (!pf_pinring_) g(p.h_ring);   // §335-P2B(a): the shared ring is not this pass's to free
     for (int i = 1; i < pf_plan_depth_; ++i) g(p.h_plan_slot[i]);
     for (int i = 0; i < pf_plan_depth_; ++i)
@@ -2086,6 +2088,20 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
             p.mrope_dev_cap = mrope_len;
         }
+        // v0.3.5 Lane 1b (V1c): the host side of the table is PINNED, which is what lets the upload below ride the
+        // chunk's own stream instead of a synchronous copy on the legacy default stream.  It fails closed: without
+        // the staging block there is no table and the pass refuses, because the alternative - falling back on the
+        // process-global slot - is the cross-stream leak this lane exists to close.
+        if (mrope_len > p.h_mrope_cap) {
+            if (p.h_mrope) cudaFreeHost(p.h_mrope);
+            p.h_mrope = nullptr;
+            p.h_mrope_cap = 0;
+            if (cudaHostAlloc((void**) &p.h_mrope, (size_t) mrope_len * 3 * sizeof(int32_t),
+                              cudaHostAllocDefault) != cudaSuccess) {
+                err = "bulk_prefill: the chunk's M-RoPE table staging failed to allocate"; return false;
+            }
+            p.h_mrope_cap = mrope_len;
+        }
     }
 
     // ---- §336-C2 (2), amended: the mid-chunk capture, assembled INSIDE this one pass ------------------------
@@ -2195,7 +2211,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         (ple_open && cudaMemcpyAsync(p.ple, p.h_ple, (size_t) n * (size_t) N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "bulk: the chunk's inputs failed to upload"; return false;
     }
-    // v0.3.5 V1.3: the chunk table, built on the host in one sweep and uploaded whole before the table is armed
+    // v0.3.5 V1.3: the chunk table, built on the host in one sweep and uploaded whole before any launch names it
     // (nothing that reads a position launches before this point: the staging above is host-side and the PLE
     // gather below reads none).  Row region: the (t, h, w) triple of every row, at its key.  Block region: the
     // rotary base of every completed block the kernel will name - the cell idx_block*b, shifted by the M-RoPE
@@ -2204,7 +2220,10 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // window path's rope_pos_dev law produces for a single-row append: block base + delta).  Index 0 and every
     // gap between the live regions stay (0, 0, 0), and no law looks them up.
     if (mrope_table_mode) {
-        std::vector<int32_t> htab((size_t) mrope_len * 3, 0);
+        // v0.3.5 Lane 1b (V1c): the staging block is the pass's pinned p.h_mrope, reused from chunk to chunk, so the
+        // span this chunk's table uses is cleared before it is filled - index 0 and the gaps between the live regions
+        // stay the (0, 0, 0) identity, exactly as the zero-initialised local vector this replaces left them.
+        std::memset(p.h_mrope, 0, (size_t) mrope_len * 3 * sizeof(int32_t));
         for (size_t si = 0; si < segs.size(); ++si) {
             const PfSeg& sg = segs[si];
             // the rotary triple of segment row t: the mtmd law over the image spans THIS chunk covers, on top of
@@ -2235,7 +2254,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             };
             for (int64_t t = 0; t < sg.n; ++t) {
                 const auto tr = triple(t);
-                int32_t* e = htab.data() + (size_t) (sg.mrope_row_off + t) * 3;
+                int32_t* e = p.h_mrope + (size_t) (sg.mrope_row_off + t) * 3;
                 e[0] = tr[0]; e[1] = tr[1]; e[2] = tr[2];
             }
             int64_t p0s[2] = { sg.pos0, 0 }, ns[2] = { sg.n, 0 };
@@ -2246,21 +2265,20 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 const int64_t hi = p0s[h] + ns[h] >= RB ? (p0s[h] + ns[h] - RB) / RB : -1;
                 for (int64_t b = sg.mrope_first_block[h]; b <= hi; ++b) {
                     const auto tr = triple(RB * b - sg.pos0);   // the block's cell base, as the kernel names it
-                    int32_t* e = htab.data() +
+                    int32_t* e = p.h_mrope +
                                  (size_t) (sg.mrope_block_off[h] + RB * (b - sg.mrope_first_block[h])) * 3;
                     e[0] = tr[0]; e[1] = tr[0]; e[2] = tr[0];
                 }
             }
         }
-        // v0.3.5 fixup (htab lifetime): a BLOCKING copy, not cudaMemcpyAsync.  htab is a local vector that dies
-        // at the end of this block, and the async form from pageable host memory only guarantees the driver has
-        // staged the bytes into its internal pinned buffer by the time it returns - not that the table landed -
-        // while every launch below names the device table.  The table is small (mrope_len * 3 int32s), the
-        // synchronous copy has fully completed before any kernel this pass launches after it, and the legacy
-        // default stream a synchronous copy runs on is implicitly ordered with the engine's blocking streams, so
-        // the chunk's kernels see the finished table.
-        if (cudaMemcpy(p.mrope_dev, htab.data(), (size_t) mrope_len * 3 * sizeof(int32_t),
-                       cudaMemcpyHostToDevice) != cudaSuccess) {
+        // v0.3.5 Lane 1b (V1c), replacing the v0.3.5 fixup (htab lifetime): the upload is cudaMemcpyAsync on the
+        // chunk's own stream because its source is the pass's PINNED staging block, not a local vector.  From pinned
+        // memory an async copy is enqueued in order ahead of every launch below it on s, with no pageable-staging
+        // caveat, and p.h_mrope outlives the chunk (bulk_free_buffers frees it).  The table is small
+        // (mrope_len * 3 int32s), and bulk_prefill_multi_range ends with a cudaStreamSynchronize(s) ("bulk: the head
+        // did not finish") before a later chunk writes the staging block again.
+        if (cudaMemcpyAsync(p.mrope_dev, p.h_mrope, (size_t) mrope_len * 3 * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
             err = "bulk: the chunk's M-RoPE table failed to upload"; return false;
         }
     }
