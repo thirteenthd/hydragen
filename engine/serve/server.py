@@ -2974,6 +2974,8 @@ class StrataEngine:
                         yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    if self._done_finish() == "error":        # C10b (never promoted to a slot)
+                        raise EngineOverloaded("OVERLOADED the engine ended the solo request on an error")
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
                     elif reserved is not None:              # it did not give way: the slot is free again
@@ -3210,6 +3212,9 @@ class StrataEngine:
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        if f[3:4] == ["error"]:                  # C10b: surface batch-slot error and drop stale state
+                            self.slot_held[slot] = []
+                            raise EngineOverloaded("OVERLOADED the engine ended the batch slot on an error")
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and (ignore_eos or not (out and out[-1] in EOS_IDS))):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
