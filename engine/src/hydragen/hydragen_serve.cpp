@@ -2626,8 +2626,15 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
         const double active_decode_ms = std::max(0.0, wall_ms - r.bulk_pause_ms);
         const double fleet_decode_ms =
             r.fleet_decode_ms > 0.0 ? std::min(active_decode_ms, r.fleet_decode_ms) : active_decode_ms;
-        std::printf("BDONE %d %lld %s %.1f %.1f %.1f\n", r.id, (long long) r.produced, finish,
-                    wall_ms, active_decode_ms, fleet_decode_ms);
+        // §v0.3.4 C5: with speculation on the slot's own draft counters ride the line, in the DONE order
+        // (accepted then offered).  SPEC-OFF keeps the seven fields byte-identical.
+        if (E.draft_on)
+            std::printf("BDONE %d %lld %s %.1f %.1f %.1f %lld %lld\n", r.id, (long long) r.produced, finish,
+                        wall_ms, active_decode_ms, fleet_decode_ms,
+                        (long long) r.df_taken, (long long) r.df_offered);
+        else
+            std::printf("BDONE %d %lld %s %.1f %.1f %.1f\n", r.id, (long long) r.produced, finish,
+                        wall_ms, active_decode_ms, fleet_decode_ms);
     }
     std::fflush(stdout);
     // §331d: attribute this request's tier counters to its wave bucket BEFORE the stream is unbound - the counters

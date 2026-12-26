@@ -419,6 +419,7 @@ main { flex: 1; min-height: 0; display: flex; }
   display: flex;
   flex-direction: column;
   gap: var(--st-s-3);
+  order: 0;
   transition: border-color 0.25s ease, background-color 0.25s ease, box-shadow 0.25s ease;
 }
 
@@ -435,8 +436,16 @@ main { flex: 1; min-height: 0; display: flex; }
 }
 
 .slot-tile.is-idle {
+  order: 2;
   border-color: var(--st-line);
-  background: var(--st-surface-2);
+  border-style: dashed;
+  background: color-mix(in srgb, var(--st-surface) 60%, var(--st-surface-2));
+  opacity: 0.48;
+}
+
+.slot-tile.is-idle .slot-tile__name,
+.slot-tile.is-idle .slot-tile__tokens {
+  color: var(--st-ink-muted);
 }
 
 .slot-tile__top {
@@ -578,6 +587,7 @@ main { flex: 1; min-height: 0; display: flex; }
 /* ------------------------------------------------ Queue Sub-card in Concurrency States */
 .slot-tile.slot-tile--queue {
   border-style: solid;
+  order: 1;
 }
 
 .slot-tile.slot-tile--queue .slot-tile__progress-wrap {
@@ -585,7 +595,7 @@ main { flex: 1; min-height: 0; display: flex; }
 }
 
 .slot-tile.slot-tile--queue.is-idle {
-  opacity: 0.9;
+  opacity: 0.48;
 }
 
 .slot-tile.is-queued,

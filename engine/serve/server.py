@@ -2432,16 +2432,23 @@ class StrataEngine:
         return None
 
     def _apply_bdone(self, f: list[str]) -> None:
-        """`BDONE <slot> <produced> <finish> <ms> [active_decode_ms [fleet_decode_ms]]` into this request's figures."""
+        """`BDONE <slot> <produced> <finish> <ms> [active_decode_ms [fleet_decode_ms [drafts_accepted [drafts_offered]]]]`
+        into this request's figures.  A line whose numbers cannot be read leaves the figures as they are."""
         if len(f) >= 5 and isinstance(self.last, dict):
-            decode_ms = float(f[4])
-            active_decode_ms = float(f[5]) if len(f) >= 6 else decode_ms
-            fleet_decode_ms = float(f[6]) if len(f) >= 7 else active_decode_ms
+            try:
+                decode_ms = float(f[4])
+                active_decode_ms = float(f[5]) if len(f) >= 6 else decode_ms
+                fleet_decode_ms = float(f[6]) if len(f) >= 7 else active_decode_ms
+                drafts = (int(f[7]), int(f[8])) if len(f) >= 9 else None
+            except ValueError:
+                return
             self.last = {**self.last, "finish": f[3], "decode_ms": decode_ms,
                          "active_decode_ms": active_decode_ms,
                          "fleet_decode_ms": fleet_decode_ms,
                          "bulk_pause_ms": max(0.0, decode_ms - active_decode_ms),
                          "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
+            if drafts is not None:            # §v0.3.4 C5: the slot's SpecPilot drafts, as the DONE line carries them
+                self.last.update(drafts_accepted=drafts[0], drafts_offered=drafts[1])
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
