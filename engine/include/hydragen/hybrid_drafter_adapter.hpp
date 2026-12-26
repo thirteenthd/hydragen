@@ -64,6 +64,10 @@ public:
     bool bind_stream(int64_t stream_id, std::string& err) override;
     void unbind_stream(int64_t stream_id) override;
 
+    /// v0.3.5 V1.5: the stream's M-RoPE rotary shift, forwarded to both members (the hybrid stages no
+    /// positions of its own - each member's rings and transcripts are what the shift belongs to).
+    void set_stream_mrope_delta(int64_t stream_id, int64_t delta) override;
+
     bool begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int ring = 0) override;
 
     bool on_prefill_taps(int64_t stream_id, const int32_t* token_ids, int64_t n_tokens, int64_t pos0,
