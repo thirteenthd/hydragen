@@ -998,11 +998,30 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     // directly on it; Mode B (bf16, §308 default) keeps the durable block bf16 and runs the kernels on an fp32
     // scratch slice, swapped around each GDN layer - the toggle changes the STORED precision, not the math.
     const StreamStateBytes& sb = states_->bytes();
-    if (cfg_.gdn_bf16 && n_gdn_ > 0 && sb.state_floats_per_layer > 0) {
-        if (cudaMalloc((void**) &c.gdn_state_f32, (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4) != cudaSuccess) {
-            err = "CompositionHook: the GDN fp32 scratch failed"; free_stream(c); return false;
+    const GdnScratchAlloc gdn_mode =
+        V2GdnScratch::alloc_mode(cfg_.gdn_bf16, n_gdn_, sb.state_floats_per_layer, strata::core::vmm_available());
+    if (gdn_mode != GdnScratchAlloc::kNone) {
+        const size_t gdn_bytes = V2GdnScratch::scratch_bytes(sb.state_floats_per_layer, n_gdn_);
+        if (gdn_mode == GdnScratchAlloc::kVmm) {
+            c.gdn_state_vmm = std::make_unique<strata::core::VmmRange>();
+            if (!c.gdn_state_vmm->reserve(gdn_bytes) ||
+                !c.gdn_state_vmm->map_range(0, c.gdn_state_vmm->chunks(),
+                                            []() -> strata::core::VmmChunk { return 0; })) {
+                c.gdn_state_vmm->release();
+                c.gdn_state_vmm.reset();
+                c.gdn_state_f32 = nullptr;
+                err = "CompositionHook: the GDN fp32 scratch failed";
+                free_stream(c);
+                return false;
+            }
+            c.gdn_state_f32 = (float*) c.gdn_state_vmm->base();
+        } else if (cudaMalloc((void**) &c.gdn_state_f32, gdn_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "CompositionHook: the GDN fp32 scratch failed";
+            free_stream(c);
+            return false;
         }
-        cudaMemset(c.gdn_state_f32, 0, (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4);
+        cudaMemset(c.gdn_state_f32, 0, gdn_bytes);
         c.gdn_state_bf16 = (uint16_t*) c.handle.gdn_state;
     } else {
         c.gdn_state_f32 = (float*) c.handle.gdn_state;   // the durable block IS fp32 (or null when n_gdn_ == 0)
@@ -1022,6 +1041,7 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     const size_t total_table_elems = (size_t) n_qsa_ * (size_t) (granules + c.slot_slots);
     if (total_table_elems > 0 &&
         cudaMalloc((void**) &c.tables_dev, total_table_elems * sizeof(int32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "CompositionHook: contiguous page-table allocation failed";
         free_stream(c);
         return false;
@@ -1048,6 +1068,7 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
             cudaMalloc((void**) &st.step, (size_t) sk::kStepCount * 4) != cudaSuccess ||
             cudaMalloc((void**) &st.attention_status, 4) != cudaSuccess ||
             cudaMalloc((void**) &st.pos_dev, (size_t) g.n_head * 4) != cudaSuccess) {
+            (void) cudaGetLastError();
             err = "CompositionHook: per-state staging failed"; free_stream(c); return false;
         }
         if (has_idx) {
@@ -1116,9 +1137,10 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     }
 
     if (cudaMalloc((void**) &c.logits, (size_t) g.n_vocab * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "CompositionHook: the logits buffer failed"; free_stream(c); return false;
     }
-    auto [it, ok] = sm().emplace(stream_id, c);
+    auto [it, ok] = sm().emplace(stream_id, std::move(c));
     if (!ok) { free_stream(it->second); err = "CompositionHook::bind_stream: emplace failed"; return false; }
     if (!update_pages(stream_id, pages, err)) { free_stream(it->second); sm().erase(it); return false; }
     return true;
@@ -1145,7 +1167,13 @@ void CompositionHook::free_stream(StreamCtx& c) {
     }
     c.qsa.clear();
     c.slot_tab.clear();   // sub-slices of c.tables_dev (freed above)
-    if (c.gdn_state_f32 && cfg_.gdn_bf16) cudaFree(c.gdn_state_f32);   // fp32 mode: owned by the state pool
+    if (c.gdn_state_vmm) {
+        c.gdn_state_vmm->release();
+        c.gdn_state_vmm.reset();
+        c.gdn_state_f32 = nullptr;
+    } else if (c.gdn_state_f32 && cfg_.gdn_bf16) {
+        cudaFree(c.gdn_state_f32);   // fp32 mode: owned by the state pool
+    }
     c.gdn_state_f32 = nullptr;
     if (c.ple_token_host) cudaFreeHost(c.ple_token_host);
     if (c.ple_prev_host) cudaFreeHost(c.ple_prev_host);
