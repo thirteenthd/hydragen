@@ -1799,7 +1799,8 @@ bool CompositionHook::bulk_alloc(std::string& err) {
 bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0,
                                    cudaStream_t s, std::string& err, int64_t logits_stride,
                                    void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                                   void* cb_ctx, int64_t snap_at, void* snap_host, const BulkTapCapture* tap_cap) {
+                                   void* cb_ctx, int64_t snap_at, void* snap_host, const BulkTapCapture* tap_cap,
+                                   const BulkVisionChunk* vision_chunk) {
     if (snap_host != nullptr && (snap_at <= 0 || snap_at >= n)) {
         // A block with no interior boundary is a caller bug, and silently skipping the capture would hand
         // ck_save an uninitialised block.  Refuse loudly instead.
@@ -1820,6 +1821,16 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     sg.logits_stride = logits_stride;
     sg.on_logits = on_logits;
     sg.cb_ctx = cb_ctx;
+    // v0.3.5 V1 (the Architect's public-API ruling): the caller's vision descriptor lands on this segment's
+    // private PfSeg, so the serve lane never touches the private struct.  A null descriptor leaves every field
+    // at its default (no spans, no grid, no base cell) and the stream's mrope_delta at 0 - the shipped pass.
+    if (vision_chunk != nullptr) {
+        sg.mrope_thw = vision_chunk->mrope_thw;
+        sg.mrope_base_cell = vision_chunk->base_cell;
+        sg.mrope_span_cells = vision_chunk->span_cells;
+        sg.img_spans = vision_chunk->img_spans;
+        sg.n_img_spans = vision_chunk->n_img_spans;
+    }
     std::vector<PfSeg> segs(1, sg);
     return bulk_prefill_multi_range(segs, s, err, tap_cap);
 }
@@ -1848,6 +1859,16 @@ bool CompositionHook::bulk_prefill_multi(const std::vector<BulkSegment>& in, cud
         sg.logits_stride = b.logits_stride;
         sg.on_logits = b.on_logits;
         sg.cb_ctx = b.cb_ctx;
+        // v0.3.5 V1 (the Architect's public-API ruling): every BulkSegment carries its own vision descriptor
+        // (BulkSegment::vision), copied into the private PfSeg exactly as the single-slot entry copies its
+        // trailing parameter.  A null descriptor is the shipped pure-text segment.
+        if (b.vision != nullptr) {
+            sg.mrope_thw = b.vision->mrope_thw;
+            sg.mrope_base_cell = b.vision->base_cell;
+            sg.mrope_span_cells = b.vision->span_cells;
+            sg.img_spans = b.vision->img_spans;
+            sg.n_img_spans = b.vision->n_img_spans;
+        }
         segs.push_back(sg);
     }
     return bulk_prefill_multi_range(segs, s, err, tap_cap);
@@ -1901,8 +1922,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
 
     // ---- v0.3.5 V1.3: interleaved M-RoPE for the chunk ----------------------------------------------------
     // An SVE1 image interleaves (t, h, w) rotary triples into the prompt's rows (the mtmd law: t = p,
-    // h = p + y, w = p + x) and the stream's rotary positions then run max(nx, ny) - nx*ny behind its cell
-    // indices for good.  Cells stay cells everywhere - relative_pos_device, h_step_, the page tables, the range
+    // h = p + y, w = p + x) and the stream's rotary positions then run max(t, h, w) - t*h*w behind its cell
+    // indices for good (a single-frame (1, h, w) grid: max(h, w) - h*w).  Cells stay cells everywhere - relative_pos_device, h_step_, the page tables, the range
     // checks and the pos_base % idx_block law all keep naming KV cells - and only the RoPE angle moves.  With no
     // image span anywhere and every stream's mrope_delta 0 (the shipped pure-text pass) the block below arms
     // nothing: mrope_table() stays null exactly as in 0.3.4, mrope_pos_base stays 0 at every
@@ -1915,10 +1936,19 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // Two streams in one chunk share cell indices, so the table is SLICED: every segment gets its own row region
     // [mrope_row_off, mrope_row_off + n) and its own idx_block-aligned block region, all DISJOINT and all above
     // index 0 - index 0 stays the (0, 0, 0) identity entry the p0 == 0 arm (append_first) reads for cell 0's zero
-    // angle.  A segment with no image inside a table chunk takes the table law too (mrope_table() is one global
+    // angle, which is also why a chunk that STARTS at cell 0 while its stream already carries a shift is refused.
+    // A segment with no image inside a table chunk takes the table law too (mrope_table() is one global
     // read host-side at launch, so the law can only be chunk-wide): its triples are (v, v, v) with v the cell of
     // a row and the shifted base of a block, which resolves to exactly the angle the shipped pass computed, so a
     // mixed chunk cannot move a pure-text stream's logits by one bit.
+    //
+    // The descriptor is the PUBLIC BulkVisionChunk (the Architect's ruling: the serve lane reaches it through
+    // bulk_prefill's trailing parameter and BulkSegment::vision, never through the private PfSeg).  It may
+    // describe a whole prompt that runs over several chunks: the pass maps every span's cells
+    // [base_cell + seg_off, + n_rows) onto this segment's rows, stages only the spans this chunk covers WHOLE,
+    // ignores the spans that belong to the chunks before and after it (their rotary advance already rode the
+    // stream's mrope_delta), and refuses a span it covers only partly - so a chunked prompt is chunked at its
+    // image span boundaries.
     //
     // The table travels on the one global pointer mrope_table(), armed for the duration of the chunk and unbound
     // again by the guard below; a per-call table argument for the rope kernels is a later lane (native_rope.hpp
@@ -1946,26 +1976,68 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     MropeGuard mrope_guard(s);
     const int64_t RB = sh_.idx_block > 0 ? (int64_t) sh_.idx_block : 1;
     bool mrope_table_mode = false;
-    for (const PfSeg& sg : segs) {
-        if (sg.n_img_spans < 0 || (sg.n_img_spans > 0 && sg.img_spans == nullptr)) {
-            err = "bulk_prefill: an image span list is missing"; return false;
+    // v0.3.5 V1 (the Architect's public-API ruling): one span of the caller's descriptor, resolved onto one
+    // segment's rows.  The descriptor may describe a whole prompt that runs over several chunks, so a span this
+    // chunk does not cover is skipped here (the chunk that covers it stages it, and its rotary advance already
+    // rode the stream's mrope_delta), while a span this chunk covers only PARTLY is a refusal: half an image in
+    // one chunk and half in the next has neither a legal rotary triple nor a legal embedding block.
+    struct MappedSpan {
+        int64_t row0 = 0;                    ///< the span's first row inside this segment
+        int64_t n_rows = 0;                  ///< its cells, = t*h*w from the descriptor's grid
+        int64_t t = 0, h = 0, w = 0;         ///< the vision reader's grid (the mtmd law's (t, h, w))
+        const float* host_emb = nullptr;     ///< the caller-owned embedding, [n_rows][N]
+    };
+    std::vector<std::vector<MappedSpan>> mspans(segs.size());
+    for (size_t si = 0; si < segs.size(); ++si) {
+        const PfSeg& sg = segs[si];
+        if (sg.n_img_spans < 0 || (sg.n_img_spans > 0 && (sg.img_spans == nullptr || sg.mrope_thw == nullptr))) {
+            err = "bulk_prefill: an image span list or its (t, h, w) grid is missing"; return false;
         }
-        int64_t span_cur = 0;
+        if (sg.mrope_base_cell < 0 || sg.mrope_span_cells < 0) {
+            err = "bulk_prefill: a vision chunk declares a negative base_cell or span_cells"; return false;
+        }
+        int64_t cov_cur = sg.mrope_base_cell;   // the descriptor is sorted: the cells it has covered so far
         for (int64_t k = 0; k < sg.n_img_spans; ++k) {
-            const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
-            if (sp.seg_off < span_cur || sp.nx <= 0 || sp.ny <= 0 || sp.host_emb == nullptr ||
-                sp.seg_off + sp.nx * sp.ny > sg.n) {
-                err = "bulk_prefill: an image span is out of order, outside the segment, or missing its embedding";
+            const ImagePatchSpan& sp = sg.img_spans[k];
+            const int64_t t = sg.mrope_thw[3 * k], h = sg.mrope_thw[3 * k + 1], w = sg.mrope_thw[3 * k + 2];
+            if (sp.seg_off < 0 || sp.n_rows <= 0 || sp.host_emb == nullptr || t <= 0 || h <= 0 || w <= 0 ||
+                t * h * w != sp.n_rows) {
+                err = "bulk_prefill: an image span is missing its embedding, has a (t, h, w) entry that is not "
+                      "positive, or a row count that is not the grid's t*h*w";
                 return false;
             }
-            span_cur = sp.seg_off + sp.nx * sp.ny;
+            const int64_t b = sg.mrope_base_cell + sp.seg_off, e = b + sp.n_rows;
+            if (b < cov_cur) {
+                err = "bulk_prefill: an image span is out of row order or overlaps the span before it";
+                return false;
+            }
+            if (sg.mrope_span_cells > 0 && e > sg.mrope_base_cell + sg.mrope_span_cells) {
+                err = "bulk_prefill: an image span lies outside the cell range its descriptor declares";
+                return false;
+            }
+            cov_cur = e;
+            if (e <= sg.pos0 || b >= sg.pos0 + sg.n) continue;   // another chunk's image: nothing to stage here
+            if (b < sg.pos0 || e > sg.pos0 + sg.n) {
+                err = "bulk_prefill: an image span starts before this chunk's first cell or runs past its last "
+                      "cell - split the prompt at its image span boundaries";
+                return false;
+            }
+            mspans[si].push_back(MappedSpan{ b - sg.pos0, sp.n_rows, t, h, w, sp.host_emb });
         }
         if (sg.c->mrope_delta > 0) {
             err = "bulk_prefill: stream " + std::to_string(sg.stream_id) + " has a positive mrope_delta " +
                   "(the interleaved M-RoPE law only shifts rotary positions backwards)";
             return false;
         }
-        if (sg.n_img_spans > 0 || sg.c->mrope_delta != 0) mrope_table_mode = true;
+        if (sg.pos0 == 0 && sg.c->mrope_delta != 0) {
+            err = "bulk_prefill: stream " + std::to_string(sg.stream_id) + " starts a chunk at cell 0 while its "
+                  "mrope_delta is " + std::to_string(sg.c->mrope_delta) + " (cell 0 is the (0, 0, 0) identity the "
+                  "append_first arm reads, so a shifted chunk cannot start at it)";
+            return false;
+        }
+        // Only a chunk that actually stages an image, or a stream that already carries a shift, leaves the
+        // pure-text law: a descriptor whose spans all belong to other chunks changes nothing here.
+        if (!mspans[si].empty() || sg.c->mrope_delta != 0) mrope_table_mode = true;
     }
     int64_t mrope_len = 0;
     if (mrope_table_mode) {
@@ -2072,12 +2144,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             for (int64_t h = 0; h < NKV; ++h) p.h_pos[(size_t) n * NH + (size_t) r * NKV + h] = hrow;
             for (int64_t h = 0; h < IQ; ++h) p.h_pos[(size_t) n * (NH + NKV) + (size_t) r * IQ + h] = hrow;
         }
-        // v0.3.5 V1.3: the images this chunk fed advance the stream's rotary positions behind its cells, so the
-        // decode windows and the drafter continue at cell + mrope_delta after the prompt.  No spans, no shift.
-        for (int64_t k = 0; k < sg.n_img_spans; ++k) {
-            const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
-            sg.c->mrope_delta += (sp.nx > sp.ny ? sp.nx : sp.ny) - sp.nx * sp.ny;
-        }
+        // v0.3.5 V1.3 + the Architect's public-API amendment: the rotary advance this chunk's images leave on the
+        // stream is applied AFTER the chunk table is built (below), so the table reads the delta the stream
+        // carried IN and an image is never counted twice.  No mapped span here means no shift at all.
     }
     if (ple_open) {
         // §326: compute all n*16 n-gram row indices on host in exact token order, then gather the whole chunk in
@@ -2126,20 +2195,23 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // gap between the live regions stay (0, 0, 0), and no law looks them up.
     if (mrope_table_mode) {
         std::vector<int32_t> htab((size_t) mrope_len * 3, 0);
-        for (const PfSeg& sg : segs) {
-            // the rotary triple of segment row t: the mtmd law over the spans, on top of the delta the images
-            // behind this row contributed and the delta the stream carried in from the previous chunk.
+        for (size_t si = 0; si < segs.size(); ++si) {
+            const PfSeg& sg = segs[si];
+            // the rotary triple of segment row t: the mtmd law over the image spans THIS chunk covers, on top of
+            // the advance the images behind this row left and the delta the stream carried in from the chunk before.
             auto triple = [&](int64_t t) -> std::array<int32_t, 3> {
                 int64_t d = sg.c->mrope_delta;
-                for (int64_t k = 0; k < sg.n_img_spans; ++k) {
-                    const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
-                    if (t < sp.seg_off) break;
-                    const int64_t i = t - sp.seg_off, nrow = sp.nx * sp.ny;
-                    if (i < nrow) {
-                        const int32_t v = (int32_t) (sg.pos0 + t + d);
-                        return { v, (int32_t) (v + i / sp.nx), (int32_t) (v + i % sp.nx) };
+                for (const MappedSpan& sp : mspans[si]) {
+                    if (t < sp.row0) break;
+                    const int64_t i = t - sp.row0;
+                    if (i < sp.n_rows) {
+                        // patch i of the (t, h, w) grid: its frame, grid row and grid column, as offsets on the
+                        // row's shifted cell (the mtmd law t = p, h = p + y, w = p + x).  A single-frame grid
+                        // (h*w rows) reduces to the shipped (v, v + y, v + x).
+                        const int64_t v = sg.pos0 + t + d, hw = sp.h * sp.w;
+                        return { (int32_t) v, (int32_t) (v + i / hw), (int32_t) (v + (i / sp.w) % sp.h) };
                     }
-                    d += (sp.nx > sp.ny ? sp.nx : sp.ny) - nrow;
+                    d += std::max(sp.t, std::max(sp.h, sp.w)) - sp.n_rows;   // one image's rotary advance (<= 0)
                 }
                 const int32_t v = (int32_t) (sg.pos0 + t + d);
                 return { v, v, v };
@@ -2169,6 +2241,15 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         }
         mrope_guard.arm(p.mrope_dev);
     }
+    // v0.3.5 V1.3 + the Architect's public-API amendment: the images THIS chunk staged advance the stream's
+    // rotary positions behind its cell indices - max(t, h, w) - t*h*w per image, the mtmd law, <= 0 - so the
+    // decode windows, the drafter and the next chunk of the same prompt continue at cell + mrope_delta.  It runs
+    // after the table above, which needed the delta the stream carried in, and a descriptor whose spans belong to
+    // other chunks contributes nothing here because those chunks counted them.  No mapped span: no change, the
+    // shipped pure-text pass.
+    for (size_t si = 0; si < segs.size(); ++si)
+        for (const MappedSpan& sp : mspans[si])
+            segs[si].c->mrope_delta += std::max(sp.t, std::max(sp.h, sp.w)) - sp.n_rows;
     const bool lora_active = (lora_ != nullptr && lora_->active() && p.h_row_lora != nullptr && p.row_lora != nullptr);
     if (lora_active) {
         for (int64_t v = 0; v < n_visits_; ++v) {
@@ -2192,11 +2273,11 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         // n-gram rows and the staged positions are the image_pad token's, because an image is one cell wide in the
         // index and only the residual stream's content is replaced.  The embedding block is caller-owned host
         // memory, live until the chunk ends.  No spans (every pure-text chunk) means no copy and no change.
-        for (const PfSeg& sg : segs)
-            for (int64_t k = 0; k < sg.n_img_spans; ++k) {
-                const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
-                if (cudaMemcpyAsync(p.emb + (size_t) (sg.off + sp.seg_off) * N, sp.host_emb,
-                                    (size_t) sp.nx * sp.ny * N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        for (size_t si = 0; si < segs.size(); ++si)
+            for (const MappedSpan& sp : mspans[si]) {
+                const PfSeg& sg = segs[si];
+                if (cudaMemcpyAsync(p.emb + (size_t) (sg.off + sp.row0) * N, sp.host_emb,
+                                    (size_t) sp.n_rows * N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
                     err = "bulk: an SVE1 embedding failed to upload"; return false;
                 }
             }
@@ -2205,11 +2286,11 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         model_->embed().gather_dev(p.tok, n, p.R, s);
         // v0.3.5 V1.4: the same Layer-0 SVE1 injection as in the hyper-connection arm above, into the gathered
         // residual rows themselves.  No spans, no copy, no change.
-        for (const PfSeg& sg : segs)
-            for (int64_t k = 0; k < sg.n_img_spans; ++k) {
-                const PfSeg::ImagePatchSpan& sp = sg.img_spans[k];
-                if (cudaMemcpyAsync(p.R + (size_t) (sg.off + sp.seg_off) * N, sp.host_emb,
-                                    (size_t) sp.nx * sp.ny * N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        for (size_t si = 0; si < segs.size(); ++si)
+            for (const MappedSpan& sp : mspans[si]) {
+                const PfSeg& sg = segs[si];
+                if (cudaMemcpyAsync(p.R + (size_t) (sg.off + sp.row0) * N, sp.host_emb,
+                                    (size_t) sp.n_rows * N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
                     err = "bulk: an SVE1 embedding failed to upload"; return false;
                 }
             }

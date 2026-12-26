@@ -392,6 +392,35 @@ public:
         int64_t n_rows = 0;         ///< rows to capture: [first_pos, first_pos + n_rows)
         float* host = nullptr;      ///< pinned host, n_rows * n_taps * N floats
     };
+    /// v0.3.5 V1 (the Architect's public-API ruling): one SVE1 image inside a bulk chunk.  `seg_off` counts
+    /// rows from the vision chunk's own `base_cell` (see BulkVisionChunk); the image occupies `n_rows` cells
+    /// [base_cell + seg_off, base_cell + seg_off + n_rows), and n_rows must equal the vision reader's grid
+    /// t*h*w from BulkVisionChunk::mrope_thw.  `host_emb` is the caller-owned embedding, float32
+    /// [n_rows][n_embd], row-major (patch i of the grid is at grid coordinates i/(h*w), (i/w)%h and i%w).
+    /// The pass stages the rows' (t, h, w) rotary triples around the image (the mtmd law) and writes host_emb
+    /// into the layer-0 input rows; the chunk must cover the span whole.  Null / 0 is the pure-text line.
+    struct ImagePatchSpan {
+        int64_t seg_off = 0;             ///< first image row, counted from BulkVisionChunk::base_cell
+        int64_t n_rows = 0;              ///< the span's cells: must equal its (t, h, w) product
+        const float* host_emb = nullptr; ///< [n_rows][n_embd], caller-owned, live until the chunk ends
+    };
+    /// The caller-facing vision descriptor of a bulk chunk.  It may describe a whole prompt that spans several
+    /// chunks: each chunk stages the spans its cells cover and ignores the rest, so the same descriptor can
+    /// ride every slot of a chunked prompt (the spans of one prompt must never cover the same cell twice).
+    /// `mrope_thw` is the vision reader's grid, int32 [n_img_spans][3], the k-th entry (t, h, w), required
+    /// whenever n_img_spans > 0; the spans must be sorted and must not overlap.  `base_cell` is the absolute
+    /// cell the vision chunk's row 0 belongs to; `span_cells` is the cell range the descriptor covers from
+    /// base_cell (0: unspecified, only the spans themselves are checked).  Every span advances the stream's
+    /// rotary positions by max(t, h, w) - t*h*w behind its cell indices (the mtmd law; a single-frame image:
+    /// max(h, w) - h*w).  With a null descriptor and the stream's delta 0 the pass is the 4b95efad sequence
+    /// line for line, including no mrope_table() binding and no embedding copy.
+    struct BulkVisionChunk {
+        const int32_t* mrope_thw = nullptr;          ///< [n_img_spans][3]: (t, h, w) per span, in span order
+        int64_t base_cell = 0;                       ///< the absolute cell of vision chunk row 0
+        int64_t span_cells = 0;                      ///< cells the descriptor covers from base_cell (0: unspecified)
+        const ImagePatchSpan* img_spans = nullptr;   ///< n_img_spans entries, caller-owned, in row order
+        int64_t n_img_spans = 0;
+    };
     bool bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
                       std::string& err, int64_t logits_stride = 0,
                       void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr,
@@ -406,7 +435,11 @@ public:
                       /// without a second pass, so the prompt's last cells ride the chunk that was running
                       /// anyway.  -1/nullptr is the dc5b2a0e single-chunk path, byte for byte.
                       int64_t snap_at = -1, void* snap_host = nullptr,
-                      const BulkTapCapture* tap_cap = nullptr);
+                      const BulkTapCapture* tap_cap = nullptr,
+                      /// v0.3.5 V1 (the Architect's public-API ruling): the chunk's vision descriptor (see
+                      /// BulkVisionChunk).  Null is the shipped pure-text pass: no M-RoPE table, no Layer-0
+                      /// embedding injection, no delta movement.
+                      const BulkVisionChunk* vision_chunk = nullptr);
 
     /// §347 M3-1: coalesced multi-slot bulk prefill.  ONE layer-major sweep reads the chunks of
     /// several bound streams in one pass.  Every token-independent op - embed, the HC reads, all
@@ -431,6 +464,9 @@ public:
         int64_t logits_stride = 0;         ///< per-segment head, same law as `bulk_prefill`
         void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr;
         void* cb_ctx = nullptr;
+        /// v0.3.5 V1 (the Architect's public-API ruling): this segment's vision descriptor (see BulkVisionChunk),
+        /// the same law as bulk_prefill's trailing parameter; null is the shipped pure-text segment.
+        const BulkVisionChunk* vision = nullptr;
     };
     bool bulk_prefill_multi(const std::vector<BulkSegment>& segs, cudaStream_t s, std::string& err,
                             const BulkTapCapture* tap_cap = nullptr);
@@ -624,7 +660,8 @@ public:
     /// the copy costs ~3 ms either way.
     int64_t state_bytes(int64_t stream_id) const;
     /// v0.3.5 V1.2 (concurrent-safe per-stream M-RoPE): the stream's rotary-position shift.  An interleaved M-RoPE
-    /// image contributes max(nx, ny) - nx*ny (always <= 0), and the delta ACCUMULATES: the stream's rotary position
+    /// image with the vision reader's (t, h, w) grid contributes max(t, h, w) - t*h*w (always <= 0), and the delta
+    /// ACCUMULATES: the stream's rotary position
     /// is always `cell + mrope_delta`, so relative_pos_device, h_step_, the page tables, the range checks and the
     /// pos_base % idx_block law keep naming KV cells byte for byte - only the RoPE angle moves.  It lives in the
     /// in-memory StreamCtx only: the save_state/load_state block layout is frozen, so a parked stream restarts at
@@ -1456,18 +1493,17 @@ private:
         // per-segment snapshot scratch (the pass validates the counts at the end, per segment)
         int64_t snap_ple_prev[2] = {-1, -1};
         int64_t snap_gdn_n = 0, snap_qsa_n = 0, snap_ple_n = 0;
-        // ---- v0.3.5 V1.3: interleaved M-RoPE over this segment's slice of the chunk -----------------------
-        /// One SVE1 image inside the segment's rows: `seg_off` image_pad rows, the grid the vision reader
-        /// reported (nx by ny), and the caller-owned embedding (float32 [nx*ny][n_embd], row-major, x = i % nx,
-        /// y = i / nx).  V1.3 stages the positions around the image; the embedding is what the SVE1 injection
-        /// hook (V1.4) writes the layer-0 input rows with.  A prompt with no images carries no spans, the
-        /// stream's mrope_delta is 0, and every law in the pass is the 0.3.4 line for line.
-        struct ImagePatchSpan {
-            int64_t seg_off = 0;                 ///< first image row, segment-relative
-            int64_t nx = 0, ny = 0;              ///< the SVE1 grid (mtmd law: t = p, h = p + y, w = p + x)
-            const float* host_emb = nullptr;     ///< [nx*ny][n_embd], caller-owned, live for the whole chunk
-        };
-        const ImagePatchSpan* img_spans = nullptr;   ///< n_img_spans entries, caller-owned, in row order
+        // ---- v0.3.5 V1.3 + the Architect's public-API ruling: interleaved M-RoPE over this segment's slice of
+        // the chunk.  The public bulk_prefill / bulk_prefill_multi entries copy the caller's BulkVisionChunk
+        // here (the serve lane never touches this private block): the spans stay the PUBLIC ImagePatchSpan ones
+        // counted from mrope_base_cell, and the grid comes from mrope_thw (t, h, w per span).  The pass maps
+        // every span's cells [base_cell + seg_off, + n_rows) onto this segment's rows and refuses a span the
+        // chunk only partly covers.  A null descriptor carries no spans, the stream's mrope_delta stays 0,
+        // and every law in the pass is the 0.3.4 line for line.
+        const int32_t* mrope_thw = nullptr;          ///< [n_img_spans][3]: (t, h, w) per span, caller-owned
+        int64_t mrope_base_cell = 0;                 ///< the absolute cell the vision chunk's row 0 belongs to
+        int64_t mrope_span_cells = 0;                ///< cells the descriptor covers from base_cell (0: unchecked)
+        const ImagePatchSpan* img_spans = nullptr;   ///< the public struct, n_img_spans entries, in row order
         int64_t n_img_spans = 0;
         // Computed by the pass (bulk_prefill.cpp) when the chunk needs a chunk-local M-RoPE table, which is
         // exactly when some segment carries an image span or some stream has a non-zero mrope_delta: the staged

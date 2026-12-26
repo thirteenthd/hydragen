@@ -173,8 +173,9 @@ public:
     virtual void unbind_stream(int64_t stream_id) = 0;
 
     /// v0.3.5 V1.5 (interleaved M-RoPE hooks): the stream's rotary shift.  An SVE1 image with the vision
-    /// reader's nx-by-ny grid moves the stream's RoPE angles max(nx, ny) - nx*ny behind its cell indices for
-    /// good (the mtmd law), and the shift accumulates over a prompt that carried several images.  Cells stay
+    /// reader's (t, h, w) grid moves the stream's RoPE angles max(t, h, w) - t*h*w behind its cell indices for
+    /// good (the mtmd law; a single-frame (1, h, w) grid: max(h, w) - h*w), and the shift accumulates over a
+    /// prompt that carried several images.  Cells stay
     /// cells: the drafter's rings, transcripts and step rows keep naming KV cells, and only the staged rotary
     /// positions move.  Base = virtual no-op, so every adapter that stages no positions of its own (and the
     /// whole 0.3.4 caller set, which never calls this) stays link-safe and byte-identical; the adapters that
