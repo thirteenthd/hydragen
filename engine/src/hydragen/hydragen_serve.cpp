@@ -6027,7 +6027,7 @@ int main(int argc, char** argv) {
         // the version at server.py), and the posture keys carry the flipped defaults' engagement into the
         // wrapper and the Monitor without a second census read.
 #ifndef HYDRAGEN_VERSION
-#define HYDRAGEN_VERSION "0.3.3"
+#define HYDRAGEN_VERSION "0.3.4"
 #endif
         // §v0.3.3 Stage B 4b: when the MTP drafter is active - standalone, or as the hybrid's neural
         // member - the engine names it "mtp" natively, so server.py's shipped draft_mode mapping yields
