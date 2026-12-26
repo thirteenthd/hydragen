@@ -3073,8 +3073,8 @@ class StrataEngine:
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"BGEN {slot} {left}{leg_keys()}{pf}"
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
-                            "started": time.time(), "first_token": None}
+                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "reused": 0,
+                            "prefill_tok_s": None, "generated": 0, "started": time.time(), "first_token": None}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
@@ -3105,6 +3105,8 @@ class StrataEngine:
                         # the terminal layer's live prompt counter (the batch admission path)
                         if self.progress and live["state"] == "reading":
                             live["prompt_read"] = self.progress[0]
+                            live["reused"] = self.reused
+                            live["prefill_tok_s"] = self.prefill_tok_s_mean
                     try:
                         for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress()),
                                                want_lp=want_lp, lines_q=lines_q):
@@ -3400,6 +3402,8 @@ class StrataEngine:
             ft = r.get("first_token")
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                         "reused": r.get("reused") if r["state"] == "reading" else None,
+                         "prefill_tok_s": r.get("prefill_tok_s") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
