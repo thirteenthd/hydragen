@@ -3298,10 +3298,11 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // is simply skipped and the drafter feeds from the window-path taps alone.
     CompositionHook::BulkTapCapture cap;
     bool cap_on = false;
-    if (E.draft_on && E.drafter && !E.drafter->taps().token_only() && r.solo && r.pos < boundary) {
+    if (E.draft_on && E.drafter && !E.drafter->taps().token_only() && (r.solo || E.specpilot) && r.pos < boundary) {
         const TapSpec ts = E.drafter->taps();
         if (ts.ctx_window > 1 && ts.tap_row_floats > 0) {
-            const int64_t first = std::max<int64_t>(0, r.prompt_tokens - (ts.ctx_window - 1));
+            const int64_t cap_win = r.solo ? (ts.ctx_window - 1) : std::min<int64_t>(ts.ctx_window - 1, 512);
+            const int64_t first = std::max<int64_t>(0, r.prompt_tokens - cap_win);
             const size_t bytes = (size_t) (r.prompt_tokens - first) * (size_t) ts.tap_row_floats * sizeof(float);
             if (bytes <= (size_t) 100 * 1024 * 1024 &&
                 cudaHostAlloc((void**) &cap.host, bytes, cudaHostAllocDefault) == cudaSuccess) {
