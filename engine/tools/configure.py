@@ -858,9 +858,18 @@ def apply_to_config_dict(
     else:
         env_map = dict(env_map)
 
+    # v0.3.5 Lane 4 (narrow arena preservation): configure.py never writes "arena" - the engine's
+    # own default needs no override - so an "arena" sitting in a config was hand-set by the
+    # operator, and a reconfigure keeps it instead of recomputing the RAM law over it.  The
+    # exemption is deliberately narrow: a hybrid or mmap posture is still recomputed from the
+    # hardware, and an explicit --host-expert-mode still wins.
+    hand_set_arena = str(env_map.get("HG_HOST_EXPERT_MODE", "")) == "arena"
+
     for key in MANAGED_ENV_KEYS:
         env_map.pop(key, None)
     env_map.update(decision["env"])
+    if hand_set_arena and host_expert_mode is None and "HG_HOST_EXPERT_MODE" not in decision["env"]:
+        env_map["HG_HOST_EXPERT_MODE"] = "arena"
     if specpilot is not None:
         if specpilot:
             env_map[SPECPILOT_ENV_KEY] = "1"
