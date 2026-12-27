@@ -1120,7 +1120,8 @@ class ParkDiskLog:
     def reset(self):
         self._log_bytes = 0
         self._scan_cache: tuple[str, float, int, int, int, int] | None = None
-        self.state: dict[str, object] = {"enabled": False, "dir": None, "entries": 0, "bytes": 0, "budget_mib": None,
+        self.state: dict[str, object] = {"enabled": False, "dir": None, "entries": 0, "bytes": 0,
+                      "written_bytes": 0, "budget_mib": None,
                       "min_free_mib": None, "refused": 0, "spills": 0, "restores": 0, "drops": 0,
                       "skips": 0, "refuses": 0, "fails": 0, "last_event": None, "last_tokens": None,
                       "v2": False, "hydragen": False, "chunks": 0, "chunk_bytes": 0, "saved_mib": 0, "swept": 0,
@@ -1201,6 +1202,11 @@ class ParkDiskLog:
                 st["spills"] = max(int(st["spills"]), int(m.group("spills_disk")))
                 st["restores"] = max(int(st["restores"]), int(m.group("restores_disk")))
                 self._log_bytes = max(self._log_bytes, round(float(m.group("dw")) * (1 << 20)))
+                # v0.3.5 Lane 5 (A2): disk_write_mib is what the engine has WRITTEN this run, not what the tier
+                # holds now - a chunk the dedup tier skipped, a sweep or a drop all separate the two.  It reports
+                # itself as written_bytes; "bytes" is the scan's answer below, and this figure only stands in for
+                # it when there is no park directory to scan (the log is then all the serve side has).
+                st["written_bytes"] = self._log_bytes
                 st["bytes"] = max(int(st["bytes"]), self._log_bytes)
                 st["last_mib"], st["last_at"] = float(m.group("dw")), now
                 continue
@@ -1271,7 +1277,8 @@ class ParkDiskLog:
                 st["entries"] = entries
                 st["chunks"] = chunks
                 st["chunk_bytes"] = chunk_bytes
-                st["bytes"] = max(self._log_bytes, ckpt_bytes + chunk_bytes)
+                st["bytes"] = ckpt_bytes + chunk_bytes      # the truthful bar: the bytes the park directory holds now
+                #                                                 (the log's cumulative writes ride in written_bytes)
         return dict(st)
 
 
