@@ -149,6 +149,23 @@ clear_stale_strata_alias() {
   fi
 }
 
+# ------------------------------------------------------------------ advisory host-environment doctor (v0.3.5 Lane 5 B5)
+run_env_doctor_advisory() {
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  [ -z "${HG_UPDATER_REEXEC:-}" ] || return 0
+  local pybin="$1"
+  local cfg_arg="$CONFIG_PATH"
+  [ -x "$pybin" ] || return 0
+  [ -f "$REPO_DIR/engine/tools/configure.py" ] || return 0
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$pybin" in
+      *.exe|*.EXE) cfg_arg="$(cygpath -m "$CONFIG_PATH")" ;;
+    esac
+  fi
+  echo "update.sh: Running advisory host environment check ..."
+  "$pybin" "$REPO_DIR/engine/tools/configure.py" --check-env --config "$cfg_arg" >/dev/null || true
+}
+
 # ------------------------------------------------------------------ --reconfigure (no rebuild)
 if [ "$RECONFIGURE" -eq 1 ]; then
   CFG_PY=""
@@ -187,6 +204,7 @@ if [ "$RECONFIGURE" -eq 1 ]; then
     systemctl --user restart hydragen.service
   fi
   echo "update.sh: Reconfigure complete."
+  run_env_doctor_advisory "$CFG_PY"
   exit 0
 fi
 
@@ -625,6 +643,7 @@ PYEOF
 )"
     if [ -n "$READY_ENGINE" ]; then
       echo "update.sh: hydragen.service is LIVE ($READY_ENGINE, port=$PORT)."
+      run_env_doctor_advisory "$REPO_DIR/.venv/bin/python"
       exit 0
     fi
     sleep 2
@@ -634,6 +653,7 @@ PYEOF
 fi
 
 echo "update.sh: Update complete at $TARGET_REF ($SHORT_SHA)."
+run_env_doctor_advisory "$REPO_DIR/.venv/bin/python"
 }
 
 main "$@"; exit $?

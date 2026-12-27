@@ -1062,3 +1062,10 @@ echo "HydraGen install complete."
 echo "  Binary: $BIN"
 echo "  Config: $CONFIG_PATH"
 echo "  Start:  .venv/bin/python engine/serve/server.py --engine hydragen --config \"$CONFIG_PATH\" --port $PORT --api-monitor"
+
+# ------------------------------------------------------------------ advisory host-environment doctor (v0.3.5 Lane 5 B5)
+if [ -x "$REPO_DIR/.venv/bin/python" ] && [ -f "$REPO_DIR/engine/tools/configure.py" ]; then
+  echo ""
+  echo "install.sh: Running advisory host environment check ..."
+  "$REPO_DIR/.venv/bin/python" "$REPO_DIR/engine/tools/configure.py" --check-env --config "$CONFIG_PATH" >/dev/null || true
+fi

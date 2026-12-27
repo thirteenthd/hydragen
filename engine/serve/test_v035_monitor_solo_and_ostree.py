@@ -691,5 +691,24 @@ class NewDoctorProbesTests(unittest.TestCase):
             self.assertEqual(set(found), {"gamescope", "kwin_wayland"})
 
 
+class InstallerDoctorAdvisoryTests(unittest.TestCase):
+    """B5: install.sh and update.sh run --check-env as non-fatal advice and skip it under --dry-run."""
+
+    def test_install_and_update_call_check_env_non_fatally(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        install_sh = (repo_root / "install.sh").read_text(encoding="utf-8")
+        update_sh = (repo_root / "update.sh").read_text(encoding="utf-8")
+
+        self.assertIn('--check-env --config "$CONFIG_PATH" >/dev/null || true', install_sh)
+        # --dry-run exits before the advisory doctor call at the end of install.sh.
+        self.assertLess(install_sh.index('if [ "$DRY_RUN" -eq 1 ]; then'), install_sh.index("--check-env"))
+
+        self.assertIn("run_env_doctor_advisory()", update_sh)
+        self.assertIn('[ "$DRY_RUN" -eq 0 ] || return 0', update_sh)
+        self.assertIn('[ -z "${HG_UPDATER_REEXEC:-}" ] || return 0', update_sh)
+        self.assertIn('--check-env --config "$cfg_arg" >/dev/null || true', update_sh)
+        self.assertGreaterEqual(update_sh.count('run_env_doctor_advisory '), 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
