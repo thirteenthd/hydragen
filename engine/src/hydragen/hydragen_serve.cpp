@@ -548,6 +548,18 @@ bool read_sve1_file(const std::string& path, int64_t n_embd, std::vector<VisionR
         }
         const size_t off = rows.size();
         const size_t cnt = (size_t) hdr[1] * (size_t) hdr[4];
+        // The float block has to fit in the bytes the file actually still has: a corrupt length is refused
+        // HERE, before a resize the disk could never fill.
+        const long pos = std::ftell(f);
+        std::fseek(f, 0, SEEK_END);
+        const long fsz = std::ftell(f);
+        std::fseek(f, pos, SEEK_SET);
+        if (pos < 0 || fsz < pos || cnt * sizeof(float) > (size_t) (fsz - pos)) {
+            err = "the embeddings file is short: record " + std::to_string((long long) recs.size() + 1) +
+                  " has fewer rows than its header declares";
+            ok = false;
+            break;
+        }
         rows.resize(off + cnt);
         if (std::fread(rows.data() + off, sizeof(float), cnt, f) != cnt) {
             err = "the embeddings file is short: record " + std::to_string((long long) recs.size() + 1) +
@@ -689,6 +701,15 @@ struct Slot {
         // §472 fix 3: the StateIOService adopt is attempted at most ONCE per request.  A failed adopt must not be
         // retried inside the same request's bulk/window loop - that retry cycle is the 26,385-iteration livelock.
         bool sio_adopt_attempted = false;
+    // v0.3.5 Lane 2: the vision read of a GENI / BGENI request, validated at admission by
+    // prepare_vision_request and read from there by the bulk pass (the spans vision_pos names, staged from
+    // vision_rows), the M-RoPE wiring (vision_mrope_delta) and the conversation cache (the digest per span).
+    // All empty on a GEN / BGEN / BCO line: the shipped pure-text path never touches these fields.
+    std::vector<VisionRecord> vision_recs;    // one SVE1 record per picture, in prompt order
+    std::vector<float> vision_rows;           // every record's rows, concatenated in the same order
+    std::vector<int64_t> vision_pos;          // prompt cell where record k's run of image pads starts
+    std::vector<uint64_t> vision_keys;        // the wrapper's img_keys, only when the list covers every picture
+    int64_t vision_mrope_delta = 0;           // sum of max(nx, ny) - n_tokens over the prompt's images
     };
 
 struct Engine {
@@ -711,6 +732,9 @@ struct Engine {
     GpuLoraAdapter lora;
     bool lora_on = false;
     std::vector<int64_t> eos_ids;
+    // v0.3.5 Lane 2: the id every image-pad run in a prompt is made of, resolved at boot (--vision only; -1 =
+    // no usable id known, and then every GENI / BGENI line is refused with that reason).
+    int64_t image_pad_id = -1;
     // telemetry
     int64_t windows = 0, rows_total = 0, requests = 0, refused = 0;
     double ms_window_sum = 0.0;
@@ -2926,6 +2950,13 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     for (int32_t h : r.basin_host) if (h >= 0) E.basin.release(h);
     r.basin_host.clear();
     r.basin_spilled = 0;
+    // v0.3.5 Lane 2: the picture read belongs to this request - the embeddings, the pad-run map, the keys and
+    // the M-RoPE advance leave with it and are never inherited by the conversation this slot runs next.
+    r.vision_recs.clear();
+    r.vision_rows.clear();
+    r.vision_pos.clear();
+    r.vision_keys.clear();
+    r.vision_mrope_delta = 0;
     if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }   // §343 M4-2
     r = Slot{};
     r.active = false;
@@ -3057,6 +3088,67 @@ static inline bool v2_wave_may_announce(int n_pend, int n_co_hold) {
     return n_pend > 0 && n_pend > n_co_hold;
 }
 
+// v0.3.5 Lane 2: the GENI / BGENI admission gate.  Everything a vision request must prove is proved HERE,
+// before a stream is bound, a page is claimed or a single embedding row is staged, and the answer is exactly
+// ONE terminator line (C10b): the refusal names what did not hold, nothing half-read stays on the slot, and
+// every refusal sentence is the pre-v2 engine's own (program/generate.cpp:17943, :17982, :17994-17996,
+// :18005-18006) so server.py sees the wording it already documents.  True = the picture read is on the slot:
+// vision_recs / vision_rows / vision_pos in prompt order, and the prompt's M-RoPE advance.
+static bool prepare_vision_request(Engine& E, Slot& r, const RequestLine& rq) {
+    auto refuse = [&](const std::string& why) {
+        // §349 (ruling 360): only a line with a reader is answered, and answered once.  A BGENI refusal
+        // carries the BGEN prefix the batch admission refusals use.
+        if (v2_line_may_reply(rq.co)) {
+            std::printf("ERR %s%s\n", rq.is_batch ? "BGEN: " : "", why.c_str());
+            std::fflush(stdout);
+            ++E.refused;
+        }
+        r.vision_recs.clear();
+        r.vision_rows.clear();
+        r.vision_pos.clear();
+        r.vision_keys.clear();
+        r.vision_mrope_delta = 0;
+        return false;
+    };
+    // The engine-level gate first: a GENI named at a binary that was not started with --vision is refused with
+    // the shipped sentence (generate.cpp:17943), which server.py:4694-4695 quotes back to the config author.
+    if (!E.o.vision) return refuse("this engine was started without --vision");
+    if (E.image_pad_id < 0 || E.image_pad_id >= E.rg.vocab_size)
+        return refuse("no usable image token id is known for this model");
+    std::string verr;
+    if (!read_sve1_file(rq.emb_path, E.rg.n_embd, r.vision_recs, r.vision_rows, verr)) return refuse(verr);
+    // #2228, the shipped law (generate.cpp:17987): the wrapper's per-picture key joins the cache digest only
+    // when the list covers every record exactly; anything else matches pictures by their embeddings, which is
+    // the law that existed before keys were invented.
+    if (rq.img_keys.size() == r.vision_recs.size()) r.vision_keys = rq.img_keys;
+    // Match the file's records against the prompt's runs of the image-pad id, in prompt order - the shipped
+    // walk at generate.cpp:17978-18006: every pad starts a run as long as a record is left to match it, the
+    // run must span the record's full row count, and a file that runs out first and a prompt that runs out
+    // first are both refusals with the shipped sentences.  Each accepted image advances M-RoPE by
+    // max(nx, ny) and consumes n_tokens cells, exactly the bulk pass's own delta law (bulk_prefill.cpp:2297).
+    const int64_t pad = E.image_pad_id;
+    const int64_t n = r.prompt_tokens;
+    size_t k = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (r.toks[(size_t) i] != (int32_t) pad) continue;
+        if (k >= r.vision_recs.size())
+            return refuse("the prompt has more images than the embeddings file");
+        const VisionRecord& im = r.vision_recs[k];
+        for (int64_t j = 0; j < im.n_tokens; ++j) {
+            if (i + j >= n || r.toks[(size_t) (i + j)] != (int32_t) pad)
+                return refuse("image " + std::to_string((long long) (k + 1)) + " has " +
+                              std::to_string((long long) im.n_tokens) + " rows but fewer <|image_pad|> tokens");
+        }
+        r.vision_pos.push_back(i);
+        r.vision_mrope_delta += std::max(im.nx, im.ny) - im.n_tokens;
+        i += im.n_tokens - 1;   // the loop's ++i lands on the first token after the run
+        ++k;
+    }
+    if (k != r.vision_recs.size()) return refuse("the embeddings file has more images than the prompt");
+    if (n > 0 && r.toks[(size_t) (n - 1)] == (int32_t) pad) return refuse("the prompt cannot end in an image");
+    return true;
+}
+
 bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     if (line == "QUIT" || line == "BYE") { g_stop_run = true; return false; }
     if (line == "STOP") {
@@ -3112,8 +3204,11 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             // staged there by BCO.  Same prompt: adopt the sampling keys and budget in place — the wave is
             // already reading (or has read) the prompt, and the decode loop takes over at the page boundary.
             // Different prompt: the pairing is broken; refuse rather than answer someone else's prompt.
+            // A vision follower never pairs either: server.py does not coalesce a request that carries
+            // pictures (server.py:2901, :3085), so a staged hold has no validated embeddings to hand over and
+            // a BGENI landing there takes the busy-slot refusal instead.
             Slot& ar = E.slots[(size_t) rq.slot];
-            if (ar.co_hold && !rq.co && ar.lora_id == req_lora_id && ar.prompt_tokens == (int64_t) rq.ids.size() &&
+            if (ar.co_hold && !rq.co && !rq.vision && ar.lora_id == req_lora_id && ar.prompt_tokens == (int64_t) rq.ids.size() &&
                 std::equal(rq.ids.begin(), rq.ids.end(), ar.toks.begin())) {
                 ar.co_hold = false;
                 ar.max_new = rq.max_new > 0 ? rq.max_new
@@ -3232,6 +3327,13 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
                         (long long) r.prompt_tokens, (long long) E.o.max_context);
             std::fflush(stdout);
         }
+        r = Slot{};
+        return true;
+    }
+    // v0.3.5 Lane 2: the GENI / BGENI gate, proved BEFORE a stream is bound or a page is claimed - a vision
+    // request is refused whole with one terminator line, or it enters the shipped read with its embeddings,
+    // pad-run map and M-RoPE advance on the slot.
+    if (rq.vision && !prepare_vision_request(E, r, rq)) {
         r = Slot{};
         return true;
     }
@@ -6204,6 +6306,47 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "ignored sampling keys (v2 core has no path for them): pen_from, penalty_repeat, "
                 "penalty_freq, penalty_presence, min_p, slot_read, hold\n");
     if (o.max_new_default > 0) std::fprintf(stderr, "max-new default: %lld cells\n", (long long) o.max_new_default);
+    // v0.3.5 Lane 2 (--vision): resolve the id every image-pad run in a prompt is made of.  The model names it
+    // <arch>.ple.image_token_id - the key llama-arch.cpp:316 defines, the split loader reads at
+    // src/split/src/model.cpp:1349 and the pre-v2 engine's PLE comment names at program/generate.cpp:15565.  A
+    // shard that does not carry the key falls back to the id that engine hardcodes for this family (248056),
+    // said out loud here; an id outside this model's vocabulary - or no id at all - leaves image_pad_id at -1,
+    // and every GENI / BGENI line is refused with that reason rather than guessed at.  With no --vision none
+    // of this runs and nothing else about the boot changes.
+    if (o.vision) {
+        // `mc` is the ModelCore::Config this boot loaded (hydragen_serve.cpp main): ModelCore keeps no public
+        // copy of the shard list, so the Config is where the shards to read the key from are named.
+        for (const std::string& sp : mc.native_shards) {
+            try {
+                const strata::GgufFile sf(sp);
+                const strata::MetaValue* arch = sf.get("general.architecture");
+                if (!arch || arch->type != strata::MetaType::STRING) continue;
+                const strata::MetaValue* v = sf.get(arch->s + ".ple.image_token_id");
+                if (v && v->is_num() && v->num() >= 0.0 && v->num() < (double) (1ll << 31)) {
+                    E.image_pad_id = (int64_t) v->num();
+                    break;
+                }
+            } catch (...) {
+                continue;   // a shard that will not parse is not the one to read a key from
+            }
+        }
+        if (E.image_pad_id < 0 && E.rg.vocab_size > 248056) {
+            E.image_pad_id = 248056;   // program/generate.cpp:15565 (kImagePad): the shipped fallback
+            std::fprintf(stderr, "hydragen serve: vision: no <arch>.ple.image_token_id in the model shard; "
+                                 "using the shipped image token id 248056\n");
+        }
+        if (E.image_pad_id < 0 || E.image_pad_id >= E.rg.vocab_size) {
+            std::fprintf(stderr, "hydragen serve: vision: no usable image token id for this model "
+                                 "(vocabulary %lld); every GENI / BGENI line will be refused\n",
+                         (long long) E.rg.vocab_size);
+            E.image_pad_id = -1;
+        } else {
+            std::fprintf(stderr, "hydragen serve: vision: image token id %lld; GENI / BGENI embeddings are "
+                                 "proved at admission and refused whole when they do not hold\n",
+                         (long long) E.image_pad_id);
+        }
+        std::fflush(stderr);
+    }
 
     // U7: the live tier's slot count, not the profile fill.  expert_tier_filled() reads the residents, so a
     // boot without --expert-profile (the shipped profile is cut for a different artifact and read_expert_profile
