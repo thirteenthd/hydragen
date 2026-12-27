@@ -517,5 +517,18 @@ class OstreeGamingHostTests(unittest.TestCase):
         self.assertEqual(report_clean["distro_ids"], ["ubuntu"])
 
 
+class InstallScriptOstreeTests(unittest.TestCase):
+    """B2: install.sh marks a newly created empty park dir +C (non-fatal) and prints distro-aware Python hints."""
+
+    def test_install_sh_chattr_and_distro_hints(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        text = (repo_root / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('chattr +C "$PARK_DIR" 2>/dev/null || true', text)
+        self.assertIn("PARK_DIR_NEW", text)
+        self.assertIn("rpm-ostree install python3-pip", text)
+        self.assertIn("dnf install python3 python3-pip", text)
+        self.assertIn("sudo apt install python3 python3-venv python3-pip", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

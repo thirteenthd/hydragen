@@ -945,7 +945,13 @@ for c in python3 python; do
   fi
 done
 if [ -z "$PY" ]; then
-  echo "install.sh: Python 3.10+ with venv and pip is required (e.g. sudo apt install python3 python3-venv python3-pip)." >&2
+  if [ -e /run/ostree-booted ] || command -v rpm-ostree >/dev/null 2>&1; then
+    echo "install.sh: Python 3.10+ with venv and pip is required (e.g. rpm-ostree install python3-pip; then reboot or apply-live)." >&2
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "install.sh: Python 3.10+ with venv and pip is required (e.g. sudo dnf install python3 python3-pip)." >&2
+  else
+    echo "install.sh: Python 3.10+ with venv and pip is required (e.g. sudo apt install python3 python3-venv python3-pip)." >&2
+  fi
   exit 1
 fi
 
@@ -974,7 +980,12 @@ if ! try_install_prebuilt "$REPO_DIR/.venv/bin/python"; then
 fi
 
 # ------------------------------------------------------------------ runtime dirs & config
+PARK_DIR_NEW=0
+[ -d "$PARK_DIR" ] || PARK_DIR_NEW=1
 mkdir -p "$LOG_DIR" "$PARK_DIR" "$MODEL_DIR"
+if [ "$PARK_DIR_NEW" -eq 1 ] && [ -d "$PARK_DIR" ] && [ -z "$(ls -A "$PARK_DIR" 2>/dev/null)" ]; then
+  chattr +C "$PARK_DIR" 2>/dev/null || true
+fi
 
 if [ -f "$CONFIG_PATH" ] && [ "$OVERWRITE_CONFIG" -eq 0 ]; then
   echo "install.sh: Preserving existing config $CONFIG_PATH (updating exe -> $BIN; pass --overwrite-config to regenerate)"
