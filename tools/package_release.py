@@ -43,7 +43,8 @@ install.ps1, update.sh, update.ps1), not from any report:
 - Bundled libraries are CUDA runtime shared libraries only, derived from the
   binary's own import table (PE import directory / ELF DT_NEEDED), never from a
   guessed list. Never bundled: libc, libstdc++, libgcc, the NVIDIA driver
-  (nvcuda.dll, nvml.dll, nvcudart*.dll, ...), the Visual C runtime, or UCRT -
+  (nvcuda.dll, nvml.dll, nvcudart*.dll, libcuda.so.1, libnvidia-*, ...), the
+  Visual C runtime, or UCRT -
   the archive assumes the target machine already has the driver and the VC
   runtime; a missing driver has to fail loudly, not be papered over.
 
@@ -171,6 +172,15 @@ SYSTEM_LINUX_PREFIXES = (
     "libdl.so", "ld-linux", "linux-vdso", "libcrypt", "libresolv", "libnsl",
     "libutil", "libanl", "libBrokenLocale", "libSegFault", "libuuid",
 )
+
+# Linux driver sonames: installed by the NVIDIA driver package, never
+# redistributable - the same law that keeps nvcuda.dll out of the Windows
+# archive.  hydragen_serve reaches the driver through libcudart and carries no
+# driver DT_NEEDED, but a binary that links the driver API directly does:
+# strata-vision's CUDA backend needs libcuda.so.1 outright.  These prefixes must
+# not swallow the redistributable toolkit libraries - libcudart.so.13 and
+# libcublasLt.so.13 start differently and still have to ship in the archive.
+DRIVER_LINUX_PREFIXES = ("libcuda.so", "libnvidia-", "libnvml")
 
 # Platform dynamic loaders probed in order by verify_linux_self_contained so
 # --inhibit-cache forces bundled libraries to resolve via DT_RUNPATH (never
@@ -586,9 +596,13 @@ def _classify_windows_import(name: str) -> str:
 
 
 def _classify_linux_import(name: str) -> str:
+    """host-system / host-driver / unexplained (unexplained = must come from the
+    CUDA toolkit, or the run fails)."""
     n = name.lower()
     if n.startswith(SYSTEM_LINUX_PREFIXES):
         return "host-system"
+    if n.startswith(DRIVER_LINUX_PREFIXES):
+        return "host-driver"
     return "unexplained"
 
 
@@ -669,7 +683,8 @@ def _resolve_bundled_library(lib: Path, toolkit_root: Path) -> Path:
 
 def resolve_linux_bundle(binary: Path, toolkit_root: Path) -> list[Path]:
     """The .so files the ELF's DT_NEEDED closure requires from the CUDA toolkit.
-    Host libraries (libc, libstdc++, libgcc, ...) are never bundled."""
+    Host libraries (libc, libstdc++, libgcc, the NVIDIA driver) are never
+    bundled."""
     lib_dirs = _toolkit_bin_dirs(toolkit_root, "linux-x86_64")
     bundle: dict[str, Path] = {}
     queue: list[Path] = [binary]

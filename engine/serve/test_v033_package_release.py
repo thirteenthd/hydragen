@@ -442,6 +442,37 @@ class PackagerUnitTests(unittest.TestCase):
                 PR.resolve_linux_bundle(binary, tk)
             self.assertIn("libmystery.so.1", str(ctx.exception))
 
+    def test_classify_linux_import_names_the_driver_class(self):
+        # The NVIDIA user-space driver is the host's, exactly as nvcuda.dll is on
+        # Windows; the redistributable toolkit libraries must stay unexplained so
+        # the archive keeps bundling them.
+        self.assertEqual(PR._classify_linux_import("libcuda.so.1"), "host-driver")
+        self.assertEqual(PR._classify_linux_import("libcuda.so"), "host-driver")
+        self.assertEqual(PR._classify_linux_import("libnvidia-ml.so.1"), "host-driver")
+        self.assertEqual(PR._classify_linux_import("libcudart.so.13"), "unexplained")
+        self.assertEqual(PR._classify_linux_import("libcublas.so.13"), "unexplained")
+        self.assertEqual(PR._classify_linux_import("libcublasLt.so.13"), "unexplained")
+        self.assertEqual(PR._classify_linux_import("libnvrtc.so.13"), "unexplained")
+        self.assertEqual(PR._classify_linux_import("libstdc++.so.6"), "host-system")
+
+    def test_resolve_linux_bundle_bundles_cuda_but_not_the_driver(self):
+        # strata-vision's CUDA backend carries a direct libcuda.so.1 DT_NEEDED
+        # that hydragen_serve does not.  The driver must be left to the host
+        # while the CUDA redistributables still ship in the archive.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tk = _make_toolkit(tmp)
+            (tk / "lib" / "libcudart.so.13").write_bytes(_build_synthetic_elf([]))
+            (tk / "lib" / "libcublas.so.13").write_bytes(
+                _build_synthetic_elf(["libc.so.6", "libcudart.so.13"]))
+            binary = tmp / "strata-vision"
+            binary.write_bytes(_build_synthetic_elf(
+                ["libcudart.so.13", "libcublas.so.13", "libcuda.so.1",
+                 "libstdc++.so.6", "libc.so.6"]))
+            bundle = PR.resolve_linux_bundle(binary, tk)
+            self.assertEqual([b.name for b in bundle],
+                             ["libcublas.so.13", "libcudart.so.13"])
+
     # -- end-to-end packaging (Windows path, offline) -----------------------------
 
     def test_windows_e2e_package_names_layout_and_manifest(self):
