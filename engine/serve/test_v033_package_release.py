@@ -1003,6 +1003,13 @@ class ReleaseWorkflowPinTests(unittest.TestCase):
         "import table",                                # the Windows proof
         "never bundled",                               # the library policy
         "exactly the assets that exist",               # the honesty law
+        # v0.3.5 (Lane 3 V4a/Lane 3b): the encoder contract. The tool gained a required
+        # second executable, two CLI flags and two BUILD_INFO.json fields; a doc that does
+        # not name them fails here, so the doc cannot lag the tool again.
+        "strata-vision",                               # the encoder the archive carries
+        "--vision-binary",                             # encoder in another build folder
+        "--no-vision-binary",                          # a partial build, on purpose
+        "vision_binary_md5", "vision_binary_sha256",   # its digests in BUILD_INFO.json
         "`0` — assets packaged",                       # exit codes as implemented
         "`2` — no built binary found",
         "`3` — the pre-publish gate failed",
@@ -1013,6 +1020,30 @@ class ReleaseWorkflowPinTests(unittest.TestCase):
         doc = (REPO_ROOT / "docs" / "RELEASE_WORKFLOW.md").read_text(encoding="utf-8")
         missing = [s for s in self.REQUIRED_STRINGS if s not in doc]
         self.assertEqual(missing, [], f"RELEASE_WORKFLOW.md is missing: {missing}")
+
+    def test_release_workflow_cannot_lag_the_tools_flags_and_build_info_fields(self):
+        """Derived from the tool, not from a hand-kept list: every CLI flag the packager
+        declares and every endorsed BUILD_INFO.json field it writes must be named in
+        docs/RELEASE_WORKFLOW.md. A new flag or field that lands in the tool without the
+        doc fails here."""
+        doc = (REPO_ROOT / "docs" / "RELEASE_WORKFLOW.md").read_text(encoding="utf-8")
+        source = (REPO_ROOT / "tools" / "package_release.py").read_text(encoding="utf-8")
+        flags = set(re.findall(r'add_argument\("--([a-z][a-z-]+)"', source))
+        # the pin is only real if it actually saw the two encoder flags
+        self.assertIn("vision-binary", flags)
+        self.assertIn("no-vision-binary", flags)
+        undocumented = sorted(f"--{f}" for f in flags if f"--{f}" not in doc)
+        self.assertEqual(undocumented, [],
+                         f"RELEASE_WORKFLOW.md does not document these tool flags: "
+                         f"{undocumented}")
+        agreed = [f for f in PR.BUILD_INFO_AGREED_FIELDS if f not in doc]
+        self.assertEqual(agreed, [],
+                         f"RELEASE_WORKFLOW.md does not name these BUILD_INFO.json "
+                         f"agreed fields: {agreed}")
+        extras = [f for f in PR.BUILD_INFO_EXTRA_FIELDS if f not in doc]
+        self.assertEqual(extras, [],
+                         f"RELEASE_WORKFLOW.md does not name these BUILD_INFO.json "
+                         f"endorsed extras: {extras}")
 
     def test_release_workflow_names_no_forbidden_host(self):
         doc = (REPO_ROOT / "docs" / "RELEASE_WORKFLOW.md").read_text(encoding="utf-8")
