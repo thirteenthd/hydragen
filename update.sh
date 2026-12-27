@@ -35,6 +35,8 @@ GGUF_ARG=""
 EXPERT_PROFILE_ARG=""
 MODEL_DIR_ARG=""
 GPU_ARG=""
+MMPROJ_ARG=""
+VISION_ARG=""
 
 usage() {
   cat <<'EOF'
@@ -54,6 +56,11 @@ Options:
   --expert-profile P  Optional STRP profile path for --reconfigure (validated)
   --model-dir DIR     Optional model dir override for --reconfigure --model
   --gpu INDEX         Optional GPU index override for --reconfigure
+  --mmproj PATH       Optional vision projector (mmproj) GGUF for --reconfigure; omit it and
+                      configure.py searches the model GGUF directory for an unambiguous *mmproj*.gguf
+  --vision MODE       auto | cpu | gpu | off for --reconfigure (default: auto - the encoder runs on
+                      the CPU on every VRAM tier, "gpu": false; only gpu asks it for VRAM; off removes
+                      the config's vision block and the encoder build)
   --force-rebuild     Rebuild hydragen_serve even if HEAD already matches target
   --no-restart        Do not restart hydragen.service after building/reconfiguring
   --dry-run           Print resolved target, prebuilt/build plan, and restart plan without mutating disk
@@ -74,6 +81,8 @@ while [ $# -gt 0 ]; do
     --expert-profile) EXPERT_PROFILE_ARG="${2:?--expert-profile requires a path}"; shift 2 ;;
     --model-dir) MODEL_DIR_ARG="${2:?--model-dir requires a directory}"; shift 2 ;;
     --gpu) GPU_ARG="${2:?--gpu requires an integer index}"; shift 2 ;;
+    --mmproj) MMPROJ_ARG="${2:?--mmproj requires a mmproj GGUF path}"; shift 2 ;;
+    --vision) VISION_ARG="${2:?--vision requires auto|cpu|gpu|off}"; shift 2 ;;
     --force-rebuild) FORCE_REBUILD=1; shift ;;
     --no-restart) NO_RESTART=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -82,6 +91,13 @@ while [ $# -gt 0 ]; do
     *) echo "update.sh: unknown argument: $1 (try --help)" >&2; exit 2 ;;
   esac
 done
+
+# --vision is forwarded to configure.py, which owns the posture; validating it here keeps a typo from
+# reaching Python as an argparse error mid-update.
+case "$VISION_ARG" in
+  ""|auto|cpu|gpu|off) ;;
+  *) echo "update.sh: --vision requires auto|cpu|gpu|off" >&2; exit 2 ;;
+esac
 
 [ -n "$CONFIG_PATH" ] || CONFIG_PATH="$REPO_DIR/hydragen.json"
 case "$CONFIG_PATH" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) CONFIG_PATH="$REPO_DIR/$CONFIG_PATH" ;; esac
@@ -159,6 +175,8 @@ if [ "$RECONFIGURE" -eq 1 ]; then
   [ -n "$EXPERT_PROFILE_ARG" ] && CFG_CMD+=(--expert-profile "$EXPERT_PROFILE_ARG")
   [ -n "$MODEL_DIR_ARG" ] && CFG_CMD+=(--model-dir "$MODEL_DIR_ARG")
   [ -n "$GPU_ARG" ] && CFG_CMD+=(--gpu "$GPU_ARG")
+  [ -n "$MMPROJ_ARG" ] && CFG_CMD+=(--mmproj "$MMPROJ_ARG")
+  [ -n "$VISION_ARG" ] && CFG_CMD+=(--vision "$VISION_ARG")
   [ "$DRY_RUN" -eq 1 ] && CFG_CMD+=(--dry-run)
   echo "update.sh: Reconfiguring $CONFIG_PATH (no rebuild) ..."
   "${CFG_CMD[@]}"
@@ -371,6 +389,14 @@ PYEOF
   return 0
 }
 
+# ------------------------------------------------------------------ stale systemd alias, before any exit
+# C4.3 banked polish: this scrub used to sit only AFTER the up-to-date short-circuit below (at the
+# --reconfigure, dry-run and post-build calls), so the common case - a no-op upgrade - printed "already
+# up to date" and left a pre-v0.3.4 Alias=strata.service line and its symlink in place.  It now runs on
+# every path that gets this far, including the short-circuit and the dry run; the --reconfigure path has
+# its own call because it exits before reaching here.
+clear_stale_strata_alias              # C4.3: scrub before the short-circuit, not only after it
+
 # ------------------------------------------------------------------ up-to-date short-circuit
 if [ "$CUR_SHA" = "$TARGET_SHA" ] && [ -x "$BIN" ] && [ "$FORCE_REBUILD" -eq 0 ]; then
   echo "HydraGen is already up to date at $TARGET_REF ($SHORT_SHA)"
@@ -444,6 +470,49 @@ CMAKE_BUILD_CMD=(
   "$REPO_DIR/.venv/bin/cmake" --build "$BUILD_DIR" --target hydragen_serve -j "$(nproc 2>/dev/null || echo 4)"
 )
 
+# ------------------------------------------------------------------ strata-vision (picture encoder) build
+# v0.3.5 Lane 4: a config's "vision" block names strata-vision beside hydragen_serve, so a tree built
+# from source has to produce the encoder too.  engine/tools/vision is its own CMake project; it is
+# configured with the CUDA architecture this build already carries and the portable (AVX2 baseline)
+# default, and its bin/strata-vision is copied beside the engine binary.  A failure here is reported and
+# is not fatal: the engine serves text without an encoder, and configure.py writes the vision block only
+# when the encoder is actually present beside the binary.
+build_strata_vision() {
+  local vision_src="$REPO_DIR/engine/tools/vision"
+  local vision_build="$REPO_DIR/build-vision"
+  if [ "$VISION_ARG" = "off" ]; then
+    echo "update.sh: --vision off: not building strata-vision."
+    return 0
+  fi
+  if [ ! -f "$vision_src/CMakeLists.txt" ]; then
+    echo "update.sh: no engine/tools/vision in this tree; the encoder is not built." >&2
+    return 0
+  fi
+  echo "update.sh: Configuring and building strata-vision (CUDA arch=$ARCH) ..."
+  if ! "$REPO_DIR/.venv/bin/cmake" -S "$vision_src" -B "$vision_build" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_VISION_CUDA=ON \
+      -DSTRATA_PORTABLE=ON \
+      "-DCMAKE_CUDA_ARCHITECTURES=$ARCH" \
+      "-DCMAKE_CUDA_COMPILER=$NVCC_PATH" \
+      "-DCMAKE_MAKE_PROGRAM=$REPO_DIR/.venv/bin/ninja"; then
+    echo "update.sh: strata-vision configure failed; the engine serves text without the encoder." >&2
+    return 0
+  fi
+  if ! "$REPO_DIR/.venv/bin/cmake" --build "$vision_build" --target strata-vision -j "$(nproc 2>/dev/null || echo 4)"; then
+    echo "update.sh: strata-vision build failed; the engine serves text without the encoder." >&2
+    return 0
+  fi
+  if [ -f "$vision_build/bin/strata-vision" ]; then
+    cp -f "$vision_build/bin/strata-vision" "$BUILD_DIR/strata-vision"
+    chmod +x "$BUILD_DIR/strata-vision"
+    echo "update.sh: Built $BUILD_DIR/strata-vision."
+  else
+    echo "update.sh: strata-vision built but $vision_build/bin/strata-vision is missing." >&2
+  fi
+  return 0
+}
+
 # ------------------------------------------------------------------ dry-run exit
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "=== DRY RUN (no git checkout, no build, no service restart) ==="
@@ -465,7 +534,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "CMake build:"
   printf '  %q' "${CMAKE_BUILD_CMD[@]}"; echo
   echo "Service active: $SVC_ACTIVE (would_restart=$(( SVC_ACTIVE == 1 && NO_RESTART == 0 ? 1 : 0 )))"
-  clear_stale_strata_alias              # C4.3: the dry run must show the alias scrub a real run would do
   exit 0
 fi
 
@@ -480,6 +548,15 @@ if [ "$TARGET_KIND" = "main" ]; then
   fi
 else
   git checkout --detach "$TARGET_REF"
+fi
+
+# C4.3 banked polish: the checkout above just replaced update.sh with the target release's own copy.
+# Remember that HEAD advanced, so the end of this run can hand the rest of the hygiene to that copy.
+NEW_SHA="$(git rev-parse HEAD)"
+if [ "$NEW_SHA" != "$CUR_SHA" ]; then
+  HEAD_ADVANCED=1
+else
+  HEAD_ADVANCED=0
 fi
 
 # ------------------------------------------------------------------ .venv update
@@ -508,9 +585,20 @@ if ! try_update_prebuilt "$REPO_DIR/.venv/bin/python"; then
   "${CMAKE_BUILD_CMD[@]}"
   [ -x "$BIN" ] || { echo "update.sh: build completed but $BIN is missing" >&2; exit 1; }
   echo "update.sh: Built $BIN successfully."
+  build_strata_vision
 fi
 
-clear_stale_strata_alias              # C4.3: a normal upgrade must scrub the pre-v0.3.4 alias too, not just --reconfigure
+# C4.3 banked polish: HEAD just advanced, so the script that got here is the previous release's copy of
+# update.sh.  Re-run the checked-out copy exactly once: its alias scrub now sits before its up-to-date
+# short-circuit, so this pass does the post-checkout unit hygiene against the new script and returns
+# without a second build and without a second --reconfigure.  HG_UPDATER_REEXEC=1 is what keeps it to one
+# pass; --skip-fetch and --no-restart keep it from fetching again or restarting the service this run is
+# about to restart and health-gate below.
+if [ "$HEAD_ADVANCED" -eq 1 ] && [ -z "${HG_UPDATER_REEXEC:-}" ] && [ -x "$REPO_DIR/update.sh" ]; then
+  echo "update.sh: Re-running the checked-out update.sh once for post-checkout unit hygiene ..."
+  HG_UPDATER_REEXEC=1 "$REPO_DIR/update.sh" --skip-fetch --no-restart || \
+    echo "update.sh: the hygiene pass reported a problem; the upgrade result stands." >&2
+fi
 
 # ------------------------------------------------------------------ atomic restart & /health gate
 if [ "$SVC_ACTIVE" -eq 1 ] && [ "$NO_RESTART" -eq 0 ]; then

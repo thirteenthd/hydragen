@@ -28,6 +28,9 @@ param(
   [string]$ExpertProfile = "",
   [string]$ModelDir = "",
   [string]$Gpu = "",
+  [string]$Mmproj = "",
+  [ValidateSet("auto", "cpu", "gpu", "off", "")]
+  [string]$Vision = "",
   [switch]$ForceRebuild,
   [switch]$NoRestart,
   [switch]$DryRun,
@@ -89,6 +92,8 @@ if ($Reconfigure) {
   if ($ExpertProfile) { $cfgArgs += @("--expert-profile", $ExpertProfile) }
   if ($ModelDir) { $cfgArgs += @("--model-dir", $ModelDir) }
   if ($Gpu -ne "") { $cfgArgs += @("--gpu", $Gpu) }
+  if ($Mmproj) { $cfgArgs += @("--mmproj", $Mmproj) }
+  if ($Vision) { $cfgArgs += @("--vision", $Vision) }
   if ($DryRun) { $cfgArgs += "--dry-run" }
   Write-Host "update.ps1: Reconfiguring $ConfigPath (no rebuild) ..."
   & $CfgPy @cfgArgs
@@ -391,6 +396,49 @@ $CmakeBuildArgs = @(
   "--parallel", "$(([Environment]::ProcessorCount))"
 )
 
+# ------------------------------------------------------------------ strata-vision (picture encoder) build
+# v0.3.5 Lane 4: a config's "vision" block names strata-vision.exe beside hydragen_serve.exe, so a tree
+# built from source has to produce the encoder too.  engine\tools\vision is its own CMake project; it is
+# configured with the CUDA architecture this build already carries and the portable (AVX2 baseline)
+# default, and its bin\strata-vision.exe is copied beside the engine binary.  A failure here is reported
+# and is not fatal: the engine serves text without an encoder.
+function Build-StrataVision {
+  if ($Vision -eq "off") {
+    Write-Host "update.ps1: -Vision off: not building strata-vision."
+    return
+  }
+  $visionSrc = Join-Path $RepoDir "engine\tools\vision"
+  if (-not (Test-Path (Join-Path $visionSrc "CMakeLists.txt"))) {
+    Write-Host "update.ps1: no engine\tools\vision in this tree; the encoder is not built."
+    return
+  }
+  $visionBuild = Join-Path $RepoDir "build-vision"
+  Write-Host "update.ps1: Configuring and building strata-vision (CUDA arch=$Arch) ..."
+  & $VenvCmake -S $visionSrc -B $visionBuild -G Ninja `
+    "-DCMAKE_BUILD_TYPE=Release" `
+    "-DSTRATA_VISION_CUDA=ON" `
+    "-DSTRATA_PORTABLE=ON" `
+    "-DCMAKE_CUDA_ARCHITECTURES=$Arch" `
+    "-DCMAKE_CUDA_COMPILER=$NvccPath" `
+    "-DCMAKE_MAKE_PROGRAM=$VenvNinja"
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "update.ps1: strata-vision configure failed; the engine serves text without the encoder."
+    return
+  }
+  & $VenvCmake --build $visionBuild --target strata-vision --parallel "$(([Environment]::ProcessorCount))"
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "update.ps1: strata-vision build failed; the engine serves text without the encoder."
+    return
+  }
+  $visionBin = Join-Path $visionBuild "bin\strata-vision.exe"
+  if (Test-Path $visionBin) {
+    Copy-Item -Force $visionBin (Join-Path $BuildDir "strata-vision.exe")
+    Write-Host "update.ps1: Built $(Join-Path $BuildDir 'strata-vision.exe')."
+  } else {
+    Write-Host "update.ps1: strata-vision built but $visionBin is missing."
+  }
+}
+
 # ------------------------------------------------------------------ dry-run exit
 if ($DryRun) {
   Write-Host "=== DRY RUN (no git checkout, no build) ==="
@@ -464,6 +512,7 @@ if (-not (Update-PrebuiltRelease)) {
   & $VenvCmake @CmakeBuildArgs
   if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: CMake build failed" }
   if (-not (Test-Path $BinPath)) { Write-Error "update.ps1: build completed but $BinPath is missing" }
+  Build-StrataVision
 }
 
 Write-Host "update.ps1: Update complete at $TargetRef ($ShortSha) -> $BinPath"
