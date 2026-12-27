@@ -98,6 +98,11 @@ def main():
     fixtures(args.output, width)
     env = child_env(cfg)
     env['STRATA_STATE_HASH'] = '1'
+    # These state hashes are only comparable if the same chunk runs on the same device every time.  A
+    # config may carry a self-tuning CPU/GPU prompt share (STRATA_PREFILL_CPU_SHARE=auto re-measures and
+    # re-chooses the share while it serves), and then a recomputed request does not hash like itself.
+    # 0 = share off, the byte-stable path (engine/src/prefill/prefill.cpp).
+    env['STRATA_PREFILL_CPU_SHARE'] = '0'
     results = {'engine_info': {}}
     for label, budget in [('baseline', 0), ('candidate', 8192)]:
         log = args.output / (label + '.log')

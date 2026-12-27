@@ -187,6 +187,9 @@ def main():
     a.output.mkdir(mode=0o700, parents=False, exist_ok=False)
     env = child_env(cfg)
     env['STRATA_STATE_HASH'] = '1'
+    # Same law as conversation_cache_isolation.py: a self-tuning CPU/GPU prompt share makes a recomputed
+    # request hash differently from itself, so the share is pinned off before hashes are compared.
+    env['STRATA_PREFILL_CPU_SHARE'] = '0'
     results = {'engine_info': {}}
     for label, budget in [('baseline', 0), ('candidate', a.cache_mib)]:
         log = a.output / f'{label}.log'
