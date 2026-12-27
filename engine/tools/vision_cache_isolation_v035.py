@@ -1,7 +1,7 @@
 """v0.3.5 Phase 2 gate: image cache and M-RoPE isolation over the v2 serve protocol.
 
 Synthetic SVE1 records - the encoder's own container, written here with struct - exercise the vision read of
-`hydragen_serve --vision` with no image encoder in the loop.  Six checks are made, and nothing else is claimed:
+`hydragen_serve --vision` with no image encoder in the loop.  Seven checks are made, and nothing else is claimed:
 
   1. a picture answers, and the same picture again answers identically;
   2. the repeat reports a warm reuse (held state adopted, not recomputed);
@@ -9,9 +9,11 @@ Synthetic SVE1 records - the encoder's own container, written here with struct -
   4. the SAME rows laid out on a different grid (2x2 against 1x4) are admitted, read and answered without
      refusal.  The token divergence is reported as an observation only: the wire carries no position field, so
      the M-RoPE geometry law is pinned in the offline unit replica instead;
-  5. a pure-text prompt reads the same before and after the picture traffic - the picture's rotary advance did
+  5. a pure-text prompt repeats identically with no picture traffic in between - the control that says whether a
+     repeat drifts at all in this posture;
+  6. that same text prompt reads the same before and after the picture traffic - the picture's rotary advance did
      not leak into the next stream;
-  6. every request is answered once: no ERR line, no empty stream.
+  7. every request is answered once: no ERR line, no empty stream.
 
 Dry-run by default.  `--run` starts a real engine, loads a real pack and needs the GPU window.  This gate validates
 cache and position correctness; it says nothing about vision quality - that is the end-to-end leg over the HTTP
@@ -86,7 +88,10 @@ def sample(engine: StrataEngine, ids: list[int], embeddings: str | None, want: i
         got.append(int(tok))
         if len(got) >= want:
             break
-    return got, int(getattr(engine, 'reused', 0) or 0), engine.last_err
+    # A solo GEN reports its reuse in DONE field 8 (server.py:_parse_done), not on the batch-only
+    # `reused` attribute; reading the attribute alone reports 0 for every solo request.
+    done = engine.last or {}
+    return got, int(done.get('reused', getattr(engine, 'reused', 0)) or 0), engine.last_err
 
 
 def main() -> int:
@@ -151,6 +156,12 @@ def main() -> int:
         print(('PASS ' if condition else 'FAIL ') + name + ': ' + detail, flush=True)
 
     text_before, _, err_t0 = sample(engine, text, None, args.tokens, greedy)
+    text_mid, reused_mid, _ = sample(engine, text, None, args.tokens, greedy)
+    msame = sum(1 for x, y in zip(text_before, text_mid) if x == y)
+    check('the same text prompt repeats identically with no picture traffic in between',
+          len(text_before) >= args.tokens and len(text_mid) >= args.tokens and text_before == text_mid,
+          f'{msame}/{args.tokens} tokens match, reused={reused_mid}; this is the control for the '
+          f'before/after check below - if it fails here, a repeat drifts with no picture involved')
     first, _, err_a = sample(engine, picture, str(a_file), args.tokens, greedy)
     check('a picture request is answered', len(first) >= args.tokens and err_a is None,
           f'{len(first)} tokens, err={err_a!r}')
