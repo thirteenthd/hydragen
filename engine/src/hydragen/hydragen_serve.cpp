@@ -2228,6 +2228,62 @@ static bool v2_sio_restore_fundable(Engine& E, const StateIOService::Restore& rs
     return v2_sio_restore_fundable_bytes(need, ps.free_chunks * ps.chunk_bytes, (int64_t)(dfree >> 20));
 }
 
+// ------------------------------------------------------------------ v0.3.5 Lane 2 (V2-5): the M-RoPE advance, armed
+// The bulk pass LEAVES the rotary advance of the images a chunk completes on the stream context
+// (bulk_prefill.cpp:2297-2300: max(t, max(h, w)) - t*h*w per completed image, the mtmd law, <= 0), and the window
+// path READS that value back off the same context (composition.hpp:674-682: every staged position is
+// `cell + mrope_delta`).  The two lanes that zero it - bind_stream, which hands a fresh slot a 0
+// (composition.cpp:994/:1186), and load_state, which zeroes the stream it re-seeded (composition.cpp:4809) -
+// therefore have to be followed by a re-arm, or the cells behind a picture continue at their cell index instead
+// of at the mtmd position the picture's grid left.  The serve lane is the authority for what the delta IS at a
+// cell: it owns the validated prompt (vision_recs / vision_pos), so the subtotal below recomputes the advance of
+// every image the prompt has ALREADY completed at that cell and arms it - a value the bulk pass re-reads at each
+// chunk start, so a chunked prompt, a re-armed prompt and a prefix-adopted prompt all start every chunk at the
+// same position the prompt says.  A chunk that starts at cell 0 has no completed image to count, so a vision
+// prompt always begins its first chunk at delta 0 - the law bulk_prefill.cpp:2041 refuses any other posture for.
+// A pure-text slot has no records: the subtotal is 0, arm_vision_mrope returns at its first line, and a
+// GEN / BGEN / BCO request never touches these calls - the shipped path.
+
+static int64_t vision_mrope_subtotal(const Slot& r, int64_t pos) {
+    int64_t d = 0;
+    for (size_t k = 0; k < r.vision_recs.size(); ++k) {
+        const VisionRecord& im = r.vision_recs[k];
+        if (im.n_tokens <= 0) continue;
+        // Complete means its last patch sits at cell vision_pos[k] + n_tokens - 1, strictly behind this cell.
+        // The mtmd law with this lane's grid reading (t, h, w) = (1, ny, nx): see build_chunk_vision below and
+        // program/generate.cpp:18003 (p += max(nx, ny) after an image's pad run), the same advance in both.
+        if (r.vision_pos[k] + im.n_tokens <= pos)
+            d += std::max<int64_t>(1, std::max(im.nx, im.ny)) - im.n_tokens;   // <= 0: the mtmd sign, always
+    }
+    return d;
+}
+
+// Hand the drafter the value the hook now holds.  The drafter stages its own h_pos rows with its OWN copy
+// (mtp_adapter.cpp:1661, :2117, :2183: rotary = cell + mrope_delta), and bind_stream, invalidate_stream,
+// invalidate_all and begin_turn each zero it (mtp_adapter.cpp:1667/:1684/:1697/:1734/:1758); the hook, which the
+// bulk pass writes as it goes, is the authority.  An unbound drafter stream is a deliberate no-op there.
+static void sync_drafter_mrope(Engine& E, Slot& r) {
+    if (r.vision_recs.empty() || !E.draft_on || !E.drafter) return;
+    E.drafter->set_stream_mrope_delta(r.id, E.hook.stream_mrope_delta(r.id));
+}
+
+// ... for every live vision slot, after an event that reset the drafter's whole ring epoch.
+static void sync_drafter_mrope_all(Engine& E) {
+    if (!E.draft_on || !E.drafter) return;
+    for (auto& r : E.slots)
+        if (r.active && !r.vision_recs.empty())
+            E.drafter->set_stream_mrope_delta(r.id, E.hook.stream_mrope_delta(r.id));
+}
+
+// Re-arm this stream's shift to the prompt's value at r.pos (idempotent: it equals what the bulk pass already
+// accumulated whenever nothing reset it), then sync the drafter.  Called before every bulk chunk and after every
+// state load the serve lane performs.
+static void arm_vision_mrope(Engine& E, Slot& r) {
+    if (r.vision_recs.empty()) return;   // pure text: no hook write, no drafter write, the shipped line
+    E.hook.set_stream_mrope_delta(r.id, vision_mrope_subtotal(r, r.pos));
+    sync_drafter_mrope(E, r);
+}
+
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
 // §352 M2-A: the off-lane adoption path.  The VRAM radix found nothing adoptable - the conversation's pages
 // were evicted and/or its checkpoint spilled - but the StateIOService's host RAM tier (or --park disk tier)
@@ -2541,6 +2597,10 @@ bool state_io_adopt(Engine& E, Slot& r) {
     }
     r.pos = rs.pos_next;
     r.adopted_cells = r.pos;
+    // v0.3.5 Lane 2 (V2-5): load_state zeroed the stream's rotary shift (composition.cpp:4809).  A restored
+    // boundary that sits behind a picture must re-arm it before anything stages the cells behind it.  A restored
+    // boundary of a text prompt has no records and keeps the shipped line.
+    arm_vision_mrope(E, r);
     if (prefix_fix()) r.adopted_key = 0;   // no VRAM ckpt entry backs this boundary; the LRU has nothing to price
     r.ckpt_keep = 0;
     ++E.prefix_hits;
@@ -3690,6 +3750,11 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     }
     while (r.pos < boundary) {
         const int64_t pos = r.pos;
+        // v0.3.5 Lane 2 (V2-5): the pass reads the stream's carried rotary shift when it stages this chunk's
+        // cells (bulk_prefill.cpp:2232) and adds to it for the images this chunk completes (:2297-2300).  Arm it
+        // to the prompt's value HERE first: idempotent after a chunk that already accumulated it, a re-arm after
+        // bind_stream or a state load, and 0 for the first chunk - cell 0 carries nothing (bulk_prefill.cpp:2041).
+        arm_vision_mrope(E, r);
         int64_t take = std::min<int64_t>(max_chunk, boundary - pos);
         // §336-C2 (2): the chunk that ends at the boundary also carries the prompt's last `rem` cells, so it has
         // to fit the pass.  It normally does, because bulk_open was asked for `need + pt + rem` rows and the
@@ -3914,6 +3979,10 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         r.pr_ck += E.ck_save_ms - pr_ck0;
         r.pr_bulk_tok += r.pos - pr_pos0;
     }
+    // v0.3.5 Lane 2 (V2-5): the pass left this stream's rotary advance on the hook's stream context; the drafter
+    // stages its rows with a copy of it that begin_turn / invalidate zeroed.  Sync it before the first draft round
+    // feeds the prompt's taps (df_draft below), so the tap rows the bulk pass captured land at the mtmd positions.
+    sync_drafter_mrope(E, r);
     return true;
 }
 
@@ -4022,6 +4091,9 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
             co_vision_err(E.err);
             return false;
         }
+        // v0.3.5 Lane 2 (V2-5): this segment's chunk starts at r.pos; arm the stream's carried rotary shift to
+        // the prompt's value there before the pass stages the segment's cells (see run_bulk_prefill_slot above).
+        arm_vision_mrope(E, r);
     }
     for (size_t i = 0; i < chunk.size(); ++i) {
         Slot& r = *chunk[i];
@@ -4102,6 +4174,9 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
     for (size_t i = 0; i < chunk.size(); ++i) {
         Slot& r = *chunk[i];
         const int64_t pos = r.pos, take = takes[i];
+        // v0.3.5 Lane 2 (V2-5): the wave left every segment's rotary advance on its stream context; hand the
+        // drafter the copy it stages its own rows with (see run_bulk_prefill_slot's tail).
+        sync_drafter_mrope(E, r);
         // §337 (1), caller-side note: the pass wrote indexer block keys into the arena; the dense copy the
         // window path reads is re-gathered on the next window.
         E.hook.invalidate_indexer(r.id);
@@ -4412,6 +4487,9 @@ void df_begin(Engine& E, Slot& r, int ring = 0) {
     if (E.drafter->begin_turn(r.id, r.toks.data(), r.prompt_tokens, ring)) {
         if (E.specpilot && ring != 0) ++E.sp_ring_adopts;
     }
+    // v0.3.5 Lane 2 (V2-5): begin_turn adopted the shared prefix or re-seeded the ring, and either way it reset
+    // the drafter's copy of the stream's rotary shift (mtp_adapter.cpp:1734/:1758).  The hook is the authority.
+    sync_drafter_mrope(E, r);
     r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
     if (E.specpilot && ring != 0) E.drafter->set_ring_owner(ring, r.id);
 }
@@ -4425,6 +4503,10 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     const TapSpec ts = E.drafter->taps();
     const bool token_only = ts.token_only();
     if (r.df_taps_ready) {
+        // v0.3.5 Lane 2 (V2-5): the prompt-tap rows the bulk pass captured run through the picture cells, and
+        // the drafter stages them with its own copy of the stream's rotary shift (mtp_adapter.cpp:2117) that
+        // begin_turn above re-seeded at 0.  Hand it the hook's value before the feed.
+        sync_drafter_mrope(E, r);
         if (!token_only) {
             if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) return 0;
             std::string ferr;
@@ -4785,6 +4867,8 @@ int run_spec_window_multi(Engine& E) {
         const int ring = E.sp_rings.assign(r.id, E.sp_ring_round);
         if (!r.df_started) df_begin(E, r, ring);
         if (r.df_taps_ready) {
+            // v0.3.5 Lane 2 (V2-5): same law as in df_draft's prompt-tap feed.
+            sync_drafter_mrope(E, r);
             if (!token_only) {
                 if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { E.err = "ex sync before tap feed"; return -1; }
                 std::string ferr;
@@ -5360,6 +5444,9 @@ bool run_window(Engine& E) {
             for (auto& r : E.slots) {
                 r.df_started = false; r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
             }
+            // v0.3.5 Lane 2 (V2-5): invalidate_all zeroed every drafter stream's rotary shift
+            // (mtp_adapter.cpp:1697); re-hand it from the hook, which the bulk pass left at the prompt's value.
+            sync_drafter_mrope_all(E);
         }
         if (E.df_inflight && E.drafter) {
             int32_t d[8]; float p[8]; std::string derr;
