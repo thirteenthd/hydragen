@@ -6,7 +6,7 @@ class Linux dedicated server running an IQ3_XXS-class 100B model keeps the
 engine's own ``arena`` posture instead of a hybrid host-expert override),
 hardware/policy helpers, STRP validation, model-switching ``--reconfigure``,
 ``--verify`` health + 16-token chat completion smoke check, and the v0.3.4 C9
-host-environment doctor (``--check-env`` / ``--doctor``): five advisory probes over
+host-environment doctor (``--check-env`` / ``--doctor``): seven advisory probes over
 the host the engine boots on, each one degrading to "no warning" when the tool or
 ``/proc`` path it needs is absent, remediation in every warning, exit 0 always.
 
@@ -95,6 +95,17 @@ MANAGED_ENV_KEYS = (
     LEGACY_ARENA_PIN_GIB_ENV_KEY,
 )
 SPECPILOT_ENV_KEY = "HG_SPECPILOT"
+
+# v0.3.5 Lane 4: the picture-encoder (vision) posture.  configure.py writes the config's
+# "vision" block and the bare "--vision" engine arg; engine/serve/server.py starts the encoder
+# named in "exe" with "--mmproj <mmproj> --model <model>", and only a block whose "gpu" is true
+# asks that encoder for GPU VRAM.  The encoder keeps the name the serve side looks up
+# (engine/strata_control/vision_reader.py CPU_READER = "strata-vision"), so it is never renamed.
+VALID_VISION_MODES = ("auto", "cpu", "gpu", "off")
+VISION_ARG_FLAG = "--vision"
+VISION_ENCODER_NAME = "strata-vision"
+VISION_ENCODER_NAME_WIN = "strata-vision.exe"
+_MMPROJ_GGUF_RE = re.compile(r".*mmproj.*\.gguf$", re.IGNORECASE)
 
 _SPLIT_GGUF_RE = re.compile(r"^(?P<prefix>.+)-(?P<idx>\d+)-of-(?P<total>\d+)\.gguf$", re.IGNORECASE)
 
@@ -276,6 +287,144 @@ def compute_vram_reserve_mib(
     return 1536
 
 
+# --- v0.3.5 Lane 5 (B1): ostree gaming / immutable image hosts ------------------------
+#
+# Immutable ostree gaming images (Universal Blue / SteamOS / Fedora Kinoite / Silverblue) keep the OS on a
+# read-only /sysroot commit while everything the engine writes - model, logs, the park tier - sits on the
+# ordinary filesystem underneath it (often btrfs; the doctor's btrfs_park_cow probe reads the same fact).
+# These are also the Linux hosts most likely to serve while a gamescope or desktop compositor is on screen.
+# That combination is the one HG_PARK_PAGECACHE_ISOLATION was built for (engine/include/hydragen/hg_env.hpp:191:
+# Linux only, default OFF, releases a park artifact's page-cache pages once its write is flushed and synced),
+# and docs/TUNING.md already names that knob as the remediation for swap pressure on a pinned host.
+# configure.py detects the class from generic markers only (/run/ostree-booted, OSTREE_VERSION in
+# /etc/os-release, and generic ID/ID_LIKE/CPE_NAME/VARIANT_ID tokens) and arms HG_PARK_PAGECACHE_ISOLATION=1
+# on those hosts only.  The key is deliberately not a managed key, so an entry the operator wrote survives a
+# reconfigure and configure.py never removes it.
+OSTREE_DISTRO_IDS = ("universal-blue", "ublue", "steamos", "deck", "kinoite", "silverblue")
+PARK_PAGECACHE_ISOLATION_ENV_KEY = "HG_PARK_PAGECACHE_ISOLATION"
+OS_RELEASE_PATH = "/etc/os-release"
+OSTREE_BOOTED_PATH = "/run/ostree-booted"
+_OS_RELEASE_TOKEN_KEYS = ("ID", "ID_LIKE", "CPE_NAME", "VARIANT_ID")
+_OS_RELEASE_TOKEN_SPLIT_RE = re.compile(r"[\s:/]+")
+
+
+def _parse_os_release_fields(text: str | None) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` entries from an ``/etc/os-release`` text into uppercased keys."""
+    if not text:
+        return {}
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        name, sep, raw = stripped.partition("=")
+        if not sep:
+            continue
+        fields[name.strip().upper()] = raw.strip().strip('"').strip("'")
+    return fields
+
+
+def parse_os_release_ids(text: str | None) -> tuple[str, ...]:
+    """Lowercased tokens from ``ID``, ``ID_LIKE``, ``CPE_NAME``, and ``VARIANT_ID`` in ``/etc/os-release``.
+
+    Tokens split on whitespace, ``:``, and ``/`` so values like ``CPE_NAME="cpe:/o:universal-blue:desktop:41"``
+    keep ``universal-blue`` intact while exposing each field.  An empty or unreadable text gives ``()``.
+    """
+    fields = _parse_os_release_fields(text)
+    if not fields:
+        return ()
+    tokens: list[str] = []
+    for key in _OS_RELEASE_TOKEN_KEYS:
+        value = fields.get(key, "")
+        if not value:
+            continue
+        for token in _OS_RELEASE_TOKEN_SPLIT_RE.split(value):
+            token = token.strip().lower()
+            if token and token not in tokens:
+                tokens.append(token)
+    return tuple(tokens)
+
+
+def os_release_has_ostree_version(text: str | None) -> bool:
+    """True when an ``/etc/os-release`` text declares a non-empty ``OSTREE_VERSION`` field."""
+    return bool(_parse_os_release_fields(text).get("OSTREE_VERSION"))
+
+
+def detect_ostree_booted(ostree_booted: bool | None = None) -> bool:
+    """True when running on a Linux host booted from ostree (``/run/ostree-booted`` exists)."""
+    if ostree_booted is not None:
+        return bool(ostree_booted)
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return Path(OSTREE_BOOTED_PATH).exists()
+    except OSError:
+        return False
+
+
+def detect_distro_ids(text: str | None = None) -> tuple[str, ...]:
+    """The running host's os-release tokens: ``()`` off Linux or when the file is unreadable.
+
+    Injectable: pass the file's text and nothing is read from disk.
+    """
+    if text is None:
+        if not sys.platform.startswith("linux"):
+            return ()
+        text = _doctor_read_text(OS_RELEASE_PATH)
+    return parse_os_release_ids(text)
+
+
+def is_ostree_gaming_host(
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
+) -> bool:
+    """True when generic host markers identify an ostree gaming or immutable image."""
+    any_injected = (
+        distro_ids is not None
+        or ostree_booted is not None
+        or os_release_text is not None
+    )
+    if ostree_booted is True:
+        return True
+    if ostree_booted is None and not any_injected and detect_ostree_booted():
+        return True
+    raw_text = os_release_text
+    if raw_text is None and not any_injected and sys.platform.startswith("linux"):
+        raw_text = _doctor_read_text(OS_RELEASE_PATH)
+    if raw_text is not None and os_release_has_ostree_version(raw_text):
+        return True
+    if distro_ids is not None:
+        tokens = distro_ids
+    elif raw_text is not None:
+        tokens = parse_os_release_ids(raw_text)
+    else:
+        tokens = ()
+    return any(str(token).strip().lower() in OSTREE_DISTRO_IDS for token in tokens)
+
+
+def should_arm_park_pagecache_isolation(
+    platform_name: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
+) -> bool:
+    """True when this host earns ``HG_PARK_PAGECACHE_ISOLATION=1``: Linux on an ostree gaming / immutable image.
+
+    Both halves are needed.  The knob is read by the Linux engine only (hg_env.hpp), so a Windows config is
+    never armed even if injected tokens name an immutable Linux image; and non-ostree Linux servers keep the
+    existing default.  Passing any of ``distro_ids``, ``ostree_booted``, or ``os_release_text`` keeps the
+    decision off the real host filesystem.
+    """
+    if _current_platform(platform_name) != "linux":
+        return False
+    return is_ostree_gaming_host(
+        distro_ids=distro_ids,
+        ostree_booted=ostree_booted,
+        os_release_text=os_release_text,
+    )
+
+
 def validate_expert_profile(path: str | Path) -> tuple[bool, str]:
     """Validate a ``STRP`` v1 expert-profile binary header and body size.
 
@@ -356,16 +505,27 @@ def check_glibc_floor(floor_text: str, host_text: str | None = None) -> tuple[bo
     return True, f"host glibc {host_s} satisfies GLIBC_FLOOR {req_s}"
 
 
-def gguf_total_shard_bytes(gguf_path: str | Path | None) -> int:
+def gguf_total_shard_bytes(
+    gguf_path: str | Path | None,
+    exclude_paths: list[str | Path] | tuple[str | Path, ...] | None = None,
+) -> int:
     """Return total byte size on disk for a GGUF file and all sibling split shards.
 
     Split GGUFs follow ``<prefix>-00001-of-0000N.gguf`` naming; every matching
     shard sharing the same prefix and total count in the same directory is
-    summed so a small first shard cannot misclassify a large model.
+    summed so a small first shard cannot misclassify a large model.  Paths in
+    ``exclude_paths`` (such as a sibling ``--ple-gguf`` sidecar) are skipped by
+    lowercased basename, except the primary ``gguf_path`` itself.
     """
     if not gguf_path:
         return 0
     path = Path(gguf_path)
+    primary_name = path.name.lower()
+    excluded_names = {
+        Path(str(p)).name.lower()
+        for p in (exclude_paths or ())
+        if p and str(p).strip()
+    }
     match = _SPLIT_GGUF_RE.match(path.name)
     if match:
         prefix = match.group("prefix")
@@ -381,6 +541,9 @@ def gguf_total_shard_bytes(gguf_path: str | Path | None) -> int:
             try:
                 for entry in parent.iterdir():
                     if entry.is_file() and shard_re.match(entry.name):
+                        low = entry.name.lower()
+                        if low != primary_name and low in excluded_names:
+                            continue
                         try:
                             total_bytes += entry.stat().st_size
                             found_any = True
@@ -403,6 +566,7 @@ def classify_model_tier(
     model_id: str | None = None,
     gguf_path: str | Path | None = None,
     total_shard_bytes: int | None = None,
+    ple_gguf_path: str | Path | None = None,
 ) -> tuple[str, int]:
     """Classify a model as ``"100b"`` or ``"35b"``, returning ``(tier, shard_bytes)``.
 
@@ -413,10 +577,11 @@ def classify_model_tier(
         family name and legacy ``iq3_xxs`` / ``iq3_s`` aliases), OR a custom
         ``--gguf`` whose total shard bytes on disk are >= 32 GiB.
     """
+    exclude = (ple_gguf_path,) if ple_gguf_path else None
     shard_bytes = (
         int(total_shard_bytes)
         if total_shard_bytes is not None
-        else gguf_total_shard_bytes(gguf_path)
+        else gguf_total_shard_bytes(gguf_path, exclude_paths=exclude)
     )
 
     if shard_bytes >= TIER_100B_MIN_SHARD_BYTES:
@@ -520,6 +685,139 @@ def compute_host_expert_env(
     return result
 
 
+def _vision_encoder_name(platform_name: str | None = None) -> str:
+    """Encoder file name the serve side looks for beside the engine binary."""
+    return VISION_ENCODER_NAME_WIN if _current_platform(platform_name) == "windows" else VISION_ENCODER_NAME
+
+
+def find_vision_encoder(exe_dir: str | Path, platform_name: str | None = None) -> str | None:
+    """The picture encoder installed beside ``hydragen_serve(.exe)``, or None when absent."""
+    directory = Path(exe_dir)
+    names = [_vision_encoder_name(platform_name)]
+    for name in names:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate.as_posix()
+    return None
+
+
+def _vision_encoder_path(exe_dir: str | Path, platform_name: str | None = None) -> str:
+    """Where the encoder belongs beside the engine binary, whether or not it is installed yet."""
+    return (Path(exe_dir) / _vision_encoder_name(platform_name)).as_posix()
+
+
+def _engine_exe_dir(cfg: dict[str, Any]) -> Path:
+    """Directory the engine binary lives in: the config's ``exe`` parent, else ``<cwd>/build-release``."""
+    cwd = str(cfg.get("cwd") or "").strip()
+    base = Path(cwd) if cwd else Path.cwd()
+    exe = str(cfg.get("exe") or "").strip()
+    if exe:
+        exe_path = Path(exe)
+        if not exe_path.is_absolute():
+            exe_path = base / exe_path
+        parent = exe_path.parent
+        if str(parent) not in ("", "."):
+            return parent
+    return base / "build-release"
+
+
+def discover_mmproj(
+    gguf_path: str | Path | None,
+    pack_dir: str | Path | None = None,
+    explicit: str | Path | None = None,
+) -> tuple[str | None, str]:
+    """Resolve the vision projector (mmproj) file a multimodal model serves pictures with.
+
+    An explicit path (an operator's ``--mmproj``) is used as given, and a path that is not a file
+    is an error rather than a silent fall back to the search.  Otherwise every ``*mmproj*.gguf``
+    in the model GGUF directory - and, for a pack-layout model, in the pack directory - is
+    collected: exactly one is unambiguous and is used, more than one is left to the operator, and
+    none means the model has no picture side.
+    """
+    if explicit is not None and str(explicit).strip():
+        path = Path(str(explicit).strip())
+        if not path.is_file():
+            raise ValueError(f"mmproj file not found: {path}")
+        return path.as_posix(), "explicit"
+
+    search_dirs: list[Path] = []
+    for candidate in (gguf_path, pack_dir):
+        if not candidate:
+            continue
+        path = Path(str(candidate))
+        # A GGUF contributes its containing directory; a pack contributes the pack directory itself.
+        directory = path if path.is_dir() else path.parent
+        if directory.is_dir() and directory not in search_dirs:
+            search_dirs.append(directory)
+
+    found: list[Path] = []
+    for directory in search_dirs:
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_file() and _MMPROJ_GGUF_RE.match(entry.name):
+                found.append(entry)
+    if not found:
+        return None, "absent"
+    if len(found) > 1:
+        return None, "ambiguous: " + ", ".join(entry.name for entry in found)
+    return found[0].as_posix(), "discovered"
+
+
+def compute_vision_block(
+    cfg: dict[str, Any] | None,
+    *,
+    gguf_path: str | Path | None = None,
+    pack_dir: str | Path | None = None,
+    exe_dir: str | Path | None = None,
+    mmproj: str | Path | None = None,
+    vision_mode: str | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Decide the config's ``"vision"`` block, or None when this run serves text only.
+
+    The posture this lane ships (owner ruling): under ``auto`` (the default) and under ``cpu`` the
+    encoder runs on the CPU on every VRAM tier - ``"gpu": false``, no ``--vram-reserve-mib`` bump,
+    no elastic VRAM hand-off, 0 MiB of GPU memory touched.  Only an explicit ``gpu`` asks for VRAM.
+    ``off`` removes the block.  An operator's block survives a ``--reconfigure`` untouched - including
+    a hand-set ``"gpu": true`` and custom ``max_tokens``/``threads`` - unless ``--vision`` or
+    ``--mmproj`` explicitly overrides the key it names.
+    """
+    existing = cfg.get("vision") if isinstance(cfg, dict) else None
+    if not isinstance(existing, dict):
+        existing = None
+    explicit_mmproj = str(mmproj).strip() if mmproj is not None and str(mmproj).strip() else None
+
+    if vision_mode == "off":
+        return None
+    if existing is not None and vision_mode is None and explicit_mmproj is None:
+        return dict(existing)
+
+    resolved_mmproj, _note = discover_mmproj(gguf_path, pack_dir, explicit_mmproj)
+    if resolved_mmproj is None and existing is not None and existing.get("mmproj"):
+        resolved_mmproj = str(existing["mmproj"])
+    encoder = find_vision_encoder(exe_dir, platform_name) if exe_dir is not None else None
+    if resolved_mmproj is None:
+        return dict(existing) if existing is not None else None
+    if encoder is None and explicit_mmproj is None and existing is None:
+        return None
+
+    block = dict(existing) if existing is not None else {}
+    block["exe"] = block.get("exe") or (encoder or _vision_encoder_path(exe_dir or _engine_exe_dir({}), platform_name))
+    block["mmproj"] = resolved_mmproj
+    if gguf_path:
+        block["model"] = str(gguf_path)
+    elif "model" not in block:
+        block["model"] = ""
+    if vision_mode is not None:
+        block["gpu"] = vision_mode == "gpu"
+    elif "gpu" not in block:
+        block["gpu"] = False
+    return block
+
+
 def compute_config(
     model_id: str | None = None,
     gguf_path: str | Path | None = None,
@@ -528,6 +826,7 @@ def compute_config(
     platform_name: str | None = None,
     cohosted: bool = False,
     host_expert_mode: str | None = None,
+    ple_gguf_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Resolve RAM, model tier, and ``HG_HOST_EXPERT_*`` / ``HG_ARENA_PIN_GIB`` overrides."""
     resolved_ram = detect_ram_mib(ram_mib)
@@ -535,6 +834,7 @@ def compute_config(
         model_id=model_id,
         gguf_path=gguf_path,
         total_shard_bytes=total_shard_bytes,
+        ple_gguf_path=ple_gguf_path,
     )
     env_overrides = compute_host_expert_env(
         resolved_ram,
@@ -672,6 +972,12 @@ def apply_to_config_dict(
     cohosted: bool = False,
     host_expert_mode: str | None = None,
     specpilot: bool | None = None,
+    mmproj: str | None = None,
+    vision_mode: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
+    ple_gguf_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute host-expert overrides for ``cfg`` and apply them to ``cfg['env']``.
 
@@ -682,6 +988,10 @@ def apply_to_config_dict(
     entry - an operator's ``HG_SPECPILOT``, ``CUDA_MODULE_LOADING``, anything else -
     is left exactly as it was.  ``specpilot`` is applied only when set: ``True``
     writes ``HG_SPECPILOT=1``, ``False`` removes it, ``None`` leaves the key alone.
+    ``HG_PARK_PAGECACHE_ISOLATION`` is written as ``1`` only on a Linux config whose host is an ostree
+    gaming / immutable image; it is not a managed key, so an entry the operator wrote survives and
+    configure.py never removes it.  ``distro_ids``, ``ostree_booted``, and ``os_release_text`` inject
+    host markers in place of reading ``/run/ostree-booted`` and ``/etc/os-release``.
     """
     if model_id is not None and model_id.strip():
         eff_model, eff_gguf = _apply_model_switch(
@@ -699,6 +1009,13 @@ def apply_to_config_dict(
     if gpu_index is not None:
         cfg["gpu"] = int(gpu_index)
 
+    args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
+    eff_ple_gguf = (
+        ple_gguf_path
+        if (ple_gguf_path is not None and str(ple_gguf_path).strip())
+        else (_arg_value(args_list, "--ple-gguf") or _arg_value(args_list, "--ple"))
+    )
+
     decision = compute_config(
         model_id=eff_model,
         gguf_path=eff_gguf,
@@ -706,6 +1023,7 @@ def apply_to_config_dict(
         platform_name=platform_name,
         cohosted=cohosted,
         host_expert_mode=host_expert_mode,
+        ple_gguf_path=eff_ple_gguf,
     )
 
     env_map = cfg.get("env")
@@ -714,15 +1032,56 @@ def apply_to_config_dict(
     else:
         env_map = dict(env_map)
 
+    # v0.3.5 Lane 4 (narrow arena preservation): configure.py never writes "arena" - the engine's
+    # own default needs no override - so an "arena" sitting in a config was hand-set by the
+    # operator, and a reconfigure keeps it instead of recomputing the RAM law over it.  The
+    # exemption is deliberately narrow: a hybrid or mmap posture is still recomputed from the
+    # hardware, and an explicit --host-expert-mode still wins.
+    hand_set_arena = str(env_map.get("HG_HOST_EXPERT_MODE", "")) == "arena"
+
     for key in MANAGED_ENV_KEYS:
         env_map.pop(key, None)
     env_map.update(decision["env"])
+    if hand_set_arena and host_expert_mode is None and "HG_HOST_EXPERT_MODE" not in decision["env"]:
+        env_map["HG_HOST_EXPERT_MODE"] = "arena"
     if specpilot is not None:
         if specpilot:
             env_map[SPECPILOT_ENV_KEY] = "1"
         else:
             env_map.pop(SPECPILOT_ENV_KEY, None)
+    # v0.3.5 Lane 5 (B1): ostree gaming / immutable image hosts arm the park page-cache release (see the
+    # block above the model presets).  An entry that is already there - the operator's own 0 or 1 - is left alone.
+    if (
+        should_arm_park_pagecache_isolation(
+            platform_name,
+            distro_ids=distro_ids,
+            ostree_booted=ostree_booted,
+            os_release_text=os_release_text,
+        )
+        and PARK_PAGECACHE_ISOLATION_ENV_KEY not in env_map
+    ):
+        env_map[PARK_PAGECACHE_ISOLATION_ENV_KEY] = "1"
     cfg["env"] = env_map
+
+    args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
+    vision_block = compute_vision_block(
+        cfg,
+        gguf_path=eff_gguf,
+        pack_dir=_arg_value(args_list, "--pack"),
+        exe_dir=_engine_exe_dir(cfg),
+        mmproj=mmproj,
+        vision_mode=vision_mode,
+        platform_name=platform_name,
+    )
+    if vision_block is None:
+        cfg.pop("vision", None)
+        if VISION_ARG_FLAG in args_list:
+            cfg["args"] = [a for a in args_list if a != VISION_ARG_FLAG]
+    else:
+        cfg["vision"] = vision_block
+        if VISION_ARG_FLAG not in args_list:
+            cfg["args"] = args_list + [VISION_ARG_FLAG]
+    decision["vision"] = vision_block
     return decision
 
 
@@ -739,6 +1098,12 @@ def update_config_file(
     cohosted: bool = False,
     host_expert_mode: str | None = None,
     specpilot: bool | None = None,
+    mmproj: str | None = None,
+    vision_mode: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
+    ple_gguf_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -752,6 +1117,8 @@ def update_config_file(
     before = {k: before_env[k] for k in MANAGED_ENV_KEYS if k in before_env}
     if specpilot is not None and SPECPILOT_ENV_KEY in before_env:
         before[SPECPILOT_ENV_KEY] = before_env[SPECPILOT_ENV_KEY]
+    if PARK_PAGECACHE_ISOLATION_ENV_KEY in before_env:
+        before[PARK_PAGECACHE_ISOLATION_ENV_KEY] = before_env[PARK_PAGECACHE_ISOLATION_ENV_KEY]
 
     decision = apply_to_config_dict(
         cfg,
@@ -765,10 +1132,18 @@ def update_config_file(
         cohosted=cohosted,
         host_expert_mode=host_expert_mode,
         specpilot=specpilot,
+        mmproj=mmproj,
+        vision_mode=vision_mode,
+        distro_ids=distro_ids,
+        ostree_booted=ostree_booted,
+        os_release_text=os_release_text,
+        ple_gguf_path=ple_gguf_path,
     )
     after = dict(decision["env"])
     if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
         after[SPECPILOT_ENV_KEY] = cfg["env"][SPECPILOT_ENV_KEY]
+    if PARK_PAGECACHE_ISOLATION_ENV_KEY in cfg["env"]:
+        after[PARK_PAGECACHE_ISOLATION_ENV_KEY] = cfg["env"][PARK_PAGECACHE_ISOLATION_ENV_KEY]
     decision["config_path"] = str(path)
     decision["model_name"] = cfg.get("model_name")
     decision["previous_env"] = before
@@ -841,7 +1216,7 @@ def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[b
 
 # --- v0.3.4 C9: host-environment doctor (--check-env / --doctor) ---------------
 #
-# Five advisory probes over the host the engine boots on.  Advisory only: a
+# Seven advisory probes over the host the engine boots on.  Advisory only: a
 # warning never blocks, every probe degrades to a skip when the tool or /proc
 # path it needs is absent, and the doctor path exits 0.  All human diagnostics
 # go to stderr so install.sh command substitutions (--park-budget,
@@ -850,10 +1225,14 @@ def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[b
 DOCTOR_NVIDIA_TIMEOUT_SEC = 8.0
 DOCTOR_NVIDIA_FIELDS = ("index", "name", "persistence_mode")
 DOCTOR_RLIMIT_UNLIMITED = -1
-# engine/src/hydragen/hydragen_serve.cpp:181-184 keeps StateIO pinned at the
-# 2,048 MiB host tier, so a locked pinned host needs at least a 2 GiB memlock.
-DOCTOR_MEMLOCK_MIN_BYTES = 2 * 1024 * 1024 * 1024
+# v0.3.5 Lane 4: a hybrid host pins its expert pages through POSIX mlock() in FileExpertSource, so
+# the memlock floor this probe compares against is the host pin the posture writes, floored at
+# 4 GiB.  An arena host pins through cudaHostAlloc over the /dev/nvidia0 ioctl and is not measured
+# by this probe at all (see probe_linux_memlock_low).
+DOCTOR_MEMLOCK_MIN_MIB = 4096
 DOCTOR_SWAPPINESS_AT_RISK = 60
+DOCTOR_SESSION_COMPOSITORS = ("gamescope", "Xorg", "Xwayland", "weston", "mutter", "kwin_wayland")
+_RAM_SWAP_NAME_RE = re.compile(r"^ram\d+$")
 
 _DOCTOR_CTX_DEFAULT = object()
 
@@ -914,6 +1293,16 @@ def _doctor_rlimit_memlock_bytes() -> int | None:
         return None
 
 
+def _doctor_rlimit_memlock_hard_bytes() -> int | None:
+    """Hard RLIMIT_MEMLOCK in bytes; lazy ``import resource`` for Windows portability."""
+    try:
+        import resource
+
+        return int(resource.getrlimit(resource.RLIMIT_MEMLOCK)[1])
+    except Exception:
+        return None
+
+
 def _doctor_swap_devices() -> list[str] | None:
     text = _doctor_read_text("/proc/swaps")
     if text is None:
@@ -934,6 +1323,26 @@ def _doctor_swappiness() -> int | None:
         return int(text.strip())
     except ValueError:
         return None
+
+
+def _doctor_session_processes() -> list[str] | None:
+    """Desktop session compositor process names read from /proc/*/comm (None when /proc is unavailable)."""
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    found: list[str] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm in DOCTOR_SESSION_COMPOSITORS and comm not in found:
+            found.append(comm)
+    return found
 
 
 def _doctor_nvidia_rows(timeout_sec: float = DOCTOR_NVIDIA_TIMEOUT_SEC) -> list[dict[str, str]] | None:
@@ -1009,24 +1418,62 @@ def probe_btrfs_park_cow(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | No
 
 
 def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
-    """Soft RLIMIT_MEMLOCK below the 2 GiB the arena/StateIO pinned posture asks for."""
+    """Effective RLIMIT_MEMLOCK (min of finite soft and hard limits) below the hybrid host pin.
+
+    The posture decides whether the limit is even in the way: a hybrid host pins its expert pages
+    through ``mlock()`` in ``FileExpertSource::pin_cache_complement`` (engine/src/core/expert_source.cpp),
+    so its RLIMIT_MEMLOCK has to cover the pin - the pin itself, with a 4 GiB floor for the narrow
+    arenas that pin less than that.  An arena host pins through ``cudaHostAlloc``, which reaches the
+    physical pages over the ``/dev/nvidia0`` ioctl and never asks the kernel for a locked-page
+    allowance, so the same low limit is no problem there and the probe stays clear.  An unlimited
+    limit never fires on any posture.
+
+    Backward compatibility: injecting ``rlimit_memlock_bytes`` alone never reads the real host's hard
+    limit; inject ``rlimit_memlock_hard_bytes`` as well to test a soft/hard pair.
+    """
     if ctx.get("platform") != "linux":
         return None
-    if ctx.get("host_expert_mode"):
+    if ctx.get("host_expert_mode") != "hybrid":
         return None
-    arena_pin_gib = ctx.get("arena_pin_gib", 2)
-    if arena_pin_gib is not None and arena_pin_gib <= 0:
-        return None
-    memlock = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
-    if memlock is None:
+    host_pin_mib = ctx.get("host_pin_mib") or 0
+    floor_bytes = max(int(host_pin_mib), DOCTOR_MEMLOCK_MIN_MIB) * MIB_BYTES
+    soft = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
+    if soft is None:
         return "skipped: RLIMIT_MEMLOCK not readable on this host"
-    if memlock == DOCTOR_RLIMIT_UNLIMITED or memlock >= DOCTOR_MEMLOCK_MIN_BYTES:
+    if "rlimit_memlock_hard_bytes" in ctx:
+        hard = ctx["rlimit_memlock_hard_bytes"]
+    elif "rlimit_memlock_bytes" in ctx:
+        hard = None
+    else:
+        hard = _doctor_rlimit_memlock_hard_bytes()
+    finite_limits = [v for v in (soft, hard) if v is not None and v != DOCTOR_RLIMIT_UNLIMITED]
+    if not finite_limits:
         return None
+    effective = min(finite_limits)
+    if effective >= floor_bytes:
+        return None
+    hard_binding = (
+        hard is not None
+        and hard != DOCTOR_RLIMIT_UNLIMITED
+        and (soft == DOCTOR_RLIMIT_UNLIMITED or hard < soft)
+    )
+    if hard_binding:
+        summary = (
+            f"hard RLIMIT_MEMLOCK is {effective} bytes (soft {soft}), "
+            f"below the {floor_bytes} the hybrid host pin asks for"
+        )
+    else:
+        summary = f"soft RLIMIT_MEMLOCK is {effective} bytes, below the {floor_bytes} the hybrid host pin asks for"
     return {
         "id": "linux_memlock_low",
         "severity": "warning",
-        "summary": f"soft RLIMIT_MEMLOCK is {memlock} bytes, below the {DOCTOR_MEMLOCK_MIN_BYTES} the pinned posture asks for",
-        "remediation": "set LimitMEMLOCK=infinity in the systemd service (or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine",
+        "summary": summary,
+        "remediation": (
+            "set LimitMEMLOCK=infinity in the systemd service "
+            "(or add '* hard memlock unlimited' and '* soft memlock unlimited' to "
+            "/etc/security/limits.d/memlock.conf for rootless systemd and Podman hosts, "
+            "or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine"
+        ),
     }
 
 
@@ -1075,6 +1522,56 @@ def probe_gpu_persistence_mode_off(cfg: dict[str, Any], **ctx: Any) -> dict[str,
     }
 
 
+def probe_linux_zram_swap(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Active swap backed by a zram or ram device: spill and park pressure land back in RAM."""
+    if ctx.get("platform") != "linux":
+        return None
+    swap_devices = _doctor_ctx_value(ctx, "swap_devices", _doctor_swap_devices)
+    if swap_devices is None:
+        return "skipped: /proc/swaps not readable"
+    if not swap_devices:
+        return None
+    zram_devices: list[str] = []
+    for dev in swap_devices:
+        name = Path(str(dev).replace("\\", "/")).name.lower()
+        if "zram" in name or _RAM_SWAP_NAME_RE.match(name) or name.startswith("ramdisk"):
+            zram_devices.append(str(dev))
+    if not zram_devices:
+        return None
+    joined = ", ".join(zram_devices)
+    return {
+        "id": "linux_zram_swap",
+        "severity": "warning",
+        "summary": f"active zram/ram swap device(s) ({joined}) keep spilled pages and park pressure in RAM",
+        "remediation": (
+            "back swap with a real disk-backed swap partition or swapfile (or disable zram swap while serving), "
+            "and consider a larger --park-budget on disk so expert and KV spills do not land back in RAM"
+        ),
+    }
+
+
+def probe_linux_session_compositor(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Desktop session compositor running on the same host shares VRAM with the engine (advisory)."""
+    if ctx.get("platform") != "linux":
+        return None
+    compositors = _doctor_ctx_value(ctx, "session_processes", _doctor_session_processes)
+    if compositors is None:
+        return "skipped: /proc/*/comm not readable"
+    matched = [str(name) for name in compositors if str(name) in DOCTOR_SESSION_COMPOSITORS]
+    if not matched:
+        return None
+    joined = ", ".join(dict.fromkeys(matched))
+    return {
+        "id": "linux_session_compositor",
+        "severity": "warning",
+        "summary": f"desktop session compositor process(es) active ({joined}); GPU VRAM is shared with the session",
+        "remediation": (
+            "advisory only: reserve extra VRAM headroom with --vram-reserve-mib "
+            "(or stop the desktop session while serving) if you hit VRAM pressure"
+        ),
+    }
+
+
 def probe_windows_commit_headroom(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
     """Windows commit limit below RAM plus the host pin the posture writes."""
     if ctx.get("platform") != "windows":
@@ -1100,6 +1597,8 @@ ENV_DOCTOR_PROBES = (
     probe_linux_memlock_low,
     probe_linux_swap_pressure,
     probe_gpu_persistence_mode_off,
+    probe_linux_zram_swap,
+    probe_linux_session_compositor,
     probe_windows_commit_headroom,
 )
 
@@ -1156,6 +1655,26 @@ def run_env_doctor(
         "park-dir": resolved_park,
         "args": [str(a) for a in (args or [])],
     }
+    has_host_override = any(
+        k in injected for k in ("distro_ids", "ostree_booted", "os_release_text")
+    )
+    if "os_release_text" in injected:
+        os_release_text = injected["os_release_text"]
+    elif not has_host_override and sys.platform.startswith("linux"):
+        os_release_text = _doctor_read_text(OS_RELEASE_PATH)
+    else:
+        os_release_text = None
+    if "ostree_booted" in injected:
+        ostree_booted = injected["ostree_booted"]
+    elif not has_host_override:
+        ostree_booted = detect_ostree_booted()
+    else:
+        ostree_booted = None
+    if "distro_ids" in injected:
+        distro_ids_val = tuple(str(token) for token in (injected["distro_ids"] or ()))
+    else:
+        distro_ids_val = parse_os_release_ids(os_release_text)
+
     ctx: dict[str, Any] = {
         "platform": plat,
         "park_dir": resolved_park,
@@ -1164,8 +1683,18 @@ def run_env_doctor(
         "host_expert_mode": mode,
         "host_pin_mib": host_pin_mib,
         "arena_pin_gib": arena_pin_gib,
+        # v0.3.5 Lane 5 (B1): generic ostree / os-release markers, injectable via **ctx.
+        "distro_ids": distro_ids_val,
+        "ostree_booted": ostree_booted,
+        "os_release_text": os_release_text,
     }
     ctx.update(injected)
+    distro_ids = [str(token) for token in (ctx.get("distro_ids") or ())]
+    ostree_host = is_ostree_gaming_host(
+        distro_ids=distro_ids_val,
+        ostree_booted=ctx.get("ostree_booted"),
+        os_release_text=ctx.get("os_release_text"),
+    )
 
     warnings: list[dict[str, str]] = []
     clear: list[dict[str, str]] = []
@@ -1195,6 +1724,8 @@ def run_env_doctor(
         "host_expert_mode": mode,
         "host_pin_mib": host_pin_mib,
         "arena_pin_gib": arena_pin_gib,
+        "distro_ids": distro_ids,
+        "ostree_host": ostree_host,
         "warning_count": len(warnings),
         "warnings": warnings,
         "clear": clear,
@@ -1217,6 +1748,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--model", default=None, help="Model id / preset slug (with --config, switches model and args).")
     parser.add_argument("--gguf", default=None, help="Path to a GGUF file (all split shards are summed).")
+    parser.add_argument("--ple-gguf", default=None, help="Optional PLE sidecar GGUF path excluded from sibling shard totals.")
     parser.add_argument("--model-dir", default=None, help="Model directory override when switching --model.")
     parser.add_argument("--expert-profile", default=None, help="STRP expert-profile path (validated when passed).")
     parser.add_argument("--validate-expert-profile", default=None, help="Validate a STRP expert-profile file and exit.")
@@ -1237,6 +1769,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="With --config, write HG_SPECPILOT=1 into the config's env map.")
     parser.add_argument("--no-specpilot", dest="specpilot", action="store_false",
                         help="With --config, remove HG_SPECPILOT from the config's env map.")
+    parser.add_argument("--mmproj", default=None, help=
+                        "Vision projector (mmproj) GGUF path.  Omit it and configure.py searches the model GGUF "
+                        "directory (and a pack-layout model's pack directory) for an unambiguous *mmproj*.gguf.")
+    parser.add_argument("--vision", choices=VALID_VISION_MODES, default=None, help=
+                        "Picture-encoder posture (default: auto).  auto/cpu run the encoder on the CPU on every "
+                        "VRAM tier (\"gpu\": false, no VRAM reserve bump, 0 MiB of GPU memory touched); only an "
+                        "explicit gpu asks the encoder for VRAM; off removes the config's vision block and the "
+                        "--vision engine arg.  With --config and neither flag given, an existing vision block is "
+                        "preserved untouched.")
     parser.add_argument("--gpu", type=int, default=None, help="GPU index to write when updating --config.")
     parser.add_argument("--park-budget", action="store_true", help="Print computed --park-budget in bytes and exit.")
     parser.add_argument("--park-dir", default=None, help="Directory whose free disk space bounds --park-budget.")
@@ -1246,7 +1787,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-glibc-floor", default=None, help="Validate GLIBC_FLOOR string against host glibc.")
     parser.add_argument("--host-glibc", default=None, help="Override host glibc version string (for testing).")
     parser.add_argument("--check-env", "--doctor", dest="check_env", action="store_true",
-                        help="Run the C9 host-environment doctor: five advisory probes, JSON report on stdout, exit 0 always.")
+                        help="Run the C9 host-environment doctor: seven advisory probes, JSON report on stdout, exit 0 always.")
     parser.add_argument("--config", default=None, help="Path to hydragen.json to update in place or verify.")
     parser.add_argument("--verify", action="store_true", help="Poll /health loaded=true and run 16-token chat smoke test.")
     parser.add_argument("--verify-timeout", type=float, default=60.0, help="Timeout in seconds for --verify (default: 60).")
@@ -1258,6 +1799,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Output format (default: json).",
     )
     args = parser.parse_args(argv)
+
+    # An explicit --mmproj that is not a file is a packaging error the operator has to see, not a
+    # silent fall back to the directory search.
+    if args.mmproj is not None and str(args.mmproj).strip() and not Path(str(args.mmproj).strip()).is_file():
+        print(f"configure.py: mmproj file not found: {args.mmproj}", file=sys.stderr)
+        return 2
 
     if args.validate_expert_profile:
         ok, msg = validate_expert_profile(args.validate_expert_profile)
@@ -1356,6 +1903,9 @@ def main(argv: list[str] | None = None) -> int:
                 cohosted=args.cohosted,
                 host_expert_mode=args.host_expert_mode,
                 specpilot=args.specpilot,
+                mmproj=args.mmproj,
+                vision_mode=args.vision,
+                ple_gguf_path=args.ple_gguf,
             )
         except ValueError as exc:
             print(f"configure.py: {exc}", file=sys.stderr)
@@ -1368,7 +1918,17 @@ def main(argv: list[str] | None = None) -> int:
             platform_name=args.platform,
             cohosted=args.cohosted,
             host_expert_mode=args.host_expert_mode,
+            ple_gguf_path=args.ple_gguf,
         )
+        if args.vision is not None or args.mmproj is not None:
+            decision["vision"] = compute_vision_block(
+                None,
+                gguf_path=args.gguf,
+                exe_dir=Path(__file__).resolve().parents[2] / "build-release",
+                mmproj=args.mmproj,
+                vision_mode=args.vision,
+                platform_name=args.platform,
+            )
 
     out = _format_output(decision, args.format)
     if out:

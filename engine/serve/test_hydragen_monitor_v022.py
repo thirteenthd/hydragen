@@ -173,7 +173,7 @@ class ParkDiskAndConvCacheBootTests(unittest.TestCase):
             self.assertFalse(pd["enabled"])
             self.assertTrue(pd["hydragen"])
 
-    def test_v2state_preserves_monotonic_spills_and_max_bytes_with_disk_scan(self):
+    def test_v2state_preserves_monotonic_spills_and_scanned_bytes_with_disk_scan(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             park_dir = root / "park-disk"
@@ -194,8 +194,10 @@ class ParkDiskAndConvCacheBootTests(unittest.TestCase):
             self.assertTrue(pd["enabled"])
             self.assertEqual((pd["spills"], pd["restores"]), (5, 2))
             self.assertEqual((pd["entries"], pd["chunks"]), (1, 1))
-            # log-reported 12 MiB > 12 KiB on disk -> max keeps 12 MiB
-            self.assertEqual(pd["bytes"], 12 * (1 << 20))
+            # v0.3.5 Lane 5 (A2): the bar shows what the park directory really holds (12 KiB scanned), and the
+            # engine's cumulative disk_write_mib (12 MiB) reports itself as written_bytes instead of inflating it.
+            self.assertEqual(pd["bytes"], 4096 + 8192)
+            self.assertEqual(pd["written_bytes"], 12 * (1 << 20))
 
     def test_park_disk_config_cli_and_env_fallback(self):
         class Stub:

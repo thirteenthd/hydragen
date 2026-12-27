@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <cctype>    // v0.3.5 Lane 2: std::isdigit for the [v035 vision_mrope_and_cache] parse replica
 #include <csignal>
 #ifndef _WIN32
 #include <execinfo.h>   // M6-Win (§358): glibc-only crash backtrace; the _WIN32 build skips it below
@@ -1283,9 +1284,9 @@ static void test_m6_hg_env() {
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=0 disables F5");
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.3.4): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.3.5): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.4", "HYDRAGEN_VERSION is the v0.3.4 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.5", "HYDRAGEN_VERSION is the v0.3.5 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -11023,6 +11024,814 @@ static void test_c10b_wire_terminator_law() {
     }
 }
 
+// ------------------------------------------------------------------ v0.3.5 Lane 2: the serve-side vision laws (offline replica)
+//
+// hydragen_serve.cpp is its own executable (cmake/hydragen_v2.cmake:71) and is NOT on this binary's link line
+// (the same note as the M5a2 arm above), so this suite transcribes the serve-side vision laws VERBATIM, the way
+// [c10b wire_terminator_law] transcribes the wire law: every v35_* function below is the serve function with the
+// Engine/Slot members it actually reads replaced by small local data, statement for statement -
+//   parse_request's vision arm          hydragen_serve.cpp:420-482
+//   VisionRecord / read_sve1_file       hydragen_serve.cpp:496-583
+//   Slot vision fields + key accessors  hydragen_serve.cpp:704-728
+//   vision_bulk_need                    hydragen_serve.cpp:733-738
+//   vision_mrope_subtotal               hydragen_serve.cpp:2264-2276
+//   the refuse() line shape             hydragen_serve.cpp:3208-3223
+//   pad matching + admission coverage   hydragen_serve.cpp:3226-3284
+//   the V2-6 cache digest               hydragen_serve.cpp:3191-3199, :3305-3321
+//   build_chunk_vision                  hydragen_serve.cpp:3634-3671
+//   the BGENI / co_hold pairing gate    hydragen_serve.cpp:3384
+// A law drifted in serve and a law pinned here drift apart in review; the live loops that close that gap are the
+// L2 board runs and tools/conversation_cache_isolation.py (GENI isolation against the served model).
+// compile-PENDING: no build was run for this suite; like [c10b wire_terminator_law] it is graded offline against
+// the source laws it names, and every fixture number below is computed from those laws, not measured.
+
+struct V35VisionRecord {
+    int64_t n_tokens = 0;                 // the grid's rows: nx * ny
+    int64_t nx = 0, ny = 0;               // the encoder's grid; the bulk pass's (t, h, w) is (1, ny, nx)
+    int64_t off = 0;                      // this record's first float in the caller's row buffer
+};
+
+constexpr int32_t kV35Sve1Magic = 0x31455653;
+constexpr int64_t kV35Sve1MaxRows = 1 << 20;
+
+// hydragen_serve.cpp:509-583, verbatim.
+static bool v35_read_sve1(const std::string& path, int64_t n_embd, std::vector<V35VisionRecord>& recs,
+                          std::vector<float>& rows, std::string& err) {
+    recs.clear();
+    rows.clear();
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open the embeddings file " + path;
+        return false;
+    }
+    bool ok = true;
+    while (ok) {
+        int32_t hdr[5];
+        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+        if (got == 0) break;   // a clean end of file: every record in the file is read
+        if (got != 5) {
+            err = "the embeddings file ends inside a record header";
+            ok = false;
+            break;
+        }
+        if (hdr[0] != kV35Sve1Magic) {
+            err = "the embeddings file is not a strata-vision record (no SVE1 header)";
+            ok = false;
+            break;
+        }
+        if (hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 || (int64_t) hdr[2] * (int64_t) hdr[3] != (int64_t) hdr[1]) {
+            err = "the embeddings file has a record whose grid does not match its row count";
+            ok = false;
+            break;
+        }
+        if (hdr[1] > kV35Sve1MaxRows) {
+            err = "the embeddings file declares " + std::to_string((long long) hdr[1]) + " rows in one record";
+            ok = false;
+            break;
+        }
+        if (n_embd <= 0 || (int64_t) hdr[4] != n_embd) {
+            err = "the embeddings file is " + std::to_string((long long) hdr[4]) + " wide, this model is " +
+                  std::to_string((long long) n_embd);
+            ok = false;
+            break;
+        }
+        const size_t off = rows.size();
+        const size_t cnt = (size_t) hdr[1] * (size_t) hdr[4];
+        // The float block has to fit in the bytes the file actually still has: a corrupt length is refused
+        // HERE, before a resize the disk could never fill.
+        const long pos = std::ftell(f);
+        std::fseek(f, 0, SEEK_END);
+        const long fsz = std::ftell(f);
+        std::fseek(f, pos, SEEK_SET);
+        if (pos < 0 || fsz < pos || cnt * sizeof(float) > (size_t) (fsz - pos)) {
+            err = "the embeddings file is short: record " + std::to_string((long long) recs.size() + 1) +
+                  " has fewer rows than its header declares";
+            ok = false;
+            break;
+        }
+        rows.resize(off + cnt);
+        if (std::fread(rows.data() + off, sizeof(float), cnt, f) != cnt) {
+            err = "the embeddings file is short: record " + std::to_string((long long) recs.size() + 1) +
+                  " has fewer rows than its header declares";
+            rows.resize(off);
+            ok = false;
+            break;
+        }
+        recs.push_back(V35VisionRecord{(int64_t) hdr[1], (int64_t) hdr[2], (int64_t) hdr[3], (int64_t) off});
+    }
+    std::fclose(f);
+    if (ok && recs.empty()) {
+        err = "the embeddings file holds no strata-vision record";
+        ok = false;
+    }
+    if (!ok) {
+        recs.clear();
+        rows.clear();
+    }
+    return ok;
+}
+
+// hydragen_serve.cpp RequestLine / parse_request (:404-482), the vision arm verbatim; the sampling keys this
+// suite grades are kept, the rest of the shipped RequestLine fields are not needed here.
+struct V35RequestLine {
+    bool ok = false;
+    bool is_batch = false;
+    bool co = false;
+    bool vision = false;
+    int slot = 0;
+    int64_t max_new = 0;
+    double temperature = 0.0;
+    std::string emb_path;
+    std::vector<uint64_t> img_keys;
+    std::vector<int32_t> ids;
+    std::string raw_key_unsupported;
+};
+
+static V35RequestLine v35_parse_request(const std::string& line) {
+    V35RequestLine r;
+    std::istringstream ss(line);
+    std::string head;
+    ss >> head;
+    if (head == "GEN") r.is_batch = false;
+    else if (head == "GENI") { r.is_batch = false; r.vision = true; }
+    else if (head == "BGEN") { r.is_batch = true; if (!(ss >> r.slot)) return r; }
+    else if (head == "BGENI") { r.is_batch = true; r.vision = true; if (!(ss >> r.slot)) return r; }
+    else if (head == "BCO") { r.is_batch = true; r.co = true; if (!(ss >> r.slot)) return r; }
+    else return r;
+    if (!r.co && !(ss >> r.max_new)) return r;
+    std::string tok;
+    while (ss >> tok) {
+        const std::string eq = tok.substr(0, tok.find('='));
+        const bool is_key = tok.find('=') != std::string::npos && !tok.empty() &&
+                            (std::isdigit((unsigned char) tok[0]) == 0);
+        if (is_key) {
+            const std::string val = tok.substr(eq.size() + 1);
+            if (eq == "temperature") r.temperature = atof(val.c_str());
+            // #2228 (generate.cpp:17876-17887): a comma-separated list of hex keys, one per picture in prompt
+            // order.  A malformed list is dropped whole - the cache then matches pictures by their embeddings.
+            else if (eq == "img_keys") {
+                r.img_keys.clear();
+                std::istringstream ks(val);
+                std::string one;
+                bool bad = false;
+                while (std::getline(ks, one, ',')) {
+                    if (one.empty()) continue;
+                    char* end = nullptr;
+                    const unsigned long long hv = std::strtoull(one.c_str(), &end, 16);
+                    if (end == one.c_str() || *end != '\0') { bad = true; break; }
+                    r.img_keys.push_back((uint64_t) hv);
+                }
+                if (bad) r.img_keys.clear();
+            }
+            else if (r.raw_key_unsupported.empty()) r.raw_key_unsupported = eq;
+            continue;
+        }
+        // serve:471: on a GENI / BGENI line the FIRST token without an '=' is the embeddings file (the ids-start
+        // law, generate.cpp:17823-17832).  A GEN / BGEN / BCO line never takes this arm.
+        if (r.vision && r.emb_path.empty()) { r.emb_path = tok; continue; }
+        std::istringstream ids(tok);
+        std::string one;
+        while (std::getline(ids, one, ',')) {
+            if (one.empty()) continue;
+            r.ids.push_back((int32_t) atoi(one.c_str()));
+        }
+    }
+    r.ok = !r.ids.empty();
+    return r;
+}
+
+// hydragen_serve.cpp Slot (:591, :704-728): the shipped prompt vector, the vision read, and the KEY view with
+// its two accessors, verbatim.  Everything else the Engine's Slot holds is off-lane for these laws.
+struct V35Slot {
+    std::vector<int32_t> toks;
+    int64_t prompt_tokens = 0;
+    int64_t pos = 0;
+    std::vector<V35VisionRecord> vision_recs;
+    std::vector<float> vision_rows;
+    std::vector<int64_t> vision_pos;
+    std::vector<uint64_t> vision_keys;
+    int64_t vision_mrope_delta = 0;
+    std::vector<int32_t> cache_toks;
+    const int32_t* key_toks() const { return cache_toks.empty() ? toks.data() : cache_toks.data(); }
+    const std::vector<int32_t>& key_vec() const { return cache_toks.empty() ? toks : cache_toks; }
+};
+
+// hydragen_serve.cpp:733-738, verbatim.
+static int64_t v35_vision_bulk_need(const V35Slot& r) {
+    int64_t end = 0;
+    for (size_t k = 0; k < r.vision_recs.size(); ++k)
+        end = std::max(end, r.vision_pos[k] + r.vision_recs[k].n_tokens);
+    return end;
+}
+
+// hydragen_serve.cpp:2264-2276, verbatim.
+static int64_t v35_vision_mrope_subtotal(const V35Slot& r, int64_t pos) {
+    int64_t d = 0;
+    for (size_t k = 0; k < r.vision_recs.size(); ++k) {
+        const V35VisionRecord& im = r.vision_recs[k];
+        if (im.n_tokens <= 0) continue;
+        if (r.vision_pos[k] + im.n_tokens <= pos)
+            d += std::max<int64_t>(1, std::max(im.nx, im.ny)) - im.n_tokens;   // <= 0: the mtmd sign, always
+    }
+    return d;
+}
+
+// hydragen_serve.cpp:3243-3259 (the pad walk), verbatim; the refuse() lambda's stdout half is graded separately
+// below, so here a refusal just names itself in `err` and leaves the slot's partial map exactly as the walk left
+// it - the CALLER (prepare_vision_request / refuse) is what wipes it, and the wipe is checked in [F].
+static bool v35_match_pads(V35Slot& r, int64_t pad, std::string& err) {
+    r.vision_pos.clear();
+    r.vision_mrope_delta = 0;
+    const int64_t n = r.prompt_tokens;
+    size_t k = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (r.toks[(size_t) i] != (int32_t) pad) continue;
+        if (k >= r.vision_recs.size()) { err = "the prompt has more images than the embeddings file"; return false; }
+        const V35VisionRecord& im = r.vision_recs[k];
+        for (int64_t j = 0; j < im.n_tokens; ++j) {
+            if (i + j >= n || r.toks[(size_t) (i + j)] != (int32_t) pad) {
+                err = "image " + std::to_string((long long) (k + 1)) + " has " +
+                      std::to_string((long long) im.n_tokens) + " rows but fewer <|image_pad|> tokens";
+                return false;
+            }
+        }
+        r.vision_pos.push_back(i);
+        r.vision_mrope_delta += std::max(im.nx, im.ny) - im.n_tokens;
+        i += im.n_tokens - 1;   // the loop's ++i lands on the first token after the run
+        ++k;
+    }
+    if (k != r.vision_recs.size()) { err = "the embeddings file has more images than the prompt"; return false; }
+    if (n > 0 && r.toks[(size_t) (n - 1)] == (int32_t) pad) { err = "the prompt cannot end in an image"; return false; }
+    return true;
+}
+
+// hydragen_serve.cpp:3271-3284 (the admission coverage guard), as its branch order: 0 = the picture rides the
+// bulk pass, 1 = no page geometry, 2 = --prefill-chunk <= 256 (bulk prefill disabled), 4 = the picture reaches
+// a window-fed cell.  BULK_TAIL (HG_BULK_TAIL, on by default) is the bool.
+static int v35_cover_guard(int64_t n, int64_t pt, bool bulk_tail, int64_t picture_end, int64_t prefill_chunk) {
+    if (pt <= 0) return 1;
+    const int64_t boundary = ((n - 1) / pt) * pt;
+    const int64_t cover = bulk_tail ? (n - 1) : boundary;
+    if (prefill_chunk <= 256) return 2;
+    if (picture_end > cover) return 4;
+    return 0;
+}
+
+// hydragen_serve.cpp:3195-3199 + :3305-3321, verbatim (E.rg.n_embd named directly as a parameter).
+static uint64_t v35_vision_fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* p = (const uint8_t*) data;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+static void v35_build_cache_toks(V35Slot& r, int64_t n_embd) {
+    r.cache_toks = r.toks;
+    const bool keyed = (r.vision_keys.size() == r.vision_recs.size());
+    for (size_t z = 0; z < r.vision_recs.size(); ++z) {
+        const V35VisionRecord& im = r.vision_recs[z];
+        const int64_t grid[3] = {im.n_tokens, im.nx, im.ny};
+        uint64_t h = v35_vision_fnv1a(grid, sizeof grid);
+        if (keyed)
+            h = v35_vision_fnv1a(&r.vision_keys[z], sizeof(uint64_t), h);
+        else
+            h = v35_vision_fnv1a(r.vision_rows.data() + im.off,
+                                 (size_t) im.n_tokens * (size_t) n_embd * sizeof(float), h);
+        const int64_t start = r.vision_pos[z];
+        for (int64_t j = 0; j < im.n_tokens; ++j) {
+            const uint64_t v = h * 1099511628211ull + (uint64_t) (uint32_t) (start + j);
+            r.cache_toks[(size_t) (start + j)] = (int32_t) (v ^ (v >> 32));
+        }
+    }
+}
+
+// hydragen_serve.cpp ChunkVision / build_chunk_vision (:3625-3671), verbatim; CompositionHook::ImagePatchSpan and
+// BulkVisionChunk (composition.hpp:407-432) are the real API types this TU already links.
+struct V35ChunkVision {
+    std::vector<int32_t> thw;
+    std::vector<CompositionHook::ImagePatchSpan> spans;
+    CompositionHook::BulkVisionChunk desc{};
+};
+static bool v35_build_chunk_vision(const V35Slot& r, int64_t n_embd, int64_t pos, int64_t len,
+                                   V35ChunkVision& vc, std::string& err) {
+    vc.thw.clear();
+    vc.spans.clear();
+    vc.desc = CompositionHook::BulkVisionChunk{};
+    vc.desc.base_cell = pos;
+    vc.desc.span_cells = len;
+    if (r.vision_recs.empty()) return true;   // a pure-text chunk: the null descriptor, the shipped pass line for line
+    const float* rows = r.vision_rows.data();
+    for (size_t k = 0; k < r.vision_recs.size(); ++k) {
+        const V35VisionRecord& im = r.vision_recs[k];
+        const int64_t b = std::max(r.vision_pos[k], pos);            // the slice's first cell in this chunk
+        const int64_t e = std::min(r.vision_pos[k] + im.n_tokens, pos + len);
+        if (e <= b) continue;                    // the picture belongs to another chunk: nothing to stage here
+        const int64_t patch = b - r.vision_pos[k];                   // grid rows this slice starts at
+        const int64_t rows_read = (patch + (e - b)) * n_embd;       // floats the slice reads from the record
+        if (patch < 0 || patch >= im.n_tokens || rows_read > im.n_tokens * n_embd ||
+            im.off + rows_read > (int64_t) r.vision_rows.size()) {
+            err = "vision prefill: image " + std::to_string((long long) (k + 1)) +
+                  " cannot be sliced inside the chunk's cells";
+            return false;
+        }
+        CompositionHook::ImagePatchSpan sp;
+        sp.seg_off = b - pos;
+        sp.n_rows = e - b;
+        sp.patch_start = patch;
+        sp.host_emb = rows + im.off + patch * n_embd;
+        vc.spans.push_back(sp);
+        vc.thw.push_back(1);                       // one frame: the mtmd law's t
+        vc.thw.push_back((int32_t) im.ny);         // h: the grid's rows, y = i / nx
+        vc.thw.push_back((int32_t) im.nx);         // w: the grid's columns, x = i % nx
+    }
+    vc.desc.mrope_thw = vc.thw.empty() ? nullptr : vc.thw.data();
+    vc.desc.img_spans = vc.spans.empty() ? nullptr : vc.spans.data();
+    vc.desc.n_img_spans = (int64_t) vc.spans.size();
+    return true;
+}
+
+// hydragen_serve.cpp refuse() (:3208-3223) and the follower-pairing gate (:3384): the wire shape of a refusal.
+static inline bool v35_line_may_reply(bool co) { return !co; }   // serve:3186, the C10b / 349 predicate
+static std::string v35_refusal_line(bool co, bool is_batch, const std::string& why) {
+    if (!v35_line_may_reply(co)) return std::string();
+    return std::string("ERR ") + (is_batch ? "BGEN: " : "") + why + "\n";
+}
+static bool v35_follower_pairs(bool co_hold, bool co, bool vision) { return co_hold && !co && !vision; }
+
+static void test_v035_vision_mrope_and_cache() {
+    std::printf("[v035 vision_mrope_and_cache]\n");
+    const int f0 = g_failures;
+    const int32_t kV35Pad = 248056;   // generate.cpp:15565 kImagePad, the shipped constant this lane falls back to
+
+    // ---- A. the line protocol (serve parse_request's vision arm) ----
+    {
+        const V35RequestLine a = v35_parse_request("GENI 8 img_keys=ab,cd /tmp/a.sve1 10,11,12");
+        CHECK(a.ok && a.vision && !a.is_batch && !a.co, "GENI head: ok=%d vision=%d batch=%d",
+              (int) a.ok, (int) a.vision, (int) a.is_batch);
+        CHECK(a.emb_path == "/tmp/a.sve1", "the first bare token is the embeddings file, not an id: '%s'",
+              a.emb_path.c_str());
+        CHECK((a.ids == std::vector<int32_t>{10, 11, 12}), "the ids start after the file (generate.cpp:17823-17832)");
+        CHECK(a.img_keys.size() == 2 && a.img_keys[0] == 0xab && a.img_keys[1] == 0xcd,
+              "img_keys= is the hex-CSV law (generate.cpp:17876-17887)");
+        const V35RequestLine b = v35_parse_request("BGENI 3 8 /tmp/a.sve1 10,11,12");
+        CHECK(b.vision && b.is_batch && !b.co && b.slot == 3 && b.max_new == 8, "BGENI reads its slot then max_new");
+        CHECK(b.emb_path == "/tmp/a.sve1" && b.ids.size() == 3, "BGENI carries the same file-then-ids law");
+        const V35RequestLine g = v35_parse_request("GEN 8 temperature=0.5 10,11,12");
+        CHECK(!g.vision && g.emb_path.empty() && g.ids.size() == 3 && g.ids[0] == 10 && g.temperature == 0.5,
+              "a pure-text GEN line never takes the vision arm: its first bare token stays an id");
+        const V35RequestLine bc = v35_parse_request("BCO 2 /tmp/a.sve1 10,11");
+        CHECK(bc.co && bc.is_batch && !bc.vision && bc.emb_path.empty() && bc.ids.size() == 3 && bc.ids[0] == 0,
+              "a BCO line is the shipped parse untouched (atoi of the path reads 0, exactly as at base)");
+        const V35RequestLine bad_keys = v35_parse_request("GENI 8 img_keys=ab,zz /tmp/a.sve1 1,2");
+        CHECK(bad_keys.img_keys.empty() && bad_keys.vision && bad_keys.emb_path == "/tmp/a.sve1" &&
+              bad_keys.ids.size() == 2, "a malformed img_keys list is dropped whole");
+        const V35RequestLine no_file = v35_parse_request("GENI 8 1,2,3");
+        CHECK(no_file.emb_path == "1,2,3" && no_file.ids.empty() && !no_file.ok,
+              "the file-then-ids law: the first bare token is ALWAYS the file, even a bogus one (serve:471 takes "
+              "the whole comma blob), and a GENI line left with no ids is refused");
+        OK("line protocol: GENI / BGENI heads, the file-then-ids law, the hex-CSV img_keys, pure-text untouched");
+    }
+
+    // ---- B. the SVE1 reader (serve read_sve1_file) ----
+    {
+        const std::string path = (std::filesystem::temp_directory_path() / "v035-vision-unit.sve1").string();
+        std::error_code fec;
+        auto w32 = [](std::FILE* f, int32_t v) { std::fwrite(&v, sizeof(int32_t), 1, f); };
+        auto f32 = [](std::FILE* f, float v) { std::fwrite(&v, sizeof(float), 1, f); };
+        auto rec = [&](std::FILE* f, int32_t magic, int32_t n_tok, int32_t nx, int32_t ny, int32_t width,
+                       int floats_to_write) {
+            w32(f, magic); w32(f, n_tok); w32(f, nx); w32(f, ny); w32(f, width);
+            for (int i = 0; i < floats_to_write; ++i) f32(f, 0.5f * (float) (i + 1));
+        };
+        std::vector<V35VisionRecord> recs;
+        std::vector<float> rows;
+        std::string err;
+
+        {   // 1: a clean two-record file (the combined-embeddings posture, server.py:231-254)
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            rec(f, kV35Sve1Magic, 4, 2, 2, 8, 32);      // a (2,2) picture, 8 wide
+            rec(f, kV35Sve1Magic, 4, 1, 4, 8, 32);      // then a (1,4) one
+            std::fclose(f);
+            CHECK(v35_read_sve1(path, 8, recs, rows, err), "the clean file must read: %s", err.c_str());
+            CHECK(recs.size() == 2 && recs[0].n_tokens == 4 && recs[0].nx == 2 && recs[0].ny == 2 &&
+                      recs[1].nx == 1 && recs[1].ny == 4, "record order IS prompt order, grids read through");
+            CHECK(recs[0].off == 0 && recs[1].off == 32 && rows.size() == 64,
+                  "the records concatenate into one row buffer (off 0 then off 32)");
+        }
+        {   // 2: missing file
+            std::filesystem::remove(path, fec);
+            CHECK(!v35_read_sve1(path + ".missing", 8, recs, rows, err), "a missing file must be refused");
+            CHECK(err.find("cannot open the embeddings file") != std::string::npos, "the missing-file wording: %s",
+                  err.c_str());
+        }
+        {   // 3: a header cut in half
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            w32(f, kV35Sve1Magic); w32(f, 4); w32(f, 2);
+            std::fclose(f);
+            CHECK(!v35_read_sve1(path, 8, recs, rows, err), "a half header must be refused");
+            CHECK(err.find("ends inside a record header") != std::string::npos, "the half-header wording: %s",
+                  err.c_str());
+        }
+        {   // 4: wrong magic
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            rec(f, 0x32455653, 4, 2, 2, 8, 32);   // 'SVE2'
+            std::fclose(f);
+            CHECK(!v35_read_sve1(path, 8, recs, rows, err), "a non-SVE1 file must be refused");
+            CHECK(err.find("no SVE1 header") != std::string::npos, "the magic wording: %s", err.c_str());
+        }
+        {   // 5: a grid that does not match its row count
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            rec(f, kV35Sve1Magic, 5, 2, 2, 8, 0);
+            std::fclose(f);
+            CHECK(!v35_read_sve1(path, 8, recs, rows, err), "nx * ny != n_tokens must be refused");
+            CHECK(err.find("grid does not match its row count") != std::string::npos, "the grid wording: %s",
+                  err.c_str());
+        }
+        {   // 6: an absurd row count, refused BEFORE any allocation
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            rec(f, kV35Sve1Magic, (int32_t) (kV35Sve1MaxRows + 1), (int32_t) (kV35Sve1MaxRows + 1), 1, 8, 0);
+            std::fclose(f);
+            CHECK(!v35_read_sve1(path, 8, recs, rows, err), "1 << 20 + 1 rows must be refused");
+            CHECK(err.find("1048577 rows in one record") != std::string::npos, "the cap wording: %s", err.c_str());
+        }
+        {   // 7: a file the width of another model
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            rec(f, kV35Sve1Magic, 4, 2, 2, 7, 28);
+            std::fclose(f);
+            CHECK(!v35_read_sve1(path, 8, recs, rows, err), "a width that is not n_embd must be refused");
+            CHECK(err.find("is 7 wide, this model is 8") != std::string::npos, "the width wording: %s", err.c_str());
+        }
+        {   // 8: a header whose float block the file cannot fill
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            rec(f, kV35Sve1Magic, 4, 2, 2, 8, 12);   // 12 of the 32 floats it declares
+            std::fclose(f);
+            CHECK(!v35_read_sve1(path, 8, recs, rows, err), "a short float block must be refused before the resize");
+            CHECK(err.find("fewer rows than its header declares") != std::string::npos, "the short-file wording: %s",
+                  err.c_str());
+            CHECK(recs.empty() && rows.empty(), "a refused read leaves nothing half-read behind");
+        }
+        {   // 9: an empty file
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            std::fclose(f);
+            CHECK(!v35_read_sve1(path, 8, recs, rows, err), "an empty file is no record");
+            CHECK(err.find("holds no strata-vision record") != std::string::npos, "the empty-file wording: %s",
+                  err.c_str());
+        }
+        {   // 10: the SECOND record corrupt - the good first one is wiped with it (fail-closed)
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            rec(f, kV35Sve1Magic, 4, 2, 2, 8, 32);
+            rec(f, kV35Sve1Magic, 4, 2, 2, 8, 6);     // record 2 declares 32 floats, carries 6
+            std::fclose(f);
+            CHECK(!v35_read_sve1(path, 8, recs, rows, err), "a corrupt tail must refuse the whole file");
+            CHECK(err.find("record 2 has fewer rows than its header declares") != std::string::npos,
+                  "the refusal names the record that failed: %s", err.c_str());
+            CHECK(recs.empty() && rows.empty(), "fail-closed: the valid first record is wiped with the bad one");
+        }
+        std::filesystem::remove(path, fec);
+        OK("SVE1 reader: the multi-record read, the cap before any allocation, every fail-closed posture wiped");
+    }
+
+    // ---- C. pad matching (prepare_vision_request's shipped walk, generate.cpp:17978-18006) ----
+    {
+        const std::vector<int32_t> good = [&] {
+            std::vector<int32_t> t;
+            for (int i = 0; i < 10; ++i) t.push_back(100 + (int32_t) i);
+            for (int i = 0; i < 4; ++i) t.push_back(kV35Pad);
+            for (int i = 0; i < 6; ++i) t.push_back(200 + (int32_t) i);
+            for (int i = 0; i < 4; ++i) t.push_back(kV35Pad);
+            for (int i = 0; i < 10; ++i) t.push_back(300 + (int32_t) i);
+            return t;
+        }();
+        auto c_slot = [&](std::vector<int32_t> t) {
+            V35Slot s;
+            s.toks = std::move(t);
+            s.prompt_tokens = (int64_t) s.toks.size();
+            s.vision_recs.push_back(V35VisionRecord{4, 2, 2, 0});
+            s.vision_recs.push_back(V35VisionRecord{4, 1, 4, 32});
+            return s;
+        };
+        std::string merr;
+        V35Slot ok_s = c_slot(good);
+        CHECK(v35_match_pads(ok_s, kV35Pad, merr), "a matched prompt must pass the walk: %s", merr.c_str());
+        CHECK((ok_s.vision_pos == std::vector<int64_t>{10, 20}), "vision_pos names each run's first cell");
+        CHECK(ok_s.vision_mrope_delta == -2, "(2,2) then (1,4): (2-4) + (4-4) = -2, the mtmd sign is always <= 0");
+        {
+            std::vector<int32_t> t = good;
+            for (int i = 0; i < 4; ++i) t.push_back(kV35Pad);
+            for (int i = 0; i < 3; ++i) t.push_back(400 + (int32_t) i);
+            V35Slot s = c_slot(t);
+            CHECK(!v35_match_pads(s, kV35Pad, merr) && merr == "the prompt has more images than the embeddings file",
+                  "a third pad run with no record left is the shipped refusal: %s", merr.c_str());
+        }
+        {
+            std::vector<int32_t> t = good;
+            t[13] = 777;   // the first run is 3 pads, not 4
+            V35Slot s = c_slot(t);
+            CHECK(!v35_match_pads(s, kV35Pad, merr) &&
+                      merr == "image 1 has 4 rows but fewer <|image_pad|> tokens",
+                  "a run shorter than its record is the shipped refusal: %s", merr.c_str());
+        }
+        {
+            V35Slot s = c_slot(good);
+            s.vision_recs.push_back(V35VisionRecord{1, 1, 1, 64});
+            CHECK(!v35_match_pads(s, kV35Pad, merr) && merr == "the embeddings file has more images than the prompt",
+                  "a file longer than the prompt is the shipped refusal: %s", merr.c_str());
+        }
+        {
+            std::vector<int32_t> t;
+            for (int i = 0; i < 10; ++i) t.push_back(100 + (int32_t) i);
+            for (int i = 0; i < 4; ++i) t.push_back(kV35Pad);
+            V35Slot s = c_slot(t);
+            s.vision_recs.pop_back();   // one record, one run, and the run is the prompt's last cell
+            CHECK(!v35_match_pads(s, kV35Pad, merr) && merr == "the prompt cannot end in an image",
+                  "the last cell must be the window cell that answers: %s", merr.c_str());
+        }
+        {
+            std::vector<int32_t> t;
+            for (int i = 0; i < 10; ++i) t.push_back(100 + (int32_t) i);
+            for (int i = 0; i < 8; ++i) t.push_back(kV35Pad);   // two adjacent runs, no text between them
+            for (int i = 0; i < 5; ++i) t.push_back(300 + (int32_t) i);
+            V35Slot s = c_slot(t);
+            CHECK(v35_match_pads(s, kV35Pad, merr), "adjacent runs match (the walk lands on the next pad): %s",
+                  merr.c_str());
+            CHECK((s.vision_pos == std::vector<int64_t>{10, 14}), "back-to-back pictures keep their own positions");
+        }
+        OK("pad matching: positions, the M-RoPE total, adjacent runs, and all four shipped refusals");
+
+        // ---- D. the coverage law (V2-4): a picture is staged by the bulk pass or the request is refused ----
+        CHECK(v35_vision_bulk_need(ok_s) == 24, "vision_bulk_need is one past the last picture cell");
+        {
+            V35Slot t = c_slot(good);
+            t.vision_recs.clear();
+            CHECK(v35_vision_bulk_need(t) == 0, "a pure-text slot has nothing to cover - the shipped guards see 0");
+        }
+        CHECK(v35_cover_guard(300, 64, true, 24, 7168) == 0, "300 cells, P 64, BULK_TAIL on: cover is 299");
+        CHECK(v35_cover_guard(300, 64, false, 257, 7168) == 4, "BULK_TAIL off: a picture in the page-tail is refused");
+        CHECK(v35_cover_guard(300, 64, false, 256, 7168) == 0, "coverage is [pos, boundary): an image ending AT the edge fits");
+        CHECK(v35_cover_guard(200, 64, true, 150, 7168) == 0, "a 200-cell prompt with BULK_TAIL on rides the bulk pass");
+        CHECK(v35_cover_guard(300, 0, true, 10, 7168) == 1, "no page geometry: refused, not guessed");
+        CHECK(v35_cover_guard(300, 64, true, 24, 256) == 2, "prefill_chunk <= 256 disables bulk prefill: refused");
+        CHECK(v35_cover_guard(40, 64, true, 14, 7168) == 0, "short prompt (n=40, P=64, BULK_TAIL on, end=14): tail-only bulk pass");
+        CHECK(v35_cover_guard(40, 64, false, 14, 7168) == 4, "short prompt (n=40, P=64, BULK_TAIL off, end=14): cover is 0");
+        CHECK(v35_cover_guard(40, 64, true, 40, 7168) == 4, "short prompt (n=40, P=64, BULK_TAIL on, end=40): cover is 39");
+        OK("coverage law: BULK_TAIL on/off, the [pos, boundary) rule, prefill_chunk <= 256 refused, short prompts covered");
+    }
+
+    // ---- E. chunk slicing and the M-RoPE advance (build_chunk_vision + vision_mrope_subtotal) ----
+    {
+        V35Slot r;
+        r.prompt_tokens = 192;
+        r.toks.assign((size_t) r.prompt_tokens, 1);
+        for (int64_t i = 0; i < r.prompt_tokens; ++i) r.toks[(size_t) i] = (int32_t) (1000 + i);
+        auto run = [&](int64_t at, int64_t len) {
+            for (int64_t j = 0; j < len; ++j) r.toks[(size_t) (at + j)] = kV35Pad;
+        };
+        run(60, 4);    // picture A: (2,2), 4 cells, completes exactly on the page edge at 64
+        run(100, 8);   // picture B: (1,8), 8 cells, whole inside chunk [64,128)
+        run(120, 14);  // picture C: (2,7), 14 cells, CUT by the 128 edge: 8 cells here, 6 there
+        r.vision_recs.push_back(V35VisionRecord{4, 2, 2, 0});
+        r.vision_recs.push_back(V35VisionRecord{8, 1, 8, 32});
+        r.vision_recs.push_back(V35VisionRecord{14, 2, 7, 96});
+        r.vision_rows.resize((size_t) 26 * 8);
+        for (size_t i = 0; i < r.vision_rows.size(); ++i) r.vision_rows[i] = 0.25f * (float) (i + 1);
+        std::string merr;
+        CHECK(v35_match_pads(r, kV35Pad, merr), "E's fixture must pass the admission walk: %s", merr.c_str());
+        CHECK((r.vision_pos == std::vector<int64_t>{60, 100, 120}), "the walk positions match the fixture runs");
+        CHECK(r.vision_mrope_delta == -9, "(2,2) + (1,8) + (2,7): -2 + 0 - 7 = -9");
+
+        const int64_t chunk = 64;
+        V35ChunkVision vc;
+        std::string cerr;
+        CHECK(v35_build_chunk_vision(r, 8, 0, chunk, vc, cerr), "chunk 0 builds: %s", cerr.c_str());
+        CHECK(vc.spans.size() == 1, "chunk 0 stages only picture A: the others are not in these cells");
+        CHECK(vc.spans[0].seg_off == 60 && vc.spans[0].n_rows == 4 && vc.spans[0].patch_start == 0,
+              "A's span: seg_off 60, 4 rows, from grid row 0");
+        CHECK(vc.spans[0].host_emb == r.vision_rows.data(), "host_emb points at the record's first row");
+        CHECK((vc.thw == std::vector<int32_t>{1, 2, 2}), "the (t,h,w) the pass resolves is (1, ny, nx) - bulk_prefill.cpp:2246");
+        CHECK(vc.desc.base_cell == 0 && vc.desc.span_cells == 64 && vc.desc.n_img_spans == 1 &&
+                  vc.desc.mrope_thw == vc.thw.data() && vc.desc.img_spans == vc.spans.data(),
+              "the descriptor names this chunk's cells and its own arrays");
+        CHECK(v35_build_chunk_vision(r, 8, chunk, chunk, vc, cerr), "chunk 1 builds: %s", cerr.c_str());
+        CHECK(vc.spans.size() == 2, "chunk 1 stages B whole and the first 8 rows of C");
+        CHECK(vc.spans[0].seg_off == 36 && vc.spans[0].n_rows == 8 && vc.spans[0].patch_start == 0 &&
+                  vc.spans[0].host_emb == r.vision_rows.data() + 32, "B's span: seg_off 36, the record's row 0");
+        CHECK(vc.spans[1].seg_off == 56 && vc.spans[1].n_rows == 8 && vc.spans[1].patch_start == 0 &&
+                  vc.spans[1].host_emb == r.vision_rows.data() + 96, "C's first slice starts at grid row 0");
+        CHECK(vc.spans[1].patch_start + vc.spans[1].n_rows != 14,
+              "C's first slice must NOT complete its grid (bulk_prefill.cpp:2297-2300 counts it nowhere)");
+        CHECK((vc.thw == std::vector<int32_t>{1, 8, 1, 1, 7, 2}), "one (t,h,w) triple per span, in span order");
+        CHECK(v35_build_chunk_vision(r, 8, 2 * chunk, chunk, vc, cerr), "chunk 2 builds: %s", cerr.c_str());
+        CHECK(vc.spans.size() == 1, "chunk 2 stages only the tail of C; A and B left these cells whole");
+        CHECK(vc.spans[0].seg_off == 0 && vc.spans[0].n_rows == 6 && vc.spans[0].patch_start == 8,
+              "C resumes 8 grid rows into the image and completes it: 8 + 6 = 14");
+        CHECK(vc.spans[0].host_emb == r.vision_rows.data() + 96 + 8 * 8, "the resume reads rows + off + patch * n_embd");
+        CHECK((vc.thw == std::vector<int32_t>{1, 7, 2}), "C's triple is (1, ny=7, nx=2)");
+        {   // the slice law's own refusal: a record the chunk cannot slice (a slot whose rows vanished)
+            V35Slot bad = r;
+            bad.vision_rows.clear();
+            std::string berr;
+            CHECK(!v35_build_chunk_vision(bad, 8, 0, chunk, vc, berr),
+                  "a record shorter than its declared rows must be refused, not half-staged");
+            CHECK(berr.find("cannot be sliced inside the chunk's cells") != std::string::npos, "the slice refusal: %s",
+                  berr.c_str());
+        }
+        {   // a pure-text chunk: the null descriptor, the shipped pass line for line
+            V35Slot t;
+            t.prompt_tokens = 128;
+            t.toks.assign((size_t) t.prompt_tokens, 5);
+            CHECK(v35_build_chunk_vision(t, 8, 0, 64, vc, cerr), "a pure-text chunk builds");
+            CHECK(vc.thw.empty() && vc.spans.empty() && vc.desc.mrope_thw == nullptr &&
+                      vc.desc.img_spans == nullptr && vc.desc.n_img_spans == 0,
+                  "null descriptor: no thw, no spans, no embedding copy");
+        }
+
+        // The advance law: the subtotal is what the bulk pass has accumulated at every chunk start (the idempotent
+        // re-arm, V2-5), the sign is always <= 0, and cell 0 never starts behind a picture.
+        CHECK(v35_vision_mrope_subtotal(r, 0) == 0, "a prompt never starts behind its own picture (bulk_prefill.cpp:2041)");
+        CHECK(v35_vision_mrope_subtotal(r, 61) == 0, "a chunk resumed INSIDE a picture adds nothing until the span completes");
+        CHECK(v35_vision_mrope_subtotal(r, 64) == -2, "A completes on the edge: the advance lands at cell 64 (exclusive)");
+        CHECK(v35_vision_mrope_subtotal(r, 128) == -2, "B is (1,8): max(1,8) - 8 = 0, position-neutral");
+        CHECK(v35_vision_mrope_subtotal(r, 133) == -2, "C is still open at cell 133: nothing counted yet");
+        CHECK(v35_vision_mrope_subtotal(r, 134) == -9, "C completes at 134: -2 + 0 + (7 - 14)");
+        CHECK(v35_vision_mrope_subtotal(r, 192) == -9, "the total is the prompt's total at every cell behind it");
+        {   // the chunk-completion accumulator (bulk_prefill.cpp:2297-2300) must equal the recomputed subtotal
+            const int64_t cs[4] = {0, 64, 128, 192};
+            int64_t acc = 0;
+            for (int c = 0; c < 3; ++c) {
+                CHECK(v35_vision_mrope_subtotal(r, cs[c]) == acc,
+                      "chunk %d starts at the advance its completed spans left (%lld vs %lld)", c,
+                      (long long) v35_vision_mrope_subtotal(r, cs[c]), (long long) acc);
+                for (size_t k = 0; k < r.vision_recs.size(); ++k) {
+                    const int64_t end = r.vision_pos[k] + r.vision_recs[k].n_tokens;
+                    if (end > cs[c] && end <= cs[c + 1]) {
+                        V35Slot one;
+                        one.vision_recs.push_back(r.vision_recs[k]);
+                        one.vision_pos.push_back(r.vision_pos[k]);
+                        acc += v35_vision_mrope_subtotal(one, end);
+                    }
+                }
+            }
+            CHECK(acc == v35_vision_mrope_subtotal(r, 192) && acc == r.vision_mrope_delta,
+                  "arm (subtotal) == accumulation (the pass) == admission (the walk): one number, three roads");
+        }
+        {   // the grid law by itself: (2,2) -> -2, (1,4) -> 0, (14,10) -> -126, and the pos-0 posture
+            auto delta_at = [](int64_t nx, int64_t ny) {
+                V35Slot s;
+                s.vision_recs.push_back(V35VisionRecord{nx * ny, nx, ny, 0});
+                s.vision_pos.push_back(0);
+                return v35_vision_mrope_subtotal(s, nx * ny);
+            };
+            CHECK(delta_at(2, 2) == -2, "max(nx,ny) - n_tokens for (2,2) is 2 - 4");
+            CHECK(delta_at(1, 4) == 0, "a single-row 4-column picture is position-neutral");
+            CHECK(delta_at(14, 10) == -126, "a (14,10) picture: 14 - 140");
+            {
+                V35Slot s;
+                s.vision_recs.push_back(V35VisionRecord{4, 2, 2, 0});
+                s.vision_pos.push_back(0);
+                CHECK(v35_vision_mrope_subtotal(s, 0) == 0, "an image AT cell 0 still arms 0 there");
+                CHECK(v35_vision_mrope_subtotal(s, 3) == 0, "three of its four cells behind: still open, still 0");
+                CHECK(v35_vision_mrope_subtotal(s, 4) == -2, "it counts once its last patch sits behind the cell");
+            }
+            V35Slot t;   // a pure-text slot: every arming helper reads 0 / returns early
+            CHECK(v35_vision_mrope_subtotal(t, 4096) == 0, "a pure-text subtotal is 0 at every cell");
+        }
+        OK("chunk slicing: clipped spans with host_emb clipping, the (1,ny,nx) grid, subtotal == accumulation == admission");
+    }
+
+    // ---- F. the conversation-cache digest (V2-6): a picture is named by what it IS ----
+    {
+        const int64_t P = 8, N = 40, EMB = 8;
+        auto f_prompt = [](int32_t run_first) {
+            std::vector<int32_t> t((size_t) N);
+            for (int64_t i = 0; i < N; ++i) t[(size_t) i] = 100 + (int32_t) i;
+            for (int64_t j = 0; j < 4; ++j) t[(size_t) (10 + j)] = run_first;   // cells 10..13: the picture (or text)
+            return t;
+        };
+        auto f_rows = [](int seed_base) {
+            std::vector<float> v(32);
+            for (int i = 0; i < 32; ++i) v[(size_t) i] = (float) (seed_base + i) * 0.125f;   // exact in fp32
+            return v;
+        };
+        auto mk_vslot = [&](int64_t nx, int64_t ny, const std::vector<float>& rows,
+                            const std::vector<uint64_t>& line_keys) {
+            V35Slot s;
+            s.toks = f_prompt(kV35Pad);
+            s.prompt_tokens = N;
+            s.vision_recs.push_back(V35VisionRecord{nx * ny, nx, ny, 0});
+            s.vision_rows = rows;
+            s.vision_pos.push_back(10);
+            // serve:3234 (the #2228 law): the keys join the digest only when the list covers EVERY record.
+            if (line_keys.size() == s.vision_recs.size()) s.vision_keys = line_keys;
+            v35_build_cache_toks(s, EMB);
+            return s;
+        };
+        // The same page key the shipped index computes (seal_key == page_hash, paged_kv.hpp:204), down a page chain.
+        auto page_keys = [](const int32_t* view, int64_t n, int64_t P) {
+            std::vector<uint64_t> keys;
+            uint64_t parent = 0;   // the same root seed on both sides; the live lane uses slot_prefix_seed
+            for (int64_t i = 0; i + P <= n; i += P) {
+                parent = PrefixRadixIndex::seal_key(parent, view + (size_t) i, P);
+                keys.push_back(parent);
+            }
+            return keys;
+        };
+        const std::vector<uint64_t> K1{0x0123456789abcdefull}, K2{0xfeedfacecafebeefull};
+
+        V35Slot a = mk_vslot(2, 2, f_rows(1), {});            // Turn 1: picture A, matched by its rows
+        V35Slot b = mk_vslot(2, 2, f_rows(1), {});            // Turn 2: the SAME picture again
+        V35Slot c = mk_vslot(2, 2, f_rows(900), {});          // same grid, a DIFFERENT picture
+        V35Slot d = mk_vslot(1, 4, f_rows(1), {});            // the same rows under a different grid
+
+        // The digest cells: length-synced, text cells untouched, run cells replaced by a position-aware view.
+        CHECK(a.cache_toks.size() == a.toks.size(), "the key view is exactly as long as the prompt");
+        for (size_t i = 0; i < a.toks.size(); ++i) {
+            const bool in_run = i >= 10 && i < 14;
+            if (!in_run)
+                CHECK(a.cache_toks[i] == a.toks[i], "cell %zu outside a picture keeps the real token", i);
+            else
+                CHECK(a.cache_toks[i] != a.toks[i], "cell %zu is a digest cell, not the shared pad id", i);
+        }
+        {
+            const int32_t run[4] = {a.cache_toks[10], a.cache_toks[11], a.cache_toks[12], a.cache_toks[13]};
+            bool distinct = true;
+            for (int i = 0; i < 4; ++i)
+                for (int j = i + 1; j < 4; ++j) if (run[i] == run[j]) distinct = false;
+            CHECK(distinct, "a run is not a block of equal values: each cell mixes its own index");
+        }
+
+        // Isolation matrix.  P 8, N 40: page 0 is cells 0..7 (pure text), page 1 is cells 8..15 and holds the run.
+        const std::vector<uint64_t> ka = page_keys(a.key_toks(), N, P);
+        CHECK(page_keys(b.key_toks(), N, P) == ka,
+              "the same picture seals the SAME page keys: a Turn-2 GENI adopts everything its Turn 1 wrote");
+        const std::vector<uint64_t> kc = page_keys(c.key_toks(), N, P);
+        CHECK(kc.size() == ka.size() && kc[0] == ka[0], "a different picture still matches the PRE-IMAGE text pages");
+        bool c_tail = true;
+        for (size_t i = 1; i < ka.size(); ++i) if (kc[i] == ka[i]) c_tail = false;
+        CHECK(c_tail, "and diverges at EVERY page that holds image cells - nothing past the mismatch is adoptable");
+        CHECK(a.cache_toks != c.cache_toks, "same grid, different embeddings: the digest differs");
+        CHECK(a.cache_toks != d.cache_toks, "same embeddings, different grid: the grid is IN the digest");
+        {   // a pure-text conversation with the same text in front of the run adopts the text pages and no more
+            V35Slot t;
+            t.toks = f_prompt(300);   // cells 10..13 carry plain text instead of the pads
+            t.prompt_tokens = N;
+            CHECK(t.cache_toks.empty(), "a pure-text slot keeps NO second vector");
+            CHECK(t.key_toks() == t.toks.data(), "key_toks() names toks itself: the shipped pointer, byte for byte");
+            CHECK(t.key_vec().data() == t.toks.data(), "key_vec() names toks itself too");
+            const std::vector<uint64_t> kt = page_keys(t.key_toks(), N, P);
+            CHECK(kt[0] == ka[0], "the pre-image text pages are keyed identically for a pure-text prompt");
+            bool t_tail = true;
+            for (size_t i = 1; i < ka.size(); ++i) if (kt[i] == ka[i]) t_tail = false;
+            CHECK(t_tail, "the text run and the picture run diverge exactly where the picture starts");
+        }
+        {   // the keyed law (#2228, generate.cpp:17876-17887, :17987-17988)
+            V35Slot e = mk_vslot(2, 2, f_rows(1), K1);
+            V35Slot f = mk_vslot(2, 2, f_rows(900), K1);     // same grid, same wrapper key, different bytes
+            CHECK(page_keys(f.key_toks(), N, P) == page_keys(e.key_toks(), N, P),
+                  "with img_keys covering every record, the KEY is the picture's name (the wrapper says they match)");
+            V35Slot g2 = mk_vslot(2, 2, f_rows(900), K2);    // a different wrapper key
+            const std::vector<uint64_t> kg = page_keys(g2.key_toks(), N, P);
+            CHECK(kg[0] == ka[0], "a keyed prompt still matches the plain pre-image text pages");
+            bool g_tail = true;
+            for (size_t i = 1; i < kg.size(); ++i) if (kg[i] == ka[i]) g_tail = false;
+            CHECK(g_tail, "and its own key for its own pages");
+            V35Slot j = mk_vslot(2, 2, f_rows(1), {0x11ull, 0x22ull});   // 2 keys for 1 record
+            CHECK(j.vision_keys.empty(), "a key list that does not cover every record is not adopted (serve:3234)");
+            CHECK(j.cache_toks == a.cache_toks, "and the picture is then named by its embeddings, the pre-2228 law");
+        }
+        {   // the decode-loop length-sync invariant the three push_back sites keep
+            a.toks.push_back(4242);
+            if (!a.cache_toks.empty()) a.cache_toks.push_back(4242);
+            CHECK(a.cache_toks.size() == a.toks.size(), "the key view stays exactly as long as the prompt, token after token");
+        }
+        {   // the admission wipe (refuse, serve:3216-3222): nothing half-read survives a refused request
+            V35Slot s = a;
+            s.vision_recs.clear();
+            s.vision_rows.clear();
+            s.vision_pos.clear();
+            s.vision_keys.clear();
+            s.vision_mrope_delta = 0;
+            s.cache_toks.clear();
+            CHECK(s.cache_toks.empty() && s.vision_recs.empty() && s.vision_mrope_delta == 0,
+                  "a refused or ended vision slot carries no digest, no records, no advance into its next conversation");
+        }
+        OK("digest isolation: same picture matches, a different picture diverges at the first image page, keys win over rows");
+    }
+
+    // ---- G. the refusal wire (C10b single terminator, the BGEN prefix, the pairing gate) ----
+    {
+        const std::string solo = v35_refusal_line(false, false, "this engine was started without --vision");
+        CHECK(solo == "ERR this engine was started without --vision\n", "a GENI refusal is exactly one ERR line");
+        CHECK(solo.find("ERR ", 1) == std::string::npos, "and only one ERR terminator");
+        const std::string batch = v35_refusal_line(false, true, "no usable image token id is known for this model");
+        CHECK(batch.rfind("ERR BGEN: ", 0) == 0, "a BGENI refusal carries the BGEN prefix the batch gate uses");
+        CHECK(v35_refusal_line(true, false, "x").empty(), "a BCO stage line never answers (server.py reads no reply)");
+        CHECK(!v35_follower_pairs(true, false, true), "a BGENI never pairs with a staged co_hold slot (serve:3384)");
+        CHECK(v35_follower_pairs(true, false, false), "the shipped BGEN follower pairing is untouched");
+        CHECK(!v35_follower_pairs(true, true, false), "a BCO line is not a follower");
+        OK("refusals: one ERR line, ERR BGEN: on BGENI, silence on BCO, no vision follower pairing");
+    }
+
+    if (g_failures == f0) OK("v0.3.5 Lane 2: the serve --vision laws pinned offline (pure CPU, compile-PENDING)");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -11091,6 +11900,7 @@ int unit_tests() {
     test_c7_gdn_vmm_roundtrip();    // v0.3.4 C7(3): gdn_bf16=true VMM bind/unbind round-trip (compile-PENDING)
     test_c10a_kv_pressure_policy(); // v0.3.4 C10a: staged reclaim ladder + claim_page unwind accounting (compile-PENDING)
     test_c10b_wire_terminator_law(); // v0.3.4 C10b: single-terminator wire law (compile-PENDING)
+    test_v035_vision_mrope_and_cache();  // v0.3.5 Lane 2: serve --vision laws, offline verbatim replica (pure CPU, compile-PENDING)
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

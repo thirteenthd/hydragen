@@ -114,8 +114,16 @@ __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict_
 
 }  // namespace
 
+// v0.3.5 Lane 1b (V1c): the shipped arity, unchanged symbol, a thin forwarder of the global slot's value - the
+// law the pure-text legacy path ran before this lane.
 void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int n_rot, const float* cos_tab,
                      const float* sin_tab, const int* pos, void* stream) {
+    rope_neox_apply(x, out, rows, head_dim, n_rot, cos_tab, sin_tab, pos, stream, mrope_table());
+}
+
+// mrope_tab is the caller's chunk table (null: the pure-text law); this launch never reads the global slot.
+void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int n_rot, const float* cos_tab,
+                     const float* sin_tab, const int* pos, void* stream, const int32_t* mrope_tab) {
     if (rows <= 0 || n_rot <= 0) return;
     if (n_rot % 2 != 0 || n_rot > head_dim) {
         std::fprintf(stderr, "rope_neox_apply: n_rot %d must be even and <= head_dim %d\n", n_rot, head_dim);
@@ -124,7 +132,7 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
     const int threads = 128;
     const unsigned grid = (unsigned) ((rows + threads - 1) / threads);
     rope_neox_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
-                                                                 sin_tab, pos, mrope_table());
+                                                                 sin_tab, pos, mrope_tab);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "rope_neox_apply launch: %s\n", cudaGetErrorString(e));

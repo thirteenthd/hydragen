@@ -124,6 +124,16 @@ void HybridDrafterAdapter::unbind_stream(int64_t stream_id) {
     if (neural_active_ && neural_) neural_->unbind_stream(stream_id);
 }
 
+// v0.3.5 V1.5: forward the stream's M-RoPE rotary shift to both members.  The hybrid's own StreamState holds
+// only the round's draft ids and probabilities - nothing to shift - so it is pure plumbing here: the ngram
+// member stages no stream positions and inherits the interface no-op, and the neural member takes the shift
+// where it stages positions (until MtpAdapter overrides the hook itself, the base no-op keeps every tier's
+// 0.3.4 behavior line for line).
+void HybridDrafterAdapter::set_stream_mrope_delta(int64_t stream_id, int64_t delta) {
+    ngram_.set_stream_mrope_delta(stream_id, delta);
+    if (neural_active_ && neural_) neural_->set_stream_mrope_delta(stream_id, delta);
+}
+
 bool HybridDrafterAdapter::begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int ring) {
     StreamState& st = streams_[stream_id];
     st.source = RoundSource::kNone;

@@ -392,6 +392,44 @@ public:
         int64_t n_rows = 0;         ///< rows to capture: [first_pos, first_pos + n_rows)
         float* host = nullptr;      ///< pinned host, n_rows * n_taps * N floats
     };
+    /// v0.3.5 V1 (the Architect's public-API ruling) + the chunk-split fixup: one SLICE of one SVE1 image
+    /// inside a bulk chunk.  `seg_off` counts the slice's first row from the vision chunk's own `base_cell`
+    /// (see BulkVisionChunk); the slice occupies `eff` cells [base_cell + seg_off, base_cell + seg_off + eff),
+    /// where eff is `n_rows` or, when n_rows is 0, the grid rows t*h*w - patch_start remaining from
+    /// `patch_start`.  `patch_start` is the grid index the slice starts at: 0 for a whole image; when an image
+    /// runs across a chunk boundary the caller declares one span per chunk, each slice ending at its chunk's
+    /// last cell and starting patch_start rows into the grid, so the image's own cell - the rotary base its
+    /// patches share - is base_cell + seg_off - patch_start.  `host_emb` is the caller-owned embedding of the
+    /// SLICE, float32 [eff][n_embd], row-major, starting at patch_start (patch i of the grid is at grid
+    /// coordinates i/(h*w), (i/w)%h and i%w).  The pass stages the rows' (t, h, w) rotary triples around the
+    /// image (the mtmd law) and writes host_emb into the layer-0 input rows.  A slice must lie whole inside the
+    /// chunk carrying it.  Null / 0 is the pure-text line.
+    struct ImagePatchSpan {
+        int64_t seg_off = 0;             ///< first slice row, counted from BulkVisionChunk::base_cell
+        int64_t n_rows = 0;              ///< staged cells (0: every grid row from patch_start to t*h*w)
+        const float* host_emb = nullptr; ///< the slice's [n_rows][n_embd], caller-owned, live until the chunk ends
+        int64_t patch_start = 0;         ///< grid index the slice starts at (0: the image's first patch)
+    };
+    /// The caller-facing vision descriptor of a bulk chunk.  It may describe a whole prompt that spans several
+    /// chunks: each chunk stages the spans its cells cover and ignores the rest, so the same descriptor can
+    /// ride every slot of a chunked prompt (the spans of one prompt must never cover the same cell twice).
+    /// `mrope_thw` is the vision reader's grid, int32 [n_img_spans][3], the k-th entry (t, h, w), required
+    /// whenever n_img_spans > 0; the spans (their slices) must be sorted and must not overlap, and a slice that
+    /// straddles the boundary of the chunk carrying it is a refusal.  `base_cell` is the absolute
+    /// cell the vision chunk's row 0 belongs to; `span_cells` is the cell range the descriptor covers from
+    /// base_cell (0: unspecified, only the spans themselves are checked).  A span whose slice completes its grid
+    /// (patch_start + eff == t*h*w) advances the stream's rotary positions by max(t, h, w) - t*h*w behind its
+    /// cell indices (the mtmd law; a single-frame image: max(h, w) - h*w); a slice that is still incomplete
+    /// advances nothing here and the chunk holding its final patches counts it once.  With a null descriptor and
+    /// the stream's delta 0 the pass is the 4b95efad sequence line for line, including a null M-RoPE table on
+    /// every rope and indexer launch and no embedding copy.
+    struct BulkVisionChunk {
+        const int32_t* mrope_thw = nullptr;          ///< [n_img_spans][3]: (t, h, w) per span, in span order
+        int64_t base_cell = 0;                       ///< the absolute cell of vision chunk row 0
+        int64_t span_cells = 0;                      ///< cells the descriptor covers from base_cell (0: unspecified)
+        const ImagePatchSpan* img_spans = nullptr;   ///< n_img_spans entries, caller-owned, in row order
+        int64_t n_img_spans = 0;
+    };
     bool bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
                       std::string& err, int64_t logits_stride = 0,
                       void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr,
@@ -406,7 +444,11 @@ public:
                       /// without a second pass, so the prompt's last cells ride the chunk that was running
                       /// anyway.  -1/nullptr is the dc5b2a0e single-chunk path, byte for byte.
                       int64_t snap_at = -1, void* snap_host = nullptr,
-                      const BulkTapCapture* tap_cap = nullptr);
+                      const BulkTapCapture* tap_cap = nullptr,
+                      /// v0.3.5 V1 (the Architect's public-API ruling): the chunk's vision descriptor (see
+                      /// BulkVisionChunk).  Null is the shipped pure-text pass: no M-RoPE table, no Layer-0
+                      /// embedding injection, no delta movement.
+                      const BulkVisionChunk* vision_chunk = nullptr);
 
     /// §347 M3-1: coalesced multi-slot bulk prefill.  ONE layer-major sweep reads the chunks of
     /// several bound streams in one pass.  Every token-independent op - embed, the HC reads, all
@@ -431,6 +473,9 @@ public:
         int64_t logits_stride = 0;         ///< per-segment head, same law as `bulk_prefill`
         void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr;
         void* cb_ctx = nullptr;
+        /// v0.3.5 V1 (the Architect's public-API ruling): this segment's vision descriptor (see BulkVisionChunk),
+        /// the same law as bulk_prefill's trailing parameter; null is the shipped pure-text segment.
+        const BulkVisionChunk* vision = nullptr;
     };
     bool bulk_prefill_multi(const std::vector<BulkSegment>& segs, cudaStream_t s, std::string& err,
                             const BulkTapCapture* tap_cap = nullptr);
@@ -623,6 +668,18 @@ public:
     /// purpose: 63 MiB per entry in VRAM prices the cache in the same slots the expert tier is fighting for, and
     /// the copy costs ~3 ms either way.
     int64_t state_bytes(int64_t stream_id) const;
+    /// v0.3.5 V1.2 (concurrent-safe per-stream M-RoPE): the stream's rotary-position shift.  An interleaved M-RoPE
+    /// image with the vision reader's (t, h, w) grid contributes max(t, h, w) - t*h*w (always <= 0), and the delta
+    /// ACCUMULATES: the stream's rotary position
+    /// is always `cell + mrope_delta`, so relative_pos_device, h_step_, the page tables, the range checks and the
+    /// pos_base % idx_block law keep naming KV cells byte for byte - only the RoPE angle moves.  It lives in the
+    /// in-memory StreamCtx only: the save_state/load_state block layout is frozen, so a parked stream restarts at
+    /// delta 0 (checkpointing the delta is a later lane).  A pure-text stream's delta is 0 and every consumer below
+    /// degenerates to the 0.3.4 expression; set_stream_mrope_delta on an unbound stream is a no-op, reading an
+    /// unbound stream reads 0.  Per-stream state, no hook-wide ordering: two streams with different deltas in the
+    /// same window each read their own.
+    void set_stream_mrope_delta(int64_t stream_id, int64_t delta);
+    int64_t stream_mrope_delta(int64_t stream_id) const;
     /// §334-B3 instrument: the field split of a saved block -
     /// [gdn_state][gdn_conv][ple_hist][idx_state][ple_prev][pos_next], the exact order
     /// CompositionHook::save_state writes.  A whole-block hash mismatch cannot say which field moved, and the
@@ -966,6 +1023,12 @@ private:
         int64_t ple_prev[2] = {-1, -1};
         int64_t ple_token = -1;
         int64_t pos_next = 0;                   ///< the next cell this stream will write
+        /// v0.3.5 V1.2: this stream's accumulated M-RoPE rotary shift (see set_stream_mrope_delta).  0 unless a
+        /// vision segment has been fed; rotary position = cell + mrope_delta.  In-memory only: bind_stream,
+        /// free_stream and load_state reset it, and it is deliberately NOT part of the save_state block layout.
+        /// Set only between a stream's passes (the drafter's set_stream_mrope_delta or the bulk pass's per-segment
+        /// M-RoPE table), never mid-window, so no in-flight kernel can observe the change.
+        int64_t mrope_delta = 0;
         float* logits = nullptr;                ///< device: (n_vocab,)
         // §331d: this stream's own expert-tier counters.  The serve's DONE line reports the DELTA of the CUMULATIVE
         // engine counters between a request's admission and its completion, which is exact only while one stream is
@@ -1439,6 +1502,32 @@ private:
         // per-segment snapshot scratch (the pass validates the counts at the end, per segment)
         int64_t snap_ple_prev[2] = {-1, -1};
         int64_t snap_gdn_n = 0, snap_qsa_n = 0, snap_ple_n = 0;
+        // ---- v0.3.5 V1.3 + the Architect's public-API ruling + the chunk-split fixup: interleaved M-RoPE over
+        // this segment's slice of the chunk.  The public bulk_prefill / bulk_prefill_multi entries copy the
+        // caller's BulkVisionChunk here (the serve lane never touches this private block): the spans stay the
+        // PUBLIC ImagePatchSpan ones counted from mrope_base_cell, and the grid comes from mrope_thw (t, h, w
+        // per span).  The pass maps each span's SLICE cells [base_cell + seg_off, + eff_rows) onto this
+        // segment's rows, skips slices that belong whole to another chunk, and refuses one this chunk only
+        // partly covers.  A null descriptor carries no spans, the stream's mrope_delta stays 0, and every law
+        // in the pass is the 0.3.4 line for line.
+        const int32_t* mrope_thw = nullptr;          ///< [n_img_spans][3]: (t, h, w) per span, caller-owned
+        int64_t mrope_base_cell = 0;                 ///< the absolute cell the vision chunk's row 0 belongs to
+        int64_t mrope_span_cells = 0;                ///< cells the descriptor covers from base_cell (0: unchecked)
+        const ImagePatchSpan* img_spans = nullptr;   ///< the public struct, n_img_spans entries, in row order
+        int64_t n_img_spans = 0;
+        // Computed by the pass (bulk_prefill.cpp) when the chunk needs a chunk-local M-RoPE table, which is
+        // exactly when some segment carries an image span or some stream has a non-zero mrope_delta: the staged
+        // positions become KEYS into that table and the table holds the true rotary triples.  Zero/false is the
+        // shipped staging, and such a chunk passes a null table to every launch it makes - v0.3.5 Lane 1b (V1c)
+        // carries the table as an argument, never as the process-global slot mrope_table().
+        bool mrope_table = false;                ///< this segment's rows take the chunk-table law
+        int64_t mrope_row_off = 0;               ///< where the segment's n row keys start in the table
+        int64_t mrope_block_off[2] = {0, 0};     ///< where each half's completed blocks start (0 = none)
+        int64_t mrope_first_block[2] = {0, 0};   ///< the first block index the kernel names in each half
+        int32_t mrope_pos_base = 0;              ///< pos_base for the native_qsa_indexer_append_batch over the
+                                                 ///< segment (or its snap_at head half): >= 0 and
+                                                 ///< idx_block-divisible, which is that kernel's own law
+        int32_t mrope_pos_base_snap = 0;         ///< ...and for its snap_at tail half
     };
     bool bulk_prefill_multi_range(const std::vector<PfSeg>& segs, cudaStream_t s, std::string& err,
                                   const BulkTapCapture* tap_cap);
@@ -1454,6 +1543,16 @@ private:
         float *R = nullptr, *xn = nullptr, *emb = nullptr, *mixed = nullptr, *bo = nullptr, *shared = nullptr;
         float *ple = nullptr, *inj = nullptr, *inj2 = nullptr, *rs = nullptr, *lo = nullptr;
         int32_t *tok = nullptr, *step = nullptr, *pos = nullptr;
+        // v0.3.5 V1.3 + Lane 1b (V1c): the chunk-local M-RoPE table, device int32 [cells][3] (t, h, w), plus the
+        // pinned host block the pass stages it through.  The pass fills h_mrope, copies it into mrope_dev on the
+        // chunk's own stream, and then names mrope_dev to every rope and indexer launch of that chunk: nothing is
+        // bound globally, so the host block only has to hold its bytes until those launches have read the copy,
+        // which the pass's end-of-chunk stream sync guarantees.  Null with cap 0 unless a chunk ever needed one,
+        // grown on demand, freed by bulk_free_buffers.
+        int32_t* mrope_dev = nullptr;
+        int64_t mrope_dev_cap = 0;               ///< mrope_dev's capacity in triples
+        int32_t* h_mrope = nullptr;              ///< pinned host staging of the table (cudaHostAlloc)
+        int64_t h_mrope_cap = 0;                 ///< h_mrope's capacity in triples
         float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *y = nullptr, *ab = nullptr;
         float *idx_raw = nullptr, *qfull = nullptr, *qidx = nullptr, *qcur = nullptr;
         float *attn = nullptr, *attn32 = nullptr, *kcur = nullptr, *vcur = nullptr;

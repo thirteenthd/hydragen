@@ -59,7 +59,8 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         P* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, const RopeTab& rt) {
+                        const int32_t* __restrict__ mtab, const RopeTab& rt,
+                        const int32_t* __restrict__ rope_pos_dev) {
     __shared__ float values[D];
     __shared__ float partials[32];
     const int d = threadIdx.x;
@@ -98,7 +99,14 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                 __syncthreads();
                 if (d < D) {
                     const int b = pos / R;
-                    const int rope_pos = pos == 0 ? 0 : pos_base + R * b;
+                    // v0.3.5 V1.1 (interleaved M-RoPE): with rope_pos_dev the completed block's rotary base rides
+                    // on the row's own RoPE position - eff_pos_base = pos_base + (rope_pos_dev[row] - pos), the
+                    // row index following relative_pos_device's own stride, so a single-row append (the shipped
+                    // entry points: pos_stride 0, n_steps 1) reads rope_pos_dev[0].  The cell index, the range
+                    // check and the spare's zero angle are untouched, and with rope_pos_dev null the line below
+                    // is 0.3.4's exactly: the pure-text fast path never reads the buffer.
+                    int rope_pos = pos == 0 ? 0 : pos_base + R * b;
+                    if (rope_pos_dev && pos != 0) rope_pos = (pos_base + (rope_pos_dev[(std::size_t) step_idx * pos_stride] - pos)) + R * b;
                     float y = values[d];
                     if (d < ROT) {
                         const int pair = d % (ROT / 2);
@@ -130,9 +138,10 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         P* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt,
+                        const int32_t* __restrict__ rope_pos_dev) {
     append_body<TAB, P>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, rope_pos_dev);
 }
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
@@ -149,7 +158,8 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
     }
     append_body<TAB, P>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
                      L.dead[i], reinterpret_cast<P*>(L.pooled[i]), L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
-                     ext_factor, mscale, mtab, rt);
+                     ext_factor, mscale, mtab, rt,
+                     nullptr);   // v0.3.5 V1.1: append_steps_layers keeps its 0.3.4 signature: no per-row RoPE vector
 }
 // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
 // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
@@ -272,10 +282,14 @@ bool overlaps(Span a, Span b) {
 
 void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxed); }
+// v0.3.5 Lane 1b (V1c): the implementation arity now takes the M-RoPE chunk table as an argument (mrope_tab), so a
+// launch enqueued here cannot inherit another stream's table; the rope_pos_dev arity and the shipped 0.3.4 arity
+// below are thin forwarders that keep reading the global slot, which is what the pure-text legacy paths armed.
 void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
                                      int pos_stride, int n_steps, int32_t pos_base,
                                      const float* gamma, float epsilon, const QsaIndexerBuffers& b,
-                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                     const int32_t* rope_pos_dev, const int32_t* mrope_tab) {
     if (n_steps <= 0) return;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
@@ -293,33 +307,69 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int32_t* mtab = mrope_tab;   // v0.3.5 Lane 1b (V1c): the caller's chunk table, never the global slot
     if (rt.cos != nullptr) {
         if (s.idx_pool_f16)
             append<true,uint16_t><<<1,THREADS,0,st>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,reinterpret_cast<uint16_t*>(b.pooled),b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt,rope_pos_dev);
         else
             append<true,float><<<1,THREADS,0,st>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt,rope_pos_dev);
     } else {
         if (s.idx_pool_f16)
             append<false,uint16_t><<<1,THREADS,0,st>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,reinterpret_cast<uint16_t*>(b.pooled),b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt,rope_pos_dev);
         else
             append<false,float><<<1,THREADS,0,st>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt,rope_pos_dev);
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+// v0.3.5 V1.1 arity (rope_pos_dev, no table argument): kept as its own symbol, now a thin forwarder that hands down
+// the global slot's value exactly as it did at base.  v0.3.5 Lane 1b moved the hydragen_v2 call sites
+// (composition.cpp) onto the fourteen-parameter arity above, so no v2 launch inherits a slot any more.
+void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
+                                     int pos_stride, int n_steps, int32_t pos_base,
+                                     const float* gamma, float epsilon, const QsaIndexerBuffers& b,
+                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                     const int32_t* rope_pos_dev) {
+    native_qsa_indexer_append_steps(raw, relative_pos_device, pos_stride, n_steps, pos_base, gamma, epsilon,
+                                    b, s, max_cells, scaling, stream, rope_pos_dev, mrope_table());
+}
+
+// v0.3.5 scope ruling (SYCL/Metal link safety): the shipped 12-parameter arity stays a distinct symbol - the
+// core decode/verify/prefill lines and the migrated copies reference exactly it - defined here as a thin
+// forwarder on a null rope_pos_dev and the global slot's value, which leaves the kernel's eff_pos_base = pos_base
+// and the rope law 0.3.4 ran, byte for byte.
+void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
+                                     int pos_stride, int n_steps, int32_t pos_base,
+                                     const float* gamma, float epsilon, const QsaIndexerBuffers& b,
+                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+    native_qsa_indexer_append_steps(raw, relative_pos_device, pos_stride, n_steps, pos_base, gamma, epsilon,
+                                    b, s, max_cells, scaling, stream, nullptr, mrope_table());
+}
+
+// v0.3.5 Lane 1b (V1c): the shipped twelve-parameter arity (the core verify commit's layered append and the parity
+// suites) stays a distinct symbol and forwards the global slot's value, the law it ran at base.
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& s,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream) {
+    native_qsa_indexer_append_steps_layers(raw0, raw_stride, relative_pos_device, pos_stride, n_steps, pos_base,
+                                           epsilon, layers, n_layers, s, max_cells, scaling, stream, mrope_table());
+}
+
+void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
+                                            int pos_stride, int n_steps, int32_t pos_base, float epsilon,
+                                            const QsaIndexerLayers& layers, int n_layers, const QsaShapes& s,
+                                            int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                            const int32_t* mrope_tab) {
     if (n_steps <= 0 || n_layers <= 0) return;
     if (!stream || n_layers > QsaIndexerLayers::kMax || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
@@ -339,37 +389,68 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int32_t* mtab = mrope_tab;   // v0.3.5 Lane 1b (V1c): the caller's chunk table, never the global slot
     if (rt.cos != nullptr) {
         if (s.idx_pool_f16)
             append_layers<true,uint16_t><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
                 pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-                k.attn_factor, mrope_table(), rt);
+                k.attn_factor, mtab, rt);
         else
             append_layers<true,float><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
                 pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-                k.attn_factor, mrope_table(), rt);
+                k.attn_factor, mtab, rt);
     } else {
         if (s.idx_pool_f16)
             append_layers<false,uint16_t><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
                 pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-                k.attn_factor, mrope_table(), rt);
+                k.attn_factor, mtab, rt);
         else
             append_layers<false,float><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
                 pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-                k.attn_factor, mrope_table(), rt);
+                k.attn_factor, mtab, rt);
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+// v0.3.5 Lane 1b (V1c): the single-row append implementation arity now takes the M-RoPE chunk table, so the decode
+// and verify-commit appends of one stream cannot inherit another stream's table.  The eleven-parameter (rope_pos_dev)
+// arity and the shipped ten-parameter arity below stay distinct symbols and forward the global slot's value, which is
+// what the core decode/verify lines and the migrated copies called, byte for byte as in 0.3.4.
+void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
+                               const float* gamma, float epsilon, const QsaIndexerBuffers& b,
+                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                               const int32_t* rope_pos_dev, const int32_t* mrope_tab) {
+    native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling,
+                                    stream, rope_pos_dev, mrope_tab);
+}
+// v0.3.5 V1.1 arity (rope_pos_dev, no table argument): kept as its own symbol, now a thin forwarder of the slot.
+void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
+                               const float* gamma, float epsilon, const QsaIndexerBuffers& b,
+                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                               const int32_t* rope_pos_dev) {
+    native_qsa_indexer_append(raw, relative_pos_device, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream,
+                              rope_pos_dev, mrope_table());
+}
+// v0.3.5 scope ruling: the shipped 10-parameter arity, same thin null forwarder as the 12-parameter one above.
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
                                const float* gamma, float epsilon, const QsaIndexerBuffers& b,
                                const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
-    native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream);
+    native_qsa_indexer_append(raw, relative_pos_device, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream,
+                              nullptr, mrope_table());
 }
+// v0.3.5 Lane 1b (V1c): the shipped eleven-parameter arity, unchanged symbol, a thin forwarder of the global slot's
+// value - what the core prefill lines and the parity suites called in 0.3.4, and the pure-text law they got.
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
                                      const RopeScaling& scaling, void* stream) {
+    native_qsa_indexer_append_batch(raw, n, p0, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream,
+                                    mrope_table());
+}
+
+void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
+                                     float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
+                                     const RopeScaling& scaling, void* stream, const int32_t* mrope_tab) {
     if (n <= 0) return;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         p0 < 0 || p0 + n > max_cells ||
@@ -380,7 +461,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const float fsf = k.freq_scale, cl = k.corr_low, ch = k.corr_high, ef = k.ext_factor, ms = k.attn_factor;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    const int32_t* mtab = mrope_table();
+    const int32_t* mtab = mrope_tab;   // v0.3.5 Lane 1b (V1c): the caller's chunk table, never the global slot
     const RopeTab rt = rope_table_for(scaling);
     if (p0 == 0) {
         if (rt.cos != nullptr) {

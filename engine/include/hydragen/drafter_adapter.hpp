@@ -172,6 +172,19 @@ public:
     virtual bool bind_stream(int64_t stream_id, std::string& err) = 0;
     virtual void unbind_stream(int64_t stream_id) = 0;
 
+    /// v0.3.5 V1.5 (interleaved M-RoPE hooks): the stream's rotary shift.  An SVE1 image with the vision
+    /// reader's (t, h, w) grid moves the stream's RoPE angles max(t, h, w) - t*h*w behind its cell indices for
+    /// good (the mtmd law; a single-frame (1, h, w) grid: max(h, w) - h*w), and the shift accumulates over a
+    /// prompt that carried several images.  Cells stay
+    /// cells: the drafter's rings, transcripts and step rows keep naming KV cells, and only the staged rotary
+    /// positions move.  Base = virtual no-op, so every adapter that stages no positions of its own (and the
+    /// whole 0.3.4 caller set, which never calls this) stays link-safe and byte-identical; the adapters that
+    /// do stage a stream's positions (MtpAdapter) keep the shift in their per-stream state and shift only
+    /// their h_pos staging with it.  CompositionHook carries the same shift on its stream context
+    /// (CompositionHook::set_stream_mrope_delta), which is where the bulk prefill pass leaves a prompt's
+    /// images; the caller hands the value to both after the prefill.
+    virtual void set_stream_mrope_delta(int64_t stream_id, int64_t delta) { (void) stream_id; (void) delta; }
+
     /// Begin a turn with `prompt_tokens[0..n_tokens-1]`. Returns true when an existing context prefix was adopted.
     virtual bool begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int ring = 0) {
         (void) stream_id; (void) prompt_tokens; (void) n_tokens; (void) ring;
