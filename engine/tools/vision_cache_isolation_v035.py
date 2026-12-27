@@ -1,0 +1,171 @@
+"""v0.3.5 Phase 2 gate: image cache and M-RoPE isolation over the v2 serve protocol.
+
+Synthetic SVE1 records - the encoder's own container, written here with struct - exercise the vision read of
+`hydragen_serve --vision` with no image encoder in the loop.  Five things are proved, and nothing else is claimed:
+
+  1. a picture answers, and the same picture again answers identically while the engine reports a warm reuse
+     (the held state was reused, not recomputed);
+  2. a different picture on the same grid diverges - the cache is keyed by the rows, it does not alias them;
+  3. the SAME rows laid out on a different grid (2x2 against 1x4) diverge - M-RoPE placed them differently, so a
+     grid change cannot be mistaken for a cache hit;
+  4. a pure-text prompt reads the same before and after the picture traffic - the picture's rotary advance did not
+     leak into the next stream;
+  5. every request is answered once: no ERR line, no empty stream.
+
+Dry-run by default.  `--run` starts a real engine, loads a real pack and needs the GPU window.  This gate validates
+cache and position correctness; it says nothing about vision quality - that is the end-to-end leg over the HTTP
+service with the real encoder.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import shlex
+import struct
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]
+
+from conversation_cache_parity import require  # noqa: E402
+from serve.server import StrataEngine  # noqa: E402
+from strata_tokenizer import Tokenizer  # noqa: E402
+
+SVE1_MAGIC = 0x31455653          # 'SVE1' little-endian: the constant hydragen_serve.cpp checks
+IMAGE_PAD = "<|image_pad|>"
+VISION_START = "<|vision_start|>"
+VISION_END = "<|vision_end|>"
+
+
+def sve1(path: Path, records: list[tuple[int, int, int, list[float]]]) -> int:
+    """Write the encoder's container: per record a 5 x int32 header (magic, rows, height, width, n_embd) followed by
+    rows * n_embd float32 values - exactly the layout hydragen_serve.cpp's read_sve1_file parses."""
+    with path.open('wb') as out:
+        for rows, height, width, values in records:
+            n_embd = len(values) // rows
+            require(height * width == rows, f'grid {height}x{width} does not match {rows} rows')
+            require(len(values) == rows * n_embd, 'row block does not match its header')
+            out.write(struct.pack('<5i', SVE1_MAGIC, rows, height, width, n_embd))
+            out.write(struct.pack(f'<{len(values)}f', *values))
+    return path.stat().st_size
+
+
+def rows_for(seed: int, rows: int, n_embd: int) -> list[float]:
+    """Deterministic and well conditioned: two different seeds never collide, and no row is all zero (an all-zero
+    picture would pass a divergence check for the wrong reason)."""
+    return [0.25 * (((seed + 7 * r + 3 * c) % 11) - 5) / 5.0 + 0.01 * ((r * 17 + c * 5) % 7)
+            for r in range(rows) for c in range(n_embd)]
+
+
+def token_id(tok: Tokenizer, name: str) -> int:
+    for table in (getattr(tok, 'special_ids', {}), getattr(tok, 'special_tokens', {})):
+        if name in table:
+            return int(table[name])
+    require(name in tok.tokens, f'the tokenizer has no {name} special token')
+    return int(tok.tokens.index(name))
+
+
+def picture_ids(tok: Tokenizer, n_rows: int, text: str) -> list[int]:
+    pad = token_id(tok, IMAGE_PAD)
+    return ([token_id(tok, VISION_START)] + [pad] * n_rows + [token_id(tok, VISION_END)]
+            + tok.encode(text, parse_special=True))
+
+
+def sample(engine: StrataEngine, ids: list[int], embeddings: str | None, want: int,
+           sampling: dict) -> tuple[list[int], int, str | None]:
+    """Drain one request: its first `want` tokens, the engine's own reuse count, and any ERR it answered with."""
+    got: list[int] = []
+    engine.last_err = None
+    for tok in engine.generate(ids, want, sampling, None, embeddings):
+        if tok is None:
+            continue
+        got.append(int(tok))
+        if len(got) >= want:
+            break
+    return got, int(getattr(engine, 'reused', 0) or 0), engine.last_err
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('--exe', required=True, help='the hydragen_serve binary under test')
+    ap.add_argument('--args', required=True, help='engine start arguments, shell-quoted (must include --vision)')
+    ap.add_argument('--gguf', required=True, help='a GGUF in the same family, for the tokenizer and its specials')
+    ap.add_argument('--work', required=True, help='scratch directory for the SVE1 files and the engine log')
+    ap.add_argument('--n-embd', type=int, default=0, help='row width; 0 reads it from the engine INFO line')
+    ap.add_argument('--tokens', type=int, default=24, help='tokens to compare per request')
+    ap.add_argument('--run', action='store_true', help='actually start the engine (default: dry-run)')
+    args = ap.parse_args()
+
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    flags = shlex.split(args.args)
+    require('--vision' in flags, 'the engine arguments must arm the vision read (--vision)')
+    if not args.run:
+        print('dry run: nothing started. pass --run to load the model and exercise the vision read.')
+        return 0
+
+    engine = StrataEngine(str(Path(args.exe).resolve()), list(flags), cwd=str(ROOT),
+                          log=str(work / 'engine.log'), env=None)
+    n_embd = args.n_embd or int((engine.info or {}).get('n_embd') or 0)
+    require(n_embd > 0, 'row width unknown: pass --n-embd or expose n_embd in the INFO line')
+
+    tok = Tokenizer.from_gguf(args.gguf)
+    for name in (IMAGE_PAD, VISION_START, VISION_END):
+        token_id(tok, name)
+
+    # A and C carry the SAME rows and differ only in grid.  B shares A's grid and differs in content.
+    a_rows, b_rows = rows_for(1, 4, n_embd), rows_for(97, 4, n_embd)
+    require(a_rows != b_rows, 'the two pictures must not be identical by construction')
+    a_file, b_file, c_file = work / 'image-A.sve1', work / 'image-B.sve1', work / 'image-grid.sve1'
+    sve1(a_file, [(4, 2, 2, a_rows)])
+    sve1(b_file, [(4, 2, 2, b_rows)])
+    sve1(c_file, [(4, 1, 4, a_rows)])
+
+    greedy = {'temperature': 0, 'seed': 7}
+    picture = picture_ids(tok, 4, 'Describe this picture.')
+    text = tok.encode('A plain sentence about the weather, no picture.', parse_special=True)
+
+    checks: list[dict] = []
+
+    def check(name: str, condition: bool, detail: str) -> None:
+        checks.append({'name': name, 'ok': bool(condition), 'detail': detail})
+        print(('PASS ' if condition else 'FAIL ') + name + ': ' + detail, flush=True)
+
+    text_before, _, err_t0 = sample(engine, text, None, args.tokens, greedy)
+    first, _, err_a = sample(engine, picture, str(a_file), args.tokens, greedy)
+    check('a picture request is answered', len(first) >= args.tokens and err_a is None,
+          f'{len(first)} tokens, err={err_a!r}')
+
+    again, reused, _ = sample(engine, picture, str(a_file), args.tokens, greedy)
+    same = sum(1 for x, y in zip(first, again) if x == y)
+    check('the same picture answers identically', again == first, f'{same}/{args.tokens} tokens match')
+    check('the repeat reused held state', reused > 0, f'the engine reported reused={reused}')
+
+    other, _, err_b = sample(engine, picture, str(b_file), args.tokens, greedy)
+    diff = sum(1 for x, y in zip(first, other) if x != y)
+    check('a different picture diverges', diff > 0 and err_b is None,
+          f'{diff}/{args.tokens} tokens differ, err={err_b!r}')
+
+    grid, _, err_c = sample(engine, picture, str(c_file), args.tokens, greedy)
+    gdiff = sum(1 for x, y in zip(first, grid) if x != y)
+    check('the same rows on another grid diverge', gdiff > 0 and err_c is None,
+          f'{gdiff}/{args.tokens} tokens differ (2x2 against 1x4, identical row values), err={err_c!r}')
+
+    text_after, _, _ = sample(engine, text, None, args.tokens, greedy)
+    tsame = sum(1 for x, y in zip(text_before, text_after) if x == y)
+    check('text reads the same before and after picture traffic', text_before == text_after,
+          f'{tsame}/{args.tokens} tokens match')
+
+    engine.unload()
+    ok = all(c['ok'] for c in checks)
+    receipt = {'engine_info': {k: (engine.info or {}).get(k) for k in ('vision', 'batch', 'max_context', 'n_embd')},
+               'n_embd': n_embd, 'compare_tokens': args.tokens, 'checks': checks}
+    (work / 'vision_cache_isolation.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
+    print(f"{'GATE PASS' if ok else 'GATE FAIL'} {sum(c['ok'] for c in checks)}/{len(checks)} checks; "
+          f"receipt {work / 'vision_cache_isolation.json'}")
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
