@@ -96,6 +96,17 @@ MANAGED_ENV_KEYS = (
 )
 SPECPILOT_ENV_KEY = "HG_SPECPILOT"
 
+# v0.3.5 Lane 4: the picture-encoder (vision) posture.  configure.py writes the config's
+# "vision" block and the bare "--vision" engine arg; engine/serve/server.py starts the encoder
+# named in "exe" with "--mmproj <mmproj> --model <model>", and only a block whose "gpu" is true
+# asks that encoder for GPU VRAM.  The encoder keeps the name the serve side looks up
+# (engine/strata_control/vision_reader.py CPU_READER = "strata-vision"), so it is never renamed.
+VALID_VISION_MODES = ("auto", "cpu", "gpu", "off")
+VISION_ARG_FLAG = "--vision"
+VISION_ENCODER_NAME = "strata-vision"
+VISION_ENCODER_NAME_WIN = "strata-vision.exe"
+_MMPROJ_GGUF_RE = re.compile(r".*mmproj.*\.gguf$", re.IGNORECASE)
+
 _SPLIT_GGUF_RE = re.compile(r"^(?P<prefix>.+)-(?P<idx>\d+)-of-(?P<total>\d+)\.gguf$", re.IGNORECASE)
 
 _TIER_35B_PREFIXES = ("qwen4-35b-a3b", "qwen3.6-35b-a3b")
@@ -520,6 +531,137 @@ def compute_host_expert_env(
     return result
 
 
+def _vision_encoder_name(platform_name: str | None = None) -> str:
+    """Encoder file name the serve side looks for beside the engine binary."""
+    return VISION_ENCODER_NAME_WIN if _current_platform(platform_name) == "windows" else VISION_ENCODER_NAME
+
+
+def find_vision_encoder(exe_dir: str | Path, platform_name: str | None = None) -> str | None:
+    """The picture encoder installed beside ``hydragen_serve(.exe)``, or None when absent."""
+    directory = Path(exe_dir)
+    names = [_vision_encoder_name(platform_name)]
+    for name in names:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate.as_posix()
+    return None
+
+
+def _vision_encoder_path(exe_dir: str | Path, platform_name: str | None = None) -> str:
+    """Where the encoder belongs beside the engine binary, whether or not it is installed yet."""
+    return (Path(exe_dir) / _vision_encoder_name(platform_name)).as_posix()
+
+
+def _engine_exe_dir(cfg: dict[str, Any]) -> Path:
+    """Directory the engine binary lives in: the config's ``exe`` parent, else ``<cwd>/build-release``."""
+    cwd = str(cfg.get("cwd") or "").strip()
+    base = Path(cwd) if cwd else Path.cwd()
+    exe = str(cfg.get("exe") or "").strip()
+    if exe:
+        exe_path = Path(exe)
+        if not exe_path.is_absolute():
+            exe_path = base / exe_path
+        parent = exe_path.parent
+        if str(parent) not in ("", "."):
+            return parent
+    return base / "build-release"
+
+
+def discover_mmproj(
+    gguf_path: str | Path | None,
+    pack_dir: str | Path | None = None,
+    explicit: str | Path | None = None,
+) -> tuple[str | None, str]:
+    """Resolve the vision projector (mmproj) file a multimodal model serves pictures with.
+
+    An explicit path (an operator's ``--mmproj``) is used as given, and a path that is not a file
+    is an error rather than a silent fall back to the search.  Otherwise every ``*mmproj*.gguf``
+    in the model GGUF directory - and, for a pack-layout model, in the pack directory - is
+    collected: exactly one is unambiguous and is used, more than one is left to the operator, and
+    none means the model has no picture side.
+    """
+    if explicit is not None and str(explicit).strip():
+        path = Path(str(explicit).strip())
+        if not path.is_file():
+            raise ValueError(f"mmproj file not found: {path}")
+        return path.as_posix(), "explicit"
+
+    search_dirs: list[Path] = []
+    for candidate in (gguf_path, pack_dir):
+        if not candidate:
+            continue
+        parent = Path(str(candidate)).parent
+        if parent.is_dir() and parent not in search_dirs:
+            search_dirs.append(parent)
+
+    found: list[Path] = []
+    for directory in search_dirs:
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_file() and _MMPROJ_GGUF_RE.match(entry.name):
+                found.append(entry)
+    if not found:
+        return None, "absent"
+    if len(found) > 1:
+        return None, "ambiguous: " + ", ".join(entry.name for entry in found)
+    return found[0].as_posix(), "discovered"
+
+
+def compute_vision_block(
+    cfg: dict[str, Any] | None,
+    *,
+    gguf_path: str | Path | None = None,
+    pack_dir: str | Path | None = None,
+    exe_dir: str | Path | None = None,
+    mmproj: str | Path | None = None,
+    vision_mode: str | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Decide the config's ``"vision"`` block, or None when this run serves text only.
+
+    The posture this lane ships (owner ruling): under ``auto`` (the default) and under ``cpu`` the
+    encoder runs on the CPU on every VRAM tier - ``"gpu": false``, no ``--vram-reserve-mib`` bump,
+    no elastic VRAM hand-off, 0 MiB of GPU memory touched.  Only an explicit ``gpu`` asks for VRAM.
+    ``off`` removes the block.  An operator's block survives a ``--reconfigure`` untouched - including
+    a hand-set ``"gpu": true`` and custom ``max_tokens``/``threads`` - unless ``--vision`` or
+    ``--mmproj`` explicitly overrides the key it names.
+    """
+    existing = cfg.get("vision") if isinstance(cfg, dict) else None
+    if not isinstance(existing, dict):
+        existing = None
+    explicit_mmproj = str(mmproj).strip() if mmproj is not None and str(mmproj).strip() else None
+
+    if vision_mode == "off":
+        return None
+    if existing is not None and vision_mode is None and explicit_mmproj is None:
+        return dict(existing)
+
+    resolved_mmproj, _note = discover_mmproj(gguf_path, pack_dir, explicit_mmproj)
+    if resolved_mmproj is None and existing is not None and existing.get("mmproj"):
+        resolved_mmproj = str(existing["mmproj"])
+    encoder = find_vision_encoder(exe_dir, platform_name) if exe_dir is not None else None
+    if resolved_mmproj is None:
+        return dict(existing) if existing is not None else None
+    if encoder is None and explicit_mmproj is None and existing is None:
+        return None
+
+    block = dict(existing) if existing is not None else {}
+    block["exe"] = block.get("exe") or (encoder or _vision_encoder_path(exe_dir or _engine_exe_dir({}), platform_name))
+    block["mmproj"] = resolved_mmproj
+    if gguf_path:
+        block["model"] = str(gguf_path)
+    elif "model" not in block:
+        block["model"] = ""
+    if vision_mode is not None:
+        block["gpu"] = vision_mode == "gpu"
+    elif "gpu" not in block:
+        block["gpu"] = False
+    return block
+
+
 def compute_config(
     model_id: str | None = None,
     gguf_path: str | Path | None = None,
@@ -672,6 +814,8 @@ def apply_to_config_dict(
     cohosted: bool = False,
     host_expert_mode: str | None = None,
     specpilot: bool | None = None,
+    mmproj: str | None = None,
+    vision_mode: str | None = None,
 ) -> dict[str, Any]:
     """Compute host-expert overrides for ``cfg`` and apply them to ``cfg['env']``.
 
@@ -723,6 +867,26 @@ def apply_to_config_dict(
         else:
             env_map.pop(SPECPILOT_ENV_KEY, None)
     cfg["env"] = env_map
+
+    args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
+    vision_block = compute_vision_block(
+        cfg,
+        gguf_path=eff_gguf,
+        pack_dir=_arg_value(args_list, "--pack"),
+        exe_dir=_engine_exe_dir(cfg),
+        mmproj=mmproj,
+        vision_mode=vision_mode,
+        platform_name=platform_name,
+    )
+    if vision_block is None:
+        cfg.pop("vision", None)
+        if VISION_ARG_FLAG in args_list:
+            cfg["args"] = [a for a in args_list if a != VISION_ARG_FLAG]
+    else:
+        cfg["vision"] = vision_block
+        if VISION_ARG_FLAG not in args_list:
+            cfg["args"] = args_list + [VISION_ARG_FLAG]
+    decision["vision"] = vision_block
     return decision
 
 
@@ -739,6 +903,8 @@ def update_config_file(
     cohosted: bool = False,
     host_expert_mode: str | None = None,
     specpilot: bool | None = None,
+    mmproj: str | None = None,
+    vision_mode: str | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -765,6 +931,8 @@ def update_config_file(
         cohosted=cohosted,
         host_expert_mode=host_expert_mode,
         specpilot=specpilot,
+        mmproj=mmproj,
+        vision_mode=vision_mode,
     )
     after = dict(decision["env"])
     if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
@@ -1237,6 +1405,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="With --config, write HG_SPECPILOT=1 into the config's env map.")
     parser.add_argument("--no-specpilot", dest="specpilot", action="store_false",
                         help="With --config, remove HG_SPECPILOT from the config's env map.")
+    parser.add_argument("--mmproj", default=None, help=
+                        "Vision projector (mmproj) GGUF path.  Omit it and configure.py searches the model GGUF "
+                        "directory (and a pack-layout model's pack directory) for an unambiguous *mmproj*.gguf.")
+    parser.add_argument("--vision", choices=VALID_VISION_MODES, default=None, help=
+                        "Picture-encoder posture (default: auto).  auto/cpu run the encoder on the CPU on every "
+                        "VRAM tier (\"gpu\": false, no VRAM reserve bump, 0 MiB of GPU memory touched); only an "
+                        "explicit gpu asks the encoder for VRAM; off removes the config's vision block and the "
+                        "--vision engine arg.  With --config and neither flag given, an existing vision block is "
+                        "preserved untouched.")
     parser.add_argument("--gpu", type=int, default=None, help="GPU index to write when updating --config.")
     parser.add_argument("--park-budget", action="store_true", help="Print computed --park-budget in bytes and exit.")
     parser.add_argument("--park-dir", default=None, help="Directory whose free disk space bounds --park-budget.")
@@ -1258,6 +1435,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Output format (default: json).",
     )
     args = parser.parse_args(argv)
+
+    # An explicit --mmproj that is not a file is a packaging error the operator has to see, not a
+    # silent fall back to the directory search.
+    if args.mmproj is not None and str(args.mmproj).strip() and not Path(str(args.mmproj).strip()).is_file():
+        print(f"configure.py: mmproj file not found: {args.mmproj}", file=sys.stderr)
+        return 2
 
     if args.validate_expert_profile:
         ok, msg = validate_expert_profile(args.validate_expert_profile)
@@ -1356,6 +1539,8 @@ def main(argv: list[str] | None = None) -> int:
                 cohosted=args.cohosted,
                 host_expert_mode=args.host_expert_mode,
                 specpilot=args.specpilot,
+                mmproj=args.mmproj,
+                vision_mode=args.vision,
             )
         except ValueError as exc:
             print(f"configure.py: {exc}", file=sys.stderr)
@@ -1369,6 +1554,15 @@ def main(argv: list[str] | None = None) -> int:
             cohosted=args.cohosted,
             host_expert_mode=args.host_expert_mode,
         )
+        if args.vision is not None or args.mmproj is not None:
+            decision["vision"] = compute_vision_block(
+                None,
+                gguf_path=args.gguf,
+                exe_dir=Path(__file__).resolve().parents[2] / "build-release",
+                mmproj=args.mmproj,
+                vision_mode=args.vision,
+                platform_name=args.platform,
+            )
 
     out = _format_output(decision, args.format)
     if out:
