@@ -150,17 +150,20 @@ if(WIN32 AND STRATA_VISION_HIP)
   target_link_options(strata-vision PRIVATE -Wl,/delayload:hipblas.dll)
 endif()
 if(UNIX AND NOT APPLE)
-  # the libraries it needs are the ones in its own folder (a component folder is relocatable): RUNPATH $ORIGIN
-  set_target_properties(strata-vision PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+  # the libraries it needs are the ones in its own folder (a component folder is relocatable): RUNPATH $ORIGIN:$ORIGIN/lib, the same
+  # two-entry form the engine's serve binary carries and the release packager insists on (tools/package_release.py: assert_rpath_origin
+  # fails an archive whose packaged binary shows $ORIGIN alone); $ORIGIN/lib is where a packaged component puts its bundled libraries
+  set_target_properties(strata-vision PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN;$ORIGIN/lib")
   target_link_options(strata-vision PRIVATE -Wl,--enable-new-dtags)
 endif()
 if(STRATA_VISION_SYCL AND UNIX AND NOT APPLE)
   # libsycl and the OpenMP runtime live in the oneAPI compiler's lib folder, which only a sourced setvars.sh puts on the search path:
-  # recorded in the program, it starts from a plain shell (the server starts it with the PC's own environment)
+  # recorded in the program, it starts from a plain shell (the server starts it with the PC's own environment).  The reader's own folder
+  # and its lib/ subfolder stay in front of it, for the same reason as above (the packager's RUNPATH gate).
   get_filename_component(_icpx_bin "${CMAKE_CXX_COMPILER}" REALPATH)
   get_filename_component(_icpx_bin "${_icpx_bin}" DIRECTORY)
   get_filename_component(_icpx_lib "${_icpx_bin}/../lib" ABSOLUTE)
-  set_target_properties(strata-vision PROPERTIES INSTALL_RPATH "$ORIGIN;${_icpx_lib}")
+  set_target_properties(strata-vision PROPERTIES INSTALL_RPATH "$ORIGIN;$ORIGIN/lib;${_icpx_lib}")
 endif()
 
 # our own Qwen vision tower (own-stack phase 3): tools/vision/own, no ggml or llama.cpp inside
