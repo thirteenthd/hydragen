@@ -24,6 +24,7 @@ from pathlib import Path
 import shlex
 import struct
 import sys
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent          # the engine is launched from the repo root, the way server.py does it
@@ -78,7 +79,7 @@ def sample(engine: StrataEngine, ids: list[int], embeddings: str | None, want: i
     """Drain one request: its first `want` tokens, the engine's own reuse count, and any ERR it answered with."""
     got: list[int] = []
     engine.last_err = None
-    for tok in engine.generate(ids, want, sampling, None, embeddings):
+    for tok in engine.generate(ids, want, sampling, threading.Event(), embeddings):
         if tok is None:
             continue
         got.append(int(tok))
