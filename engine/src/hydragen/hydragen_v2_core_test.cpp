@@ -11510,7 +11510,7 @@ static void test_v035_vision_mrope_and_cache() {
         std::string merr;
         V35Slot ok_s = c_slot(good);
         CHECK(v35_match_pads(ok_s, kV35Pad, merr), "a matched prompt must pass the walk: %s", merr.c_str());
-        CHECK(ok_s.vision_pos == std::vector<int64_t>{10, 20}, "vision_pos names each run's first cell");
+        CHECK((ok_s.vision_pos == std::vector<int64_t>{10, 20}), "vision_pos names each run's first cell");
         CHECK(ok_s.vision_mrope_delta == -2, "(2,2) then (1,4): (2-4) + (4-4) = -2, the mtmd sign is always <= 0");
         {
             std::vector<int32_t> t = good;
@@ -11551,7 +11551,7 @@ static void test_v035_vision_mrope_and_cache() {
             V35Slot s = c_slot(t);
             CHECK(v35_match_pads(s, kV35Pad, merr), "adjacent runs match (the walk lands on the next pad): %s",
                   merr.c_str());
-            CHECK(s.vision_pos == std::vector<int64_t>{10, 14}, "back-to-back pictures keep their own positions");
+            CHECK((s.vision_pos == std::vector<int64_t>{10, 14}), "back-to-back pictures keep their own positions");
         }
         OK("pad matching: positions, the M-RoPE total, adjacent runs, and all four shipped refusals");
 
@@ -11593,7 +11593,7 @@ static void test_v035_vision_mrope_and_cache() {
         for (size_t i = 0; i < r.vision_rows.size(); ++i) r.vision_rows[i] = 0.25f * (float) (i + 1);
         std::string merr;
         CHECK(v35_match_pads(r, kV35Pad, merr), "E's fixture must pass the admission walk: %s", merr.c_str());
-        CHECK(r.vision_pos == std::vector<int64_t>{60, 100, 120}, "the walk positions match the fixture runs");
+        CHECK((r.vision_pos == std::vector<int64_t>{60, 100, 120}), "the walk positions match the fixture runs");
         CHECK(r.vision_mrope_delta == -9, "(2,2) + (1,8) + (2,7): -2 + 0 - 7 = -9");
 
         const int64_t chunk = 64;
