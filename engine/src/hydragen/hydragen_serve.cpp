@@ -408,6 +408,12 @@ struct RequestLine {
     uint64_t seed = 0;
     bool ignore_eos = false;
     std::string lora_name;
+    // v0.3.5 Lane 2: a GENI / BGENI line (server.py:2930, :3076, :3437) names the encoder's SVE1 embeddings
+    // file for the prompt's image pads, and the #2228 `img_keys=` list carries the wrapper's own key for each
+    // picture, in prompt order.  Both stay unset on a GEN / BGEN / BCO line.
+    bool vision = false;
+    std::string emb_path;
+    std::vector<uint64_t> img_keys;
     std::string raw_key_unsupported;
 };
 
@@ -417,7 +423,9 @@ RequestLine parse_request(const std::string& line) {
     std::string head;
     ss >> head;
     if (head == "GEN") r.is_batch = false;
+    else if (head == "GENI") { r.is_batch = false; r.vision = true; }     // v0.3.5 Lane 2: the GEN line's vision form
     else if (head == "BGEN") { r.is_batch = true; if (!(ss >> r.slot)) return r; }
+    else if (head == "BGENI") { r.is_batch = true; r.vision = true; if (!(ss >> r.slot)) return r; }
     else if (head == "BCO") { r.is_batch = true; r.co = true; if (!(ss >> r.slot)) return r; }
     else return r;
     // §347 M3-1: BCO carries no max_new — the sampling keys and budget arrive with the follower's BGEN.
@@ -436,9 +444,31 @@ RequestLine parse_request(const std::string& line) {
             else if (eq == "ignore_eos") r.ignore_eos = atoi(val.c_str()) != 0;
             else if (eq == "lora") r.lora_name = val;
             else if (eq == "prefill") { /* prefill=1: prompt only; the answer is the last logit, not a token */ }
+            // #2228, read the way the shipped engine reads it (generate.cpp:17876-17887): a comma-separated list of
+            // hex keys, one per picture in prompt order.  A malformed list is dropped whole - the cache then matches
+            // a picture by its embeddings, which is the law that existed before the key was invented.
+            else if (eq == "img_keys") {
+                r.img_keys.clear();
+                std::istringstream ks(val);
+                std::string one;
+                bool bad = false;
+                while (std::getline(ks, one, ',')) {
+                    if (one.empty()) continue;
+                    char* end = nullptr;
+                    const unsigned long long hv = std::strtoull(one.c_str(), &end, 16);
+                    if (end == one.c_str() || *end != '\0') { bad = true; break; }
+                    r.img_keys.push_back((uint64_t) hv);
+                }
+                if (bad) r.img_keys.clear();
+            }
             else if (r.raw_key_unsupported.empty()) r.raw_key_unsupported = eq;
             continue;
         }
+        // v0.3.5 Lane 2: on a GENI / BGENI line the FIRST token without an '=' is the embeddings file the encoder
+        // wrote, and the ids start after it - the shipped engine's own law (generate.cpp:17823-17832: "the ids start
+        // at the first token without an =").  A file path is therefore never read as an id, and an id list is never
+        // read as a path.  A GEN / BGEN / BCO line never takes this arm.
+        if (r.vision && r.emb_path.empty()) { r.emb_path = tok; continue; }
         // server.py writes the prompt as ONE comma-joined blob ("1,2,3"); a hand driver may space them.
         std::istringstream ids(tok);
         std::string one;
@@ -449,6 +479,95 @@ RequestLine parse_request(const std::string& line) {
     }
     r.ok = !r.ids.empty();
     return r;
+}
+
+// ------------------------------------------------- the encoder's SVE1 embeddings file (v0.3.5 Lane 2)
+//
+// One record, exactly as tools/vision/strata_vision.cpp writes it (strata_vision.cpp:14-15), and exactly as the
+// shipped engine reads it (program/generate.cpp:17960-17976, and the compact reader in src/split/tools/sfnx.cpp):
+//     int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then  float32 [n_tokens][n_embd],
+//     row i at grid position (x = i % nx, y = i / nx).
+// A request with several pictures is ONE file: the wrapper concatenates the records in prompt order
+// (serve/server.py:231-254 combined_embeddings_path + write_temporary, :6896-6902), so the read half walks records
+// to end-of-file, and the record order IS the order the prompt's image-pad runs are matched against.
+//
+// Fail closed: every refusal says what the file should have been, a half-read record is never left behind, and an
+// absurd header (a corrupt length that would ask for gigabytes) is refused before anything is allocated.
+struct VisionRecord {
+    int64_t n_tokens = 0;                 // the grid's rows: nx * ny
+    int64_t nx = 0, ny = 0;               // the encoder's grid; the bulk pass's (t, h, w) is (1, ny, nx)
+    int64_t off = 0;                      // this record's first float in the caller's row buffer
+};
+
+// 'SVE1' as four little-endian int8s - the same constant tools/vision/own/own_reader.h and sfnx.cpp name.
+constexpr int32_t kSve1Magic = 0x31455653;
+
+// The cap a real grid can reach: strata-vision's encoder is asked for at most a few thousand rows, and 1 << 20 is
+// far above that while keeping a corrupt length from sizing a multi-gigabyte buffer.
+constexpr int64_t kSve1MaxRows = 1 << 20;
+
+bool read_sve1_file(const std::string& path, int64_t n_embd, std::vector<VisionRecord>& recs,
+                    std::vector<float>& rows, std::string& err) {
+    recs.clear();
+    rows.clear();
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open the embeddings file " + path;
+        return false;
+    }
+    bool ok = true;
+    while (ok) {
+        int32_t hdr[5];
+        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+        if (got == 0) break;   // a clean end of file: every record in the file is read
+        if (got != 5) {
+            err = "the embeddings file ends inside a record header";
+            ok = false;
+            break;
+        }
+        if (hdr[0] != kSve1Magic) {
+            err = "the embeddings file is not a strata-vision record (no SVE1 header)";
+            ok = false;
+            break;
+        }
+        if (hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 || (int64_t) hdr[2] * (int64_t) hdr[3] != (int64_t) hdr[1]) {
+            err = "the embeddings file has a record whose grid does not match its row count";
+            ok = false;
+            break;
+        }
+        if (hdr[1] > kSve1MaxRows) {
+            err = "the embeddings file declares " + std::to_string((long long) hdr[1]) + " rows in one record";
+            ok = false;
+            break;
+        }
+        if (n_embd <= 0 || (int64_t) hdr[4] != n_embd) {
+            err = "the embeddings file is " + std::to_string((long long) hdr[4]) + " wide, this model is " +
+                  std::to_string((long long) n_embd);
+            ok = false;
+            break;
+        }
+        const size_t off = rows.size();
+        const size_t cnt = (size_t) hdr[1] * (size_t) hdr[4];
+        rows.resize(off + cnt);
+        if (std::fread(rows.data() + off, sizeof(float), cnt, f) != cnt) {
+            err = "the embeddings file is short: record " + std::to_string((long long) recs.size() + 1) +
+                  " has fewer rows than its header declares";
+            rows.resize(off);
+            ok = false;
+            break;
+        }
+        recs.push_back(VisionRecord{(int64_t) hdr[1], (int64_t) hdr[2], (int64_t) hdr[3], (int64_t) off});
+    }
+    std::fclose(f);
+    if (ok && recs.empty()) {
+        err = "the embeddings file holds no strata-vision record";
+        ok = false;
+    }
+    if (!ok) {
+        recs.clear();
+        rows.clear();
+    }
+    return ok;
 }
 
 // ------------------------------------------------------------------ a slot
