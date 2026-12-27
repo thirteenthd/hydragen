@@ -1027,9 +1027,11 @@ def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[b
 DOCTOR_NVIDIA_TIMEOUT_SEC = 8.0
 DOCTOR_NVIDIA_FIELDS = ("index", "name", "persistence_mode")
 DOCTOR_RLIMIT_UNLIMITED = -1
-# engine/src/hydragen/hydragen_serve.cpp:181-184 keeps StateIO pinned at the
-# 2,048 MiB host tier, so a locked pinned host needs at least a 2 GiB memlock.
-DOCTOR_MEMLOCK_MIN_BYTES = 2 * 1024 * 1024 * 1024
+# v0.3.5 Lane 4: a hybrid host pins its expert pages through POSIX mlock() in FileExpertSource, so
+# the memlock floor this probe compares against is the host pin the posture writes, floored at
+# 4 GiB.  An arena host pins through cudaHostAlloc over the /dev/nvidia0 ioctl and is not measured
+# by this probe at all (see probe_linux_memlock_low).
+DOCTOR_MEMLOCK_MIN_MIB = 4096
 DOCTOR_SWAPPINESS_AT_RISK = 60
 
 _DOCTOR_CTX_DEFAULT = object()
@@ -1186,23 +1188,31 @@ def probe_btrfs_park_cow(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | No
 
 
 def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
-    """Soft RLIMIT_MEMLOCK below the 2 GiB the arena/StateIO pinned posture asks for."""
+    """Soft RLIMIT_MEMLOCK below the pin a hybrid host locks through POSIX ``mlock()``.
+
+    The posture decides whether the limit is even in the way: a hybrid host pins its expert pages
+    through ``mlock()`` in ``FileExpertSource`` (engine/src/core/expert_cache.cpp), so its soft
+    RLIMIT_MEMLOCK has to cover the pin - the pin itself, with a 4 GiB floor for the narrow arenas
+    that pin less than that.  An arena host pins through ``cudaHostAlloc``, which reaches the
+    physical pages over the ``/dev/nvidia0`` ioctl and never asks the kernel for a locked-page
+    allowance, so the same low limit is no problem there and the probe stays clear.  An unlimited
+    limit never fires on any posture.
+    """
     if ctx.get("platform") != "linux":
         return None
-    if ctx.get("host_expert_mode"):
+    if ctx.get("host_expert_mode") != "hybrid":
         return None
-    arena_pin_gib = ctx.get("arena_pin_gib", 2)
-    if arena_pin_gib is not None and arena_pin_gib <= 0:
-        return None
+    host_pin_mib = ctx.get("host_pin_mib") or 0
+    floor_bytes = max(int(host_pin_mib), DOCTOR_MEMLOCK_MIN_MIB) * MIB_BYTES
     memlock = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
     if memlock is None:
         return "skipped: RLIMIT_MEMLOCK not readable on this host"
-    if memlock == DOCTOR_RLIMIT_UNLIMITED or memlock >= DOCTOR_MEMLOCK_MIN_BYTES:
+    if memlock == DOCTOR_RLIMIT_UNLIMITED or memlock >= floor_bytes:
         return None
     return {
         "id": "linux_memlock_low",
         "severity": "warning",
-        "summary": f"soft RLIMIT_MEMLOCK is {memlock} bytes, below the {DOCTOR_MEMLOCK_MIN_BYTES} the pinned posture asks for",
+        "summary": f"soft RLIMIT_MEMLOCK is {memlock} bytes, below the {floor_bytes} the hybrid host pin asks for",
         "remediation": "set LimitMEMLOCK=infinity in the systemd service (or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine",
     }
 
