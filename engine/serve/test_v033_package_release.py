@@ -9,9 +9,14 @@ install.sh, install.ps1, update.sh, update.ps1):
   with awk $1/$2; install.ps1 matches ^([0-9a-fA-F]{64})\\s+\\*?(.+)$)
 - BUILD_INFO.json with the agreed field set (version, git_commit, platform,
   cuda_version, cuda_architectures, window_max_t, glibc_floor) plus the endorsed
-  extras binary_md5 / binary_sha256 / cuda_libraries
+  extras binary_md5 / binary_sha256 / cuda_libraries and, since v0.3.5,
+  vision_binary_md5 / vision_binary_sha256
 - flat layout consumable at build-release/, CUDA runtime libraries bundled from
   the binary's own import closure, GLIBC_FLOOR inside Linux archives
+- since v0.3.5 (Lane 3 V4a) the CPU-default picture encoder ships in the same
+  archive, flat at the root beside the serve binary under the reader's own name
+  (strata-vision / strata-vision.exe). It is REQUIRED: a build tree with no
+  encoder fails the run (exit 3), and the gate walks both executables.
 
 Suites:
 
@@ -30,7 +35,12 @@ Suites:
    NOT allowlisted; they are verified clean by this scan instead).
 
 Everything runs offline against temporary fake build trees; no engine is compiled
-and no network is touched. The Linux end-to-end package test is skipped off
+and no network is touched. Every fake build tree built by _make_repo carries a fake
+strata-vision build (build-release/vision/bin/...), so the fixtures exercise the real
+two-executable release path: the encoder is discovered, packed beside the serve
+binary, recorded in BUILD_INFO.json and held to the same gate. A fixture whose
+subject is the manifest alone says so with no_vision_binary=True instead. The Linux
+end-to-end package test is skipped off
 Linux hosts (readelf/ldd are required there and the gate fails loudly without
 them, by design).
 """
@@ -229,8 +239,24 @@ def _make_toolkit(tmp: Path) -> Path:
     return root
 
 
+def _place_encoder(build: Path, rel: str, name: str, body: bytes) -> Path:
+    where = build if rel == "" else build / rel
+    where.mkdir(parents=True, exist_ok=True)
+    path = where / name
+    path.write_bytes(body)
+    return path
+
+
 def _make_repo(tmp: Path, *, windows: bool = True, linux: bool = False,
-               version: str = "9.9.9", toolkit: Path | None = None) -> Path:
+               version: str = "9.9.9", toolkit: Path | None = None,
+               encoder: str | None = "vision/bin") -> Path:
+    """A fake repo whose build-release/ carries the serve binary and, unless encoder is
+    None, a fake strata-vision build under `encoder` (a path relative to build-release/,
+    or "" for the build directory root). The encoder is a header-only PE/ELF of the
+    archive's own platform: a plausible statically-linked encoder that imports no CUDA
+    library, which is what the packager's Windows walk reports as "no cudart64_*.dll
+    import at all". encoder=None models the partial build that may only be packaged
+    deliberately, with no_vision_binary=True."""
     (tmp / "engine").mkdir(parents=True, exist_ok=True)
     (tmp / "engine" / "CMakeLists.txt").write_text(
         'project(strata VERSION 0.1.60 LANGUAGES CXX)\n'
@@ -249,15 +275,23 @@ def _make_repo(tmp: Path, *, windows: bool = True, linux: bool = False,
         (build / "hydragen_serve.exe").write_bytes(_fake_pe())
     if linux:
         (build / "hydragen_serve").write_bytes(_fake_elf())
+    if encoder is not None:
+        if windows:
+            _place_encoder(build, encoder, "strata-vision.exe", _fake_pe())
+        if linux:
+            _place_encoder(build, encoder, "strata-vision", _fake_elf())
     return tmp
 
 
 def _run_package(tmp: Path, **kw) -> tuple[int, str, list[dict]]:
-    """Run the packager end to end on a fake repo; return (exit code, stdout, records)."""
+    """Run the packager end to end on a fake repo; return (exit code, stdout, records).
+    commit defaults to FAKE_COMMIT; vision_binary / no_vision_binary pass straight
+    through to the packager."""
     buf = io.StringIO()
     out_dir = tmp / "dist"
+    kw.setdefault("commit", FAKE_COMMIT)
     with contextlib.redirect_stdout(buf):
-        rc = PR.package(tmp, out_dir, commit=kw.pop("commit", FAKE_COMMIT))
+        rc = PR.package(tmp, out_dir, **kw)
     records = []
     for line in buf.getvalue().splitlines():
         m = re.search(r"packed (hydragen-[\w.\-]+?\.(?:zip|tar\.gz))", line)
@@ -421,8 +455,12 @@ class PackagerUnitTests(unittest.TestCase):
                              ["hydragen-windows-cuda-x86_64.zip"])
             with zipfile.ZipFile(archive) as zf:
                 names = set(zf.namelist())
-            # flat layout: binary + provenance + license at the archive root
-            self.assertEqual(names, {"hydragen_serve.exe", "BUILD_INFO.json", "EULA.txt"})
+            # flat layout: both executables, the provenance record and the license at the
+            # archive root - the encoder beside the exe, under the name serve's CPU
+            # picture reader starts it by
+            self.assertEqual(names, {"hydragen_serve.exe", "strata-vision.exe",
+                                     "BUILD_INFO.json", "EULA.txt"})
+            self.assertIn("shipping strata-vision.exe at the archive root", out)
             # manifest exists with the strict format
             manifest = (repo / "dist" / PR.MANIFEST_NAME).read_text(encoding="utf-8")
             data_lines = [ln for ln in manifest.splitlines()
@@ -447,6 +485,10 @@ class PackagerUnitTests(unittest.TestCase):
             digest = PR.digest_file(repo / "build-release" / "hydragen_serve.exe")
             self.assertEqual(info["binary_md5"], digest["md5"])
             self.assertEqual(info["binary_sha256"], digest["sha256"])
+            encoder = PR.digest_file(
+                repo / "build-release" / "vision" / "bin" / "strata-vision.exe")
+            self.assertEqual(info["vision_binary_md5"], encoder["md5"])
+            self.assertEqual(info["vision_binary_sha256"], encoder["sha256"])
 
     def test_windows_e2e_bundles_the_import_closure(self):
         with tempfile.TemporaryDirectory() as td:
@@ -461,8 +503,8 @@ class PackagerUnitTests(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             with zipfile.ZipFile(repo / "dist" / "hydragen-windows-cuda-x86_64.zip") as zf:
                 names = set(zf.namelist())
-            self.assertEqual(names, {"hydragen_serve.exe", "testcuda.dll",
-                                     "BUILD_INFO.json", "EULA.txt"})
+            self.assertEqual(names, {"hydragen_serve.exe", "strata-vision.exe",
+                                     "testcuda.dll", "BUILD_INFO.json", "EULA.txt"})
             self.assertIn("testcuda.dll", out)
 
     def test_manifest_format_matches_both_installer_parsers(self):
@@ -470,8 +512,11 @@ class PackagerUnitTests(unittest.TestCase):
         # install.sh:684:    awk '{f=$2; sub(/^\*/,"",f); ...} {print tolower($1)}'
         install_ps_re = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
         with tempfile.TemporaryDirectory() as td:
-            repo = _make_repo(Path(td), windows=True, linux=False)
-            rc, _, _ = _run_package(repo)
+            # the subject here is the manifest LINE, not the encoder: the fixture is the
+            # partial build packaged on purpose (--no-vision-binary), one archive and one
+            # manifest line, so nothing about the encoder can soften what is asserted
+            repo = _make_repo(Path(td), windows=True, linux=False, encoder=None)
+            rc, _, _ = _run_package(repo, no_vision_binary=True)
             self.assertEqual(rc, 0)
             manifest = repo / "dist" / PR.MANIFEST_NAME
             data_lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines()
@@ -489,8 +534,11 @@ class PackagerUnitTests(unittest.TestCase):
     # -- manifest negatives: the failure the installer would silently hit ----------
 
     def _packed_repo(self, td: Path) -> tuple[Path, list[dict]]:
-        repo = _make_repo(td, windows=True, linux=False)
-        rc, _, records = _run_package(repo)
+        """A packed fake repo for the manifest negatives. The manifest contract is what
+        these tests are about, so the fixture takes the deliberate no-encoder route
+        (encoder=None + no_vision_binary=True) and stays a single-asset run."""
+        repo = _make_repo(td, windows=True, linux=False, encoder=None)
+        rc, _, records = _run_package(repo, no_vision_binary=True)
         self.assertEqual(rc, 0)
         return repo, records
 
@@ -654,21 +702,29 @@ class PackagerUnitTests(unittest.TestCase):
             facts = {"version": "9.9.9", "cuda_version": "13.5",
                      "cuda_architectures": ["86"], "window_max_t": 16,
                      "glibc_floor": "2.39"}
+            encoder = tmp / "strata-vision"
+            encoder.write_bytes(_build_synthetic_elf(["libc.so.6"]))
+            encoder_digest = PR.digest_file(encoder)
             info = PR._build_info("9.9.9", FAKE_COMMIT, "linux-x86_64", facts,
-                                  digest, bundle)
+                                  digest, bundle, encoder_digest)
             asset = {"platform": "linux-x86_64", "member": "hydragen_serve",
-                     "src": binary, "bundle": bundle}
+                     "src": binary, "bundle": bundle,
+                     "vision": {"src": encoder, "member": "strata-vision",
+                                "digest": encoder_digest}}
             archive = PR.build_linux_archive(asset, digest, tmp / "dist", info, tk)
             self.assertEqual(archive.name, "hydragen-linux-cuda-x86_64.tar.gz")
             with tarfile.open(archive) as tf:
                 names = set(tf.getnames())
                 floor = tf.extractfile("GLIBC_FLOOR").read().decode()
                 inner = json.loads(tf.extractfile("BUILD_INFO.json").read())
-            self.assertEqual(names, {"hydragen_serve", "libcudart.so.13",
+            # the Linux archive carries both executables flat at the root
+            self.assertEqual(names, {"hydragen_serve", "strata-vision", "libcudart.so.13",
                                      "BUILD_INFO.json", "GLIBC_FLOOR", "EULA.txt"})
             self.assertEqual(floor.strip(), "2.39")
             self.assertEqual(inner["glibc_floor"], "2.39")
             self.assertEqual(inner["platform"], "linux-x86_64")
+            self.assertEqual(inner["vision_binary_md5"], encoder_digest["md5"])
+            self.assertEqual(inner["vision_binary_sha256"], encoder_digest["sha256"])
 
     def test_linux_archive_dereferences_soname_symlinks(self):
         # Match a deb-installed CUDA toolkit layout where lib64/<SONAME> is a
@@ -895,7 +951,7 @@ class PackagerUnitTests(unittest.TestCase):
             repo = _make_repo(Path(td) / "empty", windows=False, linux=False)
             rc = PR.main(["--repo", str(repo), "--out", str(Path(td) / "out1")])
             self.assertEqual(rc, 2)
-            # a real git tree -> 0
+            # a real git tree, encoder present -> 0
             gitrepo = _make_repo(Path(td) / "gitrepo", windows=True, linux=False)
             for cmd in (["init", "-q"], ["add", "-A"],
                         ["-c", "user.email=t@t", "-c", "user.name=t",
@@ -905,9 +961,19 @@ class PackagerUnitTests(unittest.TestCase):
             rc = PR.main(["--repo", str(gitrepo), "--out", str(Path(td) / "out2")])
             self.assertEqual(rc, 0)
             self.assertTrue((Path(td) / "out2" / "hydragen-windows-cuda-x86_64.zip").is_file())
+            self.assertTrue((Path(td) / "out2" / PR.MANIFEST_NAME).is_file())
+            # the same tree with its encoder removed -> 3: the required-encoder gate is a
+            # pre-publish gate failure (exit 3), not an environment error (exit 4)
+            (gitrepo / "build-release" / "vision" / "bin" / "strata-vision.exe").unlink()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = PR.main(["--repo", str(gitrepo), "--out", str(Path(td) / "out3")])
+            self.assertEqual(rc, 3, err.getvalue())
+            self.assertIn("PRE-PUBLISH GATE FAILED", err.getvalue())
+            self.assertIn("no strata-vision encoder to package", err.getvalue())
             # a tree without git and without a COMMIT -> 4 (environment error)
             nogit = _make_repo(Path(td) / "nogit", windows=True, linux=False)
-            rc = PR.main(["--repo", str(nogit), "--out", str(Path(td) / "out3")])
+            rc = PR.main(["--repo", str(nogit), "--out", str(Path(td) / "out4")])
             self.assertEqual(rc, 4)
 
 
