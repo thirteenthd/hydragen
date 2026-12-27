@@ -4,4 +4,10 @@ logs/
 .venv/
 dist/
 models/
+# The vendored llama.cpp tree keeps real source directories named models/
+# (llama's model registry and mtmd's vision adapters). The rule above would
+# drop them from a clean clone, and the llama and mtmd targets then fail to
+# configure. Re-include exactly those two paths.
+!engine/third_party/strata-llama/src/models/
+!engine/third_party/strata-llama/tools/mtmd/models/
 expert-profile-learned-*.bin
