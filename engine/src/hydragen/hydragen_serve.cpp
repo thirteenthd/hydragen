@@ -712,6 +712,16 @@ struct Slot {
     int64_t vision_mrope_delta = 0;           // sum of max(nx, ny) - n_tokens over the prompt's images
     };
 
+// v0.3.5 Lane 2: one past the last prompt cell this slot's pictures reach.  0 when the slot carries no
+// picture, so every guard that asks the question reads "nothing to cover" on a GEN / BGEN / BCO slot, exactly
+// as it did before this lane.
+static int64_t vision_bulk_need(const Slot& r) {
+    int64_t end = 0;
+    for (size_t k = 0; k < r.vision_recs.size(); ++k)
+        end = std::max(end, r.vision_pos[k] + r.vision_recs[k].n_tokens);
+    return end;
+}
+
 struct Engine {
     Options o;
     std::string err;
@@ -3146,6 +3156,31 @@ static bool prepare_vision_request(Engine& E, Slot& r, const RequestLine& rq) {
     }
     if (k != r.vision_recs.size()) return refuse("the embeddings file has more images than the prompt");
     if (n > 0 && r.toks[(size_t) (n - 1)] == (int32_t) pad) return refuse("the prompt cannot end in an image");
+    // And the picture has to be one the bulk prefill pass can stage.  A patch row's rotary values come from
+    // the image's grid, which only the bulk pass builds (bulk_prefill.cpp:2231-2259); the window path stages
+    // (v, v, v) for every cell it reads (composition.cpp:2919, :1724, :3582), so a picture that ends up in a
+    // window-fed cell would be answered with the wrong positions.  Proved HERE, before the slot exists,
+    // because the fallbacks that hand a request to the window path are chosen by the card and the wave: a
+    // prompt is only bulk-read when it is longer than 256 cells (the bulk branch's own predicate, which a
+    // short prompt never enters), the chunks run to the deepest page edge below prompt_tokens, and BULK_TAIL
+    // (HG_BULK_TAIL, on unless a config says off) carries the prompt's remaining 1..page_tokens-1 cells inside
+    // the last chunk - everything except the last cell, which is always the window cell that answers.  With
+    // BULK_TAIL off the coverage stops at the page edge, and a picture that runs into the tail is refused
+    // here rather than mis-staged later.
+    const int64_t pt = E.geo.page_tokens;
+    if (pt <= 0) return refuse("this engine has no KV page geometry to plan a picture read against");
+    const int64_t boundary = ((n - 1) / pt) * pt;
+    const int64_t cover = E.hook.bulk_tail_enabled() ? (n - 1) : boundary;
+    if (n <= 256)
+        return refuse("a prompt of " + std::to_string((long long) n) +
+                      " cells is read through the window path, which cannot stage an image");
+    if (boundary <= 0)
+        return refuse("a prompt of " + std::to_string((long long) n) + " cells never reaches the bulk prefill pass");
+    const int64_t picture_end = vision_bulk_need(r);
+    if (picture_end > cover)
+        return refuse("the last image ends at cell " + std::to_string((long long) (picture_end - 1)) +
+                      ", past the last cell the bulk prefill pass covers (" +
+                      std::to_string((long long) (cover - 1)) + "); the window path cannot stage an image");
     return true;
 }
 
@@ -3381,8 +3416,11 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     // §320 defect 3: read the radix BEFORE feeding.  A conversation's second turn arrives with its first turn's
     // sealed pages still pinned and its state saved at a page boundary; adopt both and the prompt read starts at
     // that cell instead of at zero.  Adoption is all-or-nothing (see ck_adopt): a half-adopted prefix is the
-    // wrong-logits defect wearing a different hat.
-    if (ck_adopt(E, r) && !push_tables(E, r)) {
+    // wrong-logits defect wearing a different hat.  v0.3.5 Lane 2: a slot carrying a picture never adopts.  Every
+    // key the prefix index and the state-io store name is computed from TOKENS, and a picture's rows and layer
+    // state come from its EMBEDDINGS: adopting a same-token prefix written for another picture (or for plain
+    // text) would start the request inside someone else's layer-0 rows.
+    if (r.vision_recs.empty() && ck_adopt(E, r) && !push_tables(E, r)) {
         if (v2_line_may_reply(rq.co)) std::printf("ERR tables: %s\n", E.err.c_str());   // §349 (ruling 360)
         r = Slot{};
         return true;
@@ -3415,23 +3453,115 @@ static bool v2_bulk_open_recover_once(Engine& E, int64_t want_open, std::string&
     { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }  // parked chunks -> driver
     return E.hook.bulk_open(want_open, err);
 }
+
+// v0.3.5 Lane 2 (V2-4): the bulk pass's vision descriptor for ONE chunk of a GENI / BGENI prompt, and the law
+// that says when a picture may ride the bulk pass at all.
+//
+// A picture is staged by the bulk prefill pass or it is not staged at all.  The bulk pass builds the M-RoPE
+// table of the cells it runs (bulk_prefill.cpp:2231-2259): a patch row gets the mtmd triple of its grid
+// position around the image's own cell, every other row gets (v, v, v) at its cell plus the advance the images
+// behind it left.  The window path stages (v, v, v) for EVERY cell it reads - the shipped window law,
+// composition.cpp:2919 / :1724 / :3582 - which is what a text cell behind an image needs and not what a patch
+// run needs: a patch row's three values come from the image's grid.  So every cell of every picture has to lie
+// inside a bulk chunk, and a request whose picture cannot (a prompt short enough to skip the bulk pass, a
+// picture running into the window-fed tail, a coalesced wave that stops at each segment's page boundary) is
+// refused whole instead of being answered with a quietly wrong rotary schedule.
+//
+// The descriptor is built per chunk, clipped to it.  The API's law (composition.hpp:395-432, validated at
+// bulk_prefill.cpp:1991-2033) is one span per chunk for a picture that runs across a chunk boundary, each slice
+// starting `patch_start` grid rows into the image and ending at its chunk's last cell; only the slice that
+// completes a grid moves the stream's positions (bulk_prefill.cpp:2297-2300), which is how a picture split
+// across chunks is counted exactly once.  `host_emb` points into the slot's own row buffer, which outlives
+// every chunk of the request.  The SVE1 record's row i sits at (x = i % nx, y = i / nx) and the pass resolves a
+// grid index as (i / (h*w), (i / w) % h, i % w), so the (t, h, w) this descriptor names is (1, ny, nx).
+struct ChunkVision {
+    std::vector<int32_t> thw;                                // (t, h, w) per span entry, in span order
+    std::vector<CompositionHook::ImagePatchSpan> spans;      // this chunk's clipped slices, in cell order
+    CompositionHook::BulkVisionChunk desc{};
+};
+
+// The (t, h, w) grid and the clipped slices ONE bulk chunk stages, and the descriptor the pass is handed.  The
+// helper below it fills it from the slot's own validated read; `vision_bulk_need`, next to the Slot above, is the
+// coverage question every guard in this section asks.
+static bool build_chunk_vision(const Engine& E, const Slot& r, int64_t pos, int64_t len,
+                               ChunkVision& vc, std::string& err) {
+    vc.thw.clear();
+    vc.spans.clear();
+    vc.desc = CompositionHook::BulkVisionChunk{};
+    vc.desc.base_cell = pos;
+    vc.desc.span_cells = len;
+    if (r.vision_recs.empty()) return true;   // a pure-text chunk: the null descriptor, the shipped pass line for line
+    const int64_t n_embd = E.rg.n_embd;
+    const float* rows = r.vision_rows.data();
+    for (size_t k = 0; k < r.vision_recs.size(); ++k) {
+        const VisionRecord& im = r.vision_recs[k];
+        const int64_t b = std::max(r.vision_pos[k], pos);            // the slice's first cell in this chunk
+        const int64_t e = std::min(r.vision_pos[k] + im.n_tokens, pos + len);
+        if (e <= b) continue;                    // the picture belongs to another chunk: nothing to stage here
+        const int64_t patch = b - r.vision_pos[k];                   // grid rows this slice starts at
+        const int64_t rows_read = (patch + (e - b)) * n_embd;       // floats the slice reads from the record
+        if (patch < 0 || patch >= im.n_tokens || rows_read > im.n_tokens * n_embd ||
+            im.off + rows_read > (int64_t) r.vision_rows.size()) {
+            err = "vision prefill: image " + std::to_string((long long) (k + 1)) +
+                  " cannot be sliced inside the chunk's cells";
+            return false;
+        }
+        CompositionHook::ImagePatchSpan sp;
+        sp.seg_off = b - pos;
+        sp.n_rows = e - b;
+        sp.patch_start = patch;
+        sp.host_emb = rows + im.off + patch * n_embd;
+        vc.spans.push_back(sp);
+        vc.thw.push_back(1);                       // one frame: the mtmd law's t
+        vc.thw.push_back((int32_t) im.ny);         // h: the grid's rows, y = i / nx
+        vc.thw.push_back((int32_t) im.nx);         // w: the grid's columns, x = i % nx
+    }
+    vc.desc.mrope_thw = vc.thw.empty() ? nullptr : vc.thw.data();
+    vc.desc.img_spans = vc.spans.empty() ? nullptr : vc.spans.data();
+    vc.desc.n_img_spans = (int64_t) vc.spans.size();
+    return true;
+}
+
 // Routes any active slot with N_fresh = prompt_tokens - pos > 256 (when --prefill-chunk > 256) through
 // CompositionHook::bulk_prefill up to the deepest 64-token page boundary below prompt_tokens, sealing
 // pages AFTER each chunk writes them, saving the conversation checkpoint at that boundary, and leaving
 // the final 1..64 prompt tokens for run_window (so T/DONE/BADM/sampling stay in one code path).
 bool run_bulk_prefill_slot(Engine& E, Slot& r) {
+    // v0.3.5 Lane 2: a picture is staged by the bulk pass or it is not staged at all (see build_chunk_vision
+    // above), and every `return true` below hands the rest of the prompt to the window path.  A fallback that
+    // would leave a patch run in a window-fed cell is therefore refused HERE with one terminator line - the
+    // covered cells are [this slot's pos, `covered`), and an image reaching past them is not covered.  A slot
+    // with no picture returns false from this predicate and takes the shipped fallback untouched.
+    auto vision_window_refused = [&](int64_t covered) -> bool {
+        const int64_t picture_end = vision_bulk_need(r);
+        if (picture_end <= covered) return false;
+        trace_in("out ERR vision prefill (window fallback)", "");
+        emit_slot_err(E, r, "vision prefill: the last image ends at cell %lld, past the last cell this bulk "
+                            "prefill covers (%lld); the window path cannot stage an image",
+                      (long long) (picture_end - 1), (long long) (covered > 0 ? covered - 1 : 0));
+        ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
+        return true;
+    };
     // If another slot in the same batch just finished bulk-prefilling a shared prefix, adopt it before
-    // re-reading the same tokens from scratch.
-    if (r.pos == 0 && r.keys.empty() && r.cur.empty() && ck_adopt(E, r)) {
+    // re-reading the same tokens from scratch.  v0.3.5 Lane 2: a slot carrying a picture is excluded.  The
+    // checkpoint is filed under a key the prefix index computes from TOKENS, so a checkpoint of the same tokens
+    // written for a DIFFERENT picture would be adopted with that other picture's layer-0 rows inside them.
+    if (r.vision_recs.empty() && r.pos == 0 && r.keys.empty() && r.cur.empty() && ck_adopt(E, r)) {
         if (!push_tables(E, r)) {
             emit_slot_err(E, r, "tables: %s", E.err.c_str());
             return false;
         }
-        if (r.prompt_tokens - r.pos <= 256) return true;
+        if (r.prompt_tokens - r.pos <= 256) {
+            if (vision_window_refused(r.pos)) return false;
+            return true;
+        }
     }
     const int64_t pt = E.geo.page_tokens;
     const int64_t boundary = ((r.prompt_tokens - 1) / pt) * pt;
-    if (boundary <= r.pos) return true;
+    if (boundary <= r.pos) {
+        if (vision_window_refused(r.pos)) return false;
+        return true;
+    }
     const int64_t need = boundary - r.pos;
     // §336-C2 (2): the prompt's last cells.  `boundary` is the deepest page edge strictly below prompt_tokens, so
     // the shipped pass stops there and a window of prompt_tokens - boundary rows (1..64 of them) feeds the rest:
@@ -3527,6 +3657,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         std::fprintf(stderr, "hydragen serve bulk: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
         std::fflush(stderr);
+        if (vision_window_refused(r.pos)) return false;   // v0.3.5 Lane 2: a picture cannot ride that fallback
         return true;
     }
     // §336-C1 (5): the chunk span, and the checkpoint work inside it (a sub-total, not a sixth phase).
@@ -3569,7 +3700,12 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         int64_t tail = (rem > 0 && pos + take == boundary) ? rem : 0;
         if (tail > 0 && take + tail > E.hook.bulk_rows()) {
             if (take > pt) take -= pt;
-            else tail = 0;   // cannot carry it: this request falls back to the shipped window tail
+            else {
+                tail = 0;   // cannot carry it: this request falls back to the shipped window tail
+                // v0.3.5 Lane 2: that fallback now covers nothing past this chunk's page edge, so a picture
+                // reaching into the prompt's last partial page is refused rather than window-read.
+                if (vision_window_refused(boundary)) return false;
+            }
         }
         // §349 M3-3 P3(b): the pre-KV-chunk headroom check, BEFORE this chunk claims a page or a snapshot
         // block.  The 348 flood arms showed what an ungated chunk does at concurrency: the pass opens, the
@@ -3641,7 +3777,22 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             if (snap_bytes <= 0 ||
                 cudaHostAlloc((void**) &snap, (size_t) snap_bytes, cudaHostAllocDefault) != cudaSuccess) {
                 snap = nullptr; snap_bytes = 0; tail = 0;
+                // v0.3.5 Lane 2: same law as the width fallback above - without the snapshot the chunk cannot
+                // carry the tail cells, so a picture inside them is a refusal, not a window read (V2-2's read
+                // half proved the file, this is the pass proving it can stage it).
+                if (vision_window_refused(boundary)) return false;
             }
+        }
+        // v0.3.5 Lane 2 (V2-4): this chunk's vision descriptor, built from the slot's own validated read: one
+        // clipped slice per picture the chunk's cells cover, (1, ny, nx) per slice, the embedding rows pointing
+        // into the slot's row buffer (which outlives every chunk of this request).  A slot with no picture gets
+        // the empty descriptor, whose mrope_thw / img_spans / n_img_spans are null / 0 - the shipped pure-text
+        // call below, argument for argument.
+        ChunkVision cv;
+        if (!build_chunk_vision(E, r, pos, take + tail, cv, E.err)) {
+            if (snap) ck_retire_block(E, snap, snap_bytes, true);   // the same retirement the pass failure uses
+            emit_slot_err(E, r, "%s", E.err.c_str());
+            return false;
         }
         const int64_t n_pages = take / pt;
         const int64_t n_alloc = n_pages + (tail > 0 ? 1 : 0);   // +1: the OPEN partial page the tail writes
@@ -3675,7 +3826,8 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // (snap_at -1, no block).
         if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take + tail, pos, E.ex.stream(), E.err,
                                  0, nullptr, nullptr, tail > 0 ? take : -1, snap,
-                                 cap_on ? &cap : nullptr)) {
+                                 cap_on ? &cap : nullptr,
+                                 cv.desc.n_img_spans > 0 ? &cv.desc : nullptr)) {
             if (snap) ck_retire_block(E, snap, snap_bytes, true);
             emit_slot_err(E, r, "bulk_prefill: %s", E.err.c_str());
             return false;
@@ -3838,6 +3990,39 @@ bool co_deferred(const Engine& E, const Slot& r) {
 bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& takes, Slot* reader_slot) {
     const int64_t pt = E.geo.page_tokens;
     std::vector<CompositionHook::BulkSegment> bs;
+    // v0.3.5 Lane 2 (V2-4): every segment's vision descriptor is built HERE, before a single page is claimed.
+    // BulkVisionChunk names pointers into its own ChunkVision vectors, so the container is sized to the segment
+    // count up front: a vector that grew later would move the entries the segment pointers name.  A segment with
+    // no picture builds the empty descriptor (n_img_spans 0) and keeps the shipped pure-text segment line.
+    std::vector<ChunkVision> cvs(chunk.size());
+    auto co_vision_err = [&](const std::string& what) {
+        trace_in("out ERR vision prefill (coalesce chunk)", "");
+        if (reader_slot) {
+            emit_slot_err(E, *reader_slot, "%s", what.c_str());
+        } else {   // §349 (ruling 360): an all-co_hold wave has no reader on stdout
+            std::fprintf(stderr, "v2 coalesce (unsolicited reply suppressed, ruling 360): ERR %s\n", what.c_str());
+            std::fflush(stderr);
+        }
+    };
+    for (size_t i = 0; i < chunk.size(); ++i) {
+        Slot& r = *chunk[i];
+        // The wave-entry proof, restated as a backstop: a segment's rows stop at its own page boundary, so a
+        // picture reaching past that boundary cannot be staged by this wave (it would ride the window path,
+        // which stages (v, v, v) for every cell).  A well-formed wave never trips it.
+        const int64_t bound = ((r.prompt_tokens - 1) / pt) * pt;
+        const int64_t picture_end = vision_bulk_need(r);
+        if (picture_end > bound) {
+            co_vision_err("vision prefill: slot " + std::to_string((long long) r.id) + "'s last image ends at cell " +
+                          std::to_string((long long) (picture_end - 1)) + ", past the last cell a coalesced pass "
+                          "covers (" + std::to_string((long long) (bound > 0 ? bound - 1 : 0)) + ")");
+            E.err = "co_chunk: vision image past the segment's boundary";
+            return false;
+        }
+        if (!build_chunk_vision(E, r, r.pos, takes[i] > 0 ? takes[i] : 0, cvs[i], E.err)) {
+            co_vision_err(E.err);
+            return false;
+        }
+    }
     for (size_t i = 0; i < chunk.size(); ++i) {
         Slot& r = *chunk[i];
         // Bug B hard line (ledger 7499feaf): a segment's rows may never cross its page boundary from the
@@ -3900,6 +4085,8 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         sg.tokens = r.toks.data() + r.pos;
         sg.n = takes[i];
         sg.pos0 = r.pos;
+        // v0.3.5 Lane 2 (V2-4): this segment's clipped slices, null for a segment with no picture.
+        if (cvs[i].desc.n_img_spans > 0) sg.vision = &cvs[i].desc;
         bs.push_back(sg);
     }
     if (!E.hook.bulk_prefill_multi(bs, E.ex.stream(), E.err)) {
@@ -3971,6 +4158,28 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
 
 bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     const int64_t pt = E.geo.page_tokens;
+    // v0.3.5 Lane 2 (V2-4): a coalesced pass never reads a segment's final partial page - coalesce_plan packs
+    // each segment's rows up to its page boundary and the tail cells always ride the window path - so a
+    // GENI / BGENI slot whose picture reaches that far cannot ride this wave.  It leaves the wave and is refused
+    // whole, with its own terminator, instead of being window-read with the wrong positions: a picture never
+    // arrives on a BCO line (server.py:2901, :3085 skip coalesce whenever embeddings are set), so a vision slot
+    // in a wave always has a client waiting on the paired channel.  A wave with no picture is untouched.
+    {
+        std::vector<Slot*> keep;
+        keep.reserve(pend.size());
+        for (Slot* r : pend) {
+            const int64_t bound = ((r->prompt_tokens - 1) / pt) * pt;
+            if (vision_bulk_need(*r) <= bound) { keep.push_back(r); continue; }
+            trace_in("out ERR vision prefill (coalesce wave)", "");
+            emit_slot_err(E, *r, "vision prefill: the last image ends at cell %lld, past the last cell a "
+                                 "coalesced pass covers (%lld); the window path cannot stage an image",
+                         (long long) (vision_bulk_need(*r) - 1), (long long) (bound > 0 ? bound - 1 : 0));
+            ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
+            end_slot(E, *r, "error", !r->co_hold);   // a co_hold (BCO) slot has no reader to answer
+        }
+        pend.swap(keep);
+        if (pend.empty()) return true;   // the wave had nothing left to read; the refused slots are answered
+    }
     // The plan (dedup prefix + chunk packing) is the SAME pure function the [coalesce_plan] unit probe
     // scores; the wave below only executes it against real pages and streams.
     std::vector<CompositionHook::CoalesceSeg> ins;
@@ -4093,7 +4302,16 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         for (Slot* r : pend) r->co_staged = false;
         return true;
     }
-    CompositionHook::CoalescePlan plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
+    // v0.3.5 Lane 2 (V2-4): a wave that carries a picture never shares its prefix.  Phase 1 reads the longest
+    // token prefix every segment agrees on, ONCE, and then lets each follower ADOPT the pages the leader sealed -
+    // but a picture's rows are its EMBEDDINGS, not its tokens: two prompts with the same tokens and different
+    // pictures would adopt each other's layer-0 rows.  Asking the planner for a shared prefix longer than any
+    // prompt makes phase 1 vanish (dedup_prefix stays 0, no leader_prefix chunks, `passes` packed from the live
+    // positions), and the wave stays one multi-segment pass.  A wave with no picture keeps the shipped default.
+    bool wave_has_vision = false;
+    for (Slot* r : pend) if (!r->vision_recs.empty()) { wave_has_vision = true; break; }
+    const int64_t co_min_dedup = wave_has_vision ? ((int64_t) 1 << 62) : 256;
+    CompositionHook::CoalescePlan plan = CompositionHook::coalesce_plan(ins, pt, max_chunk, co_min_dedup);
     // ---- Round 6 (ruling msg_ab48fcdd24b9): phase 1 and phase 2 execute as SEPARATE steps.
     // Round 5's run_plan ran phase 1 (adoption) AND the pre-adoption phase 2 (pl.passes) inside one
     // call and only then noticed the drift - the stale passes packed `boundary - old_pos` rows for
@@ -4151,7 +4369,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             cs.prefix_seed = slot_prefix_seed(E, *r);
             ins.push_back(cs);
         }
-        plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
+        plan = CompositionHook::coalesce_plan(ins, pt, max_chunk, co_min_dedup);
     }
     // ---- phase 2: the divergent suffixes, packed greedily page-aligned into multi-segment passes.
     for (const auto& c : plan.passes) {
