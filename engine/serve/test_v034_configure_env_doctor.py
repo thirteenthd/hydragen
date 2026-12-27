@@ -143,14 +143,20 @@ class DoctorBtrfsParkCowProbe(unittest.TestCase):
 
 
 class DoctorLinuxMemlockLowProbe(unittest.TestCase):
-    """C9: RLIMIT_MEMLOCK below the pinned-host ask fires only when it must."""
+    """C9: RLIMIT_MEMLOCK below the pin a hybrid host locks through mlock() fires only when it must.
 
-    def test_low_memlock_on_locked_pinned_host_warns(self) -> None:
+    v0.3.5 Lane 4 law: only the hybrid posture reaches POSIX ``mlock()`` (FileExpertSource pins its
+    cache complement that way), so only a hybrid host can be blocked by a low soft RLIMIT_MEMLOCK.
+    An arena host pins through cudaHostAlloc and never asks the kernel for locked pages, so it is
+    clear at any limit.
+    """
+
+    def test_low_memlock_on_hybrid_pinned_host_warns(self) -> None:
         cfg = {"platform": "linux", "ram": 128 * 1024}
         warning = configure.probe_linux_memlock_low(
             cfg,
             platform="linux",
-            host_expert_mode=False,
+            host_expert_mode="hybrid",
             rlimit_memlock_bytes=8 * 1024 * 1024,  # a typical default 8 MiB
         )
         self.assertIsNotNone(warning)
@@ -158,12 +164,14 @@ class DoctorLinuxMemlockLowProbe(unittest.TestCase):
         self.assertIn("LimitMEMLOCK", warning["remediation"])
 
     def test_sufficient_memlock_is_clear(self) -> None:
+        # Clear because 8 GiB covers the 4 GiB floor of the hybrid pin, not
+        # because the posture was skipped.
         cfg = {"platform": "linux", "ram": 128 * 1024}
         self.assertIsNone(
             configure.probe_linux_memlock_low(
                 cfg,
                 platform="linux",
-                host_expert_mode=False,
+                host_expert_mode="hybrid",
                 rlimit_memlock_bytes=8 * 1024 * 1024 * 1024,
             )
         )
@@ -174,19 +182,21 @@ class DoctorLinuxMemlockLowProbe(unittest.TestCase):
             configure.probe_linux_memlock_low(
                 cfg,
                 platform="linux",
-                host_expert_mode=False,
+                host_expert_mode="hybrid",
                 rlimit_memlock_bytes=configure.DOCTOR_RLIMIT_UNLIMITED,
             )
         )
 
-    def test_expert_host_or_no_arena_pin_is_clear(self) -> None:
+    def test_arena_or_unset_posture_is_clear_even_at_a_low_limit(self) -> None:
+        # An arena host pins through cudaHostAlloc, so an 8 MiB limit blocks nothing there; an unset
+        # posture has no hybrid pin to cover either.
         cfg = {"platform": "linux", "ram": 128 * 1024}
         small = 8 * 1024 * 1024
         self.assertIsNone(
             configure.probe_linux_memlock_low(
                 cfg,
                 platform="linux",
-                host_expert_mode=True,
+                host_expert_mode="arena",
                 arena_pin_gib=2,
                 rlimit_memlock_bytes=small,
             )
@@ -195,9 +205,32 @@ class DoctorLinuxMemlockLowProbe(unittest.TestCase):
             configure.probe_linux_memlock_low(
                 cfg,
                 platform="linux",
-                host_expert_mode=False,
                 arena_pin_gib=0,
                 rlimit_memlock_bytes=small,
+            )
+        )
+
+    def test_large_host_pin_raises_the_memlock_floor(self) -> None:
+        # The hybrid threshold is max(host_pin_mib, 4096) MiB: a 4 GiB limit clears the floor but
+        # sits below a 32 GiB pin, and the same limit is clear when nothing is pinned.
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        four_gib = 4 * 1024 * 1024 * 1024
+        warning = configure.probe_linux_memlock_low(
+            cfg,
+            platform="linux",
+            host_expert_mode="hybrid",
+            host_pin_mib=32 * 1024,
+            rlimit_memlock_bytes=four_gib,
+        )
+        self.assertIsNotNone(warning)
+        self.assertEqual(warning["id"], "linux_memlock_low")
+        self.assertIsNone(
+            configure.probe_linux_memlock_low(
+                cfg,
+                platform="linux",
+                host_expert_mode="hybrid",
+                host_pin_mib=0,
+                rlimit_memlock_bytes=four_gib,
             )
         )
 
@@ -214,9 +247,11 @@ class DoctorLinuxMemlockLowProbe(unittest.TestCase):
     def test_missing_resource_module_skips_not_crashes(self) -> None:
         cfg = {"platform": "linux", "ram": 128 * 1024}
         # The injected reader stands in for a host where the lazy `resource`
-        # import (or its getrlimit call) is unavailable, as on Windows.
+        # import (or its getrlimit call) is unavailable, as on Windows.  The
+        # hybrid posture is what makes the limit worth reading at all, so the
+        # probe has to reach the read to skip on it.
         result = configure.probe_linux_memlock_low(
-            cfg, platform="linux", rlimit_memlock_bytes=None
+            cfg, platform="linux", host_expert_mode="hybrid", rlimit_memlock_bytes=None
         )
         self.assertIsInstance(result, str)
         self.assertIn("skipped", result)
@@ -388,6 +423,7 @@ class DoctorReportAssembly(unittest.TestCase):
             park_dir="/mnt/data",
             swap_devices=["/swapfile"],
             swappiness=80,
+            host_expert_mode="hybrid",
             rlimit_memlock_bytes=8 * 1024 * 1024,
             nvidia_rows=[
                 {"index": "0", "name": "Mock GPU A", "persistence_mode": "Disabled"}

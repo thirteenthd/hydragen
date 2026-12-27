@@ -35,6 +35,9 @@ param(
   [switch]$DownloadModels,
   [string]$CudaArch = "",
   [string]$Gpu = "",
+  [string]$Mmproj = "",
+  [ValidateSet("auto", "cpu", "gpu", "off", "")]
+  [string]$Vision = "",
   [switch]$Reconfigure,
   [string]$HostAddr = "127.0.0.1",
   [int]$Port = 8080,
@@ -85,6 +88,8 @@ if ($Reconfigure) {
   if ($ExpertProfile) { $rcArgs += @("--expert-profile", $ExpertProfile) }
   if ($ModelDir -and $PSBoundParameters.ContainsKey("ModelDir")) { $rcArgs += @("--model-dir", $ModelDir) }
   if ($Gpu -ne "") { $rcArgs += @("--gpu", $Gpu) }
+  if ($Mmproj) { $rcArgs += @("--mmproj", $Mmproj) }
+  if ($Vision) { $rcArgs += @("--vision", $Vision) }
   if ($DryRun) { $rcArgs += "--dry-run" }
   Write-Host "install.ps1: Reconfiguring $ConfigPath (no rebuild) ..."
   & $CfgPyRc @rcArgs
@@ -310,7 +315,7 @@ if (-not $ReleaseTag) {
   if ($env:HYDRAGEN_RELEASE_TAG) {
     $ReleaseTag = $env:HYDRAGEN_RELEASE_TAG
   } else {
-    $hgVer = "0.3.4"
+    $hgVer = "0.3.5"
     $cmPath = Join-Path $RepoDir "engine\CMakeLists.txt"
     if (Test-Path $cmPath) {
       $verLine = Get-Content $cmPath | Where-Object { $_ -match '^set\(HYDRAGEN_VERSION "([^"]+)"\)' } | Select-Object -First 1
@@ -448,6 +453,33 @@ $CudaDir = Find-CudaToolkit
 $NvccPath = if ($CudaDir) { Join-Path $CudaDir "bin\nvcc.exe" } else { "nvcc.exe" }
 
 # ------------------------------------------------------------------ config object
+# v0.3.5 Lane 4: the picture-encoder posture is configure.py's to decide (item 1 of this lane).  -Mmproj
+# and -Vision are forwarded to it; its --format json decision carries the "vision" block that belongs in
+# the config, and the block is written only when configure.py finds both a projector and an encoder beside
+# build-release\hydragen_serve.exe.  Under auto/cpu the block says "gpu": false, so the encoder touches no
+# VRAM; only -Vision gpu asks for any.  A resolve failure never fails the install: the engine serves text.
+function Resolve-HydraGenVisionBlock {
+  if (-not $CfgPyHost) { return $null }
+  if ($Vision -eq "off") { return $null }
+  $vArgs = @()
+  if ($CfgPyIsLauncher) { $vArgs += "-3" }
+  $vArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--format", "json", "--gguf", $NativeGguf, "--platform", "windows")
+  if ($Mmproj) { $vArgs += @("--mmproj", $Mmproj) }
+  # configure.py reserves a missing --vision for preserving an existing config's block; this is a fresh
+  # config, so the lane default (auto) is stated explicitly and decides the posture from what is present.
+  if ($Vision) { $vArgs += @("--vision", $Vision) } else { $vArgs += @("--vision", "auto") }
+  $vOut = (& $CfgPyHost @vArgs)
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "install.ps1: configure.py resolved no vision posture (exit code $LASTEXITCODE); writing the config without one."
+    return $null
+  }
+  try { $decision = ($vOut -join "`n") | ConvertFrom-Json } catch { return $null }
+  if (-not $decision) { return $null }
+  $block = $decision.PSObject.Properties["vision"]
+  if (-not $block -or -not $block.Value) { return $null }
+  return $block.Value
+}
+
 function New-HydraGenConfig {
   $mdFwd = $ModelDir -replace '\\', '/'
   $repoFwd = $RepoDir -replace '\\', '/'
@@ -509,6 +541,11 @@ function New-HydraGenConfig {
   if ($Lan) {
     $cfg["allowed_hosts"] = @("*")
   }
+  $visionBlock = Resolve-HydraGenVisionBlock
+  if ($visionBlock) {
+    $cfg["vision"] = $visionBlock
+    if (-not $argsList.Contains("--vision")) { $argsList.Add("--vision") }
+  }
   return $cfg
 }
 
@@ -537,6 +574,50 @@ $CmakeBuildArgs = @(
   "--target", "hydragen_serve",
   "--parallel", "$(([Environment]::ProcessorCount))"
 )
+
+# ------------------------------------------------------------------ strata-vision (picture encoder) build
+# v0.3.5 Lane 4: a config's "vision" block names strata-vision.exe beside hydragen_serve.exe, so a tree
+# built from source has to produce the encoder too.  engine\tools\vision is its own CMake project; it is
+# configured with the CUDA architecture this build already chose and the portable (AVX2 baseline) default,
+# and its bin\strata-vision.exe is copied beside the engine binary.  A failure here is reported and is not
+# fatal: the engine serves text without an encoder, and the vision block is written only when the encoder
+# is actually present.
+function Build-StrataVision {
+  if ($Vision -eq "off") {
+    Write-Host "install.ps1: -Vision off: not building strata-vision."
+    return
+  }
+  $visionSrc = Join-Path $RepoDir "engine\tools\vision"
+  if (-not (Test-Path (Join-Path $visionSrc "CMakeLists.txt"))) {
+    Write-Host "install.ps1: no engine\tools\vision in this tree; the encoder is not built."
+    return
+  }
+  $visionBuild = Join-Path $RepoDir "build-vision"
+  Write-Host "install.ps1: Configuring and building strata-vision (CUDA arch=$Arch) ..."
+  & $VenvCmake -S $visionSrc -B $visionBuild -G Ninja `
+    "-DCMAKE_BUILD_TYPE=Release" `
+    "-DSTRATA_VISION_CUDA=ON" `
+    "-DSTRATA_PORTABLE=ON" `
+    "-DCMAKE_CUDA_ARCHITECTURES=$Arch" `
+    "-DCMAKE_CUDA_COMPILER=$NvccPath" `
+    "-DCMAKE_MAKE_PROGRAM=$VenvNinja"
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "install.ps1: strata-vision configure failed; the engine serves text without the encoder."
+    return
+  }
+  & $VenvCmake --build $visionBuild --target strata-vision --parallel "$(([Environment]::ProcessorCount))"
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "install.ps1: strata-vision build failed; the engine serves text without the encoder."
+    return
+  }
+  $visionBin = Join-Path $visionBuild "bin\strata-vision.exe"
+  if (Test-Path $visionBin) {
+    Copy-Item -Force $visionBin (Join-Path $BuildDir "strata-vision.exe")
+    Write-Host "install.ps1: Encoder built OK -> $(Join-Path $BuildDir 'strata-vision.exe')"
+  } else {
+    Write-Host "install.ps1: strata-vision built but $visionBin is missing."
+  }
+}
 
 # ------------------------------------------------------------------ model fetch plan (hf download + iq_pack.py)
 # uvx runs the huggingface_hub CLI as a package, so it needs the `hf` prefix word; a real hf
@@ -808,6 +889,7 @@ if (-not (Install-PrebuiltRelease)) {
   if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: CMake build failed" }
   if (-not (Test-Path $BinPath)) { Write-Error "install.ps1: build finished but $BinPath is missing" }
   Write-Host "install.ps1: Engine built OK -> $BinPath"
+  Build-StrataVision
 }
 
 # ------------------------------------------------------------------ runtime dirs & config

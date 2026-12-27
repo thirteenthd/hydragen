@@ -46,6 +46,8 @@ BUILD_FROM_SOURCE=0
 RELEASE_TAG="${HYDRAGEN_RELEASE_TAG:-}"
 PREBUILT_URL="${HYDRAGEN_RELEASE_BASE_URL:-${HYDRAGEN_PREBUILT_URL:-}}"
 DRY_RUN=0
+MMPROJ_ARG=""
+VISION_ARG=""
 
 usage() {
   cat <<'EOF'
@@ -75,6 +77,13 @@ Options:
   --cuda-arch ARCH            Override CUDA architecture (e.g. 86-real, 89-real, 120-real);
                               skips prebuilt download and compiles from source
   --gpu INDEX                 Select GPU index from nvidia-smi (default: highest-VRAM GPU)
+  --mmproj PATH               Vision projector (mmproj) GGUF for the picture encoder.  Omit it and
+                              configure.py searches the model GGUF directory (and a pack-layout
+                              model's pack directory) for an unambiguous *mmproj*.gguf
+  --vision MODE               auto | cpu | gpu | off   (default: auto)
+                              auto/cpu run the encoder on the CPU on every VRAM tier - "gpu": false,
+                              no --vram-reserve-mib bump, 0 MiB of GPU touched; only gpu asks the
+                              encoder for VRAM; off removes the config's vision block
   --reconfigure               Re-run configure.py against existing config (no rebuild);
                               passing --model switches model and args
   --host ADDR                 Bind host address (default: 127.0.0.1)
@@ -106,6 +115,8 @@ while [ $# -gt 0 ]; do
     --draft-model) DRAFT_MODEL_ARG="${2:?--draft-model requires a pack path}"; shift 2 ;;
     --cuda-arch) CUDA_ARCH_ARG="${2:?--cuda-arch requires an arch}"; shift 2 ;;
     --gpu) GPU_ARG="${2:?--gpu requires an integer index}"; shift 2 ;;
+    --mmproj) MMPROJ_ARG="${2:?--mmproj requires a mmproj GGUF path}"; shift 2 ;;
+    --vision) VISION_ARG="${2:?--vision requires auto|cpu|gpu|off}"; shift 2 ;;
     --reconfigure) RECONFIGURE=1; shift ;;
     --host) HOST="${2:?--host requires an address}"; shift 2 ;;
     --port) PORT="${2:?--port requires a port number}"; shift 2 ;;
@@ -121,6 +132,13 @@ while [ $# -gt 0 ]; do
     *) echo "install.sh: unknown argument: $1 (try --help)" >&2; exit 2 ;;
   esac
 done
+
+# --vision is forwarded to configure.py, which owns the posture; validating it here keeps a typo from
+# reaching Python as an argparse error mid-install.
+case "$VISION_ARG" in
+  ""|auto|cpu|gpu|off) ;;
+  *) echo "install.sh: --vision requires auto|cpu|gpu|off" >&2; exit 2 ;;
+esac
 
 # ------------------------------------------------------------------ --reconfigure (no rebuild)
 if [ "$RECONFIGURE" -eq 1 ]; then
@@ -149,6 +167,8 @@ if [ "$RECONFIGURE" -eq 1 ]; then
   [ -n "$EXPERT_PROFILE_ARG" ] && RC_ARGS+=(--expert-profile "$EXPERT_PROFILE_ARG")
   [ -n "$MODEL_DIR" ] && RC_ARGS+=(--model-dir "$MODEL_DIR")
   [ -n "$GPU_ARG" ] && RC_ARGS+=(--gpu "$GPU_ARG")
+  [ -n "$MMPROJ_ARG" ] && RC_ARGS+=(--mmproj "$MMPROJ_ARG")
+  [ -n "$VISION_ARG" ] && RC_ARGS+=(--vision "$VISION_ARG")
   [ "$DRY_RUN" -eq 1 ] && RC_ARGS+=(--dry-run)
   echo "install.sh: Reconfiguring $CONFIG_PATH (no rebuild) ..."
   "$CFG_PY_RC" "${RC_ARGS[@]}"
@@ -376,7 +396,7 @@ LOG_FILE="$LOG_DIR/hydragen-serve.log"
 # Prebuilt release asset naming (matches docs/archive/CHANGES-pre-rewrite.md §171 and release SOP).
 if [ -z "$RELEASE_TAG" ]; then
   HG_VER="$(sed -n 's/^set(HYDRAGEN_VERSION "\([^"]*\)").*/\1/p' "$REPO_DIR/engine/CMakeLists.txt" 2>/dev/null | head -n 1 || true)"
-  [ -n "$HG_VER" ] || HG_VER="0.3.4"
+  [ -n "$HG_VER" ] || HG_VER="0.3.5"
   RELEASE_TAG="v${HG_VER}"
 fi
 PREBUILT_ASSET="hydragen-linux-cuda-x86_64.tar.gz"
@@ -510,8 +530,10 @@ render_config_json() {
   HYDRAGEN_CFG_EXPERT_MODE="$EXPERT_MODE" \
   HYDRAGEN_CFG_EXPERT_PIN="$EXPERT_PIN_MIB" \
   HYDRAGEN_CFG_ARENA_PIN_GIB="$ARENA_PIN_GIB" \
+  HYDRAGEN_CFG_MMPROJ="$MMPROJ_ARG" \
+  HYDRAGEN_CFG_VISION="$VISION_ARG" \
   "$pybin" - <<'PYEOF'
-import json, os
+import json, os, sys
 
 repo = os.environ["HYDRAGEN_CFG_REPO"]
 mode = os.environ["HYDRAGEN_CFG_MODE"]
@@ -574,6 +596,37 @@ if mode == "pack":
 if os.environ["HYDRAGEN_CFG_LAN"] == "1":
     cfg["allowed_hosts"] = ["*"]
 
+# v0.3.5 Lane 4: the picture-encoder posture.  Same rule as engine/tools/configure.py --config (which
+# this installer already delegates the host posture to): the block is written when the projector and the
+# encoder are both present, or --mmproj was given explicitly; "gpu" is false unless --vision gpu was
+# asked for; the bare --vision engine arg goes with the block.  --vision off writes no block.
+vision_mode = os.environ.get("HYDRAGEN_CFG_VISION", "")
+vision_mmproj = os.environ.get("HYDRAGEN_CFG_MMPROJ", "")
+if vision_mode != "off":
+    sys.path.insert(0, os.path.join(repo, "engine", "tools"))
+    try:
+        import configure as hg_configure
+    except ImportError:
+        hg_configure = None
+    if hg_configure is not None:
+        try:
+            vision_block = hg_configure.compute_vision_block(
+                {},
+                gguf_path=os.environ["HYDRAGEN_CFG_NATIVE"],
+                pack_dir=os.environ.get("HYDRAGEN_CFG_PACK") or None,
+                exe_dir=os.path.dirname(os.environ["HYDRAGEN_CFG_BIN"]),
+                mmproj=vision_mmproj,
+                vision_mode=vision_mode or None,
+                platform_name="linux",
+            )
+        except ValueError as exc:
+            print("install.sh: %s" % exc, file=sys.stderr)
+            sys.exit(2)
+        if vision_block is not None:
+            cfg["vision"] = vision_block
+            if hg_configure.VISION_ARG_FLAG not in args:
+                args.append(hg_configure.VISION_ARG_FLAG)
+
 print(json.dumps(cfg, indent=2))
 PYEOF
 }
@@ -623,6 +676,49 @@ CMAKE_CONFIGURE_CMD=(
 CMAKE_BUILD_CMD=(
   "$REPO_DIR/.venv/bin/cmake" --build "$BUILD_DIR" --target hydragen_serve -j "$(nproc 2>/dev/null || echo 4)"
 )
+
+# ------------------------------------------------------------------ strata-vision (picture encoder) build
+# v0.3.5 Lane 4: a config's "vision" block names strata-vision beside hydragen_serve, so a tree built
+# from source has to produce the encoder too.  engine/tools/vision is its own CMake project; it is
+# configured with the CUDA architecture this build already chose and the portable (AVX2 baseline)
+# default, and its bin/strata-vision is copied beside the engine binary.  A failure here is reported
+# and is not fatal: the engine serves text without an encoder, and configure.py writes the vision
+# block only when the encoder is actually present beside the binary.
+build_strata_vision() {
+  local vision_src="$REPO_DIR/engine/tools/vision"
+  local vision_build="$REPO_DIR/build-vision"
+  if [ "$VISION_ARG" = "off" ]; then
+    echo "install.sh: --vision off: not building strata-vision."
+    return 0
+  fi
+  if [ ! -f "$vision_src/CMakeLists.txt" ]; then
+    echo "install.sh: no engine/tools/vision in this tree; the encoder is not built." >&2
+    return 0
+  fi
+  echo "install.sh: Configuring and building strata-vision (CUDA arch=$ARCH) ..."
+  if ! "$REPO_DIR/.venv/bin/cmake" -S "$vision_src" -B "$vision_build" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_VISION_CUDA=ON \
+      -DSTRATA_PORTABLE=ON \
+      "-DCMAKE_CUDA_ARCHITECTURES=$ARCH" \
+      "-DCMAKE_CUDA_COMPILER=$NVCC_PATH" \
+      "-DCMAKE_MAKE_PROGRAM=$REPO_DIR/.venv/bin/ninja"; then
+    echo "install.sh: strata-vision configure failed; the engine serves text without the encoder." >&2
+    return 0
+  fi
+  if ! "$REPO_DIR/.venv/bin/cmake" --build "$vision_build" --target strata-vision -j "$(nproc 2>/dev/null || echo 4)"; then
+    echo "install.sh: strata-vision build failed; the engine serves text without the encoder." >&2
+    return 0
+  fi
+  if [ -f "$vision_build/bin/strata-vision" ]; then
+    cp -f "$vision_build/bin/strata-vision" "$BUILD_DIR/strata-vision"
+    chmod +x "$BUILD_DIR/strata-vision"
+    echo "install.sh: Encoder built OK -> $BUILD_DIR/strata-vision"
+  else
+    echo "install.sh: strata-vision built but $vision_build/bin/strata-vision is missing." >&2
+  fi
+  return 0
+}
 
 # ------------------------------------------------------------------ model fetch plan (hf download + iq_pack.py)
 hf_tool() {
@@ -874,6 +970,7 @@ if ! try_install_prebuilt "$REPO_DIR/.venv/bin/python"; then
   "${CMAKE_BUILD_CMD[@]}"
   [ -x "$BIN" ] || { echo "install.sh: build finished but $BIN is missing" >&2; exit 1; }
   echo "install.sh: Engine built OK -> $BIN"
+  build_strata_vision
 fi
 
 # ------------------------------------------------------------------ runtime dirs & config
