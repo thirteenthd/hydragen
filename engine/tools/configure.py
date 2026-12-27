@@ -505,16 +505,27 @@ def check_glibc_floor(floor_text: str, host_text: str | None = None) -> tuple[bo
     return True, f"host glibc {host_s} satisfies GLIBC_FLOOR {req_s}"
 
 
-def gguf_total_shard_bytes(gguf_path: str | Path | None) -> int:
+def gguf_total_shard_bytes(
+    gguf_path: str | Path | None,
+    exclude_paths: list[str | Path] | tuple[str | Path, ...] | None = None,
+) -> int:
     """Return total byte size on disk for a GGUF file and all sibling split shards.
 
     Split GGUFs follow ``<prefix>-00001-of-0000N.gguf`` naming; every matching
     shard sharing the same prefix and total count in the same directory is
-    summed so a small first shard cannot misclassify a large model.
+    summed so a small first shard cannot misclassify a large model.  Paths in
+    ``exclude_paths`` (such as a sibling ``--ple-gguf`` sidecar) are skipped by
+    lowercased basename, except the primary ``gguf_path`` itself.
     """
     if not gguf_path:
         return 0
     path = Path(gguf_path)
+    primary_name = path.name.lower()
+    excluded_names = {
+        Path(str(p)).name.lower()
+        for p in (exclude_paths or ())
+        if p and str(p).strip()
+    }
     match = _SPLIT_GGUF_RE.match(path.name)
     if match:
         prefix = match.group("prefix")
@@ -530,6 +541,9 @@ def gguf_total_shard_bytes(gguf_path: str | Path | None) -> int:
             try:
                 for entry in parent.iterdir():
                     if entry.is_file() and shard_re.match(entry.name):
+                        low = entry.name.lower()
+                        if low != primary_name and low in excluded_names:
+                            continue
                         try:
                             total_bytes += entry.stat().st_size
                             found_any = True
@@ -552,6 +566,7 @@ def classify_model_tier(
     model_id: str | None = None,
     gguf_path: str | Path | None = None,
     total_shard_bytes: int | None = None,
+    ple_gguf_path: str | Path | None = None,
 ) -> tuple[str, int]:
     """Classify a model as ``"100b"`` or ``"35b"``, returning ``(tier, shard_bytes)``.
 
@@ -562,10 +577,11 @@ def classify_model_tier(
         family name and legacy ``iq3_xxs`` / ``iq3_s`` aliases), OR a custom
         ``--gguf`` whose total shard bytes on disk are >= 32 GiB.
     """
+    exclude = (ple_gguf_path,) if ple_gguf_path else None
     shard_bytes = (
         int(total_shard_bytes)
         if total_shard_bytes is not None
-        else gguf_total_shard_bytes(gguf_path)
+        else gguf_total_shard_bytes(gguf_path, exclude_paths=exclude)
     )
 
     if shard_bytes >= TIER_100B_MIN_SHARD_BYTES:
@@ -810,6 +826,7 @@ def compute_config(
     platform_name: str | None = None,
     cohosted: bool = False,
     host_expert_mode: str | None = None,
+    ple_gguf_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Resolve RAM, model tier, and ``HG_HOST_EXPERT_*`` / ``HG_ARENA_PIN_GIB`` overrides."""
     resolved_ram = detect_ram_mib(ram_mib)
@@ -817,6 +834,7 @@ def compute_config(
         model_id=model_id,
         gguf_path=gguf_path,
         total_shard_bytes=total_shard_bytes,
+        ple_gguf_path=ple_gguf_path,
     )
     env_overrides = compute_host_expert_env(
         resolved_ram,
@@ -959,6 +977,7 @@ def apply_to_config_dict(
     distro_ids: list[str] | tuple[str, ...] | None = None,
     ostree_booted: bool | None = None,
     os_release_text: str | None = None,
+    ple_gguf_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute host-expert overrides for ``cfg`` and apply them to ``cfg['env']``.
 
@@ -990,6 +1009,13 @@ def apply_to_config_dict(
     if gpu_index is not None:
         cfg["gpu"] = int(gpu_index)
 
+    args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
+    eff_ple_gguf = (
+        ple_gguf_path
+        if (ple_gguf_path is not None and str(ple_gguf_path).strip())
+        else (_arg_value(args_list, "--ple-gguf") or _arg_value(args_list, "--ple"))
+    )
+
     decision = compute_config(
         model_id=eff_model,
         gguf_path=eff_gguf,
@@ -997,6 +1023,7 @@ def apply_to_config_dict(
         platform_name=platform_name,
         cohosted=cohosted,
         host_expert_mode=host_expert_mode,
+        ple_gguf_path=eff_ple_gguf,
     )
 
     env_map = cfg.get("env")
@@ -1076,6 +1103,7 @@ def update_config_file(
     distro_ids: list[str] | tuple[str, ...] | None = None,
     ostree_booted: bool | None = None,
     os_release_text: str | None = None,
+    ple_gguf_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -1109,6 +1137,7 @@ def update_config_file(
         distro_ids=distro_ids,
         ostree_booted=ostree_booted,
         os_release_text=os_release_text,
+        ple_gguf_path=ple_gguf_path,
     )
     after = dict(decision["env"])
     if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
@@ -1719,6 +1748,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--model", default=None, help="Model id / preset slug (with --config, switches model and args).")
     parser.add_argument("--gguf", default=None, help="Path to a GGUF file (all split shards are summed).")
+    parser.add_argument("--ple-gguf", default=None, help="Optional PLE sidecar GGUF path excluded from sibling shard totals.")
     parser.add_argument("--model-dir", default=None, help="Model directory override when switching --model.")
     parser.add_argument("--expert-profile", default=None, help="STRP expert-profile path (validated when passed).")
     parser.add_argument("--validate-expert-profile", default=None, help="Validate a STRP expert-profile file and exit.")
@@ -1875,6 +1905,7 @@ def main(argv: list[str] | None = None) -> int:
                 specpilot=args.specpilot,
                 mmproj=args.mmproj,
                 vision_mode=args.vision,
+                ple_gguf_path=args.ple_gguf,
             )
         except ValueError as exc:
             print(f"configure.py: {exc}", file=sys.stderr)
@@ -1887,6 +1918,7 @@ def main(argv: list[str] | None = None) -> int:
             platform_name=args.platform,
             cohosted=args.cohosted,
             host_expert_mode=args.host_expert_mode,
+            ple_gguf_path=args.ple_gguf,
         )
         if args.vision is not None or args.mmproj is not None:
             decision["vision"] = compute_vision_block(

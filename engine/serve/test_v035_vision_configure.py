@@ -22,8 +22,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "engine" / "tools"
@@ -560,6 +562,66 @@ class UpdaterHygieneTests(unittest.TestCase):
         self.assertIn("build_strata_vision", self.update_sh)
         self.assertIn("Build-StrataVision", self.install_ps1)
         self.assertIn("Build-StrataVision", self.update_ps1)
+
+
+class PleSidecarShardBytesTests(_Fixture):
+    """v0.3.5 Lane 5b: a sibling --ple-gguf sidecar is excluded from gguf_total_shard_bytes."""
+
+    def _make_weighted_pair(self):
+        shard1 = self.make_gguf("Custom-100B-00001-of-00002.gguf")
+        shard2 = self.make_gguf("Custom-100B-00002-of-00002.gguf")
+        s1_bytes = int(43.8 * 1024 * 1024 * 1024)
+        s2_bytes = int(26.8 * 1024 * 1024 * 1024)
+        real_stat = Path.stat
+        fake_sizes = {shard1.name.lower(): s1_bytes, shard2.name.lower(): s2_bytes}
+
+        def fake_stat(p, *args, **kwargs):
+            st = real_stat(p, *args, **kwargs)
+            size = fake_sizes.get(p.name.lower())
+            if size is not None:
+                return SimpleNamespace(st_mode=st.st_mode, st_size=size)
+            return st
+
+        return shard1, shard2, s1_bytes, s2_bytes, fake_stat
+
+    def test_ple_gguf_sibling_is_excluded_and_stays_arena_on_64gb_linux(self):
+        shard1, shard2, s1_bytes, _s2_bytes, fake_stat = self._make_weighted_pair()
+        cfg = self.base_cfg(shard1, args_extra=["--ple-gguf", _posix(shard2)])
+        cfg["model_name"] = "custom-100b"
+        with mock.patch.object(Path, "stat", fake_stat):
+            # A primary shard passed alongside itself in exclude_paths must never exclude itself.
+            self.assertEqual(
+                configure.gguf_total_shard_bytes(shard1, exclude_paths=[shard1, shard2]),
+                s1_bytes,
+            )
+            decision = self.apply(cfg, ram_mib=62139, platform_name="linux", cohosted=False)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = configure.main([
+                    "--gguf", _posix(shard1),
+                    "--ple-gguf", _posix(shard2),
+                    "--ram-mib", "62139",
+                    "--platform", "linux",
+                ])
+        self.assertEqual(decision["gguf_total_bytes"], s1_bytes)
+        self.assertEqual(decision["tier"], "100b")
+        self.assertTrue(decision["dedicated_exempt"])
+        self.assertNotIn("HG_HOST_EXPERT_MODE", cfg["env"])
+        self.assertEqual(rc, 0)
+        cli = json.loads(out.getvalue())
+        self.assertEqual(cli["gguf_total_bytes"], s1_bytes)
+        self.assertNotIn("HG_HOST_EXPERT_MODE", cli["env"])
+
+    def test_without_ple_gguf_sibling_shards_still_sum_to_hybrid(self):
+        shard1, _shard2, s1_bytes, s2_bytes, fake_stat = self._make_weighted_pair()
+        cfg = self.base_cfg(shard1)
+        cfg["model_name"] = "custom-100b"
+        with mock.patch.object(Path, "stat", fake_stat):
+            decision = self.apply(cfg, ram_mib=62139, platform_name="linux", cohosted=False)
+        self.assertEqual(decision["gguf_total_bytes"], s1_bytes + s2_bytes)
+        self.assertEqual(decision["tier"], "100b")
+        self.assertFalse(decision["dedicated_exempt"])
+        self.assertEqual(cfg["env"].get("HG_HOST_EXPERT_MODE"), "hybrid")
 
 
 if __name__ == "__main__":
