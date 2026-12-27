@@ -710,6 +710,21 @@ struct Slot {
     std::vector<int64_t> vision_pos;          // prompt cell where record k's run of image pads starts
     std::vector<uint64_t> vision_keys;        // the wrapper's img_keys, only when the list covers every picture
     int64_t vision_mrope_delta = 0;           // sum of max(nx, ny) - n_tokens over the prompt's images
+    // v0.3.5 Lane 2 (V2-6): the conversation-cache VIEW of `toks`.  Empty on a pure-text slot, and then the two
+    // accessors below name `toks` itself - no copy, no second vector, and every page key a GEN / BGEN / BCO request
+    // computes is the shipped one, byte for byte.  A validated GENI / BGENI prompt fills it with the SAME tokens
+    // except that each run of image pads becomes a digest cell (see the digest block at the end of
+    // prepare_vision_request), so the prefix index and the state store name a picture by what it IS - its grid and
+    // its embeddings, or the wrapper's key for them - instead of by the pad id every picture shares.  That is the
+    // law program/generate.cpp:17984-17991 rides on the pre-v2 line, and it is what makes a second request with the
+    // same picture hit the pages the first one sealed while a request with a DIFFERENT picture diverges at the first
+    // page that holds image cells and adopts at most the text in front of it.  These views feed KEY sites only -
+    // seal_key, seal_page's token argument, lookup_prefix, the coalesce LCP; every place that names a token the
+    // model READS (the bulk segment's tokens, the drafter's transcript and tap rows, the window and anchor tokens,
+    // the pad scans in prepare_vision_request) keeps `toks`.
+    std::vector<int32_t> cache_toks;
+    const int32_t* key_toks() const { return cache_toks.empty() ? toks.data() : cache_toks.data(); }
+    const std::vector<int32_t>& key_vec() const { return cache_toks.empty() ? toks : cache_toks; }
     };
 
 // v0.3.5 Lane 2: one past the last prompt cell this slot's pictures reach.  0 when the slot carries no
@@ -1045,7 +1060,9 @@ uint64_t slot_prefix_seed(const Engine& E, const Slot& r) {
 }
 
 void seal_pages(Engine& E, Slot& r, int64_t logical) {
-    const int32_t* toks = r.toks.data() + logical * E.geo.page_tokens;
+    // v0.3.5 Lane 2 (V2-6): the KEY view of the prompt (Slot::key_toks): the real tokens on a pure-text slot, the
+    // digest cells over a picture run on a vision slot.  Nothing here names a token the model reads.
+    const int32_t* toks = r.key_toks() + logical * E.geo.page_tokens;
     const uint64_t parent = r.keys.empty() ? slot_prefix_seed(E, r) : r.keys[(size_t) logical - 1];
     const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, E.geo.page_tokens);
     r.keys.push_back(key);
@@ -2297,7 +2314,11 @@ bool state_io_adopt(Engine& E, Slot& r) {
     state_io_reap(E);                                   // §358 (c): pool work first, then the restore claims
     StateIOService::Restore rs;
     const uint64_t root_seed = slot_prefix_seed(E, r);
-    if (!E.state_io.lookup_prefix(r.toks, r.prompt_tokens, rs, root_seed)) {
+    // v0.3.5 Lane 2 (V2-6): the lookup runs on the KEY view (Slot::key_vec) - the same vector on a pure-text slot,
+    // the digest cells over a picture run on a vision slot.  A saved boundary in FRONT of a picture is named by text
+    // keys and is found exactly as before; a boundary that reaches into or past a picture is named by that picture's
+    // digest, so a manifest written for a different picture cannot be adopted.
+    if (!E.state_io.lookup_prefix(r.key_vec(), r.prompt_tokens, rs, root_seed)) {
         if (prefix_trace())
             std::fprintf(stderr, "prefix sio-refuse lookup: slot %lld prompt %lld disk %d\n",
                          (long long) r.id, (long long) r.prompt_tokens, (int) E.state_io.disk_on());
@@ -2559,7 +2580,9 @@ bool state_io_adopt(Engine& E, Slot& r) {
         hy_taken.push_back(h);
     }
     for (int64_t i = 0; i < rs.logical_pages; ++i) {
-        const int32_t* toks = r.toks.data() + (size_t) i * (size_t) P;
+        // v0.3.5 Lane 2 (V2-6): the same key view the lookup above matched, so the chain re-sealed here reproduces
+        // the keys the manifest names (Slot::key_toks; real tokens on a pure-text restore).
+        const int32_t* toks = r.key_toks() + (size_t) i * (size_t) P;
         const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, P);
         for (int64_t q = 0; q < Q; ++q) {
             const size_t idx = (size_t) (i * Q + q);
@@ -2670,7 +2693,12 @@ bool ck_adopt(Engine& E, Slot& r) {
     std::vector<PageId> pages;
     std::vector<uint64_t> keys;
     const uint64_t root_seed = slot_prefix_seed(E, r);
-    const int64_t cells = E.radix.lookup_prefix(E.kv, r.toks, r.prompt_tokens, pages, keys, root_seed);
+    // v0.3.5 Lane 2 (V2-6): the VRAM prefix walk runs on the KEY view (Slot::key_vec): real tokens on a pure-text
+    // prompt, digest cells over a picture run.  A vision prompt therefore adopts the text pages in front of its
+    // first picture - identical keys to what a pure-text run of the same text sealed, at identical mtmd positions -
+    // and stops at the first page that holds image cells unless a picture with the SAME grid and the SAME embeddings
+    // (or the same wrapper key) sealed that page.  Nothing past a digest mismatch is ever adopted.
+    const int64_t cells = E.radix.lookup_prefix(E.kv, r.key_vec(), r.prompt_tokens, pages, keys, root_seed);
     // M9-B fix 3: a hybrid boundary's page 0 can live in the BasinKV host arena, where the VRAM radix has
     // nothing to match - cells == 0 is exactly the shape B2's chain walk exists for.  With HG_STATE_IO off and
     // HG_M9B_BASIN_CKPT on, the walk below is the only path that can find the record, so this early exit must
@@ -2711,7 +2739,8 @@ bool ck_adopt(Engine& E, Slot& r) {
         std::vector<uint64_t> chain((size_t) cap, 0);
         uint64_t parent = root_seed;
         for (int64_t k = 1; k <= cap; ++k) {
-            parent = PrefixRadixIndex::seal_key(parent, r.toks.data() + (size_t) (k - 1) * (size_t) P, P);
+            // v0.3.5 Lane 2 (V2-6): the same key view the radix walk above used (real tokens on a pure-text prompt).
+            parent = PrefixRadixIndex::seal_key(parent, r.key_toks() + (size_t) (k - 1) * (size_t) P, P);
             chain[(size_t) k - 1] = parent;
         }
         for (int64_t k = cap; k >= 1; --k) {
@@ -3027,6 +3056,7 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     r.vision_pos.clear();
     r.vision_keys.clear();
     r.vision_mrope_delta = 0;
+    r.cache_toks.clear();   // v0.3.5 Lane 2 (V2-6): the digest view of this prompt leaves with the prompt
     if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }   // §343 M4-2
     r = Slot{};
     r.active = false;
@@ -3158,6 +3188,16 @@ static inline bool v2_wave_may_announce(int n_pend, int n_co_hold) {
     return n_pend > 0 && n_pend > n_co_hold;
 }
 
+// v0.3.5 Lane 2 (V2-6): FNV-1a 64 - the same hash program/generate.cpp:2359 defines for the pre-v2 vision line and
+// paged_kv.cpp:437-443 mixes page keys with (same offset basis, same prime, byte-wise).  Local to this lane: the
+// serve translation unit has no include path to generate.cpp's helper, and the digest of a picture has to be the
+// same number on both lanes for the two lines to describe the same picture.
+static uint64_t vision_fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* p = (const uint8_t*) data;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+
 // v0.3.5 Lane 2: the GENI / BGENI admission gate.  Everything a vision request must prove is proved HERE,
 // before a stream is bound, a page is claimed or a single embedding row is staged, and the answer is exactly
 // ONE terminator line (C10b): the refusal names what did not hold, nothing half-read stays on the slot, and
@@ -3178,6 +3218,7 @@ static bool prepare_vision_request(Engine& E, Slot& r, const RequestLine& rq) {
         r.vision_pos.clear();
         r.vision_keys.clear();
         r.vision_mrope_delta = 0;
+        r.cache_toks.clear();
         return false;
     };
     // The engine-level gate first: a GENI named at a binary that was not started with --vision is refused with
@@ -3241,6 +3282,43 @@ static bool prepare_vision_request(Engine& E, Slot& r, const RequestLine& rq) {
         return refuse("the last image ends at cell " + std::to_string((long long) (picture_end - 1)) +
                       ", past the last cell the bulk prefill pass covers (" +
                       std::to_string((long long) (cover - 1)) + "); the window path cannot stage an image");
+    // ---- V2-6: what the conversation cache compares a picture BY.  The radix index and the state store name every
+    // page by a 64-bit FNV over (parent key, the page's token cells, the page's length) (paged_kv.cpp:437-444,
+    // paged_kv.hpp:204), so on a prompt whose pads are the bare pad id every picture shares, two requests carrying
+    // DIFFERENT pictures seal the SAME page keys - and adoption, dedup and checkpoint reuse would then hand one
+    // picture's layer-0 rows and boundary state to another picture.  The pre-v2 vision line answers this by putting
+    // a digest in the key instead (program/generate.cpp:17984-17991): a picture is its grid, plus the wrapper's
+    // per-picture key when the request's img_keys list covers every record, plus the record's embedding rows when it
+    // does not.  This lane copies that law exactly, cell by cell:
+    //     grid = {n_tokens, nx, ny} -> h = fnv1a(grid)
+    //     keyed:  h = fnv1a(img_keys[k], 8, h)          (#2228, generate.cpp:17987-17988)
+    //     else:   h = fnv1a(this record's n_tokens*n_embd floats, h)   (generate.cpp:17990)
+    // and writes one 32-bit view of h into each of the run's cells, mixed with the cell's own index so a run is not
+    // a block of identical values: a page holds a POSITION-aware view of this picture at this place in this prompt,
+    // two different pictures never agree on a cell, and page_hash mixes each cell exactly as it mixes a token id.
+    // The cells in front of the first picture stay real tokens, which is what lets a vision request adopt - and be
+    // adopted by - the text prefix a pure-text request sealed, at identical mtmd positions (the advance is 0 in
+    // front of the first image, vision_mrope_subtotal above).  cache_toks stays exactly as long as toks for the
+    // whole request: the decode loop appends to both (see the push_back sites), and the key sites index both the
+    // same way.  The digest is computed once, here, after every validation has passed - a refused request never has
+    // one, and the slot is cleared.
+    r.cache_toks = r.toks;
+    const bool keyed = (r.vision_keys.size() == r.vision_recs.size());
+    for (size_t z = 0; z < r.vision_recs.size(); ++z) {
+        const VisionRecord& im = r.vision_recs[z];
+        const int64_t grid[3] = {im.n_tokens, im.nx, im.ny};
+        uint64_t h = vision_fnv1a(grid, sizeof grid);
+        if (keyed)
+            h = vision_fnv1a(&r.vision_keys[z], sizeof(uint64_t), h);
+        else
+            h = vision_fnv1a(r.vision_rows.data() + im.off,
+                             (size_t) im.n_tokens * (size_t) E.rg.n_embd * sizeof(float), h);
+        const int64_t start = r.vision_pos[z];
+        for (int64_t j = 0; j < im.n_tokens; ++j) {
+            const uint64_t v = h * 1099511628211ull + (uint64_t) (uint32_t) (start + j);
+            r.cache_toks[(size_t) (start + j)] = (int32_t) (v ^ (v >> 32));
+        }
+    }
     return true;
 }
 
@@ -3476,14 +3554,24 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     // §320 defect 3: read the radix BEFORE feeding.  A conversation's second turn arrives with its first turn's
     // sealed pages still pinned and its state saved at a page boundary; adopt both and the prompt read starts at
     // that cell instead of at zero.  Adoption is all-or-nothing (see ck_adopt): a half-adopted prefix is the
-    // wrong-logits defect wearing a different hat.  v0.3.5 Lane 2: a slot carrying a picture never adopts.  Every
-    // key the prefix index and the state-io store name is computed from TOKENS, and a picture's rows and layer
-    // state come from its EMBEDDINGS: adopting a same-token prefix written for another picture (or for plain
-    // text) would start the request inside someone else's layer-0 rows.
-    if (r.vision_recs.empty() && ck_adopt(E, r) && !push_tables(E, r)) {
-        if (v2_line_may_reply(rq.co)) std::printf("ERR tables: %s\n", E.err.c_str());   // §349 (ruling 360)
-        r = Slot{};
-        return true;
+    // wrong-logits defect wearing a different hat.  v0.3.5 Lane 2 (V2-6): a slot carrying a picture adopts as well -
+    // on the digest view of its prompt (Slot::key_toks / Slot::key_vec, see the digest block in
+    // prepare_vision_request).  The keys the prefix index and the state store name were TOKENS, and a picture's rows
+    // and boundary state come from its EMBEDDINGS, so the first move in this lane was a blanket ban; the digest cell
+    // is what makes adoption exact instead of forbidden.  A vision prompt adopts the pages in front of its first
+    // picture - the same keys, and at the same mtmd positions, that a pure-text run of the same text sealed - and the
+    // walk stops at the first page holding image cells unless a picture with the same grid AND the same embeddings
+    // (or the same wrapper key) sealed that page.  Nothing past a digest mismatch is ever adopted.  The advance the
+    // adopted cells sit behind is armed here: ck_adopt's state-block path ends in load_state, which zeroes the
+    // stream's shift (composition.cpp:4809), and a boundary behind a picture has to continue at the picture's
+    // position, not at its cell index.
+    if (ck_adopt(E, r)) {
+        arm_vision_mrope(E, r);
+        if (!push_tables(E, r)) {
+            if (v2_line_may_reply(rq.co)) std::printf("ERR tables: %s\n", E.err.c_str());   // §349 (ruling 360)
+            r = Slot{};
+            return true;
+        }
     }
     // §347 M3-1: BCO admission.  The prompt is staged: the slot is stream-bound and prefix-adopted like any
     // other, but it holds no sampling keys and must not decode until the follower's BGEN arrives.  The
@@ -3603,10 +3691,15 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         return true;
     };
     // If another slot in the same batch just finished bulk-prefilling a shared prefix, adopt it before
-    // re-reading the same tokens from scratch.  v0.3.5 Lane 2: a slot carrying a picture is excluded.  The
-    // checkpoint is filed under a key the prefix index computes from TOKENS, so a checkpoint of the same tokens
-    // written for a DIFFERENT picture would be adopted with that other picture's layer-0 rows inside them.
-    if (r.vision_recs.empty() && r.pos == 0 && r.keys.empty() && r.cur.empty() && ck_adopt(E, r)) {
+    // re-reading the same tokens from scratch.  v0.3.5 Lane 2 (V2-6): a slot carrying a picture takes part in this
+    // too, because the adoption walk runs on the digest view of its prompt: the pages in front of its first picture
+    // are text pages with the same keys a pure-text run would seal, and the walk stops at the first page holding
+    // image cells unless the SAME picture (grid and embeddings, or grid and wrapper key) sealed it.  Adopting the
+    // cells behind a picture would mean starting inside that picture's layer-0 rows, and a digest mismatch is exactly
+    // where the walk stops.  The advance those cells sit behind is armed on the stream here for the same reason the
+    // bulk chunk arms it at its own start.
+    if (r.pos == 0 && r.keys.empty() && r.cur.empty() && ck_adopt(E, r)) {
+        arm_vision_mrope(E, r);
         if (!push_tables(E, r)) {
             emit_slot_err(E, r, "tables: %s", E.err.c_str());
             return false;
@@ -3903,10 +3996,12 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // bulk_prefill's own file is outside §337's authorized set, so the note comes from the caller.
         E.hook.invalidate_indexer(r.id);
         // Pages now hold written K/V and indexer rows: seal each completed page into the radix index.
+        // v0.3.5 Lane 2 (V2-6): sealed under the KEY view (Slot::key_toks) - real tokens on a pure-text chunk, the
+        // picture's digest cells on a chunk that staged one, so these are the keys a later turn can match.
         bool any_dedup = false;
         for (int64_t j = 0; j < n_pages; ++j) {
             const int64_t logical = pos / pt + j;
-            const int32_t* toks = r.toks.data() + logical * pt;
+            const int32_t* toks = r.key_toks() + logical * pt;
             const uint64_t parent = r.keys.empty() ? slot_prefix_seed(E, r) : r.keys[(size_t) logical - 1];
             const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, pt);
             r.keys.push_back(key);
@@ -4184,7 +4279,9 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         const int64_t n_pages = take / pt;
         for (int64_t j = 0; j < n_pages; ++j) {
             const int64_t logical = pos / pt + j;
-            const int32_t* toks = r.toks.data() + logical * pt;
+            // v0.3.5 Lane 2 (V2-6): the same KEY view the solo pass seals under (real tokens on a pure-text
+            // segment, digest cells where this wave staged a picture), so a follower's ck_adopt below can match.
+            const int32_t* toks = r.key_toks() + logical * pt;
             const uint64_t parent = r.keys.empty() ? slot_prefix_seed(E, r) : r.keys[(size_t) logical - 1];
             const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, pt);
             r.keys.push_back(key);
@@ -4262,7 +4359,11 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     for (Slot* r : pend) {
         CompositionHook::CoalesceSeg cs;
         cs.id = r->id;
-        cs.toks = r->toks.data();
+        // v0.3.5 Lane 2 (V2-6): the KEY view (Slot::key_toks).  coalesce_plan's phase-1 scan compares these cells
+        // token by token (composition.hpp:544-549) to find the prefix a wave reads ONCE and then lets the followers
+        // adopt, so two prompts sharing a picture share those cells - and two prompts with different pictures stop at
+        // the first cell where the digests differ, dedup at most up to the last whole page in front of it.
+        cs.toks = r->key_toks();
         cs.prompt_tokens = r->prompt_tokens;
         cs.pos = r->pos;
         cs.prefix_seed = slot_prefix_seed(E, *r);
@@ -4377,16 +4478,15 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         for (Slot* r : pend) r->co_staged = false;
         return true;
     }
-    // v0.3.5 Lane 2 (V2-4): a wave that carries a picture never shares its prefix.  Phase 1 reads the longest
-    // token prefix every segment agrees on, ONCE, and then lets each follower ADOPT the pages the leader sealed -
-    // but a picture's rows are its EMBEDDINGS, not its tokens: two prompts with the same tokens and different
-    // pictures would adopt each other's layer-0 rows.  Asking the planner for a shared prefix longer than any
-    // prompt makes phase 1 vanish (dedup_prefix stays 0, no leader_prefix chunks, `passes` packed from the live
-    // positions), and the wave stays one multi-segment pass.  A wave with no picture keeps the shipped default.
-    bool wave_has_vision = false;
-    for (Slot* r : pend) if (!r->vision_recs.empty()) { wave_has_vision = true; break; }
-    const int64_t co_min_dedup = wave_has_vision ? ((int64_t) 1 << 62) : 256;
-    CompositionHook::CoalescePlan plan = CompositionHook::coalesce_plan(ins, pt, max_chunk, co_min_dedup);
+    // v0.3.5 Lane 2 (V2-6): a wave that carries a picture shares its prefix like any other wave - on the digest
+    // view of the prompts (ins[].toks above is Slot::key_toks).  Phase 1 reads the longest prefix every segment
+    // agrees on, ONCE, and then lets each follower ADOPT the pages the leader sealed; the cells the scan compares
+    // are the picture's digest cells, so two prompts sharing a picture agree on them and two prompts with different
+    // pictures stop at the first cell where the digests differ.  The scan floors the shared prefix to a whole page
+    // (composition.hpp:553), so a run that is cut in half leaves at most the pages in front of the cut adopted - and
+    // those pages are text pages, sealed at the mtmd positions a pure-text prefix of the same text would have.  A
+    // wave with no picture compares real tokens and gets the shipped plan, planner call for planner call.
+    CompositionHook::CoalescePlan plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
     // ---- Round 6 (ruling msg_ab48fcdd24b9): phase 1 and phase 2 execute as SEPARATE steps.
     // Round 5's run_plan ran phase 1 (adoption) AND the pre-adoption phase 2 (pl.passes) inside one
     // call and only then noticed the drift - the stale passes packed `boundary - old_pos` rows for
@@ -4416,6 +4516,11 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             for (Slot* f : pend) {
                 if (f == L || f->lora_id != L->lora_id) continue;
                 if (f->pos == 0 && f->keys.empty() && f->cur.empty() && ck_adopt(E, *f) && push_tables(E, *f)) {
+                    // v0.3.5 Lane 2 (V2-6): a follower whose adopt matched the leader's pages - digest cells included,
+                    // so a picture that differs adopted the text in front of it and nothing more - starts behind that
+                    // picture with nothing carrying its advance: pure VRAM adoption stages no state load, and
+                    // begin_turn below (or the first draft round) would stage the follower's own rows at cell indices.
+                    arm_vision_mrope(E, *f);
                     if (f->pos >= pl.dedup_prefix) {
                         ++E.co_adopted_full;
                         E.co_dedup_tokens += f->pos;
@@ -4438,13 +4543,13 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         for (Slot* r : pend) {
             CompositionHook::CoalesceSeg cs;
             cs.id = r->id;
-            cs.toks = r->toks.data();
+            cs.toks = r->key_toks();   // v0.3.5 Lane 2 (V2-6): the same KEY view the first plan was built on
             cs.prompt_tokens = r->prompt_tokens;
             cs.pos = r->pos;
             cs.prefix_seed = slot_prefix_seed(E, *r);
             ins.push_back(cs);
         }
-        plan = CompositionHook::coalesce_plan(ins, pt, max_chunk, co_min_dedup);
+        plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
     }
     // ---- phase 2: the divergent suffixes, packed greedily page-aligned into multi-segment passes.
     for (const auto& c : plan.passes) {
@@ -4771,6 +4876,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         if (r.produced >= r.max_new) { end_slot(E, r, "length"); return true; }
         if (r.stop_req) { end_slot(E, r, "cancel"); return true; }
         r.toks.push_back(best);
+        if (!r.cache_toks.empty()) r.cache_toks.push_back(best);   // v0.3.5 Lane 2 (V2-6): the key view stays as long as the prompt
     }
     return true;
 }
@@ -5183,6 +5289,7 @@ int run_spec_window_multi(Engine& E) {
             if (r.produced >= r.max_new) { end_slot(E, r, "length"); break; }
             if (r.stop_req) { end_slot(E, r, "cancel"); break; }
             r.toks.push_back(best);
+            if (!r.cache_toks.empty()) r.cache_toks.push_back(best);   // v0.3.5 Lane 2 (V2-6): key view length sync
         }
     }
     return 1;
@@ -5900,6 +6007,7 @@ bool run_window(Engine& E) {
             // to a slot - the §327 C2 fill 0.13 collapse (server.py:2443 kill set, v1 generate.cpp:21066).
             if (r.stop_req) { end_slot(E, r, "cancel"); continue; }
             r.toks.push_back(best);
+            if (!r.cache_toks.empty()) r.cache_toks.push_back(best);   // v0.3.5 Lane 2 (V2-6): key view length sync
             // §343 M4-2: this row's tap (row wi of the window just run) is the block input for the next
             // draft, and it is the single committed row since the last draft.  A chunked prompt block
             // overwrites this per emitting row, so it ends on the block's last row - the cell the draft
