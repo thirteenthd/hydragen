@@ -590,9 +590,11 @@ def discover_mmproj(
     for candidate in (gguf_path, pack_dir):
         if not candidate:
             continue
-        parent = Path(str(candidate)).parent
-        if parent.is_dir() and parent not in search_dirs:
-            search_dirs.append(parent)
+        path = Path(str(candidate))
+        # A GGUF contributes its containing directory; a pack contributes the pack directory itself.
+        directory = path if path.is_dir() else path.parent
+        if directory.is_dir() and directory not in search_dirs:
+            search_dirs.append(directory)
 
     found: list[Path] = []
     for directory in search_dirs:
