@@ -241,6 +241,28 @@ class SoloSlotTileTests(FakeEngineCase):
         self.assertEqual(reused, 0)
         self.assertEqual(prefill, 1.0)                               # the PP line's own rate, off the engine's field
 
+    def test_back_to_back_pp_heartbeats_advance_prompt_read_without_idle_pause(self):
+        # 50 ms between PP lines stays 10x below _control's 0.5 s on_quiet timeout, so only the PP
+        # heartbeat branch can move prompt_read and set prefill_tok_s on the solo tile.
+        self.start(slow=0.05)
+        self.run_leg(LONG_PROMPT)
+        reads = []
+        rates = []
+        end = time.time() + 25
+        while time.time() < end and not self.done.is_set():
+            view = self.engine.slots_view()[0]
+            if view["state"] == "reading" and view["prompt_read"]:
+                if not reads or view["prompt_read"] != reads[-1]:
+                    reads.append(view["prompt_read"])
+                if view["prefill_tok_s"] is not None:
+                    rates.append(view["prefill_tok_s"])
+            time.sleep(0.01)
+        self.assertTrue(self.wait_done(), "the leg never finished")
+        self.assertGreaterEqual(len(reads), 2, f"prompt_read did not advance across PP lines: {reads}")
+        self.assertEqual(reads, sorted(reads), reads)
+        self.assertTrue(all(r > 0 and r % 32 == 0 for r in reads), reads)
+        self.assertTrue(rates and all(rate == 1.0 for rate in rates), rates)
+
     def test_the_tile_flips_to_decoding_once_at_the_first_token(self):
         self.start(slow=0.6)
         self.run_leg(LONG_PROMPT, max_new=24)

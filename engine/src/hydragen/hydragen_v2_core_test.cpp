@@ -11266,14 +11266,13 @@ static bool v35_match_pads(V35Slot& r, int64_t pad, std::string& err) {
 }
 
 // hydragen_serve.cpp:3271-3284 (the admission coverage guard), as its branch order: 0 = the picture rides the
-// bulk pass, 1 = no page geometry, 2 = the prompt never enters the bulk branch, 3 = no page edge below the
-// prompt, 4 = the picture reaches a window-fed cell.  BULK_TAIL (HG_BULK_TAIL, on by default) is the bool.
-static int v35_cover_guard(int64_t n, int64_t pt, bool bulk_tail, int64_t picture_end) {
+// bulk pass, 1 = no page geometry, 2 = --prefill-chunk <= 256 (bulk prefill disabled), 4 = the picture reaches
+// a window-fed cell.  BULK_TAIL (HG_BULK_TAIL, on by default) is the bool.
+static int v35_cover_guard(int64_t n, int64_t pt, bool bulk_tail, int64_t picture_end, int64_t prefill_chunk) {
     if (pt <= 0) return 1;
     const int64_t boundary = ((n - 1) / pt) * pt;
     const int64_t cover = bulk_tail ? (n - 1) : boundary;
-    if (n <= 256) return 2;
-    if (boundary <= 0) return 3;
+    if (prefill_chunk <= 256) return 2;
     if (picture_end > cover) return 4;
     return 0;
 }
@@ -11563,12 +11562,16 @@ static void test_v035_vision_mrope_and_cache() {
             t.vision_recs.clear();
             CHECK(v35_vision_bulk_need(t) == 0, "a pure-text slot has nothing to cover - the shipped guards see 0");
         }
-        CHECK(v35_cover_guard(300, 64, true, 24) == 0, "300 cells, P 64, BULK_TAIL on: cover is 299");
-        CHECK(v35_cover_guard(300, 64, false, 257) == 4, "BULK_TAIL off: a picture in the page-tail is refused");
-        CHECK(v35_cover_guard(300, 64, false, 256) == 0, "coverage is [pos, boundary): an image ending AT the edge fits");
-        CHECK(v35_cover_guard(200, 64, true, 150) == 2, "a prompt <= 256 cells never enters the bulk branch: refused");
-        CHECK(v35_cover_guard(300, 0, true, 10) == 1, "no page geometry: refused, not guessed");
-        OK("coverage law: BULK_TAIL on/off, the [pos, boundary) rule, short prompts refused at admission");
+        CHECK(v35_cover_guard(300, 64, true, 24, 7168) == 0, "300 cells, P 64, BULK_TAIL on: cover is 299");
+        CHECK(v35_cover_guard(300, 64, false, 257, 7168) == 4, "BULK_TAIL off: a picture in the page-tail is refused");
+        CHECK(v35_cover_guard(300, 64, false, 256, 7168) == 0, "coverage is [pos, boundary): an image ending AT the edge fits");
+        CHECK(v35_cover_guard(200, 64, true, 150, 7168) == 0, "a 200-cell prompt with BULK_TAIL on rides the bulk pass");
+        CHECK(v35_cover_guard(300, 0, true, 10, 7168) == 1, "no page geometry: refused, not guessed");
+        CHECK(v35_cover_guard(300, 64, true, 24, 256) == 2, "prefill_chunk <= 256 disables bulk prefill: refused");
+        CHECK(v35_cover_guard(40, 64, true, 14, 7168) == 0, "short prompt (n=40, P=64, BULK_TAIL on, end=14): tail-only bulk pass");
+        CHECK(v35_cover_guard(40, 64, false, 14, 7168) == 4, "short prompt (n=40, P=64, BULK_TAIL off, end=14): cover is 0");
+        CHECK(v35_cover_guard(40, 64, true, 40, 7168) == 4, "short prompt (n=40, P=64, BULK_TAIL on, end=40): cover is 39");
+        OK("coverage law: BULK_TAIL on/off, the [pos, boundary) rule, prefill_chunk <= 256 refused, short prompts covered");
     }
 
     // ---- E. chunk slicing and the M-RoPE advance (build_chunk_vision + vision_mrope_subtotal) ----

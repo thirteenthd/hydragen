@@ -3004,6 +3004,7 @@ class StrataEngine:
                             yield from drained()
                             if x is None:                       # a heartbeat (False: a token, flushed above)
                                 give_way()
+                                note_solo_progress()
                                 yield None
                         yield from drained()                  # the tokens of the DONE it just read
                     finally:

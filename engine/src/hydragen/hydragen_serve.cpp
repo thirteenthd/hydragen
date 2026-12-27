@@ -3260,23 +3260,20 @@ static bool prepare_vision_request(Engine& E, Slot& r, const RequestLine& rq) {
     // And the picture has to be one the bulk prefill pass can stage.  A patch row's rotary values come from
     // the image's grid, which only the bulk pass builds (bulk_prefill.cpp:2231-2259); the window path stages
     // (v, v, v) for every cell it reads (composition.cpp:2919, :1724, :3582), so a picture that ends up in a
-    // window-fed cell would be answered with the wrong positions.  Proved HERE, before the slot exists,
-    // because the fallbacks that hand a request to the window path are chosen by the card and the wave: a
-    // prompt is only bulk-read when it is longer than 256 cells (the bulk branch's own predicate, which a
-    // short prompt never enters), the chunks run to the deepest page edge below prompt_tokens, and BULK_TAIL
-    // (HG_BULK_TAIL, on unless a config says off) carries the prompt's remaining 1..page_tokens-1 cells inside
-    // the last chunk - everything except the last cell, which is always the window cell that answers.  With
-    // BULK_TAIL off the coverage stops at the page edge, and a picture that runs into the tail is refused
-    // here rather than mis-staged later.
+    // window-fed cell would be answered with the wrong positions.  Proved HERE, before the slot exists:
+    // bulk prefill requires --prefill-chunk > 256, the chunks run to the deepest page edge below
+    // prompt_tokens, and BULK_TAIL (HG_BULK_TAIL, on unless a config says off) carries the prompt's remaining
+    // 1..page_tokens-1 cells inside the last chunk - everything except the last cell, which is always the
+    // window cell that answers.  With BULK_TAIL on, even a short prompt (2 <= n <= 256, including n <= 64
+    // where boundary == 0) rides a tail-only bulk pass covering [0, n - 1).  With BULK_TAIL off, coverage
+    // stops at the page edge, so a prompt that never reaches a page edge has cover = 0 < picture_end and is
+    // refused by the coverage check below rather than mis-staged later.
     const int64_t pt = E.geo.page_tokens;
     if (pt <= 0) return refuse("this engine has no KV page geometry to plan a picture read against");
     const int64_t boundary = ((n - 1) / pt) * pt;
     const int64_t cover = E.hook.bulk_tail_enabled() ? (n - 1) : boundary;
-    if (n <= 256)
-        return refuse("a prompt of " + std::to_string((long long) n) +
-                      " cells is read through the window path, which cannot stage an image");
-    if (boundary <= 0)
-        return refuse("a prompt of " + std::to_string((long long) n) + " cells never reaches the bulk prefill pass");
+    if (E.o.prefill_chunk <= 256)
+        return refuse("vision prefill requires --prefill-chunk > 256");
     const int64_t picture_end = vision_bulk_need(r);
     if (picture_end > cover)
         return refuse("the last image ends at cell " + std::to_string((long long) (picture_end - 1)) +
@@ -3704,18 +3701,13 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             emit_slot_err(E, r, "tables: %s", E.err.c_str());
             return false;
         }
-        if (r.prompt_tokens - r.pos <= 256) {
+        if (r.prompt_tokens - r.pos <= 256 && vision_bulk_need(r) <= r.pos) {
             if (vision_window_refused(r.pos)) return false;
             return true;
         }
     }
     const int64_t pt = E.geo.page_tokens;
     const int64_t boundary = ((r.prompt_tokens - 1) / pt) * pt;
-    if (boundary <= r.pos) {
-        if (vision_window_refused(r.pos)) return false;
-        return true;
-    }
-    const int64_t need = boundary - r.pos;
     // §336-C2 (2): the prompt's last cells.  `boundary` is the deepest page edge strictly below prompt_tokens, so
     // the shipped pass stops there and a window of prompt_tokens - boundary rows (1..64 of them) feeds the rest:
     // on PRIME's 16,763 tokens that is 59 rows and, measured on the 336-C1 board, 743 ms of tail window.  With
@@ -3723,6 +3715,12 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // INSIDE that chunk at the boundary - so the checkpoint the next turn adopts is the same bytes, and the
     // window that follows carries one row: the cell that answers.
     const int64_t rem = E.hook.bulk_tail_enabled() ? (r.prompt_tokens - 1 - boundary) : 0;   // 0..pt-1
+    const bool tail_only_vision = (boundary == r.pos && rem > 0 && vision_bulk_need(r) > r.pos);
+    if (boundary <= r.pos && !tail_only_vision) {
+        if (vision_window_refused(r.pos)) return false;
+        return true;
+    }
+    const int64_t need = std::max<int64_t>(0, boundary - r.pos);
     int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
     // §349 M3-3: the PF_BORROW fit ladder the coalesce wave has run since §347 r6/r7, ported to the per-slot
     // path (the same shared predicate, so one arithmetic).  A wide open on a tier that cannot fund it steps
@@ -3825,7 +3823,8 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // is simply skipped and the drafter feeds from the window-path taps alone.
     CompositionHook::BulkTapCapture cap;
     bool cap_on = false;
-    if (E.draft_on && E.drafter && !E.drafter->taps().token_only() && (r.solo || E.specpilot) && r.pos < boundary) {
+    if (E.draft_on && E.drafter && !E.drafter->taps().token_only() && (r.solo || E.specpilot) &&
+        (r.pos < boundary || (r.pos == boundary && rem > 0 && vision_bulk_need(r) > r.pos))) {
         const TapSpec ts = E.drafter->taps();
         if (ts.ctx_window > 1 && ts.tap_row_floats > 0) {
             const int64_t cap_win = r.solo ? (ts.ctx_window - 1) : std::min<int64_t>(ts.ctx_window - 1, 512);
@@ -3841,14 +3840,14 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             }
         }
     }
-    while (r.pos < boundary) {
+    while (r.pos < boundary || (r.pos == boundary && rem > 0 && vision_bulk_need(r) > r.pos)) {
         const int64_t pos = r.pos;
         // v0.3.5 Lane 2 (V2-5): the pass reads the stream's carried rotary shift when it stages this chunk's
         // cells (bulk_prefill.cpp:2232) and adds to it for the images this chunk completes (:2297-2300).  Arm it
         // to the prompt's value HERE first: idempotent after a chunk that already accumulated it, a re-arm after
         // bind_stream or a state load, and 0 for the first chunk - cell 0 carries nothing (bulk_prefill.cpp:2041).
         arm_vision_mrope(E, r);
-        int64_t take = std::min<int64_t>(max_chunk, boundary - pos);
+        int64_t take = r.pos < boundary ? std::min<int64_t>(max_chunk, boundary - pos) : 0;
         // §336-C2 (2): the chunk that ends at the boundary also carries the prompt's last `rem` cells, so it has
         // to fit the pass.  It normally does, because bulk_open was asked for `need + pt + rem` rows and the
         // chunk width below is still capped by --prefill-chunk, so no shipped chunk boundary moves.  If the pass
@@ -3928,9 +3927,10 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // The snapshot block is allocated BEFORE the pages, because whether it exists decides how many pages
         // this chunk claims.  ck_save takes ownership of it at the seal (or retires it), so nothing here frees
         // it on a path where it was filled.
+        const int64_t n_pages = take / pt;
         char* snap = nullptr;
         int64_t snap_bytes = 0;
-        if (tail > 0) {
+        if (take > 0 && tail > 0 && (!r.keys.empty() || n_pages > 0)) {
             snap_bytes = E.hook.state_bytes(r.id);
             if (snap_bytes <= 0 ||
                 cudaHostAlloc((void**) &snap, (size_t) snap_bytes, cudaHostAllocDefault) != cudaSuccess) {
@@ -3952,7 +3952,6 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             emit_slot_err(E, r, "%s", E.err.c_str());
             return false;
         }
-        const int64_t n_pages = take / pt;
         const int64_t n_alloc = n_pages + (tail > 0 ? 1 : 0);   // +1: the OPEN partial page the tail writes
         r.cur.clear();
         r.cur.reserve((size_t) (n_alloc * E.n_qsa));
@@ -3983,7 +3982,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // anyway and the routed-expert stream happens once.  With tail == 0 this is the dc5b2a0e call exactly
         // (snap_at -1, no block).
         if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take + tail, pos, E.ex.stream(), E.err,
-                                 0, nullptr, nullptr, tail > 0 ? take : -1, snap,
+                                 0, nullptr, nullptr, (take > 0 && tail > 0) ? take : -1, snap,
                                  cap_on ? &cap : nullptr,
                                  cv.desc.n_img_spans > 0 ? &cv.desc : nullptr)) {
             if (snap) ck_retire_block(E, snap, snap_bytes, true);
@@ -4035,7 +4034,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             return false;
         }
         r.pos += take + tail;
-        if (tail > 0 && !r.keys.empty()) {
+        if (take > 0 && tail > 0 && snap && !r.keys.empty()) {
             // The boundary's checkpoint is the block the pass filled INSIDE the chunk.  No second save_state:
             // the bytes were captured at the boundary, before the tail cells moved the state past it.
             ck_save(E, r, "bulk-tail-snap", snap, snap_bytes);
@@ -4056,7 +4055,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens, pp_dt);
         std::fflush(stdout);
     }
-    if (r.pos == boundary && !r.keys.empty()) {
+    if (r.pos == boundary && r.pos > pr_pos0 && !r.keys.empty()) {
         ck_save(E, r, "bulk-end");
     }
     // §343 M4-2: the capture covered [first_pos, r.pos) - everything the pass actually ran.  The rows the
@@ -6960,7 +6959,8 @@ int main(int argc, char** argv) {
             bool any_co = false;
             for (auto& r : E.slots) {
                 if (!r.active || r.pos >= r.prompt_tokens) continue;
-                if (r.prompt_tokens - r.pos > 256 && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
+                if ((r.prompt_tokens - r.pos > 256 || vision_bulk_need(r) > r.pos) &&
+                    r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
                     if (co_deferred(E, r)) continue;  // §347 round 4: hold the open until near-done peers land
                     pend.push_back(&r);
                     if (r.co_hold || r.co_staged) any_co = true;
@@ -6971,12 +6971,37 @@ int main(int argc, char** argv) {
                 // §347 round 5 (A3, ledger 7499feaf): with the defer guard on, >= 2 slots released together
                 // ride ONE shared wave even when none is BCO-staged - the wave predicate no longer depends
                 // on server.py emitting BCO lines (bco_cmds becomes report-only for round 5).
-                did_bulk = true;
-                if (prime_diag()) for (Slot* r : pend) bulked.push_back(r->id);
-                if (!run_coalesce_wave(E, pend)) {
-                    for (Slot* r : pend)
-                        if (r->active) end_slot(E, *r, "error", !r->co_hold);
-                    bulk_err = true;
+                // v0.3.5 Lane 5b: a coalesced wave never reads a segment's final partial page, so vision
+                // slots whose picture runs into that tail page go through run_bulk_prefill_slot inside this
+                // same did_bulk epoch instead of hitting run_coalesce_wave's refusal.
+                std::vector<Slot*> wave_pend;
+                std::vector<Slot*> solo_bulk_pend;
+                wave_pend.reserve(pend.size());
+                for (Slot* r : pend) {
+                    const int64_t bound = ((r->prompt_tokens - 1) / E.geo.page_tokens) * E.geo.page_tokens;
+                    if (vision_bulk_need(*r) <= bound) wave_pend.push_back(r);
+                    else solo_bulk_pend.push_back(r);
+                }
+                if (!(wave_pend.size() >= 2 || any_co)) {
+                    for (Slot* r : wave_pend) solo_bulk_pend.push_back(r);
+                    wave_pend.clear();
+                }
+                if (!wave_pend.empty()) {
+                    did_bulk = true;
+                    if (prime_diag()) for (Slot* r : wave_pend) bulked.push_back(r->id);
+                    if (!run_coalesce_wave(E, wave_pend)) {
+                        for (Slot* r : wave_pend)
+                            if (r->active) end_slot(E, *r, "error", !r->co_hold);
+                        bulk_err = true;
+                    }
+                }
+                for (Slot* r : solo_bulk_pend) {
+                    did_bulk = true;
+                    if (prime_diag()) bulked.push_back(r->id);
+                    if (!run_bulk_prefill_slot(E, *r)) {
+                        end_slot(E, *r, "error");
+                        bulk_err = true;
+                    }
                 }
             } else {
                 for (Slot* r : pend) {
