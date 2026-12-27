@@ -217,6 +217,24 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     std::fprintf(stderr, "hydragen v2 composition: 336-C2 switches - SKIP_PROMPT_LOGITS %d BULK_TAIL %d "
                          "RES_ASYNC %d (0 = the dc5b2a0e path)\n",
                  (int) skip_prompt_logits_, (int) bulk_tail_, (int) res_async_);
+    // v0.4.0 M13-B: the stream-priority tier, read once here for the same reason (rule #4402).  Default OFF,
+    // and the range is queried ONLY when the lever is on, so the shipped posture issues no extra CUDA call
+    // and the serve log keeps every line above byte-for-byte (the parity driver diffs these lines).  It parses
+    // through hg_env_bool - the same parser WideBatchExecutor::open() uses for the same name - not through this
+    // file's env_on, so one spelling of the lever cannot arm one half of the feature and not the other.
+    stream_prio_ = hg_env_bool("HG_DECODE_STREAM_PRIO", false);
+    if (stream_prio_) {
+        int least = 0, greatest = 0;
+        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) {
+            stream_prio_least_ = least;
+            stream_prio_greatest_ = greatest;
+            std::fprintf(stderr, "hydragen v2 composition: M13-B stream priority - decode SH at greatest %d, "
+                                 "background DMA at least %d\n", stream_prio_greatest_, stream_prio_least_);
+        } else {
+            cudaGetLastError();
+            stream_prio_ = false;         // no range available: the shipped creates are the fallback
+        }
+    }
     // §337: the decode-graph pair, read once here for the same reason (rule #4402).  IDX_LAZY_GATHER moves the
     // indexer gather and the residency mirror to the window's front; DEC_GRAPH captures the block front per
     // layer for T=1..4 and replays it.  DEC_GRAPH is inert unless IDX_LAZY_GATHER is also on (the gather's
@@ -735,8 +753,14 @@ bool CompositionHook::alloc_window(std::string& err) {
         cudaEventCreate(&ev_sh_join_) != cudaSuccess) {
         err = "CompositionHook: the window events failed"; return false;
     }
-    if (cudaStreamCreateWithFlags(&sh_stream_, cudaStreamNonBlocking) != cudaSuccess) {
-        err = "CompositionHook: the shared-expert stream failed"; return false;
+    if (stream_prio_) {
+        if (cudaStreamCreateWithPriority(&sh_stream_, cudaStreamNonBlocking, stream_prio_greatest_) != cudaSuccess) {
+            err = "CompositionHook: the shared-expert stream failed"; return false;
+        }
+    } else {
+        if (cudaStreamCreateWithFlags(&sh_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            err = "CompositionHook: the shared-expert stream failed"; return false;
+        }
     }
     // §336-C2 (3): the residency swap's own stream, plus the two disable-timing events that hand work to it -
     // `ev_res_start_` is taken on the COMPUTE stream after the window's last layer (the copies wait on it, so
@@ -744,8 +768,16 @@ bool CompositionHook::alloc_window(std::string& err) {
     // (the publish polls it).  Non-blocking on purpose: this stream must never join the legacy default stream,
     // which would put the whole device back in the wait.  Inert with RES_ASYNC=0 (no stream, no events).
     if (res_async_) {
-        if (cudaStreamCreateWithFlags(&res_copy_stream_, cudaStreamNonBlocking) != cudaSuccess) {
-            err = "CompositionHook: the residency copy stream failed"; return false;
+        if (stream_prio_) {
+            // M13-B: the residency swap is background DMA - it takes the least priority so it can never
+            // out-rank a decode window riding `sh_stream_` or the executor's `cap_`.
+            if (cudaStreamCreateWithPriority(&res_copy_stream_, cudaStreamNonBlocking, stream_prio_least_) != cudaSuccess) {
+                err = "CompositionHook: the residency copy stream failed"; return false;
+            }
+        } else {
+            if (cudaStreamCreateWithFlags(&res_copy_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+                err = "CompositionHook: the residency copy stream failed"; return false;
+            }
         }
         if (cudaEventCreateWithFlags(&ev_res_start_, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_res_done_, cudaEventDisableTiming) != cudaSuccess) {
