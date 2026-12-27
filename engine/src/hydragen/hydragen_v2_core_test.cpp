@@ -1284,9 +1284,9 @@ static void test_m6_hg_env() {
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=0 disables F5");
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.3.4): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.3.5): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.4", "HYDRAGEN_VERSION is the v0.3.4 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.5", "HYDRAGEN_VERSION is the v0.3.5 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -11384,8 +11384,9 @@ static void test_v035_vision_mrope_and_cache() {
         CHECK(bad_keys.img_keys.empty() && bad_keys.vision && bad_keys.emb_path == "/tmp/a.sve1" &&
               bad_keys.ids.size() == 2, "a malformed img_keys list is dropped whole");
         const V35RequestLine no_file = v35_parse_request("GENI 8 1,2,3");
-        CHECK(no_file.emb_path == "1" && no_file.ids.size() == 2,
-              "the file-then-ids law: the first bare token is ALWAYS the file, even a bogus one");
+        CHECK(no_file.emb_path == "1,2,3" && no_file.ids.empty() && !no_file.ok,
+              "the file-then-ids law: the first bare token is ALWAYS the file, even a bogus one (serve:471 takes "
+              "the whole comma blob), and a GENI line left with no ids is refused");
         OK("line protocol: GENI / BGENI heads, the file-then-ids law, the hex-CSV img_keys, pure-text untouched");
     }
 
