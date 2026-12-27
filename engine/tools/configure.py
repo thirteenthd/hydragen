@@ -1262,6 +1262,16 @@ def _doctor_rlimit_memlock_bytes() -> int | None:
         return None
 
 
+def _doctor_rlimit_memlock_hard_bytes() -> int | None:
+    """Hard RLIMIT_MEMLOCK in bytes; lazy ``import resource`` for Windows portability."""
+    try:
+        import resource
+
+        return int(resource.getrlimit(resource.RLIMIT_MEMLOCK)[1])
+    except Exception:
+        return None
+
+
 def _doctor_swap_devices() -> list[str] | None:
     text = _doctor_read_text("/proc/swaps")
     if text is None:
@@ -1357,15 +1367,18 @@ def probe_btrfs_park_cow(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | No
 
 
 def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
-    """Soft RLIMIT_MEMLOCK below the pin a hybrid host locks through POSIX ``mlock()``.
+    """Effective RLIMIT_MEMLOCK (min of finite soft and hard limits) below the hybrid host pin.
 
     The posture decides whether the limit is even in the way: a hybrid host pins its expert pages
     through ``mlock()`` in ``FileExpertSource::pin_cache_complement`` (engine/src/core/expert_source.cpp),
-    so its soft RLIMIT_MEMLOCK has to cover the pin - the pin itself, with a 4 GiB floor for the narrow
+    so its RLIMIT_MEMLOCK has to cover the pin - the pin itself, with a 4 GiB floor for the narrow
     arenas that pin less than that.  An arena host pins through ``cudaHostAlloc``, which reaches the
     physical pages over the ``/dev/nvidia0`` ioctl and never asks the kernel for a locked-page
     allowance, so the same low limit is no problem there and the probe stays clear.  An unlimited
     limit never fires on any posture.
+
+    Backward compatibility: injecting ``rlimit_memlock_bytes`` alone never reads the real host's hard
+    limit; inject ``rlimit_memlock_hard_bytes`` as well to test a soft/hard pair.
     """
     if ctx.get("platform") != "linux":
         return None
@@ -1373,16 +1386,43 @@ def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] |
         return None
     host_pin_mib = ctx.get("host_pin_mib") or 0
     floor_bytes = max(int(host_pin_mib), DOCTOR_MEMLOCK_MIN_MIB) * MIB_BYTES
-    memlock = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
-    if memlock is None:
+    soft = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
+    if soft is None:
         return "skipped: RLIMIT_MEMLOCK not readable on this host"
-    if memlock == DOCTOR_RLIMIT_UNLIMITED or memlock >= floor_bytes:
+    if "rlimit_memlock_hard_bytes" in ctx:
+        hard = ctx["rlimit_memlock_hard_bytes"]
+    elif "rlimit_memlock_bytes" in ctx:
+        hard = None
+    else:
+        hard = _doctor_rlimit_memlock_hard_bytes()
+    finite_limits = [v for v in (soft, hard) if v is not None and v != DOCTOR_RLIMIT_UNLIMITED]
+    if not finite_limits:
         return None
+    effective = min(finite_limits)
+    if effective >= floor_bytes:
+        return None
+    hard_binding = (
+        hard is not None
+        and hard != DOCTOR_RLIMIT_UNLIMITED
+        and (soft == DOCTOR_RLIMIT_UNLIMITED or hard < soft)
+    )
+    if hard_binding:
+        summary = (
+            f"hard RLIMIT_MEMLOCK is {effective} bytes (soft {soft}), "
+            f"below the {floor_bytes} the hybrid host pin asks for"
+        )
+    else:
+        summary = f"soft RLIMIT_MEMLOCK is {effective} bytes, below the {floor_bytes} the hybrid host pin asks for"
     return {
         "id": "linux_memlock_low",
         "severity": "warning",
-        "summary": f"soft RLIMIT_MEMLOCK is {memlock} bytes, below the {floor_bytes} the hybrid host pin asks for",
-        "remediation": "set LimitMEMLOCK=infinity in the systemd service (or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine",
+        "summary": summary,
+        "remediation": (
+            "set LimitMEMLOCK=infinity in the systemd service "
+            "(or add '* hard memlock unlimited' and '* soft memlock unlimited' to "
+            "/etc/security/limits.d/memlock.conf for rootless systemd and Podman hosts, "
+            "or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine"
+        ),
     }
 
 

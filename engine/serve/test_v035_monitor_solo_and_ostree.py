@@ -530,5 +530,91 @@ class InstallScriptOstreeTests(unittest.TestCase):
         self.assertIn("sudo apt install python3 python3-venv python3-pip", text)
 
 
+class MemlockHardLimitAndRemediationTests(unittest.TestCase):
+    """B3: probe_linux_memlock_low compares min(soft, hard) when finite, preserves single-key injection,
+    and names /etc/security/limits.d/memlock.conf."""
+
+    @classmethod
+    def setUpClass(cls):
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import configure as cfg_mod
+
+        cls.cfg = cfg_mod
+
+    def test_hard_limit_below_floor_warns_even_when_soft_is_high_or_unlimited(self):
+        gib = 1024 * 1024 * 1024
+        w1 = self.cfg.probe_linux_memlock_low(
+            {},
+            platform="linux",
+            host_expert_mode="hybrid",
+            host_pin_mib=0,
+            rlimit_memlock_bytes=8 * gib,
+            rlimit_memlock_hard_bytes=64 * 1024,
+        )
+        self.assertIsNotNone(w1)
+        self.assertEqual(w1["id"], "linux_memlock_low")
+        self.assertIn("hard RLIMIT_MEMLOCK", w1["summary"])
+        self.assertIn("/etc/security/limits.d/memlock.conf", w1["remediation"])
+        self.assertIn("* hard memlock unlimited", w1["remediation"])
+
+        w2 = self.cfg.probe_linux_memlock_low(
+            {},
+            platform="linux",
+            host_expert_mode="hybrid",
+            host_pin_mib=0,
+            rlimit_memlock_bytes=self.cfg.DOCTOR_RLIMIT_UNLIMITED,
+            rlimit_memlock_hard_bytes=512 * 1024 * 1024,
+        )
+        self.assertIsNotNone(w2)
+        self.assertEqual(w2["id"], "linux_memlock_low")
+
+    def test_single_value_injection_remains_backward_compatible(self):
+        gib = 1024 * 1024 * 1024
+        # Never consults host hard limit when only rlimit_memlock_bytes is injected.
+        with mock.patch.object(self.cfg, "_doctor_rlimit_memlock_hard_bytes", side_effect=AssertionError("must not read host")):
+            self.assertIsNone(
+                self.cfg.probe_linux_memlock_low(
+                    {},
+                    platform="linux",
+                    host_expert_mode="hybrid",
+                    host_pin_mib=0,
+                    rlimit_memlock_bytes=8 * gib,
+                )
+            )
+            w = self.cfg.probe_linux_memlock_low(
+                {},
+                platform="linux",
+                host_expert_mode="hybrid",
+                host_pin_mib=0,
+                rlimit_memlock_bytes=8 * 1024 * 1024,
+            )
+            self.assertIsNotNone(w)
+            self.assertIn("/etc/security/limits.d/memlock.conf", w["remediation"])
+            self.assertIn("LimitMEMLOCK", w["remediation"])
+
+    def test_both_unlimited_or_both_sufficient_is_clear(self):
+        gib = 1024 * 1024 * 1024
+        self.assertIsNone(
+            self.cfg.probe_linux_memlock_low(
+                {},
+                platform="linux",
+                host_expert_mode="hybrid",
+                rlimit_memlock_bytes=self.cfg.DOCTOR_RLIMIT_UNLIMITED,
+                rlimit_memlock_hard_bytes=self.cfg.DOCTOR_RLIMIT_UNLIMITED,
+            )
+        )
+        self.assertIsNone(
+            self.cfg.probe_linux_memlock_low(
+                {},
+                platform="linux",
+                host_expert_mode="hybrid",
+                rlimit_memlock_bytes=8 * gib,
+                rlimit_memlock_hard_bytes=self.cfg.DOCTOR_RLIMIT_UNLIMITED,
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
