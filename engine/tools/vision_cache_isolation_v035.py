@@ -1,16 +1,17 @@
 """v0.3.5 Phase 2 gate: image cache and M-RoPE isolation over the v2 serve protocol.
 
 Synthetic SVE1 records - the encoder's own container, written here with struct - exercise the vision read of
-`hydragen_serve --vision` with no image encoder in the loop.  Five things are proved, and nothing else is claimed:
+`hydragen_serve --vision` with no image encoder in the loop.  Six checks are made, and nothing else is claimed:
 
-  1. a picture answers, and the same picture again answers identically while the engine reports a warm reuse
-     (the held state was reused, not recomputed);
-  2. a different picture on the same grid diverges - the cache is keyed by the rows, it does not alias them;
-  3. the SAME rows laid out on a different grid (2x2 against 1x4) diverge - M-RoPE placed them differently, so a
-     grid change cannot be mistaken for a cache hit;
-  4. a pure-text prompt reads the same before and after the picture traffic - the picture's rotary advance did not
-     leak into the next stream;
-  5. every request is answered once: no ERR line, no empty stream.
+  1. a picture answers, and the same picture again answers identically;
+  2. the repeat reports a warm reuse (held state adopted, not recomputed);
+  3. a different picture on the same grid diverges - the cache is keyed by the rows, it does not alias them;
+  4. the SAME rows laid out on a different grid (2x2 against 1x4) are admitted, read and answered without
+     refusal.  The token divergence is reported as an observation only: the wire carries no position field, so
+     the M-RoPE geometry law is pinned in the offline unit replica instead;
+  5. a pure-text prompt reads the same before and after the picture traffic - the picture's rotary advance did
+     not leak into the next stream;
+  6. every request is answered once: no ERR line, no empty stream.
 
 Dry-run by default.  `--run` starts a real engine, loads a real pack and needs the GPU window.  This gate validates
 cache and position correctness; it says nothing about vision quality - that is the end-to-end leg over the HTTP
@@ -166,8 +167,15 @@ def main() -> int:
 
     grid, _, err_c = sample(engine, picture, str(c_file), args.tokens, greedy)
     gdiff = sum(1 for x, y in zip(first, grid) if x != y)
-    check('the same rows on another grid diverge', gdiff > 0 and err_c is None,
-          f'{gdiff}/{args.tokens} tokens differ (2x2 against 1x4, identical row values), err={err_c!r}')
+    # The live wire carries no position field (DONE field 2 is r.prompt_tokens, hydragen_serve.cpp:2976),
+    # so a token comparison cannot prove the M-RoPE grid law: identical rows on a 2x2 and on a 1x4 can
+    # legitimately greedy-decode to the same tokens.  What the live path CAN prove is that a second grid
+    # is admitted, read and answered without refusal.  The geometry law itself is pinned offline, in the
+    # unit replica's [v035 vision_mrope_and_cache] block.
+    check('a picture on a second grid is admitted and answered',
+          err_c is None and len(grid) >= args.tokens,
+          f'{gdiff}/{args.tokens} tokens differ from the 1x4 answer (2x2 against 1x4, identical row '
+          f'values) - reported as an observation, not as the geometry law')
 
     text_after, _, _ = sample(engine, text, None, args.tokens, greedy)
     tsame = sum(1 for x, y in zip(text_before, text_after) if x == y)
