@@ -11368,7 +11368,7 @@ static void test_v035_vision_mrope_and_cache() {
               (int) a.ok, (int) a.vision, (int) a.is_batch);
         CHECK(a.emb_path == "/tmp/a.sve1", "the first bare token is the embeddings file, not an id: '%s'",
               a.emb_path.c_str());
-        CHECK(a.ids == std::vector<int32_t>{10, 11, 12}, "the ids start after the file (generate.cpp:17823-17832)");
+        CHECK((a.ids == std::vector<int32_t>{10, 11, 12}), "the ids start after the file (generate.cpp:17823-17832)");
         CHECK(a.img_keys.size() == 2 && a.img_keys[0] == 0xab && a.img_keys[1] == 0xcd,
               "img_keys= is the hex-CSV law (generate.cpp:17876-17887)");
         const V35RequestLine b = v35_parse_request("BGENI 3 8 /tmp/a.sve1 10,11,12");
@@ -11490,7 +11490,7 @@ static void test_v035_vision_mrope_and_cache() {
 
     // ---- C. pad matching (prepare_vision_request's shipped walk, generate.cpp:17978-18006) ----
     {
-        const std::vector<int32_t> good = [] {
+        const std::vector<int32_t> good = [&] {
             std::vector<int32_t> t;
             for (int i = 0; i < 10; ++i) t.push_back(100 + (int32_t) i);
             for (int i = 0; i < 4; ++i) t.push_back(kV35Pad);
@@ -11604,7 +11604,7 @@ static void test_v035_vision_mrope_and_cache() {
         CHECK(vc.spans[0].seg_off == 60 && vc.spans[0].n_rows == 4 && vc.spans[0].patch_start == 0,
               "A's span: seg_off 60, 4 rows, from grid row 0");
         CHECK(vc.spans[0].host_emb == r.vision_rows.data(), "host_emb points at the record's first row");
-        CHECK(vc.thw == std::vector<int32_t>{1, 2, 2}, "the (t,h,w) the pass resolves is (1, ny, nx) - bulk_prefill.cpp:2246");
+        CHECK((vc.thw == std::vector<int32_t>{1, 2, 2}), "the (t,h,w) the pass resolves is (1, ny, nx) - bulk_prefill.cpp:2246");
         CHECK(vc.desc.base_cell == 0 && vc.desc.span_cells == 64 && vc.desc.n_img_spans == 1 &&
                   vc.desc.mrope_thw == vc.thw.data() && vc.desc.img_spans == vc.spans.data(),
               "the descriptor names this chunk's cells and its own arrays");
@@ -11616,13 +11616,13 @@ static void test_v035_vision_mrope_and_cache() {
                   vc.spans[1].host_emb == r.vision_rows.data() + 96, "C's first slice starts at grid row 0");
         CHECK(vc.spans[1].patch_start + vc.spans[1].n_rows != 14,
               "C's first slice must NOT complete its grid (bulk_prefill.cpp:2297-2300 counts it nowhere)");
-        CHECK(vc.thw == std::vector<int32_t>{1, 8, 1, 1, 7, 2}, "one (t,h,w) triple per span, in span order");
+        CHECK((vc.thw == std::vector<int32_t>{1, 8, 1, 1, 7, 2}), "one (t,h,w) triple per span, in span order");
         CHECK(v35_build_chunk_vision(r, 8, 2 * chunk, chunk, vc, cerr), "chunk 2 builds: %s", cerr.c_str());
         CHECK(vc.spans.size() == 1, "chunk 2 stages only the tail of C; A and B left these cells whole");
         CHECK(vc.spans[0].seg_off == 0 && vc.spans[0].n_rows == 6 && vc.spans[0].patch_start == 8,
               "C resumes 8 grid rows into the image and completes it: 8 + 6 = 14");
         CHECK(vc.spans[0].host_emb == r.vision_rows.data() + 96 + 8 * 8, "the resume reads rows + off + patch * n_embd");
-        CHECK(vc.thw == std::vector<int32_t>{1, 7, 2}, "C's triple is (1, ny=7, nx=2)");
+        CHECK((vc.thw == std::vector<int32_t>{1, 7, 2}), "C's triple is (1, ny=7, nx=2)");
         {   // the slice law's own refusal: a record the chunk cannot slice (a slot whose rows vanished)
             V35Slot bad = r;
             bad.vision_rows.clear();
