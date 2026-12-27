@@ -1193,9 +1193,9 @@ def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] |
     """Soft RLIMIT_MEMLOCK below the pin a hybrid host locks through POSIX ``mlock()``.
 
     The posture decides whether the limit is even in the way: a hybrid host pins its expert pages
-    through ``mlock()`` in ``FileExpertSource`` (engine/src/core/expert_cache.cpp), so its soft
-    RLIMIT_MEMLOCK has to cover the pin - the pin itself, with a 4 GiB floor for the narrow arenas
-    that pin less than that.  An arena host pins through ``cudaHostAlloc``, which reaches the
+    through ``mlock()`` in ``FileExpertSource::pin_cache_complement`` (engine/src/core/expert_source.cpp),
+    so its soft RLIMIT_MEMLOCK has to cover the pin - the pin itself, with a 4 GiB floor for the narrow
+    arenas that pin less than that.  An arena host pins through ``cudaHostAlloc``, which reaches the
     physical pages over the ``/dev/nvidia0`` ioctl and never asks the kernel for a locked-page
     allowance, so the same low limit is no problem there and the probe stays clear.  An unlimited
     limit never fires on any posture.
