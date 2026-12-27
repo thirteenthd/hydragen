@@ -98,6 +98,9 @@ def main() -> int:
                     help='row width; 0 tries the engine INFO line, which does not carry it on this '
                          'engine - pass the model embedding length (GGUF <arch>.embedding_length)')
     ap.add_argument('--tokens', type=int, default=24, help='tokens to compare per request')
+    ap.add_argument('--pad-tokens', type=int, default=704,
+                    help='filler tokens appended to both prompts; the cache adopts whole pages, so a '
+                         'sub-page prompt can never report a reuse (0 disables the filler)')
     ap.add_argument('--run', action='store_true', help='actually start the engine (default: dry-run)')
     args = ap.parse_args()
 
@@ -127,8 +130,18 @@ def main() -> int:
     sve1(c_file, [(4, 1, 4, a_rows)])
 
     greedy = {'temperature': 0, 'seed': 7}
-    picture = picture_ids(tok, 4, 'Describe this picture.')
-    text = tok.encode('A plain sentence about the weather, no picture.', parse_special=True)
+    # The conversation cache adopts whole pages (PrefixRadixIndex::seal_key seals E.geo.page_tokens
+    # tokens, and r.adopted_cells = r.pos at hydragen_serve.cpp:2622), so a prompt shorter than one
+    # page can never report a reuse.  Both prompts therefore carry a deterministic filler well past
+    # a page; the filler is the same for every request, so only the picture moves the answer.
+    filler_unit = tok.encode('The quick brown fox jumps over the lazy dog. ', parse_special=False)
+    require(filler_unit, 'the tokenizer returned nothing for the filler sentence')
+    filler: list[int] = []
+    while len(filler) < args.pad_tokens:
+        filler += filler_unit
+    filler = filler[:args.pad_tokens]
+    picture = picture_ids(tok, 4, 'Describe this picture.') + filler
+    text = tok.encode('A plain sentence about the weather, no picture.', parse_special=True) + filler
 
     checks: list[dict] = []
 
@@ -158,13 +171,19 @@ def main() -> int:
 
     text_after, _, _ = sample(engine, text, None, args.tokens, greedy)
     tsame = sum(1 for x, y in zip(text_before, text_after) if x == y)
-    check('text reads the same before and after picture traffic', text_before == text_after,
-          f'{tsame}/{args.tokens} tokens match')
+    check('text reads the same before and after picture traffic',
+          len(text_before) >= args.tokens and len(text_after) >= args.tokens and text_before == text_after,
+          f'{tsame}/{args.tokens} tokens match (before {len(text_before)}, after {len(text_after)}; '
+          f'a short answer that ends early must not be scored as a match)')
 
     engine.unload()
     ok = all(c['ok'] for c in checks)
-    receipt = {'engine_info': {k: (engine.info or {}).get(k) for k in ('vision', 'batch', 'max_context', 'n_embd')},
-               'n_embd': n_embd, 'compare_tokens': args.tokens, 'checks': checks}
+    receipt = {'engine_info': {k: (engine.info or {}).get(k) for k in
+                               ('engine', 'context', 'kv', 'batch_slots', 'expert_slots',
+                                'expert_cache_mib', 'free_mib', 'batch_auto', 'host_experts',
+                                'draft_mode', 'vision')},
+               'n_embd': n_embd, 'compare_tokens': args.tokens, 'pad_tokens': args.pad_tokens,
+               'checks': checks}
     (work / 'vision_cache_isolation.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
     print(f"{'GATE PASS' if ok else 'GATE FAIL'} {sum(c['ok'] for c in checks)}/{len(checks)} checks; "
           f"receipt {work / 'vision_cache_isolation.json'}")
