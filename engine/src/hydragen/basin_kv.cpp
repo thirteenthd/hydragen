@@ -310,8 +310,10 @@ void* BasinKvHostArena::host_base(int layer, KvComp comp) const {
     return host_ + offset(layer, comp);
 }
 
-bool BasinKvHostArena::copy_page_from_kv(PagedKvPool& kv, const int32_t* pages, long long h, void* s,
-                                         std::string& err) {
+// v0.4.0 M13-C: the copy itself, queued and not waited for.  Everything the shipped call did is here except
+// the retire wait, which moved to the wrapper below; the census is counted exactly once, in this body.
+bool BasinKvHostArena::copy_page_from_kv_async(PagedKvPool& kv, const int32_t* pages, long long h, void* s,
+                                               std::string& err) {
     if (!on_ || !valid(h)) { err = "basinkv: the host slot is not held"; return false; }
     cudaStream_t st = (cudaStream_t) s;
     int64_t bytes = 0;
@@ -333,15 +335,27 @@ bool BasinKvHostArena::copy_page_from_kv(PagedKvPool& kv, const int32_t* pages, 
             bytes += geo_.comp_stride[c];
         }
     }
-    // The lifetime law: the copy is complete before the caller releases the VRAM, so a slot the pool
-    // recycles the next moment cannot be read mid-transfer.
+    census_.bytes_d2h += bytes;
+    census_.pages_spilled++;
+    return true;
+}
+
+// The shipped call: the M13-C copy plus the wait the lifetime law demands.  The copies are issued on the lane
+// that wrote the page, and this call does not return true until they retire, so a slot the pool recycles the
+// next moment cannot be read mid-transfer.  Zero behaviour change for every existing caller: the error
+// strings, the census and the refusal order are the shipped ones.
+bool BasinKvHostArena::copy_page_from_kv(PagedKvPool& kv, const int32_t* pages, long long h, void* s,
+                                         std::string& err) {
+    if (!copy_page_from_kv_async(kv, pages, h, s, err)) return false;
+    cudaStream_t st = (cudaStream_t) s;
+    // The census already counts the issued copies (M13-C counts them where they are issued, once).  A retire
+    // failure is a device fault on a copy that was already queued, so the census keeps the page: no existing
+    // caller or unit test reaches this arm - every shipped refusal happens before a copy is issued.
     if (cudaStreamSynchronize(st) != cudaSuccess) {
         cudaGetLastError();
         err = "basinkv: the page copy did not retire";
         return false;
     }
-    census_.bytes_d2h += bytes;
-    census_.pages_spilled++;
     return true;
 }
 

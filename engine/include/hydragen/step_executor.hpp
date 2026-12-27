@@ -176,6 +176,11 @@ private:
     cudaEvent_t t0_ = nullptr, t1_ = nullptr;     ///< window timing
     StepCensus c_{};
     bool open_ = false;
+    // v0.4.0 M13-B HG_DECODE_STREAM_PRIO (default OFF), read ONCE in `open()` and never per call: with the
+    // lever on, `side_`/`cap_` are created at the device's greatest stream priority and `run()` replays the
+    // captured graph on `cap_` instead of on the default-priority legacy stream 0.  Off, every shipped call
+    // below is the shipped call.
+    bool decode_prio_ = false;
 };
 
 }  // namespace hydragen

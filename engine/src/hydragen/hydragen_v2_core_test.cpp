@@ -91,6 +91,7 @@ bool v2_stage_basin_layer_qsa(const BasinKvHostArena& basin, const PagedKvPool& 
 int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168)
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
+int64_t v2_pf_sm_reserve_cap_rows(int64_t chunk_rows, int sm_total, int sm_reserve, int n_decoders);  // v0.4.0 M13-B
 int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
 bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base,
                                int64_t& pre_last, bool& feed_dirty, std::vector<int32_t>& transcript);
@@ -4721,6 +4722,161 @@ static void test_m12_layer_schedule() {
     CHECK(!nophys.validate(err) && !err.empty(), "0 physical layers rejected");
     OK("linear identity + looped 0..5,(6..17)x3,18..23 -> 48 visits/24 layers, pass-major table, "
        "invalid segments rejected");
+}
+
+// v0.4.0 M13-B + M13-C.  Half one is pure CPU: the prefill wave's SM-reserve row cap (v2_pf_sm_reserve_cap_rows,
+// defined in bulk_prefill.cpp and prototyped at the top of this TU like every other pure v2_* law).  Half two
+// needs the device: the BasinKV spill copied by the shipped synchronous call and by the M13-C async call plus an
+// explicit retire, the two host slots compared byte-for-byte and the census read after each.  (The GPU arm is
+// not compile-gated: this TU includes <cuda_runtime_api.h> unconditionally and its GPU arms - the [basinkv]
+// copy-law block above - carry no #ifdef, so there is no guard here to copy.)
+static void test_m13_streams_and_basin() {
+    std::printf("[m13 streams_and_basin]\n");
+    using hydragen::v2_pf_sm_reserve_cap_rows;
+    std::string err;
+
+    // (a) The untouched postures.  Every one of these is the shipped chunk, which is what HG_PF_SM_RESERVE=0
+    //     (the default) must leave behind: the helper is never called there, and if it is, it changes nothing.
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 0, 4) == 7168, "sm_reserve 0 leaves the chunk alone: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 0, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 32, 0) == 7168, "no decoder beside the wave: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 32, 0));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 32, -1) == 7168, "a negative decoder count: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 32, -1));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 132, 4) == 7168, "sm_reserve == sm_total: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 132, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 200, 4) == 7168, "sm_reserve > sm_total: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 200, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 0, 8, 4) == 7168, "sm_total 0 never divides: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 0, 8, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, -5, 4) == 7168, "a negative reserve: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, -5, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(0, 132, 32, 4) == 0, "a zero chunk stays zero: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(0, 132, 32, 4));
+
+    // (b) The proportional bound, rounded DOWN to a 256-row page multiple.  The expected integers are the
+    //     arithmetic written out, not a tolerance: 7168 x 100 / 132 = 5430 -> 21 page blocks x 256 = 5376.
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 32, 4) == 5376, "7168 x 100/132 = 5430 -> 5376, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 32, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 144, 48, 8) == 4608, "7168 x 96/144 = 4778 -> 4608, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 144, 48, 8));
+    CHECK(v2_pf_sm_reserve_cap_rows(4096, 128, 32, 2) == 3072, "an exact multiple stays exact: 4096 x 96/128 "
+          "= 3072, got %lld", (long long) v2_pf_sm_reserve_cap_rows(4096, 128, 32, 2));
+    CHECK(v2_pf_sm_reserve_cap_rows(1024, 132, 66, 4) == 512, "an exact half: 1024 x 66/132 = 512, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(1024, 132, 66, 4));
+
+    // (c) The 256-row floor, and the law that a cap may not widen the wave it caps.
+    CHECK(v2_pf_sm_reserve_cap_rows(256, 132, 131, 4) == 256, "256 x 1/132 = 1 -> the floor 256, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(256, 132, 131, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(512, 132, 100, 8) == 256, "512 x 32/132 = 124 -> the floor 256, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(512, 132, 100, 8));
+    CHECK(v2_pf_sm_reserve_cap_rows(128, 132, 32, 4) == 128, "a sub-page chunk is never widened: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(128, 132, 32, 4));
+
+    // (d) The two invariants the fit loop depends on, over the whole reserve range: the cap never exceeds the
+    //     chunk, every capped figure is a whole number of 256-row page blocks, and a bigger reserve never makes
+    //     the wave wider.
+    bool cap_ok = true;
+    int64_t prev = 7168;
+    for (int reserve = 1; reserve < 132; ++reserve) {
+        const int64_t capped = v2_pf_sm_reserve_cap_rows(7168, 132, reserve, 4);
+        if (capped > 7168 || capped < 256 || capped % 256 != 0 || capped > prev) cap_ok = false;
+        prev = capped;
+    }
+    CHECK(cap_ok, "every reserve 1..131 of 132 SMs yields a 256-row multiple in [256, 7168], non-increasing");
+    OK("v2_pf_sm_reserve_cap_rows: untouched postures, exact proportional bound, page rounding, the 256 floor, "
+       "no widening");
+
+    // (e) M13-C: the async spill copy against the shipped synchronous one.  Same page, same lane, two host
+    //     slots; the census must read exactly one page and exactly one logical page's bytes for each.
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "m13 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    const int64_t Q = geo.n_qsa_layers;
+    const int64_t bpp = geo.page_bytes * Q;
+    {
+        sync_check("[m13 streams_and_basin] before the copy arm");
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        VramPool pool;
+        CHECK(pool.open((int64_t) free_b - 640 * (1 << 20), 0, err), "m13 pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 65536, err), "m13 kv open: %s", err.c_str());
+        BasinKvHostArena b;
+        CHECK(b.open(geo, 2 * bpp, err), "m13 arena open: %s", err.c_str());
+        cudaStream_t st = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "m13 copy stream");
+
+        std::vector<PageId> pages((size_t) Q, kNoPage);
+        std::vector<std::vector<std::vector<uint8_t>>> pat(
+            (size_t) Q, std::vector<std::vector<uint8_t>>((size_t) kCompCount));
+        for (int64_t q = 0; q < Q; ++q) {
+            pages[(size_t) q] = kv.alloc_page((int) q);
+            CHECK(pages[(size_t) q] != kNoPage, "m13 alloc_page layer %lld", (long long) q);
+            for (int c = 0; c < kCompCount; ++c) {
+                pat[(size_t) q][(size_t) c].resize((size_t) geo.comp_stride[c]);
+                for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
+                    pat[(size_t) q][(size_t) c][(size_t) i] = (uint8_t) (q * 13 + c * 71 + i * 29 + 3);
+                CHECK(cudaMemcpy(kv.comp_addr(pages[(size_t) q], c), pat[(size_t) q][(size_t) c].data(),
+                                 (size_t) geo.comp_stride[c], cudaMemcpyHostToDevice) == cudaSuccess,
+                      "m13 fill layer %lld comp %d", (long long) q, c);
+            }
+        }
+
+        const long long h_sync = b.alloc(), h_async = b.alloc();
+        CHECK(h_sync >= 0 && h_async >= 0 && h_sync != h_async, "two host slots for the two arms");
+        const auto c0 = b.census();
+
+        // The shipped call: it retires before it returns true.
+        CHECK(b.copy_page_from_kv(kv, pages.data(), h_sync, (void*) st, err),
+              "copy_page_from_kv: %s", err.c_str());
+        const auto c1 = b.census();
+        CHECK(c1.pages_spilled == c0.pages_spilled + 1 && c1.bytes_d2h == c0.bytes_d2h + bpp,
+              "the shipped call counts one page: +%lld pages +%lld bytes (want +1 +%lld)",
+              (long long) (c1.pages_spilled - c0.pages_spilled), (long long) (c1.bytes_d2h - c0.bytes_d2h),
+              (long long) bpp);
+
+        // The M13-C call: queued, and the caller retires it.  The census is counted in the async body, once.
+        CHECK(b.copy_page_from_kv_async(kv, pages.data(), h_async, (void*) st, err),
+              "copy_page_from_kv_async: %s", err.c_str());
+        const auto c2 = b.census();
+        CHECK(c2.pages_spilled == c1.pages_spilled + 1 && c2.bytes_d2h == c1.bytes_d2h + bpp,
+              "the async call counts one page, not two: +%lld pages +%lld bytes (want +1 +%lld)",
+              (long long) (c2.pages_spilled - c1.pages_spilled), (long long) (c2.bytes_d2h - c1.bytes_d2h),
+              (long long) bpp);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess, "the caller's retire of the async copies");
+
+        // Byte-for-byte: the async slot against the shipped slot, and both against what was painted into VRAM
+        // (a match between two slots that both copied nothing would otherwise pass).
+        bool same = true, faithful = true;
+        for (int64_t q = 0; q < Q && same && faithful; ++q) {
+            for (int c = 0; c < kCompCount; ++c) {
+                if (!geo.comp_active(c)) continue;                  // an inactive component has no arena
+                const uint8_t* a = (const uint8_t*) b.dev_base((int) q, (KvComp) c) + (int64_t) h_sync * geo.comp_stride[c];
+                const uint8_t* z = (const uint8_t*) b.dev_base((int) q, (KvComp) c) + (int64_t) h_async * geo.comp_stride[c];
+                const uint8_t* p = pat[(size_t) q][(size_t) c].data();
+                for (int64_t i = 0; i < geo.comp_stride[c]; ++i) {
+                    if (a[(size_t) i] != z[(size_t) i]) { same = false; break; }
+                    if (a[(size_t) i] != p[(size_t) i]) { faithful = false; break; }
+                }
+            }
+        }
+        CHECK(same, "the async slot is byte-identical to the shipped slot (all %lld comps x %lld QSA layers)",
+              (long long) kCompCount, (long long) Q);
+        CHECK(faithful, "the shipped slot still matches what was painted into VRAM");
+        CHECK(kv.is_mapped(pages[0]), "neither copy releases the VRAM page: the caller does");
+        sync_check("[m13 streams_and_basin] after the copy arm");
+
+        CHECK(cudaStreamDestroy(st) == cudaSuccess, "m13 copy stream destroy");
+        b.release(h_sync);
+        b.release(h_async);
+        CHECK(b.close() == 0, "the arena closes with zero leaks");
+        for (PageId p : pages) if (p != kNoPage) kv.release_page(p);
+        CHECK(kv.close() == 0, "the kv pool closes with zero leaks");
+        pool.close();
+    }
+    OK("copy_page_from_kv_async: byte-identical to the shipped copy, +1 page and +bpp bytes each, no "
+       "double-count, the VRAM page stays mapped");
 }
 
 // v0.3.0 M10-A1: RuntimeGeometry + IModelArchAdapter plumbing (has_indexer == false, StreamStateSpec::total == 0)
@@ -11878,6 +12034,7 @@ int unit_tests() {
     test_v021_f4_f5();
     test_m10_arch_adapter();
     test_m12_layer_schedule();
+    test_m13_streams_and_basin();      // v0.4.0 M13: the SM-reserve row cap (pure CPU) + the async BasinKV copy
     test_m10_runtime_and_update_pages();
     test_m10_direct_gguf();
     test_m10_state_io_ssd_wear();

@@ -434,6 +434,28 @@ int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto
     return std::max(cur, std::max<int64_t>(16, batch_slots));
 }
 
+/// v0.4.0 M13-B: the prefill wave's SM-reserve row cap.  A bulk wave that claims every SM of the device is a
+/// tenant that keeps a greatest-priority decode stream (HG_DECODE_STREAM_PRIO, M13-B) waiting for SMs it has
+/// already been promised.  Reserving `sm_reserve` of `sm_total` SMs for decode bounds the wave's rows to the
+/// fraction of the device it may actually use: `chunk_rows * (sm_total - sm_reserve) / sm_total`, rounded DOWN
+/// to a 256-row page multiple (the narrowest chunk the fit loop will take, see v2_bulk_open_headroom_action)
+/// and floored at that same 256 rows, so a wave never narrows itself into a fraction of a page block.
+/// `n_decoders <= 0` means nothing is decoding beside the wave, `sm_reserve <= 0` means nothing is reserved,
+/// and `sm_total <= sm_reserve` means the reserve covers the whole device: all three leave `chunk_rows`
+/// untouched, which is the shipped shape.  A chunk already narrower than one page block is out of the fit
+/// loop's contract and is likewise left untouched: a cap may not widen the wave it is capping.  Pure by law -
+/// no environment read, no CUDA call - so the unit suite grades the shipped predicate; `HG_PF_SM_RESERVE`
+/// (default 0) is the caller's to read.
+int64_t v2_pf_sm_reserve_cap_rows(int64_t chunk_rows, int sm_total, int sm_reserve, int n_decoders) {
+    const int64_t kPageRows = 256;                       // the fit loop's narrowest chunk, in rows
+    if (chunk_rows < kPageRows || n_decoders <= 0 || sm_reserve <= 0 || sm_total <= sm_reserve)
+        return chunk_rows;                               // out of contract or nothing reserved: untouched
+    int64_t rows = chunk_rows * (int64_t) (sm_total - sm_reserve) / (int64_t) sm_total;
+    rows = rows / kPageRows * kPageRows;                 // round DOWN to a page multiple
+    if (rows < kPageRows) rows = kPageRows;              // the floor: never less than one page block
+    return rows;
+}
+
 /// v0.2.1 F5: stage one QSA layer's BasinKV host-spilled pages into an existing idle VRAM scratch region
 /// (0 extra cudaMalloc) and build a remapped granule page_table into a caller-owned PINNED host slice
 /// `pinned_pt_host[0..n_granules-1]` for genuinely non-blocking cudaMemcpyAsync.
@@ -1739,7 +1761,13 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             }
         }
         p.seen_blob.assign((size_t) g.n_layers * (size_t) NE, 0);
-        if (cudaStreamCreateWithFlags(&p.copy_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        if (stream_prio_) {
+            // M13-B: the ring's H2D stream is background DMA - the least priority tier, so a prefill wave's
+            // copies queue behind a greatest-priority decode window instead of ahead of it.
+            if (cudaStreamCreateWithPriority(&p.copy_stream, cudaStreamNonBlocking, stream_prio_least_) != cudaSuccess) ok = false;
+        } else {
+            if (cudaStreamCreateWithFlags(&p.copy_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        }
         const int32_t ones[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
         if (cudaMemcpy(p.keep_dev, ones, sizeof ones, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }

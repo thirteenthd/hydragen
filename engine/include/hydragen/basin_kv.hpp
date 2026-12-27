@@ -221,6 +221,13 @@ public:
     /// and this call SYNCHRONIZES before returning true: the caller releases the VRAM only afterwards.
     bool copy_page_from_kv(PagedKvPool& kv, const int32_t* pages, long long h, void* s, std::string& err);
 
+    /// v0.4.0 M13-C: the same copy, WITHOUT the retire wait.  The D2H copies are issued on `s` and the call
+    /// returns as soon as they are queued: the caller owns the ordering (an event on `s`, or an explicit
+    /// `cudaStreamSynchronize`) and must retire them BEFORE releasing the VRAM slots, exactly the lifetime law
+    /// `copy_page_from_kv` enforces for itself.  The census is counted here, once: `copy_page_from_kv` is this
+    /// call plus the wait and never counts a second time.
+    bool copy_page_from_kv_async(PagedKvPool& kv, const int32_t* pages, long long h, void* s, std::string& err);
+
     /// The device-addressable base of one (layer, component) arena: what the kernels' host fields point at.
     void* dev_base(int layer, KvComp comp) const;
     /// v0.2.1 F5: the pinned host-side base of one (layer, component) arena for explicit H2D staging.
