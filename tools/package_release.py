@@ -20,7 +20,21 @@ install.ps1, update.sh, update.ps1), not from any report:
   LD_LIBRARY_PATH wrapper.
 - Provenance: BUILD_INFO.json inside every archive, carrying the agreed field
   set - version, git_commit, platform, cuda_version, cuda_architectures,
-  window_max_t, glibc_floor - plus binary_md5 / binary_sha256 / cuda_libraries.
+  window_max_t, glibc_floor - plus binary_md5 / binary_sha256 / cuda_libraries
+  and, since v0.3.5, vision_binary_md5 / vision_binary_sha256.  A null pair means
+  the encoder was deliberately left out (--no-vision-binary), and BUILD_INFO.json
+  says so by those two fields being null.
+- v0.3.5 (Lane 3 V4a): the CPU-default picture encoder ships in the same archive,
+  flat at the root beside hydragen_serve(.exe), under the name strata-vision /
+  strata-vision.exe.  That name is fixed by engine/strata_control/vision_reader.py
+  (CPU_READER = "strata-vision") and by the serve vision suites: the packager never
+  renames it and never adds an alias.  It is discovered from the build directory in
+  this order - vision/bin/strata-vision(.exe), bin/strata-vision(.exe), then the
+  build-directory root - and --vision-binary <path> overrides that search for a
+  Stage 4 run whose encoder lives in another build folder.  The encoder is required:
+  an archive with no encoder found fails the run (exit 3) with every searched path
+  named, because serving pictures on the CPU is the point of v0.3.5.  A partial
+  build is packaged deliberately, not by accident, with --no-vision-binary.
 - Linux archives also carry GLIBC_FLOOR (the build host's glibc version;
   engine/tools/configure.py --check-glibc-floor compares it against the target
   host's getconf GNU_LIBC_VERSION and the installer falls back to a source
@@ -42,7 +56,9 @@ Pre-publish gate (every archive, before anything is publishable):
   2. extract it; re-hash the binary; compare against BUILD_INFO.json and the
      on-disk build product
   3. SHA256SUMS.txt: every line re-proved against the file it names on disk
-  4. self-containment, with no CUDA toolkit environment consulted:
+  4. self-containment, with no CUDA toolkit environment consulted, over every
+      executable the archive carries - hydragen_serve(.exe) and, since v0.3.5,
+      strata-vision(.exe):
      Windows - walk the extracted exe's PE import table (and every bundled
      DLL's): every import must be a documented host class (system / VC runtime
      / driver) or present next to the extracted binary; an unexplained import
@@ -56,12 +72,14 @@ Pre-publish gate (every archive, before anything is publishable):
 
 Usage:
     python tools/package_release.py [--repo DIR] [--out DIR] [--cuda-toolkit DIR]
+                                    [--vision-binary PATH | --no-vision-binary]
 
 Exit codes:
     0  assets packaged, every archive passed the pre-publish gate
     2  no built binary found for any platform (nothing to package - say so plainly)
     3  the pre-publish gate failed (member missing, digest mismatch, manifest
-       disagreement, unresolved import, missing $ORIGIN, ldd "not found")
+       disagreement, unresolved import, missing $ORIGIN, ldd "not found", or
+       no strata-vision encoder found in the build tree)
     4  environment error (no HYDRAGEN_VERSION, no git commit, no CUDA toolkit,
        unclassified import, no EULA text, readelf/ldd unavailable)
 
@@ -96,6 +114,19 @@ GLIBC_TUPLE_RE = re.compile(r"(\d+(?:\.\d+)+)")     # same extraction as configu
 BUILD_DIR_NAME = "build-release"
 BINARY_NAMES = ("hydragen_serve", "hydragen_serve.exe")
 
+# v0.3.5 (Lane 3 V4a): the CPU-default picture encoder ships in the same archive, flat at
+# the root beside the serve binary.  Its name is fixed by
+# engine/strata_control/vision_reader.py (CPU_READER = "strata-vision",
+# GPU_READER = "strata-vision-hip", SYCL_READER = "strata-vision-sycl") and by the
+# engine/serve/test_vision_*.py suites: the packager ships the CPU reader under exactly
+# that name, never renamed and never aliased (the GPU readers are separate programs and
+# are not what a release archive carries).
+VISION_BINARY_NAMES = ("strata-vision", "strata-vision.exe")
+VISION_MEMBER_NAMES = {"windows-x86_64": "strata-vision.exe", "linux-x86_64": "strata-vision"}
+#: The encoder is searched for inside the build directory in this order; "" is the root
+#: itself (a build folder that puts its programs straight in build-release/).
+VISION_SEARCH_DIRS = ("vision/bin", "bin", "")
+
 # The asset names the landed installers fetch (install.sh:382, install.ps1:322,
 # update.sh:175). No version in the name: the release tag in the URL carries it.
 ASSET_NAMES = {
@@ -108,10 +139,13 @@ GLIBC_FLOOR_NAME = "GLIBC_FLOOR"
 EULA_NAME = "EULA.txt"
 
 # The seven agreed BUILD_INFO.json fields, in order; anything else in the file is
-# an extra key (binary_md5 / binary_sha256 / cuda_libraries are endorsed additions).
+# an extra key (binary_md5 / binary_sha256 / cuda_libraries and, since v0.3.5,
+# vision_binary_md5 / vision_binary_sha256 are the endorsed additions; the vision pair is
+# null exactly when the encoder was left out on purpose with --no-vision-binary).
 BUILD_INFO_AGREED_FIELDS = ("version", "git_commit", "platform", "cuda_version",
                             "cuda_architectures", "window_max_t", "glibc_floor")
-BUILD_INFO_EXTRA_FIELDS = ("binary_md5", "binary_sha256", "cuda_libraries")
+BUILD_INFO_EXTRA_FIELDS = ("binary_md5", "binary_sha256", "cuda_libraries",
+                           "vision_binary_md5", "vision_binary_sha256")
 
 # Windows import classification. Host classes are never bundled; everything else
 # must come from the CUDA toolkit; anything unclassified fails the run.
@@ -294,6 +328,96 @@ def collect_binaries(repo: Path) -> list[dict]:
         print(f"package_release.py: packaging exactly {len(platforms)} platform(s): "
               f"{', '.join(platforms)}. Platforms without a built binary above are not claimed.")
     return [found[p] for p in sorted(found)]
+
+
+# ------------------------------------------------------------------ the vision encoder
+
+def vision_search_paths(build_dir: Path) -> list[Path]:
+    """Every place the encoder is looked for under a build directory, in the order it is
+    searched: vision/bin first (the separate vision build folder Stage 4 copies from),
+    then bin (the vision CMakeLists' RUNTIME_OUTPUT_DIRECTORY), then the build directory
+    itself - each location under both spellings."""
+    paths: list[Path] = []
+    for rel in VISION_SEARCH_DIRS:
+        base = build_dir if rel == "" else build_dir / rel
+        for name in VISION_BINARY_NAMES:
+            paths.append(base / name)
+    return paths
+
+
+def describe_vision_search(build_dir: Path) -> str:
+    """The searched locations in one line, so a gate failure says what was looked for
+    (an encoder that was never built and an encoder in a folder nobody expected look
+    exactly the same from here)."""
+    shown = []
+    for rel in VISION_SEARCH_DIRS:
+        base = str(build_dir if rel == "" else build_dir / rel).replace("\\", "/")
+        shown.append(f"{base}/strata-vision(.exe)")
+    return ", ".join(shown)
+
+
+def find_vision_binary(repo: Path, override: Path | None) -> Path | None:
+    """The built encoder to ship: --vision-binary when it is given (a Stage 4 run with
+    the vision build in its own folder), otherwise the first hit of the search order
+    above.  None when this build tree has no encoder."""
+    if override is not None:
+        cand = Path(override)
+        if not cand.is_file():
+            raise PackageError(f"--vision-binary {cand} is not a file (the build directory "
+                               f"was searched at {describe_vision_search(repo / BUILD_DIR_NAME)})")
+        print(f"  vision encoder: {cand} ({cand.stat().st_size} bytes, from --vision-binary)")
+        return cand
+    for cand in vision_search_paths(repo / BUILD_DIR_NAME):
+        if cand.is_file():
+            print(f"  vision encoder: {cand} ({cand.stat().st_size} bytes)")
+            return cand
+    return None
+
+
+def collect_vision_binary(repo: Path, asset: dict, override: Path | None,
+                          no_vision: bool) -> dict | None:
+    """The encoder record for one platform's archive, or None for a deliberate
+    --no-vision-binary run.  Fails closed otherwise: v0.3.5's point is a picture encoder
+    that runs on the CPU by default, so an archive without it is not a release."""
+    if no_vision:
+        print(f"  {asset['platform']}: packaging WITHOUT the strata-vision encoder "
+              f"(--no-vision-binary); {BUILD_INFO_NAME} records the omission as null "
+              f"vision_binary_md5 / vision_binary_sha256")
+        return None
+    src = find_vision_binary(repo, override)
+    if src is None:
+        raise GateError(
+            f"no strata-vision encoder to package: searched "
+            f"{describe_vision_search(repo / BUILD_DIR_NAME)}, each as strata-vision and "
+            f"strata-vision.exe.  Build it (cmake --build <the vision build folder> "
+            f"--target strata-vision), name it with --vision-binary <path> when it lives in "
+            f"another build folder, or package this partial build deliberately with "
+            f"--no-vision-binary")
+    if src.stat().st_size < MIN_BINARY_BYTES:
+        raise GateError(f"{src}: only {src.stat().st_size} bytes - not a build product, and "
+                        f"the archive has to carry a real encoder")
+    proven = classify_binary(src)
+    if proven != asset["platform"]:
+        raise GateError(f"{src}: its own bytes prove {proven or 'no platform this tool packages'}, "
+                        f"this archive is {asset['platform']} - the encoder that ships must be "
+                        f"one this platform runs")
+    member = VISION_MEMBER_NAMES[asset["platform"]]
+    record = {"src": src, "member": member, "digest": digest_file(src)}
+    print(f"  {asset['platform']}: shipping {member} at the archive root "
+          f"(md5 {record['digest']['md5']})")
+    return record
+
+
+def _merge_bundles(*bundles: list[Path]) -> list[Path]:
+    """The libraries every executable in the archive needs, one entry per library name:
+    two binaries sharing libcudart must not make the packager write it twice."""
+    merged: dict[str, Path] = {}
+    for bundle in bundles:
+        for lib in bundle:
+            key = lib.name.lower()
+            if key not in merged:
+                merged[key] = lib
+    return sorted(merged.values(), key=lambda p: p.name.lower())
 
 
 # ------------------------------------------------------------------ digests
@@ -616,8 +740,11 @@ def read_glibc_floor() -> str:
 # ------------------------------------------------------------------ archive assembly
 
 def _build_info(version: str, commit: str, platform: str, facts: dict,
-                binary_digest: dict, bundled: list[Path]) -> dict:
-    """The agreed field set first, in order; endorsed extras after."""
+                binary_digest: dict, bundled: list[Path],
+                vision_digest: dict | None = None) -> dict:
+    """The agreed field set first, in order; endorsed extras after.  A null
+    vision_binary_md5 / vision_binary_sha256 pair says the encoder is not in this archive
+    (--no-vision-binary); a real pair is the encoder the archive carries."""
     info = {
         "version": version,
         "git_commit": commit,
@@ -629,6 +756,8 @@ def _build_info(version: str, commit: str, platform: str, facts: dict,
         "binary_md5": binary_digest["md5"],
         "binary_sha256": binary_digest["sha256"],
         "cuda_libraries": [p.name for p in bundled],
+        "vision_binary_md5": vision_digest["md5"] if vision_digest is not None else None,
+        "vision_binary_sha256": vision_digest["sha256"] if vision_digest is not None else None,
     }
     for field in BUILD_INFO_AGREED_FIELDS:
         if field not in info:
@@ -646,13 +775,17 @@ def _check_build_info(info: dict, where: str) -> None:
 
 def build_windows_archive(asset: dict, binary_digest: dict, out_dir: Path, info: dict,
                           toolkit_root: Path) -> Path:
-    """Flat zip: exe + bundled CUDA DLLs + BUILD_INFO.json + EULA.txt, all at the
-    archive root so the installer's flatten leaves them adjacent in build-release/."""
+    """Flat zip: exe + the strata-vision encoder + bundled CUDA DLLs + BUILD_INFO.json +
+    EULA.txt, all at the archive root so the installer's flatten leaves them adjacent in
+    build-release/ (the encoder beside the exe is what serve's CPU picture reader looks for
+    by name, so it is packed under that name and no other)."""
     archive_path = out_dir / ASSET_NAMES["windows-x86_64"]
     out_dir.mkdir(parents=True, exist_ok=True)
     eula = find_eula(toolkit_root)
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(asset["src"], arcname=asset["member"])
+        if asset.get("vision") is not None:
+            zf.write(asset["vision"]["src"], arcname=asset["vision"]["member"])
         for lib in asset["bundle"]:
             zf.write(lib, arcname=lib.name)
         zf.writestr(BUILD_INFO_NAME, json.dumps(info, indent=1) + "\n")
@@ -662,10 +795,11 @@ def build_windows_archive(asset: dict, binary_digest: dict, out_dir: Path, info:
 
 def build_linux_archive(asset: dict, binary_digest: dict, out_dir: Path, info: dict,
                         toolkit_root: Path) -> Path:
-    """Flat gzip tarball: binary + bundled CUDA .so files + BUILD_INFO.json +
+    """Flat gzip tarball: binary + the strata-vision encoder + bundled CUDA .so files +
     GLIBC_FLOOR + EULA.txt, all at the archive root. Bundled libraries are
     dereferenced to their final regular file inside toolkit_root and stored
-    under their SONAME."""
+    under their SONAME.  Both executables are packed mode 0755: the encoder is started
+    by name from the archive directory."""
     archive_path = out_dir / ASSET_NAMES["linux-x86_64"]
     out_dir.mkdir(parents=True, exist_ok=True)
     eula = find_eula(toolkit_root)
@@ -677,10 +811,12 @@ def build_linux_archive(asset: dict, binary_digest: dict, out_dir: Path, info: d
             ti = tf.gettarinfo(str(src), arcname=arcname)
             ti.uid = ti.gid = 0
             ti.uname = ti.gname = ""
-            ti.mode = 0o755 if arcname == asset["member"] else 0o644
+            ti.mode = 0o755 if arcname in _packaged_members(asset) else 0o644
             with open(src, "rb") as f:
                 tf.addfile(ti, f)
         _add(asset["src"], asset["member"])
+        if asset.get("vision") is not None:
+            _add(asset["vision"]["src"], asset["vision"]["member"])
         for lib in asset["bundle"]:
             _add(resolved_libs[lib.name], lib.name)
         info_bytes = (json.dumps(info, indent=1) + "\n").encode("utf-8")
@@ -719,8 +855,20 @@ def build_linux_archive(asset: dict, binary_digest: dict, out_dir: Path, info: d
 
 # ------------------------------------------------------------------ the pre-publish gate
 
+def _packaged_members(asset: dict) -> list[str]:
+    """Every executable the archive carries: the serve binary and, since v0.3.5, the
+    strata-vision encoder when this run shipped one.  Every self-containment proof runs
+    over each of them, in this order."""
+    members = [asset["member"]]
+    vision = asset.get("vision")
+    if vision is not None:
+        members.append(vision["member"])
+    return members
+
+
 def _expected_members(asset: dict, platform: str) -> set[str]:
-    members = {asset["member"], BUILD_INFO_NAME, EULA_NAME}
+    members = set(_packaged_members(asset))
+    members.update({BUILD_INFO_NAME, EULA_NAME})
     members.update(p.name for p in asset["bundle"])
     if platform == "linux-x86_64":
         members.add(GLIBC_FLOOR_NAME)
@@ -729,9 +877,10 @@ def _expected_members(asset: dict, platform: str) -> set[str]:
 
 def verify_archive(archive_path: Path, asset: dict, binary_digest: dict) -> dict:
     """The pre-publish gate. Re-open the archive, assert every expected member is
-    present, prove the binary inside hashes to the on-disk build product, and walk
-    the extracted imports for self-containment. Raises GateError on anything short
-    of proof - the packager must then exit non-zero."""
+    present, prove every packaged executable inside hashes to its on-disk build product
+    and to what BUILD_INFO.json says about it, and walk the extracted imports for
+    self-containment. Raises GateError on anything short of proof - the packager must
+    then exit non-zero."""
     platform = asset["platform"]
     expected = _expected_members(asset, platform)
     is_zip = archive_path.suffix == ".zip"
@@ -774,6 +923,25 @@ def verify_archive(archive_path: Path, asset: dict, binary_digest: dict) -> dict
             raise GateError(f"{archive_path.name}: {BUILD_INFO_NAME} says platform "
                             f"{info.get('platform')!r}, packed as {platform!r}")
 
+        # The encoder, and the two ways an archive can lie about it: shipping a
+        # strata-vision nobody recorded, or recording digests for one that is not there.
+        vision = asset.get("vision")
+        unrecorded = sorted((set(VISION_BINARY_NAMES) & names) - set(_packaged_members(asset)))
+        if unrecorded:
+            raise GateError(f"{archive_path.name}: carries {unrecorded} while this run packaged "
+                            f"no encoder for it - an unaccounted program in a release archive")
+        if vision is not None:
+            if info.get("vision_binary_md5") != vision["digest"]["md5"] or \
+                    info.get("vision_binary_sha256") != vision["digest"]["sha256"]:
+                raise GateError(f"{archive_path.name}: {BUILD_INFO_NAME} vision_binary digests "
+                                f"do not match the encoder on disk")
+        else:
+            claimed = [f for f in ("vision_binary_md5", "vision_binary_sha256")
+                       if info.get(f) is not None]
+            if claimed:
+                raise GateError(f"{archive_path.name}: {BUILD_INFO_NAME} records {claimed} for an "
+                                f"archive that carries no encoder")
+
         inner = td_path / asset["member"]
         if not inner.is_file():
             raise GateError(f"{archive_path.name}: member {asset['member']} did not "
@@ -783,6 +951,19 @@ def verify_archive(archive_path: Path, asset: dict, binary_digest: dict) -> dict
             raise GateError(f"{archive_path.name}: the binary inside hashes to "
                             f"md5={got['md5']} sha256={got['sha256']}, the build product is "
                             f"md5={binary_digest['md5']} sha256={binary_digest['sha256']}")
+
+        if vision is not None:
+            inner_vision = td_path / vision["member"]
+            if not inner_vision.is_file():
+                raise GateError(f"{archive_path.name}: member {vision['member']} did not "
+                                f"extract to a file")
+            got_vision = digest_file(inner_vision)
+            if (got_vision["md5"], got_vision["sha256"]) != \
+                    (vision["digest"]["md5"], vision["digest"]["sha256"]):
+                raise GateError(f"{archive_path.name}: the {vision['member']} inside hashes to "
+                                f"md5={got_vision['md5']} sha256={got_vision['sha256']}, the "
+                                f"encoder on disk is md5={vision['digest']['md5']} "
+                                f"sha256={vision['digest']['sha256']}")
 
         if platform == "windows-x86_64":
             verify_windows_self_contained(td_path, asset)
@@ -796,9 +977,11 @@ def verify_windows_self_contained(extracted_dir: Path, asset: dict) -> None:
     import must be a documented host class or present next to the extracted
     binary. The walk consults no environment and no PATH - that is the point:
     with the CUDA toolkit removed from the environment, everything must resolve
-    from the archive directory alone."""
+    from the archive directory alone.  Every executable the archive carries is
+    walked, so the encoder is held to the same law as the serve binary (a static
+    cudart shows up here as no cudart64_*.dll import at all)."""
     seen: set[str] = set()
-    queue = [extracted_dir / asset["member"]]
+    queue = [extracted_dir / name for name in _packaged_members(asset)]
     while queue:
         path = queue.pop(0)
         key = path.name.lower()
@@ -853,33 +1036,39 @@ def verify_linux_self_contained(extracted_dir: Path, asset: dict) -> None:
     cannot be masked; falling back to ldd only when neither platform loader
     exists) run from the archive directory with the CUDA toolkit environment
     removed must resolve every library (no "not found" or bare unresolved line)
-    and every bundled CUDA SONAME inside the extracted archive directory."""
-    binary = extracted_dir / asset["member"]
+    and every bundled CUDA SONAME inside the extracted archive directory - for every
+    executable the archive carries, the serve binary and the encoder alike."""
     readelf = shutil.which("readelf")
     loader = find_linux_loader()
     ldd = None if loader is not None else shutil.which("ldd")
     if readelf is None or (loader is None and ldd is None):
         raise PackageError(f"{archive_name_of(asset)}: readelf/loader/ldd not available on "
                            f"this host - cannot verify Linux self-containment (exit 4)")
-    r = subprocess.run([readelf, "-d", str(binary)], capture_output=True, text=True, timeout=120)
-    if r.returncode != 0:
-        raise GateError(f"{archive_name_of(asset)}: readelf -d failed: {r.stderr.strip()}")
-    assert_rpath_origin(r.stdout, archive_name_of(asset))
-
     clean_env = _strip_cuda_env(dict(os.environ))
-    if loader is not None:
-        cmd = [loader, "--inhibit-cache", "--list", str(binary)]
-        probe_name = "ld.so --list"
-    else:
-        cmd = [ldd, str(binary)]
-        probe_name = "ldd"
-    r = subprocess.run(cmd, capture_output=True, text=True,
-                       timeout=120, cwd=str(extracted_dir), env=clean_env)
-    if r.returncode != 0:
-        detail = (r.stderr or r.stdout).strip()
-        raise GateError(f"{archive_name_of(asset)}: {probe_name} failed: {detail}")
-    assert_ldd_resolves(r.stdout, extracted_dir,
-                        [p.name for p in asset["bundle"]], archive_name_of(asset))
+    bundle_names = [p.name for p in asset["bundle"]]
+    for member in _packaged_members(asset):
+        binary = extracted_dir / member
+        where = f"{archive_name_of(asset)}: {member}"
+        if not binary.is_file():
+            raise GateError(f"{where}: did not extract to a file")
+        r = subprocess.run([readelf, "-d", str(binary)], capture_output=True, text=True,
+                           timeout=120)
+        if r.returncode != 0:
+            raise GateError(f"{where}: readelf -d failed: {r.stderr.strip()}")
+        assert_rpath_origin(r.stdout, where)
+
+        if loader is not None:
+            cmd = [loader, "--inhibit-cache", "--list", str(binary)]
+            probe_name = "ld.so --list"
+        else:
+            cmd = [ldd, str(binary)]
+            probe_name = "ldd"
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=120, cwd=str(extracted_dir), env=clean_env)
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout).strip()
+            raise GateError(f"{where}: {probe_name} failed: {detail}")
+        assert_ldd_resolves(r.stdout, extracted_dir, bundle_names, where)
 
 
 def assert_rpath_origin(readelf_output: str, where: str) -> None:
@@ -1032,7 +1221,11 @@ def warn_stale(out_dir: Path, records: list[dict], manifest: Path) -> None:
 # ------------------------------------------------------------------ main
 
 def package(repo: Path, out_dir: Path, commit: str | None = None,
-            cuda_toolkit: Path | None = None) -> int:
+            cuda_toolkit: Path | None = None, vision_binary: Path | None = None,
+            no_vision_binary: bool = False) -> int:
+    """Package every platform that has a built binary, shipping the strata-vision encoder
+    in each archive (discovered from the build directory, or --vision-binary <path>), or
+    shipping without it only when --no-vision-binary says so deliberately."""
     version = read_version(repo)
     out_dir.mkdir(parents=True, exist_ok=True)
     assets = collect_binaries(repo)
@@ -1049,30 +1242,41 @@ def package(repo: Path, out_dir: Path, commit: str | None = None,
     for asset in assets:
         platform = asset["platform"]
         binary_digest = digest_file(asset["src"])
+        asset["vision"] = collect_vision_binary(repo, asset, vision_binary, no_vision_binary)
+        vision_digest = asset["vision"]["digest"] if asset["vision"] is not None else None
         if platform == "windows-x86_64":
-            asset["bundle"] = resolve_windows_bundle(asset["src"], toolkit)
+            bundles = [resolve_windows_bundle(asset["src"], toolkit)]
+            if asset["vision"] is not None:
+                bundles.append(resolve_windows_bundle(asset["vision"]["src"], toolkit))
+            asset["bundle"] = _merge_bundles(*bundles)
             facts["glibc_floor"] = None
             libs = ", ".join(p.name for p in asset["bundle"]) or "(none in the import closure)"
             print(f"  {platform}: bundling CUDA libraries from {toolkit}: {libs}")
             archive = build_windows_archive(asset, binary_digest, out_dir,
                                             _build_info(version, commit, platform, facts,
-                                                        binary_digest, asset["bundle"]),
+                                                        binary_digest, asset["bundle"],
+                                                        vision_digest),
                                             toolkit)
         else:
-            asset["bundle"] = resolve_linux_bundle(asset["src"], toolkit)
+            bundles = [resolve_linux_bundle(asset["src"], toolkit)]
+            if asset["vision"] is not None:
+                bundles.append(resolve_linux_bundle(asset["vision"]["src"], toolkit))
+            asset["bundle"] = _merge_bundles(*bundles)
             facts["glibc_floor"] = read_glibc_floor()
             libs = ", ".join(p.name for p in asset["bundle"]) or "(none in the DT_NEEDED closure)"
             print(f"  {platform}: bundling CUDA libraries from {toolkit}: {libs}")
             print(f"  {platform}: GLIBC_FLOOR = {facts['glibc_floor']} (build host)")
             archive = build_linux_archive(asset, binary_digest, out_dir,
                                           _build_info(version, commit, platform, facts,
-                                                      binary_digest, asset["bundle"]),
+                                                      binary_digest, asset["bundle"],
+                                                      vision_digest),
                                           toolkit)
         print(f"  packed {archive.name} ({archive.stat().st_size} bytes, "
               f"binary md5 {binary_digest['md5']})")
         verify_archive(archive, asset, binary_digest)     # the gate; GateError aborts the run
-        print(f"  gate OK: {archive.name} round-trips, members present, binary digests "
-              f"match {BUILD_INFO_NAME}, imports resolve from the archive directory alone")
+        print(f"  gate OK: {archive.name} round-trips, members present, packaged binary digests "
+              f"match {BUILD_INFO_NAME}, every packaged import resolves from the archive "
+              f"directory alone")
         records.append({**asset, "archive": archive})
 
     manifest = write_manifest(records, out_dir, version)
@@ -1092,11 +1296,22 @@ def main(argv: list[str] | None = None) -> int:
                     help="output directory (default: <repo>/dist)")
     ap.add_argument("--cuda-toolkit", type=Path, default=None,
                     help="CUDA toolkit root (default: from build-release/CMakeCache.txt)")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--vision-binary", type=Path, default=None,
+                       help="ship this strata-vision build as the encoder, instead of searching "
+                            f"the {BUILD_DIR_NAME}/ build directory (vision/bin, then bin, then "
+                            "its root) for strata-vision / strata-vision.exe")
+    group.add_argument("--no-vision-binary", action="store_true",
+                       help="package without the encoder (a partial build, on purpose); "
+                            f"{BUILD_INFO_NAME} records the omission as null "
+                            "vision_binary_md5 / vision_binary_sha256")
     args = ap.parse_args(argv)
     repo = args.repo.resolve()
     out_dir = (args.out or repo / "dist").resolve()
     try:
-        return package(repo, out_dir, cuda_toolkit=args.cuda_toolkit)
+        return package(repo, out_dir, cuda_toolkit=args.cuda_toolkit,
+                       vision_binary=args.vision_binary,
+                       no_vision_binary=args.no_vision_binary)
     except PackageError as e:
         print(f"package_release.py: {e}", file=sys.stderr)
         return 4
