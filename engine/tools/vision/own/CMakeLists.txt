@@ -120,7 +120,14 @@ target_compile_features(strata_vit_own PUBLIC cxx_std_17)
 if(_vit_cuda)
   target_sources(strata_vit_own PRIVATE vit_gpu.cu)
   target_compile_definitions(strata_vit_own PUBLIC STRATA_VIT_GPU STRATA_VIT_CUDA)
-  target_link_libraries(strata_vit_own PUBLIC CUDA::cublas CUDA::cudart)
+  # Windows: the CUDA runtime is linked statically, so a Windows strata-vision.exe needs no cudart64_*.dll from a CUDA toolkit on a bare
+  # PC (the same choice ggml-cuda makes there: third_party/strata-llama/ggml/src/ggml-cuda/CMakeLists.txt, CUDA::cudart_static with a
+  # shared cublas, because no static cublas library exists on Windows).  Elsewhere the shared runtime stays as it was.
+  if(WIN32)
+    target_link_libraries(strata_vit_own PUBLIC CUDA::cublas CUDA::cudart_static)
+  else()
+    target_link_libraries(strata_vit_own PUBLIC CUDA::cublas CUDA::cudart)
+  endif()
   set_target_properties(strata_vit_own PROPERTIES CUDA_STANDARD 17 CUDA_SEPARABLE_COMPILATION OFF)
 endif()
 
