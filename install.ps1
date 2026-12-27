@@ -465,7 +465,9 @@ function Resolve-HydraGenVisionBlock {
   if ($CfgPyIsLauncher) { $vArgs += "-3" }
   $vArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--format", "json", "--gguf", $NativeGguf, "--platform", "windows")
   if ($Mmproj) { $vArgs += @("--mmproj", $Mmproj) }
-  if ($Vision) { $vArgs += @("--vision", $Vision) }
+  # configure.py reserves a missing --vision for preserving an existing config's block; this is a fresh
+  # config, so the lane default (auto) is stated explicitly and decides the posture from what is present.
+  if ($Vision) { $vArgs += @("--vision", $Vision) } else { $vArgs += @("--vision", "auto") }
   $vOut = (& $CfgPyHost @vArgs)
   if ($LASTEXITCODE -ne 0) {
     Write-Host "install.ps1: configure.py resolved no vision posture (exit code $LASTEXITCODE); writing the config without one."
