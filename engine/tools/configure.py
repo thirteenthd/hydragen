@@ -6,7 +6,7 @@ class Linux dedicated server running an IQ3_XXS-class 100B model keeps the
 engine's own ``arena`` posture instead of a hybrid host-expert override),
 hardware/policy helpers, STRP validation, model-switching ``--reconfigure``,
 ``--verify`` health + 16-token chat completion smoke check, and the v0.3.4 C9
-host-environment doctor (``--check-env`` / ``--doctor``): five advisory probes over
+host-environment doctor (``--check-env`` / ``--doctor``): seven advisory probes over
 the host the engine boots on, each one degrading to "no warning" when the tool or
 ``/proc`` path it needs is absent, remediation in every warning, exit 0 always.
 
@@ -285,6 +285,144 @@ def compute_vram_reserve_mib(
             return 1536
         return 512
     return 1536
+
+
+# --- v0.3.5 Lane 5 (B1): ostree gaming / immutable image hosts ------------------------
+#
+# Immutable ostree gaming images (Universal Blue / SteamOS / Fedora Kinoite / Silverblue) keep the OS on a
+# read-only /sysroot commit while everything the engine writes - model, logs, the park tier - sits on the
+# ordinary filesystem underneath it (often btrfs; the doctor's btrfs_park_cow probe reads the same fact).
+# These are also the Linux hosts most likely to serve while a gamescope or desktop compositor is on screen.
+# That combination is the one HG_PARK_PAGECACHE_ISOLATION was built for (engine/include/hydragen/hg_env.hpp:191:
+# Linux only, default OFF, releases a park artifact's page-cache pages once its write is flushed and synced),
+# and docs/TUNING.md already names that knob as the remediation for swap pressure on a pinned host.
+# configure.py detects the class from generic markers only (/run/ostree-booted, OSTREE_VERSION in
+# /etc/os-release, and generic ID/ID_LIKE/CPE_NAME/VARIANT_ID tokens) and arms HG_PARK_PAGECACHE_ISOLATION=1
+# on those hosts only.  The key is deliberately not a managed key, so an entry the operator wrote survives a
+# reconfigure and configure.py never removes it.
+OSTREE_DISTRO_IDS = ("universal-blue", "ublue", "steamos", "deck", "kinoite", "silverblue")
+PARK_PAGECACHE_ISOLATION_ENV_KEY = "HG_PARK_PAGECACHE_ISOLATION"
+OS_RELEASE_PATH = "/etc/os-release"
+OSTREE_BOOTED_PATH = "/run/ostree-booted"
+_OS_RELEASE_TOKEN_KEYS = ("ID", "ID_LIKE", "CPE_NAME", "VARIANT_ID")
+_OS_RELEASE_TOKEN_SPLIT_RE = re.compile(r"[\s:/]+")
+
+
+def _parse_os_release_fields(text: str | None) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` entries from an ``/etc/os-release`` text into uppercased keys."""
+    if not text:
+        return {}
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        name, sep, raw = stripped.partition("=")
+        if not sep:
+            continue
+        fields[name.strip().upper()] = raw.strip().strip('"').strip("'")
+    return fields
+
+
+def parse_os_release_ids(text: str | None) -> tuple[str, ...]:
+    """Lowercased tokens from ``ID``, ``ID_LIKE``, ``CPE_NAME``, and ``VARIANT_ID`` in ``/etc/os-release``.
+
+    Tokens split on whitespace, ``:``, and ``/`` so values like ``CPE_NAME="cpe:/o:universal-blue:desktop:41"``
+    keep ``universal-blue`` intact while exposing each field.  An empty or unreadable text gives ``()``.
+    """
+    fields = _parse_os_release_fields(text)
+    if not fields:
+        return ()
+    tokens: list[str] = []
+    for key in _OS_RELEASE_TOKEN_KEYS:
+        value = fields.get(key, "")
+        if not value:
+            continue
+        for token in _OS_RELEASE_TOKEN_SPLIT_RE.split(value):
+            token = token.strip().lower()
+            if token and token not in tokens:
+                tokens.append(token)
+    return tuple(tokens)
+
+
+def os_release_has_ostree_version(text: str | None) -> bool:
+    """True when an ``/etc/os-release`` text declares a non-empty ``OSTREE_VERSION`` field."""
+    return bool(_parse_os_release_fields(text).get("OSTREE_VERSION"))
+
+
+def detect_ostree_booted(ostree_booted: bool | None = None) -> bool:
+    """True when running on a Linux host booted from ostree (``/run/ostree-booted`` exists)."""
+    if ostree_booted is not None:
+        return bool(ostree_booted)
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return Path(OSTREE_BOOTED_PATH).exists()
+    except OSError:
+        return False
+
+
+def detect_distro_ids(text: str | None = None) -> tuple[str, ...]:
+    """The running host's os-release tokens: ``()`` off Linux or when the file is unreadable.
+
+    Injectable: pass the file's text and nothing is read from disk.
+    """
+    if text is None:
+        if not sys.platform.startswith("linux"):
+            return ()
+        text = _doctor_read_text(OS_RELEASE_PATH)
+    return parse_os_release_ids(text)
+
+
+def is_ostree_gaming_host(
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
+) -> bool:
+    """True when generic host markers identify an ostree gaming or immutable image."""
+    any_injected = (
+        distro_ids is not None
+        or ostree_booted is not None
+        or os_release_text is not None
+    )
+    if ostree_booted is True:
+        return True
+    if ostree_booted is None and not any_injected and detect_ostree_booted():
+        return True
+    raw_text = os_release_text
+    if raw_text is None and not any_injected and sys.platform.startswith("linux"):
+        raw_text = _doctor_read_text(OS_RELEASE_PATH)
+    if raw_text is not None and os_release_has_ostree_version(raw_text):
+        return True
+    if distro_ids is not None:
+        tokens = distro_ids
+    elif raw_text is not None:
+        tokens = parse_os_release_ids(raw_text)
+    else:
+        tokens = ()
+    return any(str(token).strip().lower() in OSTREE_DISTRO_IDS for token in tokens)
+
+
+def should_arm_park_pagecache_isolation(
+    platform_name: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
+) -> bool:
+    """True when this host earns ``HG_PARK_PAGECACHE_ISOLATION=1``: Linux on an ostree gaming / immutable image.
+
+    Both halves are needed.  The knob is read by the Linux engine only (hg_env.hpp), so a Windows config is
+    never armed even if injected tokens name an immutable Linux image; and non-ostree Linux servers keep the
+    existing default.  Passing any of ``distro_ids``, ``ostree_booted``, or ``os_release_text`` keeps the
+    decision off the real host filesystem.
+    """
+    if _current_platform(platform_name) != "linux":
+        return False
+    return is_ostree_gaming_host(
+        distro_ids=distro_ids,
+        ostree_booted=ostree_booted,
+        os_release_text=os_release_text,
+    )
 
 
 def validate_expert_profile(path: str | Path) -> tuple[bool, str]:
@@ -818,6 +956,9 @@ def apply_to_config_dict(
     specpilot: bool | None = None,
     mmproj: str | None = None,
     vision_mode: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
 ) -> dict[str, Any]:
     """Compute host-expert overrides for ``cfg`` and apply them to ``cfg['env']``.
 
@@ -828,6 +969,10 @@ def apply_to_config_dict(
     entry - an operator's ``HG_SPECPILOT``, ``CUDA_MODULE_LOADING``, anything else -
     is left exactly as it was.  ``specpilot`` is applied only when set: ``True``
     writes ``HG_SPECPILOT=1``, ``False`` removes it, ``None`` leaves the key alone.
+    ``HG_PARK_PAGECACHE_ISOLATION`` is written as ``1`` only on a Linux config whose host is an ostree
+    gaming / immutable image; it is not a managed key, so an entry the operator wrote survives and
+    configure.py never removes it.  ``distro_ids``, ``ostree_booted``, and ``os_release_text`` inject
+    host markers in place of reading ``/run/ostree-booted`` and ``/etc/os-release``.
     """
     if model_id is not None and model_id.strip():
         eff_model, eff_gguf = _apply_model_switch(
@@ -877,6 +1022,18 @@ def apply_to_config_dict(
             env_map[SPECPILOT_ENV_KEY] = "1"
         else:
             env_map.pop(SPECPILOT_ENV_KEY, None)
+    # v0.3.5 Lane 5 (B1): ostree gaming / immutable image hosts arm the park page-cache release (see the
+    # block above the model presets).  An entry that is already there - the operator's own 0 or 1 - is left alone.
+    if (
+        should_arm_park_pagecache_isolation(
+            platform_name,
+            distro_ids=distro_ids,
+            ostree_booted=ostree_booted,
+            os_release_text=os_release_text,
+        )
+        and PARK_PAGECACHE_ISOLATION_ENV_KEY not in env_map
+    ):
+        env_map[PARK_PAGECACHE_ISOLATION_ENV_KEY] = "1"
     cfg["env"] = env_map
 
     args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
@@ -916,6 +1073,9 @@ def update_config_file(
     specpilot: bool | None = None,
     mmproj: str | None = None,
     vision_mode: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -929,6 +1089,8 @@ def update_config_file(
     before = {k: before_env[k] for k in MANAGED_ENV_KEYS if k in before_env}
     if specpilot is not None and SPECPILOT_ENV_KEY in before_env:
         before[SPECPILOT_ENV_KEY] = before_env[SPECPILOT_ENV_KEY]
+    if PARK_PAGECACHE_ISOLATION_ENV_KEY in before_env:
+        before[PARK_PAGECACHE_ISOLATION_ENV_KEY] = before_env[PARK_PAGECACHE_ISOLATION_ENV_KEY]
 
     decision = apply_to_config_dict(
         cfg,
@@ -944,10 +1106,15 @@ def update_config_file(
         specpilot=specpilot,
         mmproj=mmproj,
         vision_mode=vision_mode,
+        distro_ids=distro_ids,
+        ostree_booted=ostree_booted,
+        os_release_text=os_release_text,
     )
     after = dict(decision["env"])
     if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
         after[SPECPILOT_ENV_KEY] = cfg["env"][SPECPILOT_ENV_KEY]
+    if PARK_PAGECACHE_ISOLATION_ENV_KEY in cfg["env"]:
+        after[PARK_PAGECACHE_ISOLATION_ENV_KEY] = cfg["env"][PARK_PAGECACHE_ISOLATION_ENV_KEY]
     decision["config_path"] = str(path)
     decision["model_name"] = cfg.get("model_name")
     decision["previous_env"] = before
@@ -1020,7 +1187,7 @@ def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[b
 
 # --- v0.3.4 C9: host-environment doctor (--check-env / --doctor) ---------------
 #
-# Five advisory probes over the host the engine boots on.  Advisory only: a
+# Seven advisory probes over the host the engine boots on.  Advisory only: a
 # warning never blocks, every probe degrades to a skip when the tool or /proc
 # path it needs is absent, and the doctor path exits 0.  All human diagnostics
 # go to stderr so install.sh command substitutions (--park-budget,
@@ -1035,6 +1202,8 @@ DOCTOR_RLIMIT_UNLIMITED = -1
 # by this probe at all (see probe_linux_memlock_low).
 DOCTOR_MEMLOCK_MIN_MIB = 4096
 DOCTOR_SWAPPINESS_AT_RISK = 60
+DOCTOR_SESSION_COMPOSITORS = ("gamescope", "Xorg", "Xwayland", "weston", "mutter", "kwin_wayland")
+_RAM_SWAP_NAME_RE = re.compile(r"^ram\d+$")
 
 _DOCTOR_CTX_DEFAULT = object()
 
@@ -1095,6 +1264,16 @@ def _doctor_rlimit_memlock_bytes() -> int | None:
         return None
 
 
+def _doctor_rlimit_memlock_hard_bytes() -> int | None:
+    """Hard RLIMIT_MEMLOCK in bytes; lazy ``import resource`` for Windows portability."""
+    try:
+        import resource
+
+        return int(resource.getrlimit(resource.RLIMIT_MEMLOCK)[1])
+    except Exception:
+        return None
+
+
 def _doctor_swap_devices() -> list[str] | None:
     text = _doctor_read_text("/proc/swaps")
     if text is None:
@@ -1115,6 +1294,26 @@ def _doctor_swappiness() -> int | None:
         return int(text.strip())
     except ValueError:
         return None
+
+
+def _doctor_session_processes() -> list[str] | None:
+    """Desktop session compositor process names read from /proc/*/comm (None when /proc is unavailable)."""
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    found: list[str] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm in DOCTOR_SESSION_COMPOSITORS and comm not in found:
+            found.append(comm)
+    return found
 
 
 def _doctor_nvidia_rows(timeout_sec: float = DOCTOR_NVIDIA_TIMEOUT_SEC) -> list[dict[str, str]] | None:
@@ -1190,15 +1389,18 @@ def probe_btrfs_park_cow(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | No
 
 
 def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
-    """Soft RLIMIT_MEMLOCK below the pin a hybrid host locks through POSIX ``mlock()``.
+    """Effective RLIMIT_MEMLOCK (min of finite soft and hard limits) below the hybrid host pin.
 
     The posture decides whether the limit is even in the way: a hybrid host pins its expert pages
     through ``mlock()`` in ``FileExpertSource::pin_cache_complement`` (engine/src/core/expert_source.cpp),
-    so its soft RLIMIT_MEMLOCK has to cover the pin - the pin itself, with a 4 GiB floor for the narrow
+    so its RLIMIT_MEMLOCK has to cover the pin - the pin itself, with a 4 GiB floor for the narrow
     arenas that pin less than that.  An arena host pins through ``cudaHostAlloc``, which reaches the
     physical pages over the ``/dev/nvidia0`` ioctl and never asks the kernel for a locked-page
     allowance, so the same low limit is no problem there and the probe stays clear.  An unlimited
     limit never fires on any posture.
+
+    Backward compatibility: injecting ``rlimit_memlock_bytes`` alone never reads the real host's hard
+    limit; inject ``rlimit_memlock_hard_bytes`` as well to test a soft/hard pair.
     """
     if ctx.get("platform") != "linux":
         return None
@@ -1206,16 +1408,43 @@ def probe_linux_memlock_low(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] |
         return None
     host_pin_mib = ctx.get("host_pin_mib") or 0
     floor_bytes = max(int(host_pin_mib), DOCTOR_MEMLOCK_MIN_MIB) * MIB_BYTES
-    memlock = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
-    if memlock is None:
+    soft = _doctor_ctx_value(ctx, "rlimit_memlock_bytes", _doctor_rlimit_memlock_bytes)
+    if soft is None:
         return "skipped: RLIMIT_MEMLOCK not readable on this host"
-    if memlock == DOCTOR_RLIMIT_UNLIMITED or memlock >= floor_bytes:
+    if "rlimit_memlock_hard_bytes" in ctx:
+        hard = ctx["rlimit_memlock_hard_bytes"]
+    elif "rlimit_memlock_bytes" in ctx:
+        hard = None
+    else:
+        hard = _doctor_rlimit_memlock_hard_bytes()
+    finite_limits = [v for v in (soft, hard) if v is not None and v != DOCTOR_RLIMIT_UNLIMITED]
+    if not finite_limits:
         return None
+    effective = min(finite_limits)
+    if effective >= floor_bytes:
+        return None
+    hard_binding = (
+        hard is not None
+        and hard != DOCTOR_RLIMIT_UNLIMITED
+        and (soft == DOCTOR_RLIMIT_UNLIMITED or hard < soft)
+    )
+    if hard_binding:
+        summary = (
+            f"hard RLIMIT_MEMLOCK is {effective} bytes (soft {soft}), "
+            f"below the {floor_bytes} the hybrid host pin asks for"
+        )
+    else:
+        summary = f"soft RLIMIT_MEMLOCK is {effective} bytes, below the {floor_bytes} the hybrid host pin asks for"
     return {
         "id": "linux_memlock_low",
         "severity": "warning",
-        "summary": f"soft RLIMIT_MEMLOCK is {memlock} bytes, below the {floor_bytes} the hybrid host pin asks for",
-        "remediation": "set LimitMEMLOCK=infinity in the systemd service (or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine",
+        "summary": summary,
+        "remediation": (
+            "set LimitMEMLOCK=infinity in the systemd service "
+            "(or add '* hard memlock unlimited' and '* soft memlock unlimited' to "
+            "/etc/security/limits.d/memlock.conf for rootless systemd and Podman hosts, "
+            "or ulimit -l unlimited / --ulimit memlock=-1 for containers) before starting the engine"
+        ),
     }
 
 
@@ -1264,6 +1493,56 @@ def probe_gpu_persistence_mode_off(cfg: dict[str, Any], **ctx: Any) -> dict[str,
     }
 
 
+def probe_linux_zram_swap(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Active swap backed by a zram or ram device: spill and park pressure land back in RAM."""
+    if ctx.get("platform") != "linux":
+        return None
+    swap_devices = _doctor_ctx_value(ctx, "swap_devices", _doctor_swap_devices)
+    if swap_devices is None:
+        return "skipped: /proc/swaps not readable"
+    if not swap_devices:
+        return None
+    zram_devices: list[str] = []
+    for dev in swap_devices:
+        name = Path(str(dev).replace("\\", "/")).name.lower()
+        if "zram" in name or _RAM_SWAP_NAME_RE.match(name) or name.startswith("ramdisk"):
+            zram_devices.append(str(dev))
+    if not zram_devices:
+        return None
+    joined = ", ".join(zram_devices)
+    return {
+        "id": "linux_zram_swap",
+        "severity": "warning",
+        "summary": f"active zram/ram swap device(s) ({joined}) keep spilled pages and park pressure in RAM",
+        "remediation": (
+            "back swap with a real disk-backed swap partition or swapfile (or disable zram swap while serving), "
+            "and consider a larger --park-budget on disk so expert and KV spills do not land back in RAM"
+        ),
+    }
+
+
+def probe_linux_session_compositor(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Desktop session compositor running on the same host shares VRAM with the engine (advisory)."""
+    if ctx.get("platform") != "linux":
+        return None
+    compositors = _doctor_ctx_value(ctx, "session_processes", _doctor_session_processes)
+    if compositors is None:
+        return "skipped: /proc/*/comm not readable"
+    matched = [str(name) for name in compositors if str(name) in DOCTOR_SESSION_COMPOSITORS]
+    if not matched:
+        return None
+    joined = ", ".join(dict.fromkeys(matched))
+    return {
+        "id": "linux_session_compositor",
+        "severity": "warning",
+        "summary": f"desktop session compositor process(es) active ({joined}); GPU VRAM is shared with the session",
+        "remediation": (
+            "advisory only: reserve extra VRAM headroom with --vram-reserve-mib "
+            "(or stop the desktop session while serving) if you hit VRAM pressure"
+        ),
+    }
+
+
 def probe_windows_commit_headroom(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
     """Windows commit limit below RAM plus the host pin the posture writes."""
     if ctx.get("platform") != "windows":
@@ -1289,6 +1568,8 @@ ENV_DOCTOR_PROBES = (
     probe_linux_memlock_low,
     probe_linux_swap_pressure,
     probe_gpu_persistence_mode_off,
+    probe_linux_zram_swap,
+    probe_linux_session_compositor,
     probe_windows_commit_headroom,
 )
 
@@ -1345,6 +1626,26 @@ def run_env_doctor(
         "park-dir": resolved_park,
         "args": [str(a) for a in (args or [])],
     }
+    has_host_override = any(
+        k in injected for k in ("distro_ids", "ostree_booted", "os_release_text")
+    )
+    if "os_release_text" in injected:
+        os_release_text = injected["os_release_text"]
+    elif not has_host_override and sys.platform.startswith("linux"):
+        os_release_text = _doctor_read_text(OS_RELEASE_PATH)
+    else:
+        os_release_text = None
+    if "ostree_booted" in injected:
+        ostree_booted = injected["ostree_booted"]
+    elif not has_host_override:
+        ostree_booted = detect_ostree_booted()
+    else:
+        ostree_booted = None
+    if "distro_ids" in injected:
+        distro_ids_val = tuple(str(token) for token in (injected["distro_ids"] or ()))
+    else:
+        distro_ids_val = parse_os_release_ids(os_release_text)
+
     ctx: dict[str, Any] = {
         "platform": plat,
         "park_dir": resolved_park,
@@ -1353,8 +1654,18 @@ def run_env_doctor(
         "host_expert_mode": mode,
         "host_pin_mib": host_pin_mib,
         "arena_pin_gib": arena_pin_gib,
+        # v0.3.5 Lane 5 (B1): generic ostree / os-release markers, injectable via **ctx.
+        "distro_ids": distro_ids_val,
+        "ostree_booted": ostree_booted,
+        "os_release_text": os_release_text,
     }
     ctx.update(injected)
+    distro_ids = [str(token) for token in (ctx.get("distro_ids") or ())]
+    ostree_host = is_ostree_gaming_host(
+        distro_ids=distro_ids_val,
+        ostree_booted=ctx.get("ostree_booted"),
+        os_release_text=ctx.get("os_release_text"),
+    )
 
     warnings: list[dict[str, str]] = []
     clear: list[dict[str, str]] = []
@@ -1384,6 +1695,8 @@ def run_env_doctor(
         "host_expert_mode": mode,
         "host_pin_mib": host_pin_mib,
         "arena_pin_gib": arena_pin_gib,
+        "distro_ids": distro_ids,
+        "ostree_host": ostree_host,
         "warning_count": len(warnings),
         "warnings": warnings,
         "clear": clear,
@@ -1444,7 +1757,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-glibc-floor", default=None, help="Validate GLIBC_FLOOR string against host glibc.")
     parser.add_argument("--host-glibc", default=None, help="Override host glibc version string (for testing).")
     parser.add_argument("--check-env", "--doctor", dest="check_env", action="store_true",
-                        help="Run the C9 host-environment doctor: five advisory probes, JSON report on stdout, exit 0 always.")
+                        help="Run the C9 host-environment doctor: seven advisory probes, JSON report on stdout, exit 0 always.")
     parser.add_argument("--config", default=None, help="Path to hydragen.json to update in place or verify.")
     parser.add_argument("--verify", action="store_true", help="Poll /health loaded=true and run 16-token chat smoke test.")
     parser.add_argument("--verify-timeout", type=float, default=60.0, help="Timeout in seconds for --verify (default: 60).")

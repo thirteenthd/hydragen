@@ -945,7 +945,13 @@ for c in python3 python; do
   fi
 done
 if [ -z "$PY" ]; then
-  echo "install.sh: Python 3.10+ with venv and pip is required (e.g. sudo apt install python3 python3-venv python3-pip)." >&2
+  if [ -e /run/ostree-booted ] || command -v rpm-ostree >/dev/null 2>&1; then
+    echo "install.sh: Python 3.10+ with venv and pip is required (e.g. rpm-ostree install python3-pip; then reboot or apply-live)." >&2
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "install.sh: Python 3.10+ with venv and pip is required (e.g. sudo dnf install python3 python3-pip)." >&2
+  else
+    echo "install.sh: Python 3.10+ with venv and pip is required (e.g. sudo apt install python3 python3-venv python3-pip)." >&2
+  fi
   exit 1
 fi
 
@@ -974,7 +980,12 @@ if ! try_install_prebuilt "$REPO_DIR/.venv/bin/python"; then
 fi
 
 # ------------------------------------------------------------------ runtime dirs & config
+PARK_DIR_NEW=0
+[ -d "$PARK_DIR" ] || PARK_DIR_NEW=1
 mkdir -p "$LOG_DIR" "$PARK_DIR" "$MODEL_DIR"
+if [ "$PARK_DIR_NEW" -eq 1 ] && [ -d "$PARK_DIR" ] && [ -z "$(ls -A "$PARK_DIR" 2>/dev/null)" ]; then
+  chattr +C "$PARK_DIR" 2>/dev/null || true
+fi
 
 if [ -f "$CONFIG_PATH" ] && [ "$OVERWRITE_CONFIG" -eq 0 ]; then
   echo "install.sh: Preserving existing config $CONFIG_PATH (updating exe -> $BIN; pass --overwrite-config to regenerate)"
@@ -1051,3 +1062,10 @@ echo "HydraGen install complete."
 echo "  Binary: $BIN"
 echo "  Config: $CONFIG_PATH"
 echo "  Start:  .venv/bin/python engine/serve/server.py --engine hydragen --config \"$CONFIG_PATH\" --port $PORT --api-monitor"
+
+# ------------------------------------------------------------------ advisory host-environment doctor (v0.3.5 Lane 5 B5)
+if [ -x "$REPO_DIR/.venv/bin/python" ] && [ -f "$REPO_DIR/engine/tools/configure.py" ]; then
+  echo ""
+  echo "install.sh: Running advisory host environment check ..."
+  "$REPO_DIR/.venv/bin/python" "$REPO_DIR/engine/tools/configure.py" --check-env --config "$CONFIG_PATH" >/dev/null || true
+fi
