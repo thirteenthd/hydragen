@@ -11,7 +11,7 @@ Everything here is offline: a Python script speaking the engine's GEN / PP / T /
 the real StrataEngine (the harness of test_parallel.py), and the disk fixtures are temporary directories.  No
 GPU, no build, no network.
 
-    python -m unittest serve.test_v035_monitor_solo_and_bazzite -v
+    python -m unittest serve.test_v035_monitor_solo_and_ostree -v
 """
 from __future__ import annotations
 
@@ -412,6 +412,109 @@ class ParkDiskBarTests(unittest.TestCase):
             second = pd_log.poll(str(log), log.stat().st_size, park_dir=str(park))
             self.assertEqual(second["written_bytes"], 0)
             self.assertEqual(second["bytes"], 0)
+
+
+class OstreeGamingHostTests(unittest.TestCase):
+    """B1: generic ostree / immutable gaming-image detection and HG_PARK_PAGECACHE_ISOLATION default."""
+
+    @classmethod
+    def setUpClass(cls):
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import configure as cfg_mod
+
+        cls.cfg = cfg_mod
+
+    def test_parse_os_release_ids_reads_id_id_like_cpe_and_variant(self):
+        text = (
+            'ID=fedora\n'
+            'ID_LIKE="rhel fedora"\n'
+            'VARIANT_ID="kinoite"\n'
+            'CPE_NAME="cpe:/o:universal-blue:desktop:41"\n'
+        )
+        ids = self.cfg.parse_os_release_ids(text)
+        for token in ("fedora", "rhel", "kinoite", "universal-blue", "desktop", "41"):
+            self.assertIn(token, ids)
+
+    def test_generic_markers_detect_ostree_gaming_hosts(self):
+        self.assertTrue(self.cfg.is_ostree_gaming_host(ostree_booted=True))
+        self.assertTrue(self.cfg.is_ostree_gaming_host(os_release_text="ID=fedora\nOSTREE_VERSION=41.20250101.0\n"))
+        for token in ("universal-blue", "ublue", "steamos", "deck", "kinoite", "silverblue"):
+            with self.subTest(token=token):
+                self.assertTrue(self.cfg.is_ostree_gaming_host(distro_ids=(token,)))
+        self.assertTrue(
+            self.cfg.is_ostree_gaming_host(
+                os_release_text='ID=fedora\nCPE_NAME="cpe:/o:ublue:gaming:41"\n'
+            )
+        )
+        self.assertTrue(
+            self.cfg.is_ostree_gaming_host(os_release_text="ID=fedora\nVARIANT_ID=deck\n")
+        )
+        self.assertFalse(self.cfg.is_ostree_gaming_host(distro_ids=("ubuntu", "debian")))
+        self.assertFalse(self.cfg.is_ostree_gaming_host(os_release_text="ID=fedora\nID_LIKE=rhel\n"))
+
+    def test_pagecache_isolation_defaults_on_ostree_linux_only_and_preserves_operator_override(self):
+        cfg = {"env": {}, "args": []}
+        self.cfg.apply_to_config_dict(
+            cfg,
+            model_id="qwen4-35b-a3b-ud-q4_k_xl",
+            ram_mib=64 * 1024,
+            platform_name="linux",
+            distro_ids=("universal-blue",),
+        )
+        self.assertEqual(cfg["env"].get("HG_PARK_PAGECACHE_ISOLATION"), "1")
+
+        # Operator override survives reconfigure.
+        cfg_override = {"env": {"HG_PARK_PAGECACHE_ISOLATION": "0"}, "args": []}
+        self.cfg.apply_to_config_dict(
+            cfg_override,
+            model_id="qwen4-35b-a3b-ud-q4_k_xl",
+            ram_mib=64 * 1024,
+            platform_name="linux",
+            ostree_booted=True,
+        )
+        self.assertEqual(cfg_override["env"].get("HG_PARK_PAGECACHE_ISOLATION"), "0")
+
+        # Non-ostree Linux and Windows stay unchanged.
+        cfg_ubuntu = {"env": {}, "args": []}
+        self.cfg.apply_to_config_dict(
+            cfg_ubuntu,
+            model_id="qwen4-35b-a3b-ud-q4_k_xl",
+            ram_mib=64 * 1024,
+            platform_name="linux",
+            distro_ids=("ubuntu",),
+        )
+        self.assertNotIn("HG_PARK_PAGECACHE_ISOLATION", cfg_ubuntu["env"])
+
+        cfg_win = {"env": {}, "args": []}
+        self.cfg.apply_to_config_dict(
+            cfg_win,
+            model_id="qwen4-35b-a3b-ud-q4_k_xl",
+            ram_mib=64 * 1024,
+            platform_name="windows",
+            distro_ids=("steamos",),
+        )
+        self.assertNotIn("HG_PARK_PAGECACHE_ISOLATION", cfg_win["env"])
+
+    def test_doctor_context_injects_ostree_markers(self):
+        report = self.cfg.run_env_doctor(
+            platform="linux",
+            ram_mib=64 * 1024,
+            probes=[],
+            os_release_text='ID=fedora\nOSTREE_VERSION=41.1\nVARIANT_ID=kinoite\n',
+        )
+        self.assertTrue(report["ostree_host"])
+        self.assertIn("kinoite", report["distro_ids"])
+
+        report_clean = self.cfg.run_env_doctor(
+            platform="linux",
+            ram_mib=64 * 1024,
+            probes=[],
+            distro_ids=("ubuntu",),
+        )
+        self.assertFalse(report_clean["ostree_host"])
+        self.assertEqual(report_clean["distro_ids"], ["ubuntu"])
 
 
 if __name__ == "__main__":

@@ -287,6 +287,144 @@ def compute_vram_reserve_mib(
     return 1536
 
 
+# --- v0.3.5 Lane 5 (B1): ostree gaming / immutable image hosts ------------------------
+#
+# Immutable ostree gaming images (Universal Blue / SteamOS / Fedora Kinoite / Silverblue) keep the OS on a
+# read-only /sysroot commit while everything the engine writes - model, logs, the park tier - sits on the
+# ordinary filesystem underneath it (often btrfs; the doctor's btrfs_park_cow probe reads the same fact).
+# These are also the Linux hosts most likely to serve while a gamescope or desktop compositor is on screen.
+# That combination is the one HG_PARK_PAGECACHE_ISOLATION was built for (engine/include/hydragen/hg_env.hpp:191:
+# Linux only, default OFF, releases a park artifact's page-cache pages once its write is flushed and synced),
+# and docs/TUNING.md already names that knob as the remediation for swap pressure on a pinned host.
+# configure.py detects the class from generic markers only (/run/ostree-booted, OSTREE_VERSION in
+# /etc/os-release, and generic ID/ID_LIKE/CPE_NAME/VARIANT_ID tokens) and arms HG_PARK_PAGECACHE_ISOLATION=1
+# on those hosts only.  The key is deliberately not a managed key, so an entry the operator wrote survives a
+# reconfigure and configure.py never removes it.
+OSTREE_DISTRO_IDS = ("universal-blue", "ublue", "steamos", "deck", "kinoite", "silverblue")
+PARK_PAGECACHE_ISOLATION_ENV_KEY = "HG_PARK_PAGECACHE_ISOLATION"
+OS_RELEASE_PATH = "/etc/os-release"
+OSTREE_BOOTED_PATH = "/run/ostree-booted"
+_OS_RELEASE_TOKEN_KEYS = ("ID", "ID_LIKE", "CPE_NAME", "VARIANT_ID")
+_OS_RELEASE_TOKEN_SPLIT_RE = re.compile(r"[\s:/]+")
+
+
+def _parse_os_release_fields(text: str | None) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` entries from an ``/etc/os-release`` text into uppercased keys."""
+    if not text:
+        return {}
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        name, sep, raw = stripped.partition("=")
+        if not sep:
+            continue
+        fields[name.strip().upper()] = raw.strip().strip('"').strip("'")
+    return fields
+
+
+def parse_os_release_ids(text: str | None) -> tuple[str, ...]:
+    """Lowercased tokens from ``ID``, ``ID_LIKE``, ``CPE_NAME``, and ``VARIANT_ID`` in ``/etc/os-release``.
+
+    Tokens split on whitespace, ``:``, and ``/`` so values like ``CPE_NAME="cpe:/o:universal-blue:desktop:41"``
+    keep ``universal-blue`` intact while exposing each field.  An empty or unreadable text gives ``()``.
+    """
+    fields = _parse_os_release_fields(text)
+    if not fields:
+        return ()
+    tokens: list[str] = []
+    for key in _OS_RELEASE_TOKEN_KEYS:
+        value = fields.get(key, "")
+        if not value:
+            continue
+        for token in _OS_RELEASE_TOKEN_SPLIT_RE.split(value):
+            token = token.strip().lower()
+            if token and token not in tokens:
+                tokens.append(token)
+    return tuple(tokens)
+
+
+def os_release_has_ostree_version(text: str | None) -> bool:
+    """True when an ``/etc/os-release`` text declares a non-empty ``OSTREE_VERSION`` field."""
+    return bool(_parse_os_release_fields(text).get("OSTREE_VERSION"))
+
+
+def detect_ostree_booted(ostree_booted: bool | None = None) -> bool:
+    """True when running on a Linux host booted from ostree (``/run/ostree-booted`` exists)."""
+    if ostree_booted is not None:
+        return bool(ostree_booted)
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return Path(OSTREE_BOOTED_PATH).exists()
+    except OSError:
+        return False
+
+
+def detect_distro_ids(text: str | None = None) -> tuple[str, ...]:
+    """The running host's os-release tokens: ``()`` off Linux or when the file is unreadable.
+
+    Injectable: pass the file's text and nothing is read from disk.
+    """
+    if text is None:
+        if not sys.platform.startswith("linux"):
+            return ()
+        text = _doctor_read_text(OS_RELEASE_PATH)
+    return parse_os_release_ids(text)
+
+
+def is_ostree_gaming_host(
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
+) -> bool:
+    """True when generic host markers identify an ostree gaming or immutable image."""
+    any_injected = (
+        distro_ids is not None
+        or ostree_booted is not None
+        or os_release_text is not None
+    )
+    if ostree_booted is True:
+        return True
+    if ostree_booted is None and not any_injected and detect_ostree_booted():
+        return True
+    raw_text = os_release_text
+    if raw_text is None and not any_injected and sys.platform.startswith("linux"):
+        raw_text = _doctor_read_text(OS_RELEASE_PATH)
+    if raw_text is not None and os_release_has_ostree_version(raw_text):
+        return True
+    if distro_ids is not None:
+        tokens = distro_ids
+    elif raw_text is not None:
+        tokens = parse_os_release_ids(raw_text)
+    else:
+        tokens = ()
+    return any(str(token).strip().lower() in OSTREE_DISTRO_IDS for token in tokens)
+
+
+def should_arm_park_pagecache_isolation(
+    platform_name: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
+) -> bool:
+    """True when this host earns ``HG_PARK_PAGECACHE_ISOLATION=1``: Linux on an ostree gaming / immutable image.
+
+    Both halves are needed.  The knob is read by the Linux engine only (hg_env.hpp), so a Windows config is
+    never armed even if injected tokens name an immutable Linux image; and non-ostree Linux servers keep the
+    existing default.  Passing any of ``distro_ids``, ``ostree_booted``, or ``os_release_text`` keeps the
+    decision off the real host filesystem.
+    """
+    if _current_platform(platform_name) != "linux":
+        return False
+    return is_ostree_gaming_host(
+        distro_ids=distro_ids,
+        ostree_booted=ostree_booted,
+        os_release_text=os_release_text,
+    )
+
+
 def validate_expert_profile(path: str | Path) -> tuple[bool, str]:
     """Validate a ``STRP`` v1 expert-profile binary header and body size.
 
@@ -818,6 +956,9 @@ def apply_to_config_dict(
     specpilot: bool | None = None,
     mmproj: str | None = None,
     vision_mode: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
 ) -> dict[str, Any]:
     """Compute host-expert overrides for ``cfg`` and apply them to ``cfg['env']``.
 
@@ -828,6 +969,10 @@ def apply_to_config_dict(
     entry - an operator's ``HG_SPECPILOT``, ``CUDA_MODULE_LOADING``, anything else -
     is left exactly as it was.  ``specpilot`` is applied only when set: ``True``
     writes ``HG_SPECPILOT=1``, ``False`` removes it, ``None`` leaves the key alone.
+    ``HG_PARK_PAGECACHE_ISOLATION`` is written as ``1`` only on a Linux config whose host is an ostree
+    gaming / immutable image; it is not a managed key, so an entry the operator wrote survives and
+    configure.py never removes it.  ``distro_ids``, ``ostree_booted``, and ``os_release_text`` inject
+    host markers in place of reading ``/run/ostree-booted`` and ``/etc/os-release``.
     """
     if model_id is not None and model_id.strip():
         eff_model, eff_gguf = _apply_model_switch(
@@ -877,6 +1022,18 @@ def apply_to_config_dict(
             env_map[SPECPILOT_ENV_KEY] = "1"
         else:
             env_map.pop(SPECPILOT_ENV_KEY, None)
+    # v0.3.5 Lane 5 (B1): ostree gaming / immutable image hosts arm the park page-cache release (see the
+    # block above the model presets).  An entry that is already there - the operator's own 0 or 1 - is left alone.
+    if (
+        should_arm_park_pagecache_isolation(
+            platform_name,
+            distro_ids=distro_ids,
+            ostree_booted=ostree_booted,
+            os_release_text=os_release_text,
+        )
+        and PARK_PAGECACHE_ISOLATION_ENV_KEY not in env_map
+    ):
+        env_map[PARK_PAGECACHE_ISOLATION_ENV_KEY] = "1"
     cfg["env"] = env_map
 
     args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
@@ -916,6 +1073,9 @@ def update_config_file(
     specpilot: bool | None = None,
     mmproj: str | None = None,
     vision_mode: str | None = None,
+    distro_ids: list[str] | tuple[str, ...] | None = None,
+    ostree_booted: bool | None = None,
+    os_release_text: str | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -929,6 +1089,8 @@ def update_config_file(
     before = {k: before_env[k] for k in MANAGED_ENV_KEYS if k in before_env}
     if specpilot is not None and SPECPILOT_ENV_KEY in before_env:
         before[SPECPILOT_ENV_KEY] = before_env[SPECPILOT_ENV_KEY]
+    if PARK_PAGECACHE_ISOLATION_ENV_KEY in before_env:
+        before[PARK_PAGECACHE_ISOLATION_ENV_KEY] = before_env[PARK_PAGECACHE_ISOLATION_ENV_KEY]
 
     decision = apply_to_config_dict(
         cfg,
@@ -944,10 +1106,15 @@ def update_config_file(
         specpilot=specpilot,
         mmproj=mmproj,
         vision_mode=vision_mode,
+        distro_ids=distro_ids,
+        ostree_booted=ostree_booted,
+        os_release_text=os_release_text,
     )
     after = dict(decision["env"])
     if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
         after[SPECPILOT_ENV_KEY] = cfg["env"][SPECPILOT_ENV_KEY]
+    if PARK_PAGECACHE_ISOLATION_ENV_KEY in cfg["env"]:
+        after[PARK_PAGECACHE_ISOLATION_ENV_KEY] = cfg["env"][PARK_PAGECACHE_ISOLATION_ENV_KEY]
     decision["config_path"] = str(path)
     decision["model_name"] = cfg.get("model_name")
     decision["previous_env"] = before
@@ -1345,6 +1512,26 @@ def run_env_doctor(
         "park-dir": resolved_park,
         "args": [str(a) for a in (args or [])],
     }
+    has_host_override = any(
+        k in injected for k in ("distro_ids", "ostree_booted", "os_release_text")
+    )
+    if "os_release_text" in injected:
+        os_release_text = injected["os_release_text"]
+    elif not has_host_override and sys.platform.startswith("linux"):
+        os_release_text = _doctor_read_text(OS_RELEASE_PATH)
+    else:
+        os_release_text = None
+    if "ostree_booted" in injected:
+        ostree_booted = injected["ostree_booted"]
+    elif not has_host_override:
+        ostree_booted = detect_ostree_booted()
+    else:
+        ostree_booted = None
+    if "distro_ids" in injected:
+        distro_ids_val = tuple(str(token) for token in (injected["distro_ids"] or ()))
+    else:
+        distro_ids_val = parse_os_release_ids(os_release_text)
+
     ctx: dict[str, Any] = {
         "platform": plat,
         "park_dir": resolved_park,
@@ -1353,8 +1540,18 @@ def run_env_doctor(
         "host_expert_mode": mode,
         "host_pin_mib": host_pin_mib,
         "arena_pin_gib": arena_pin_gib,
+        # v0.3.5 Lane 5 (B1): generic ostree / os-release markers, injectable via **ctx.
+        "distro_ids": distro_ids_val,
+        "ostree_booted": ostree_booted,
+        "os_release_text": os_release_text,
     }
     ctx.update(injected)
+    distro_ids = [str(token) for token in (ctx.get("distro_ids") or ())]
+    ostree_host = is_ostree_gaming_host(
+        distro_ids=distro_ids_val,
+        ostree_booted=ctx.get("ostree_booted"),
+        os_release_text=ctx.get("os_release_text"),
+    )
 
     warnings: list[dict[str, str]] = []
     clear: list[dict[str, str]] = []
@@ -1384,6 +1581,8 @@ def run_env_doctor(
         "host_expert_mode": mode,
         "host_pin_mib": host_pin_mib,
         "arena_pin_gib": arena_pin_gib,
+        "distro_ids": distro_ids,
+        "ostree_host": ostree_host,
         "warning_count": len(warnings),
         "warnings": warnings,
         "clear": clear,
