@@ -2868,6 +2868,8 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self.prefill_tok_s_mean = None                  # v0.3.5 Lane 5 (V4c): the batch path reset it too, so a solo
+        #                                                 read's rate is never read off the previous request's
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
@@ -2958,20 +2960,49 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way,
-                                           want_lp=want_lp, lines_q=lines_q):
+                    # v0.3.5 Lane 5 (V4c): the solo path runs with no slot claimed, so it had no tile in
+                    # /metrics at all: a request reading a long prompt alone showed an empty slot list and
+                    # `outside_slots` counted it as a request outside the engine.  Slot 0 carries it, with the
+                    # admission's ten keys and the same reading -> decoding flip at its first token.  The tile is
+                    # this request's own dict, so the `finally` below clears it only while it is still the one it
+                    # wrote: a second request that took slot 0 in the meantime keeps its own tile.
+                    solo_live = {"slot": 0, "request_id": getattr(cancel, "_strata_request_id", None),
+                                 "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "reused": 0,
+                                 "prefill_tok_s": None, "generated": len(out), "started": time.time(),
+                                 "first_token": None}
+                    self.slot_live[0] = solo_live
+
+                    def note_solo_progress():
+                        # the terminal layer's live prompt counter (the solo path)
+                        if self.progress and solo_live["state"] == "reading":
+                            solo_live["prompt_read"] = self.progress[0]
+                            solo_live["reused"] = self.reused
+                            solo_live["prefill_tok_s"] = self.prefill_tok_s_mean
+
+                    def drained():
+                        """This leg's tokens, in order; the first one flips the tile to decoding, the rest keep its
+                        token count current."""
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
+                            if solo_live["first_token"] is None:
+                                solo_live["state"], solo_live["first_token"] = "decoding", time.time()
+                            solo_live["generated"] = len(out)
                             yield t
-                        if x is None:                       # a heartbeat (False: a token, flushed above)
-                            give_way()
-                            yield None
+
+                    try:
+                        for x in self._control(cancel, pending.append, stop_when=others,
+                                               on_quiet=lambda: (give_way(), note_solo_progress()),
+                                               want_lp=want_lp, lines_q=lines_q):
+                            yield from drained()
+                            if x is None:                       # a heartbeat (False: a token, flushed above)
+                                give_way()
+                                yield None
+                        yield from drained()                  # the tokens of the DONE it just read
+                    finally:
+                        if self.gen == born and self.slot_live[0] is solo_live:
+                            self.slot_live[0] = None          # ours to clear: normal end, error, or a consumer gone
                     phase = "none"                          # its DONE is read
-                    while pending:
-                        t = pending.pop(0)
-                        out.append(t)
-                        yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if self._done_finish() == "error":        # C10b (never promoted to a slot)
