@@ -17,6 +17,9 @@
 //         ERR BGEN: no such free slot <n> (--batch <n>)  (the slot index is out of range)
 //         ERR <reason>                        (this request is refused; no DONE follows)
 //   in:   GEN <max_new> [k=v ...] <ids ...> / BGEN <slot> <max_new> [k=v ...] <ids ...>
+//         GENI <max_new> [k=v ...] <file> <ids ...> / BGENI <slot> <max_new> [k=v ...] <file> <ids ...>
+//             (v0.3.5 Lane 2: <file> is the encoder's SVE1 embeddings for the prompt's image pads.  The `--vision`
+//             flag arms them; without it every GENI / BGENI line is refused with one ERR line.)
 //         BCO <slot> <ids ...>                (§347 M3-1: stage a waiting request's prompt into a reserved slot)
 //         STOP / BSTOP <slot> / QUIT
 //
@@ -26,9 +29,12 @@
 // capped at kWindowMaxT and a BGEN onto a busy slot is refused with an ERR BGEN line rather than queued behind a full
 // window - the refusal is what the server turns into a structured OVERLOADED answer.
 //
-// WHAT IS NOT HERE YET, SAID PLAINLY: the prompt is read one cell per window (BulkPrefillPass, M1b item 1c,
-// replaces that), and there is no drafter, no session save/restore, no prompt-cache and no vision path.  A
-// config that asks for those gets a note at start-up, not a silent ignore.
+// WHAT IS NOT HERE YET, SAID PLAINLY: the drafter, the session save/restore, the prompt cache and the vision
+// path are each an OPT-IN arm of this process, and the INFO line reports which ones a boot actually engaged.
+// A config that asks for something the v2 core has no answer for gets a note at start-up, not a silent ignore.
+// The vision arm (v0.3.5 Lane 2) is `--vision`: OFF it answers no GENI / BGENI line; ON it reads the encoder's
+// embeddings file, hands the bulk pass its vision descriptor and carries the M-RoPE advance through the stream.
+// With no `--vision`, no GENI and no BGENI every path here is the one it was before this lane.
 #include "hydragen/composition.hpp"
 #include "hydragen/hg_env.hpp"        // M6 (§357): unified env lookup + v0.1.0 default-posture predicates
 #include "hydragen/drafter_adapter.hpp"
@@ -191,6 +197,11 @@ struct Options {
     std::string loop_schedule;           // M12-A: --loop-schedule <spec> (e.g. "0..5:1,6..17:3,18..23:1")
     std::vector<std::string> loras;      // M12-B: --lora <name>=<gguf_path> (repeatable)
     std::string visit_lora;              // M12-B: --visit-lora <spec> (e.g. "0..5:base,6..11:pass1")
+    // v0.3.5 Lane 2: `--vision` arms this process's multimodal read - a GENI / BGENI line's SVE1 embeddings
+    // file, the image spans the bulk pass stages, the M-RoPE advance and the image-aware conversation-cache
+    // key.  OFF by default: the shipped pure-text posture (GEN / BGEN / BCO) is byte-identical, and a GENI or
+    // BGENI line is refused with a single ERR line instead of being guessed at.
+    bool vision = false;
     std::vector<std::string> ignored;
 };
 
@@ -339,6 +350,16 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--loop-schedule" || a == "--layer-schedule") { if (!take(a.c_str())) return false; o.loop_schedule = v; i += 1; }
         else if (a == "--lora") { if (!take("--lora")) return false; o.loras.push_back(v); i += 1; }
         else if (a == "--visit-lora") { if (!take("--visit-lora")) return false; o.visit_lora = v; i += 1; }
+        // v0.3.5 Lane 2: the vision arm.  `--vision` takes no value (it stays OUT of takes_value(), so a config
+        // that writes `--vision` bare and one that writes `--vision on` both land here instead of stealing the
+        // next flag's value).  The legacy `--vision-engine <encoder path>` is still read: server.py writes it for
+        // the pre-v2 engine, and the encoder lives in the wrapper, not in this process, so the flag and its value
+        // are consumed and REPORTED rather than acted on - the same law as every other flag the core cannot answer.
+        else if (a == "--vision") o.vision = true;
+        else if (a == "--vision-engine") {
+            o.ignored.push_back(a);
+            if (takes_value(a) && !v.empty() && v.rfind("--", 0) != 0) i += 1;
+        }
         // §352 M2-A: --park is claimed ONLY under HG_STATE_IO=1.  With the switch unset or =0 the
         // flag falls through to the ignored-flag branch below exactly as it always did: the shipped
         // posture never reads these values and the census stays zero (law #4402).
@@ -6170,14 +6191,14 @@ int main(int argc, char** argv) {
         const long long co_n = hg_coalesce_prefill_n();
         std::fprintf(stderr, "hydragen serve: HydraGen engine=%s posture batch_auto=%d pingpong=%d "
                              "state_io=%d basinkv=%d host_experts=%s coalesce_prefill=%lld draft_mode=%s "
-                             "spec_pilot=%d miss_gate=%d\n",
+                             "spec_pilot=%d miss_gate=%d vision=%d\n",
                      HYDRAGEN_VERSION, (int) o.batch_auto, (int) E.pingpong, (int) E.state_io_on,
                      (int) E.basin_on, host_expert_mode_name(E.mc.host_expert_mode()), co_n, draft_mode,
-                     (int) E.specpilot, (int) E.sp_miss_gate);
+                     (int) E.specpilot, (int) E.sp_miss_gate, (int) o.vision);
         std::fflush(stderr);
         std::printf("INFO engine=%s context=%lld kv=pages batch_slots=%d expert_slots=%lld "
                     "expert_cache_mib=%lld free_mib=%zu batch_auto=%d pingpong=%d state_io=%d basinkv=%d "
-                    "host_experts=%s coalesce_prefill=%lld draft_mode=%s spec_pilot=%d%s\n",
+                    "host_experts=%s coalesce_prefill=%lld draft_mode=%s spec_pilot=%d vision=%d%s\n",
                     HYDRAGEN_VERSION,
                     // U7: expert_slots_live(), not expert_tier_filled() - a boot without --expert-profile fills
                     // no slots (the Monitor's "Experts in VRAM" cell went blank on the 0) while the cache is
@@ -6186,7 +6207,7 @@ int main(int argc, char** argv) {
                     (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20,
                     (int) o.batch_auto, (int) E.pingpong, (int) E.state_io_on, (int) E.basin_on,
                     host_expert_mode_name(E.mc.host_expert_mode()), co_n, draft_mode, (int) E.specpilot,
-                    mtp_info_tail.c_str());
+                    (int) o.vision, mtp_info_tail.c_str());
         // the same numbers for the log: INFO goes to the protocol pipe, and the runner's boot gates -
         // and every later reader of this arm's geometry - read the log file.
         std::fprintf(stderr,
