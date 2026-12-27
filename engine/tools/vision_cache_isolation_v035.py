@@ -26,6 +26,7 @@ import struct
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = ROOT.parent          # the engine is launched from the repo root, the way server.py does it
 sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]
 
 from conversation_cache_parity import require  # noqa: E402
@@ -92,7 +93,9 @@ def main() -> int:
     ap.add_argument('--args', required=True, help='engine start arguments, shell-quoted (must include --vision)')
     ap.add_argument('--gguf', required=True, help='a GGUF in the same family, for the tokenizer and its specials')
     ap.add_argument('--work', required=True, help='scratch directory for the SVE1 files and the engine log')
-    ap.add_argument('--n-embd', type=int, default=0, help='row width; 0 reads it from the engine INFO line')
+    ap.add_argument('--n-embd', type=int, default=0,
+                    help='row width; 0 tries the engine INFO line, which does not carry it on this '
+                         'engine - pass the model embedding length (GGUF <arch>.embedding_length)')
     ap.add_argument('--tokens', type=int, default=24, help='tokens to compare per request')
     ap.add_argument('--run', action='store_true', help='actually start the engine (default: dry-run)')
     args = ap.parse_args()
@@ -105,7 +108,7 @@ def main() -> int:
         print('dry run: nothing started. pass --run to load the model and exercise the vision read.')
         return 0
 
-    engine = StrataEngine(str(Path(args.exe).resolve()), list(flags), cwd=str(ROOT),
+    engine = StrataEngine(str(Path(args.exe).resolve()), list(flags), cwd=str(REPO),
                           log=str(work / 'engine.log'), env=None)
     n_embd = args.n_embd or int((engine.info or {}).get('n_embd') or 0)
     require(n_embd > 0, 'row width unknown: pass --n-embd or expose n_embd in the INFO line')
