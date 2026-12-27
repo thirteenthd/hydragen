@@ -1,0 +1,418 @@
+"""v0.3.5 Lane 5 (V4c): the Monitor's solo-slot attribution, and the truthful disk-park bar.
+
+The solo path (#465: GEN, no batch slot claimed) had no tile in /metrics at all: a request reading a long
+prompt alone showed an empty slot list, and `outside_slots` counted it as a request outside the engine (card
+A1 gives it slot 0's tile, with the admission's ten keys and the same reading -> decoding flip).  The park-disk
+bar reported max(the engine's cumulative disk_write_mib, the bytes scanned from the park directory), so a tier
+that had swept or dropped what it wrote still showed the whole run's writes on the bar (card A2: the scan is
+the bar, and the writes ride beside it as written_bytes).
+
+Everything here is offline: a Python script speaking the engine's GEN / PP / T / DONE / ERR lines runs behind
+the real StrataEngine (the harness of test_parallel.py), and the disk fixtures are temporary directories.  No
+GPU, no build, no network.
+
+    python -m unittest serve.test_v035_monitor_solo_and_bazzite -v
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.server import (  # noqa: E402
+    ByteTokenizer,
+    EngineDied,
+    EngineNonFinite,
+    EngineOverloaded,
+    ParkDiskLog,
+    QueueWaitExpired,
+    Service,
+    StrataEngine,
+    serve,
+)
+
+# The fake engine: it reads the prompt one CH-token chunk at a time (a PP line each, --slow-read seconds apart,
+# which is what puts the read under _control's half-second of quiet), then streams T lines and a DONE.  A prompt
+# carrying NFSOLO ends its GEN with a non-finite DONE, OVERLOAD answers the GEN with ERR OVERLOADED, and DIE
+# ends the process mid-read.  Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
+FAKE_SOLO = r'''import queue, sys, threading, time
+args = sys.argv[1:]
+slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
+SLOW = float(args[args.index("--slow-read") + 1]) if "--slow-read" in args else 0.0
+CH, STEP = 32, 0.08
+lines, stop = queue.Queue(), threading.Event()
+def reader():
+    for l in sys.stdin:
+        l = l.strip()
+        if l == "STOP":
+            stop.set()
+        else:
+            lines.put(l)
+    lines.put(None)
+threading.Thread(target=reader, daemon=True).start()
+print(f"INFO engine=0.3.5 batch_slots={slots}", flush=True)
+print("READY 4096 stop", flush=True)
+REPLY = list(b"ok, done.") + [257]
+while True:
+    line = lines.get()
+    if line is None or line == "QUIT":
+        break
+    if not line.startswith("GEN "):
+        continue                      # BYIELD / BSTOP: this fake never hands a read over
+    f = line.split()
+    max_new = int(f[1])
+    ids = [int(x) for x in f[-1].split(",")]
+    pb = bytes(x & 255 for x in ids)
+    aborted = False
+    for q in range(CH, len(ids) - 1, CH):
+        if b"DIE" in pb and q >= 2 * CH:
+            sys.exit(1)               # gone mid-read: the serve side reads EOF
+        if b"OVERLOAD" in pb and q >= 2 * CH:
+            print("ERR OVERLOADED the interactive-SLA guard refuses this request", flush=True)
+            aborted = True
+            break
+        if b"NFSOLO" in pb and q >= 2 * CH:
+            print(f"DONE 0 {len(ids)} 5.0 0.0 nonfinite 0 0 0", flush=True)
+            aborted = True
+            break
+        time.sleep(SLOW)
+        print(f"PP {q} {len(ids)} 1 1", flush=True)
+        held = []
+        while True:
+            try:
+                l2 = lines.get_nowait()
+            except queue.Empty:
+                break
+            if l2 is None:
+                sys.exit(0)
+            if l2 == "STOP":
+                stop.set()
+            else:
+                held.append(l2)
+        for l2 in held:
+            lines.put(l2)
+        if stop.is_set():
+            aborted = True
+            break
+    if aborted:
+        continue
+    out = 0
+    for t in REPLY[:max_new]:
+        if stop.is_set():
+            break
+        print(f"T {t}", flush=True)
+        out += 1
+        time.sleep(STEP)
+    fin = "stop" if out and REPLY[out - 1] == 257 else ("cancel" if stop.is_set() else "length")
+    print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 0", flush=True)
+'''
+
+# The ten keys the batch admission's tile has (server.py, the BGEN path): the solo tile must be the same shape.
+TILE_KEYS = {"slot", "request_id", "state", "prompt_tokens", "prompt_read", "reused",
+             "prefill_tok_s", "generated", "started", "first_token"}
+
+LONG_PROMPT = "LONGREAD " + "a" * 400           # 12 chunks of 32 tokens: a read long enough to watch
+
+
+class FakeEngineCase(unittest.TestCase):
+    """The real StrataEngine over the fake engine; --slow-read spaces its PP lines past _control's half second."""
+
+    def start(self, slots=2, slow=0.0):
+        # a case may start more than one engine (subTests): the one before it goes first
+        if getattr(self, "engine", None) is not None:
+            self.engine.unload()
+            self.engine = None
+        if getattr(self, "tmp", None) is not None:
+            self.tmp.cleanup()
+        import serve.server as server
+        # COALESCE_PREFILL is 4 by default and the BCO/BCOK protocol is not in this fake (it answers one GEN per
+        # request), so the harness pins the plain arm, as test_parallel.py's does.
+        self._coalesce = server.COALESCE_PREFILL
+        server.COALESCE_PREFILL = 0
+        self.addCleanup(setattr, server, "COALESCE_PREFILL", self._coalesce)
+        self.tmp = tempfile.TemporaryDirectory()
+        script = Path(self.tmp.name) / "fake_solo.py"
+        script.write_text(FAKE_SOLO, encoding="utf-8")
+        real = server.subprocess.Popen
+        args = ["--batch", str(slots), "--slow-read", str(slow)]
+        with mock.patch.object(server.subprocess, "Popen",
+                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            self.engine = StrataEngine("strata", args)
+        self.tok = ByteTokenizer()
+        self.httpd = None
+
+    def tearDown(self):
+        if getattr(self, "httpd", None):
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        if getattr(self, "engine", None):
+            self.engine.unload()
+        if getattr(self, "tmp", None):
+            self.tmp.cleanup()
+
+    def run_leg(self, prompt, max_new=24, cancel=None):
+        """The solo leg on its own consumer thread, which is what the HTTP layer is for a real request."""
+        self.tokens, self.error, self.done = [], None, threading.Event()
+        cancel = cancel if cancel is not None else threading.Event()
+        ids = self.tok.encode(prompt)
+
+        def go():
+            try:
+                for x in self.engine.generate_batched(ids, max_new, {}, cancel):
+                    if x is not None:
+                        self.tokens.append(x)
+            except Exception as exc:  # noqa: BLE001 - the test reads the error back off self.error
+                self.error = exc
+            finally:
+                self.done.set()
+
+        self.ids = ids
+        threading.Thread(target=go, daemon=True).start()
+        return cancel
+
+    def tile(self):
+        """slot 0 as /metrics shows it, plus the tile's own first_token (the view does not print it).  A leg that
+        ended between the two reads gives a consistent pair: the view with no live tile."""
+        live = self.engine.slot_live[0]
+        if live is None:
+            return next(x for x in self.engine.slots_view() if x["slot"] == 0), None
+        snapshot = dict(live)
+        view = next(x for x in self.engine.slots_view() if x["slot"] == 0)
+        if self.engine.slot_live[0] is not live:
+            return view, None
+        return view, snapshot
+
+    def wait_for(self, fn, timeout=25.0):
+        """Poll `fn` (another thread is consuming the leg) until it answers something true."""
+        end = time.time() + timeout
+        while time.time() < end:
+            got = fn()
+            if got:
+                return got
+            time.sleep(0.02)
+        return None
+
+    def wait_done(self, timeout=25.0) -> bool:
+        return self.done.wait(timeout)
+
+
+class SoloSlotTileTests(FakeEngineCase):
+    """A1: the leg on the solo path (no slot claimed) is a request the Monitor can see."""
+
+    def test_a_solo_read_gets_slot_zeros_tile_with_the_admissions_keys(self):
+        self.start(slow=0.6)
+        self.run_leg(LONG_PROMPT)
+        got = self.wait_for(lambda: next((t for t in [self.tile()]
+                                          if t[0]["state"] != "idle" and t[1] is not None), None))
+        self.assertIsNotNone(got, "the solo read left no tile in the slot view")
+        view, live = got
+        self.assertEqual(view["state"], "reading")
+        self.assertEqual(view["slot"], 0)
+        self.assertEqual(set(live), TILE_KEYS)
+        self.assertEqual(live["state"], "reading")
+        self.assertEqual(live["prompt_tokens"], len(self.ids))
+        self.assertEqual(live["generated"], 0)
+        self.assertIsNone(live["first_token"])
+        self.assertIsNone(self.engine.slot_live[1], "the solo leg claimed a real batch slot")
+
+    def test_the_reading_tile_follows_the_prompt_as_it_is_read(self):
+        self.start(slow=0.6)
+        self.run_leg(LONG_PROMPT)
+        reads = []
+        end = time.time() + 25
+        while time.time() < end and not self.done.is_set():
+            view, live = self.tile()
+            if view["state"] == "reading" and live["prompt_read"]:
+                reads.append((live["prompt_read"], live["reused"], live["prefill_tok_s"]))
+                break
+            time.sleep(0.02)
+        self.assertTrue(reads, "the tile never reported the prompt being read")
+        prompt_read, reused, prefill = reads[0]
+        self.assertEqual(prompt_read % 32, 0)                        # a chunk boundary (the fake reads 32 at a time)
+        self.assertGreater(prompt_read, 0)
+        self.assertEqual(reused, 0)
+        self.assertEqual(prefill, 1.0)                               # the PP line's own rate, off the engine's field
+
+    def test_the_tile_flips_to_decoding_once_at_the_first_token(self):
+        self.start(slow=0.6)
+        self.run_leg(LONG_PROMPT, max_new=24)
+        states, first_tokens, generations = [], set(), []
+        end = time.time() + 25
+        while time.time() < end and not self.done.is_set():
+            view, live = self.tile()
+            states.append(view["state"])
+            if live is not None:
+                generations.append(live["generated"])
+                if live["first_token"] is not None:
+                    first_tokens.add(live["first_token"])
+            time.sleep(0.02)
+        self.assertTrue(self.wait_done(), "the leg never finished")
+        self.assertIn("reading", states)
+        self.assertIn("decoding", states)
+        # one flip only: no reading after the first token, and one first_token stamp for the whole leg
+        first_decoding = states.index("decoding")
+        self.assertNotIn("reading", states[first_decoding:], states)
+        self.assertEqual(len(first_tokens), 1, first_tokens)
+        self.assertEqual(len(self.tokens), 10)                                   # "ok, done." + im_end
+        self.assertGreater(max(generations), 1, generations)                     # it advances as tokens drain
+        self.assertLessEqual(max(generations), len(self.tokens), generations)
+        self.assertIsNone(self.engine.slot_live[0])
+
+    def test_the_tile_is_gone_when_the_request_finishes(self):
+        self.start(slow=0.0)
+        self.run_leg("SHORTREAD " + "b" * 120, max_new=12)
+        self.assertTrue(self.wait_done(), "the leg never finished")
+        self.assertIsNone(self.error, self.error)
+        self.assertEqual(len(self.tokens), 10)                       # "ok, done." + im_end
+        self.assertIsNone(self.engine.slot_live[0])
+        self.assertEqual(self.tile()[0]["state"], "idle")
+
+    def test_an_error_leg_clears_the_tile(self):
+        for marker, expected in (("NFSOLO", EngineNonFinite), ("OVERLOAD", EngineOverloaded), ("DIE", EngineDied)):
+            with self.subTest(marker=marker):
+                self.start(slow=0.0)
+                self.run_leg(f"{marker} " + "c" * 120, max_new=12)
+                self.assertTrue(self.wait_done(), "the leg never ended")
+                self.assertIsInstance(self.error, expected, self.error)
+                self.assertIsNone(self.engine.slot_live[0], f"{marker} left the tile behind")
+
+    def test_a_queue_wait_that_expired_never_sets_the_tile(self):
+        self.start(slow=0.0)
+        cancel = threading.Event()
+        cancel._strata_queue_deadline = time.monotonic() - 1.0      # the queue's deadline had already passed
+        self.run_leg(LONG_PROMPT, max_new=12, cancel=cancel)
+        self.assertTrue(self.wait_done(), "the leg never ended")
+        self.assertIsInstance(self.error, QueueWaitExpired, self.error)
+        self.assertIsNone(self.engine.slot_live[0])
+
+    def test_the_leg_never_clears_a_tile_that_is_not_its_own(self):
+        """The finally clears slot 0 only while it is still holding the dict it wrote: a tile that belongs to
+        another request (or to the engine that replaced this one) stays exactly where it is."""
+        self.start(slow=0.6)
+        self.run_leg(LONG_PROMPT, max_new=24)
+        got = self.wait_for(lambda: self.tile()[0]["state"] != "idle")
+        self.assertTrue(got, "the solo read left no tile")
+        foreign = {"slot": 0, "request_id": "other", "state": "decoding", "prompt_tokens": 7, "prompt_read": None,
+                   "reused": 0, "prefill_tok_s": None, "generated": 3, "started": time.time(), "first_token": time.time()}
+        self.engine.slot_live[0] = foreign
+        self.assertTrue(self.wait_done(), "the leg never finished")
+        self.assertIs(self.engine.slot_live[0], foreign)
+
+
+class SoloMetricsTests(FakeEngineCase):
+    """A1 through HTTP: the Monitor's own counters, read off /metrics while the request runs."""
+
+    def test_a_request_running_alone_is_not_counted_outside_the_slots(self):
+        self.start(slots=2, slow=0.6)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        self.httpd = serve(self.svc, port=0)
+        base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        finished = threading.Event()
+
+        def chat():
+            body = {"messages": [{"role": "user", "content": "MONITOR " + "a" * 300}],
+                    "max_tokens": 12, "reasoning_effort": "none"}
+            req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    json.loads(r.read().decode())
+            finally:
+                finished.set()
+
+        threading.Thread(target=chat, daemon=True).start()
+        seen = None
+        end = time.time() + 40
+        while time.time() < end and seen is None:
+            with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
+                live = json.loads(r.read())["live"]
+            if live.get("running") and any(x["state"] != "idle" for x in live["slots"]):
+                seen = live
+            else:
+                time.sleep(0.05)
+        self.assertIsNotNone(seen, "/metrics never showed the request that was running alone")
+        self.assertEqual(seen["running"], 1, seen)
+        self.assertEqual(seen["outside_slots"], 0,
+                         "a request alone on the solo path counted as one outside the engine's slots")
+        self.assertEqual(seen["slots"][0]["state"], "reading", seen["slots"])
+        self.assertTrue(finished.wait(60), "the request never finished")
+
+
+class ParkDiskBarTests(unittest.TestCase):
+    """A2: the bar shows the bytes the park directory holds; what the engine wrote rides beside it."""
+
+    STATE_IO_LINE = ("hydragen serve state_io: on=1 host_mib=2048 disk=1 ck_async_saves=4 spills_host=2 "
+                     "spills_disk=5 restores_host=1 restores_disk=2 pages_spilled=10 disk_write_mib=12.0 "
+                     "disk_read_mib=4.0\n")
+    ARM_LINE = "hydragen serve state_io arm: on=1 host_mib=2048 disk=1 park_min_tokens=1024\n"
+
+    def _poll(self, root: Path, park_dir: str | None) -> dict:
+        log = root / "hydragen-serve.log"
+        log.write_text(self.ARM_LINE + self.STATE_IO_LINE, encoding="utf-8")
+        return ParkDiskLog().poll(str(log), 0, park_dir=park_dir, park_budget_mib=16384)
+
+    def test_the_bar_is_the_scan_and_the_writes_are_reported_separately(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            park = root / "park-disk"
+            (park / "ckpt").mkdir(parents=True)
+            (park / "pages").mkdir(parents=True)
+            (park / "ckpt" / "c1.bin").write_bytes(b"a" * 4096)
+            (park / "pages" / "p1.bin").write_bytes(b"b" * 8192)
+            pd = self._poll(root, str(park))
+            self.assertTrue(pd["enabled"])
+            self.assertEqual((pd["entries"], pd["chunks"]), (1, 1))
+            self.assertEqual(pd["bytes"], 4096 + 8192)
+            self.assertEqual(pd["written_bytes"], 12 * (1 << 20))
+
+    def test_a_tier_that_holds_nothing_shows_nothing(self):
+        """12 MiB written this run, every byte of it swept or dropped since: the bar is 0, not 12 MiB."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            park = root / "park-disk"
+            (park / "ckpt").mkdir(parents=True)
+            (park / "pages").mkdir(parents=True)
+            pd = self._poll(root, str(park))
+            self.assertTrue(pd["enabled"])
+            self.assertEqual(pd["bytes"], 0)
+            self.assertEqual(pd["written_bytes"], 12 * (1 << 20))
+
+    def test_with_no_directory_to_scan_the_log_is_the_stand_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing = str(root / "park-disk")            # never created: nothing to scan
+            pd = self._poll(root, missing)
+            self.assertTrue(pd["enabled"])
+            self.assertEqual(pd["dir"], missing)
+            self.assertEqual(pd["bytes"], 12 * (1 << 20))
+            self.assertEqual(pd["written_bytes"], 12 * (1 << 20))
+
+    def test_a_new_engine_start_starts_the_tier_over(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            park = root / "park-disk"
+            (park / "ckpt").mkdir(parents=True)
+            (park / "ckpt" / "c1.bin").write_bytes(b"a" * 4096)
+            log = root / "hydragen-serve.log"
+            log.write_text(self.ARM_LINE + self.STATE_IO_LINE, encoding="utf-8")
+            pd_log = ParkDiskLog()
+            first = pd_log.poll(str(log), 0, park_dir=str(park))
+            self.assertEqual(first["written_bytes"], 12 * (1 << 20))
+            self.assertEqual(first["bytes"], 4096)
+            # another engine start (its own log offset): the counters begin again, and the new engine has
+            # written nothing yet
+            second = pd_log.poll(str(log), log.stat().st_size, park_dir=str(park))
+            self.assertEqual(second["written_bytes"], 0)
+            self.assertEqual(second["bytes"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
