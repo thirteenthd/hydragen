@@ -6,7 +6,7 @@ class Linux dedicated server running an IQ3_XXS-class 100B model keeps the
 engine's own ``arena`` posture instead of a hybrid host-expert override),
 hardware/policy helpers, STRP validation, model-switching ``--reconfigure``,
 ``--verify`` health + 16-token chat completion smoke check, and the v0.3.4 C9
-host-environment doctor (``--check-env`` / ``--doctor``): five advisory probes over
+host-environment doctor (``--check-env`` / ``--doctor``): seven advisory probes over
 the host the engine boots on, each one degrading to "no warning" when the tool or
 ``/proc`` path it needs is absent, remediation in every warning, exit 0 always.
 
@@ -1187,7 +1187,7 @@ def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[b
 
 # --- v0.3.4 C9: host-environment doctor (--check-env / --doctor) ---------------
 #
-# Five advisory probes over the host the engine boots on.  Advisory only: a
+# Seven advisory probes over the host the engine boots on.  Advisory only: a
 # warning never blocks, every probe degrades to a skip when the tool or /proc
 # path it needs is absent, and the doctor path exits 0.  All human diagnostics
 # go to stderr so install.sh command substitutions (--park-budget,
@@ -1202,6 +1202,8 @@ DOCTOR_RLIMIT_UNLIMITED = -1
 # by this probe at all (see probe_linux_memlock_low).
 DOCTOR_MEMLOCK_MIN_MIB = 4096
 DOCTOR_SWAPPINESS_AT_RISK = 60
+DOCTOR_SESSION_COMPOSITORS = ("gamescope", "Xorg", "Xwayland", "weston", "mutter", "kwin_wayland")
+_RAM_SWAP_NAME_RE = re.compile(r"^ram\d+$")
 
 _DOCTOR_CTX_DEFAULT = object()
 
@@ -1292,6 +1294,26 @@ def _doctor_swappiness() -> int | None:
         return int(text.strip())
     except ValueError:
         return None
+
+
+def _doctor_session_processes() -> list[str] | None:
+    """Desktop session compositor process names read from /proc/*/comm (None when /proc is unavailable)."""
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    found: list[str] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm in DOCTOR_SESSION_COMPOSITORS and comm not in found:
+            found.append(comm)
+    return found
 
 
 def _doctor_nvidia_rows(timeout_sec: float = DOCTOR_NVIDIA_TIMEOUT_SEC) -> list[dict[str, str]] | None:
@@ -1471,6 +1493,56 @@ def probe_gpu_persistence_mode_off(cfg: dict[str, Any], **ctx: Any) -> dict[str,
     }
 
 
+def probe_linux_zram_swap(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Active swap backed by a zram or ram device: spill and park pressure land back in RAM."""
+    if ctx.get("platform") != "linux":
+        return None
+    swap_devices = _doctor_ctx_value(ctx, "swap_devices", _doctor_swap_devices)
+    if swap_devices is None:
+        return "skipped: /proc/swaps not readable"
+    if not swap_devices:
+        return None
+    zram_devices: list[str] = []
+    for dev in swap_devices:
+        name = Path(str(dev).replace("\\", "/")).name.lower()
+        if "zram" in name or _RAM_SWAP_NAME_RE.match(name) or name.startswith("ramdisk"):
+            zram_devices.append(str(dev))
+    if not zram_devices:
+        return None
+    joined = ", ".join(zram_devices)
+    return {
+        "id": "linux_zram_swap",
+        "severity": "warning",
+        "summary": f"active zram/ram swap device(s) ({joined}) keep spilled pages and park pressure in RAM",
+        "remediation": (
+            "back swap with a real disk-backed swap partition or swapfile (or disable zram swap while serving), "
+            "and consider a larger --park-budget on disk so expert and KV spills do not land back in RAM"
+        ),
+    }
+
+
+def probe_linux_session_compositor(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Desktop session compositor running on the same host shares VRAM with the engine (advisory)."""
+    if ctx.get("platform") != "linux":
+        return None
+    compositors = _doctor_ctx_value(ctx, "session_processes", _doctor_session_processes)
+    if compositors is None:
+        return "skipped: /proc/*/comm not readable"
+    matched = [str(name) for name in compositors if str(name) in DOCTOR_SESSION_COMPOSITORS]
+    if not matched:
+        return None
+    joined = ", ".join(dict.fromkeys(matched))
+    return {
+        "id": "linux_session_compositor",
+        "severity": "warning",
+        "summary": f"desktop session compositor process(es) active ({joined}); GPU VRAM is shared with the session",
+        "remediation": (
+            "advisory only: reserve extra VRAM headroom with --vram-reserve-mib "
+            "(or stop the desktop session while serving) if you hit VRAM pressure"
+        ),
+    }
+
+
 def probe_windows_commit_headroom(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
     """Windows commit limit below RAM plus the host pin the posture writes."""
     if ctx.get("platform") != "windows":
@@ -1496,6 +1568,8 @@ ENV_DOCTOR_PROBES = (
     probe_linux_memlock_low,
     probe_linux_swap_pressure,
     probe_gpu_persistence_mode_off,
+    probe_linux_zram_swap,
+    probe_linux_session_compositor,
     probe_windows_commit_headroom,
 )
 
@@ -1683,7 +1757,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-glibc-floor", default=None, help="Validate GLIBC_FLOOR string against host glibc.")
     parser.add_argument("--host-glibc", default=None, help="Override host glibc version string (for testing).")
     parser.add_argument("--check-env", "--doctor", dest="check_env", action="store_true",
-                        help="Run the C9 host-environment doctor: five advisory probes, JSON report on stdout, exit 0 always.")
+                        help="Run the C9 host-environment doctor: seven advisory probes, JSON report on stdout, exit 0 always.")
     parser.add_argument("--config", default=None, help="Path to hydragen.json to update in place or verify.")
     parser.add_argument("--verify", action="store_true", help="Poll /health loaded=true and run 16-token chat smoke test.")
     parser.add_argument("--verify-timeout", type=float, default=60.0, help="Timeout in seconds for --verify (default: 60).")

@@ -63,6 +63,7 @@ def _clean_host() -> dict:
         "park_dir": "/srv/hydragen/park",
         "swap_devices": [],
         "swappiness": 10,
+        "session_processes": [],
         "rlimit_memlock_bytes": 8 * 1024 * 1024 * 1024,
         "nvidia_rows": [{"index": "0", "name": "Mock GPU A", "persistence_mode": "Enabled"}],
         "windows_commit_mib": None,
@@ -396,7 +397,7 @@ class DoctorWindowsCommitHeadroomProbe(unittest.TestCase):
 class DoctorReportAssembly(unittest.TestCase):
     """C9: report assembly - clean hosts, all-five warnings, skip-on-crash."""
 
-    def test_all_five_probe_ids_registered(self) -> None:
+    def test_all_seven_probe_ids_registered(self) -> None:
         ids = [probe.__name__ for probe in configure.ENV_DOCTOR_PROBES]
         self.assertEqual(
             ids,
@@ -405,6 +406,8 @@ class DoctorReportAssembly(unittest.TestCase):
                 "probe_linux_memlock_low",
                 "probe_linux_swap_pressure",
                 "probe_gpu_persistence_mode_off",
+                "probe_linux_zram_swap",
+                "probe_linux_session_compositor",
                 "probe_windows_commit_headroom",
             ],
         )
@@ -414,7 +417,7 @@ class DoctorReportAssembly(unittest.TestCase):
         self.assertTrue(report["check_env"])
         self.assertEqual(report["warning_count"], 0)
         self.assertEqual(report["warnings"], [])
-        self.assertEqual(len(report["clear"]), 5)
+        self.assertEqual(len(report["clear"]), 7)
         self.assertTrue(report["clear"])
 
     def test_all_five_warnings_grade_with_remediation(self) -> None:

@@ -616,5 +616,80 @@ class MemlockHardLimitAndRemediationTests(unittest.TestCase):
         )
 
 
+class NewDoctorProbesTests(unittest.TestCase):
+    """B4: zram/ram swap and desktop session compositor probes are registered, Linux-only, injectable,
+    subprocess-free, clear when empty, and skip when unreadable."""
+
+    @classmethod
+    def setUpClass(cls):
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import configure as cfg_mod
+
+        cls.cfg = cfg_mod
+
+    def test_zram_swap_probe_warns_clears_skips_and_is_linux_only(self):
+        w = self.cfg.probe_linux_zram_swap({}, platform="linux", swap_devices=["/dev/zram0"])
+        self.assertIsNotNone(w)
+        self.assertEqual(w["id"], "linux_zram_swap")
+        self.assertIn("disk-backed swap", w["remediation"])
+        self.assertIn("park-budget", w["remediation"])
+
+        w_ram = self.cfg.probe_linux_zram_swap({}, platform="linux", swap_devices=["/dev/ram0"])
+        self.assertIsNotNone(w_ram)
+        self.assertEqual(w_ram["id"], "linux_zram_swap")
+
+        self.assertIsNone(self.cfg.probe_linux_zram_swap({}, platform="linux", swap_devices=[]))
+        self.assertIsNone(
+            self.cfg.probe_linux_zram_swap({}, platform="linux", swap_devices=["/swapfile", "/dev/nvme0n1p2"])
+        )
+        skipped = self.cfg.probe_linux_zram_swap({}, platform="linux", swap_devices=None)
+        self.assertIsInstance(skipped, str)
+        self.assertIn("skipped", skipped)
+        self.assertIsNone(self.cfg.probe_linux_zram_swap({}, platform="windows", swap_devices=["/dev/zram0"]))
+
+    def test_session_compositor_probe_warns_clears_skips_and_ignores_env(self):
+        for proc in ("gamescope", "Xorg", "Xwayland", "weston", "mutter", "kwin_wayland"):
+            with self.subTest(proc=proc):
+                w = self.cfg.probe_linux_session_compositor({}, platform="linux", session_processes=[proc])
+                self.assertIsNotNone(w)
+                self.assertEqual(w["id"], "linux_session_compositor")
+                self.assertIn(proc, w["summary"])
+                self.assertIn("advisory only", w["remediation"])
+
+        # Empty list stays clear even when DISPLAY / WAYLAND_DISPLAY are set.
+        with mock.patch.dict("os.environ", {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"}):
+            self.assertIsNone(self.cfg.probe_linux_session_compositor({}, platform="linux", session_processes=[]))
+        self.assertIsNone(
+            self.cfg.probe_linux_session_compositor({}, platform="linux", session_processes=["bash", "python3"])
+        )
+        skipped = self.cfg.probe_linux_session_compositor({}, platform="linux", session_processes=None)
+        self.assertIsInstance(skipped, str)
+        self.assertIn("skipped", skipped)
+        self.assertIsNone(
+            self.cfg.probe_linux_session_compositor({}, platform="windows", session_processes=["gamescope"])
+        )
+
+    def test_session_process_scanner_reads_proc_comm_without_subprocess(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_proc = Path(td)
+            (fake_proc / "101").mkdir()
+            (fake_proc / "101" / "comm").write_text("gamescope\n", encoding="utf-8")
+            (fake_proc / "202").mkdir()
+            (fake_proc / "202" / "comm").write_text("bash\n", encoding="utf-8")
+            (fake_proc / "303").mkdir()
+            (fake_proc / "303" / "comm").write_text("kwin_wayland\n", encoding="utf-8")
+            (fake_proc / "self").mkdir()
+            real_path = self.cfg.Path
+
+            def fake_path(arg):
+                return fake_proc if arg == "/proc" else real_path(arg)
+
+            with mock.patch.object(self.cfg, "Path", side_effect=fake_path):
+                found = self.cfg._doctor_session_processes()
+            self.assertEqual(set(found), {"gamescope", "kwin_wayland"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
