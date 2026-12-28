@@ -380,6 +380,12 @@ function since(t) {
   const s = Math.max(0, Date.now() / 1000 - t);
   return s < 60 ? "just now" : s < 3600 ? `${fmt(s / 60)} min ago` : `${fmt(s / 3600, 1)} h ago`;
 }
+function fmtStorage(bytes) {
+  const b = Number(bytes || 0);
+  if (!b || b <= 0) return "0 MB";
+  if (b < 100 * 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+  return `${gb(b)} GB`;
+}
 function renderConvCache(c) {
   $("cc-card").hidden = !c;
   if (!c) return;                                  // an older server
@@ -402,6 +408,9 @@ function renderConvCache(c) {
   facts($("cc-facts"), [
     ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
     ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
+    ["Active prefix cache", c.enabled && c.hydragen && (c.active_prefix_convs != null || c.active_prefix_ram_bytes)
+      ? `${fmt(c.active_prefix_convs ?? 0)} conv${(c.active_prefix_convs ?? 0) === 1 ? "" : "s"} · ${fmtStorage(c.active_prefix_ram_bytes ?? 0)} state`
+      : null],
     ["Pinned KV budget", c.enabled && c.hydragen && c.pinned_kv_tokens
       ? (c.pinned_kv_live_tokens != null
           ? `${fmt(c.pinned_kv_live_tokens)} / ${fmt(c.pinned_kv_tokens)} tokens`
@@ -440,10 +449,11 @@ function renderParkDisk(d) {
     ? `${d.last_event === "spilled" ? "Spilled" : "Read back"} ${fmt(d.last_tokens)} tokens, ` +
       `${fmt(d.last_mib)} MiB in ${fmt(d.last_ms)} ms, ${since(d.last_at)}` : null;
   const savedPart = (!d.hydragen || d.saved_mib) ? ` · ${gb((d.saved_mib || 0) * 1048576)} GB saved` : "";
+  const ckptPart = d.ckpt_bytes > 0 ? ` · ${fmtStorage(d.ckpt_bytes)} manifests` : "";
   facts($("pd-facts"), [
-    ["Spilled / dropped", d.enabled ? `${fmt(d.spills ?? 0)} / ${fmt(d.drops ?? 0)}` : null],
+    ["Spilled / dropped", d.enabled ? `${fmt(d.spills ?? 0)} / ${fmt(d.drops ?? 0)}${d.swept ? ` · ${fmt(d.swept)} swept` : ""}` : null],
     ["Read back", d.enabled ? `${fmt(d.restores ?? 0)}${fell ? ` · ${fmt(fell)} fell back to a prompt read` : ""}` : null],
-    ["Block store", d.enabled && d.v2 ? `${fmt(d.chunks ?? 0)} chunks · ${gb(d.chunk_bytes ?? 0)} GB${savedPart}` : null],
+    ["Block store", d.enabled && d.v2 ? `${fmt(d.chunks ?? 0)} chunks · ${fmtStorage(d.chunk_bytes ?? 0)}${ckptPart}${savedPart}` : null],
     ["Budget", d.enabled ? (d.budget_mib ? `${gb(d.budget_mib * 1048576)} GB` : "free space")
       + (d.min_free_mib ? ` · keep-free ${gb(d.min_free_mib * 1048576)} GB` : "") : null],
     ["Last switch", d.enabled ? event : null],

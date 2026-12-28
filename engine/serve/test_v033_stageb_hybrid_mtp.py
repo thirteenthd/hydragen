@@ -59,13 +59,18 @@ class TestHybridNeuralMemberChoice(unittest.TestCase):
         for member in ("kNone", "kDflash2", "kMtp"):
             self.assertIn(member, hpp)
         self.assertIn("inline HybridNeuralMember hybrid_neural_choice(", hpp)
-        # The precedence order, as written: (1) injected/model-path stays dflash2, (2) MTP-layer model
-        # with the registry arm takes mtp, (3) everything else ngram only.  The order of the two ifs IS
-        # the precedence law - a swap would regress the DF2P pairing.
+        # The precedence order, as written (v0.3.6 L3): (1) injected drafter stays dflash2,
+        # (2) standalone Flash-Next MTP rt-dir (--draft-model <rt-dir> with dense.txt) takes mtp when
+        # registered else ngram only, (3) any other model_path (DF2P pack) stays dflash2,
+        # (4) MTP-layer model with the registry arm takes mtp, (5) everything else ngram only.
         body = hpp[hpp.index("inline HybridNeuralMember hybrid_neural_choice"):]
-        i_df2 = body.index("if (neural_injected || model_path_set) return HybridNeuralMember::kDflash2;")
+        i_inj = body.index("if (neural_injected) return HybridNeuralMember::kDflash2;")
+        i_rt = body.index("if (model_path_set && model_path_is_mtp_rt)")
+        i_df2 = body.index("if (model_path_set) return HybridNeuralMember::kDflash2;")
         i_mtp = body.index("if (n_mtp_layers > 0 && mtp_registered) return HybridNeuralMember::kMtp;")
         i_none = body.index("return HybridNeuralMember::kNone;")
+        self.assertLess(i_inj, i_rt)
+        self.assertLess(i_rt, i_df2)
         self.assertLess(i_df2, i_mtp)
         self.assertLess(i_mtp, i_none)
 
@@ -76,8 +81,12 @@ class TestHybridNeuralMemberChoice(unittest.TestCase):
 
     def test_open_consults_the_choice_and_keeps_the_dflash2_texts(self) -> None:
         cpp = _HYBRID_CPP.read_text(encoding="utf-8")
-        # The one decision is consulted at open (the registry facts are read there, the function stays pure).
-        self.assertIn("hybrid_neural_choice(neural_injected_, !cfg.model_path.empty(), n_mtp_layers, mtp_registered)", cpp)
+        # The one decision is consulted at open (the registry and rt-dir probe are read there, the function stays pure).
+        self.assertIn("is_mtp_rt_pack_dir(cfg.model_path)", cpp)
+        self.assertRegex(
+            cpp,
+            r"hybrid_neural_choice\(\s*neural_injected_\s*,\s*!cfg\.model_path\.empty\(\)\s*,\s*n_mtp_layers\s*,\s*mtp_registered\s*,\s*model_path_is_mtp_rt\s*\)",
+        )
         self.assertIn('DrafterRegistry::instance().has("mtp")', cpp)
         # The member's registry name parameterizes the create + the err string...
         self.assertIn("member_name", cpp)

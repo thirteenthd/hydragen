@@ -1285,9 +1285,9 @@ static void test_m6_hg_env() {
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=0 disables F5");
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.3.5): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.3.6): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.5", "HYDRAGEN_VERSION is the v0.3.5 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.6", "HYDRAGEN_VERSION is the v0.3.6 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -5309,7 +5309,7 @@ static void test_m10_state_io_ssd_wear() {
         StateIOService::Config c;
         c.enabled = true;
         c.park_dir = park.string();
-        c.host_budget_bytes = Q * packed;   // fits 1 logical page in RAM; 2nd page triggers LRU eviction
+        c.host_budget_bytes = Q * packed + 2 * (Q * 8 + 128);   // fits 1 logical page + 2 manifests in RAM; 2nd page triggers LRU eviction
         c.park_budget_bytes = 0;
         c.park_min_tokens = 1;
         c.write_through = false;
@@ -9890,7 +9890,7 @@ static void test_v032_state_io_live_stats() {
         StateIOService sio;
         StateIOService::Config c;
         c.enabled = true;
-        c.host_budget_bytes = page_cap * packed;
+        c.host_budget_bytes = page_cap * packed + 2 * (L * Q * 8 + st_sz);
         c.park_min_tokens = 1;
         CHECK(sio.open(geo, c, err), "v032 sio open: %s", err.c_str());
         CHECK(sio.host_pages_held() == 0 && sio.host_bytes_held() == 0 &&
@@ -10400,9 +10400,51 @@ static void test_mtp_registry_geometry() {
     refuses("head_dim 512 must refuse (outside {128, 256})", [](hydragen::RuntimeGeometry& rg) { rg.head_dim = 512; });
     refuses("n_ff_shared 256 != n_ff 512 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_ff_shared = 256; });
     refuses("n_embd 0 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_embd = 0; });
+    // (d) v0.3.6 L3: standalone Flash-Next rt-dir exemption (external_rt_pack = true).
+    // A trunk GGUF paired with an external rt/ pack legitimately reports n_mtp_layers = 0, so
+    // external_rt_pack = true accepts it while external_rt_pack = false still refuses; every other
+    // dimension/rope/shared-FF guard stays enforced even with external_rt_pack = true.
+    {
+        auto rg = synth();
+        rg.n_mtp_layers = 0;
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(!hydragen::mtp_geometry_from_runtime(rg, g, err, /*external_rt_pack=*/false),
+              "n_mtp_layers = 0 with external_rt_pack = false must still refuse");
+        CHECK(!err.empty(), "n_mtp_layers = 0 refusal with external_rt_pack = false must carry a reason");
+        err.clear();
+        CHECK(hydragen::mtp_geometry_from_runtime(rg, g, err, /*external_rt_pack=*/true),
+              "n_mtp_layers = 0 with external_rt_pack = true must succeed: %s", err.c_str());
+        CHECK(g.n_embd == 2048 && g.n_ff == 512 && g.n_expert == 256 && g.k_expert == 8 && g.hc == 4 &&
+                  g.hc_lr == 256 && g.head_dim == 256 && g.n_head == 16 && g.n_head_kv == 2 && g.n_rot == 64 &&
+                  g.hc_dim() == 8192,
+              "external_rt_pack derived geometry mismatch (N=%lld H=%lld)", (long long) g.n_embd,
+              (long long) g.hc_dim());
+    }
+    {
+        auto rg = synth();
+        rg.n_mtp_layers = 0;
+        rg.n_rot = 32;
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(!hydragen::mtp_geometry_from_runtime(rg, g, err, /*external_rt_pack=*/true),
+              "n_rot = 32 must still refuse even with external_rt_pack = true");
+        CHECK(!err.empty(), "n_rot = 32 refusal with external_rt_pack = true must carry a reason");
+    }
+    {
+        auto rg = synth();
+        rg.n_mtp_layers = 0;
+        rg.n_embd = 0;
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(!hydragen::mtp_geometry_from_runtime(rg, g, err, /*external_rt_pack=*/true),
+              "n_embd = 0 must still refuse even with external_rt_pack = true");
+        CHECK(!err.empty(), "n_embd = 0 refusal with external_rt_pack = true must carry a reason");
+    }
     OK("mtp registry + geometry: \"mtp\" registered and creates with CPU-safe pre-open taps; the synthetic "
        "Qwen4 geometry derives N=2048/FF=512/NE=256/K=8/HC=4/LR=256/HD=256/NH=16/NKV=2/n_rot=64/H=8192; "
-       "head_dim 128 accepted; no-MTP-layer, head multiple, n_rot, head_dim, FF-shared and zero-dim refuse");
+       "head_dim 128 accepted; no-MTP-layer, head multiple, n_rot, head_dim, FF-shared and zero-dim refuse; "
+       "external_rt_pack = true exempts n_mtp_layers = 0 while keeping dimension and rope guards enforced");
 }
 
 // (6) The kernel-shape law and the invalidate re-seed - the guard for the 0.3.3 MTP-arm regression:
@@ -10543,8 +10585,58 @@ static void test_hybrid_neural_choice() {
           "an MTP layer without the registry arm must stay ngram only");
     CHECK(hydragen::hybrid_neural_choice(false, false, 0, false) == HybridNeuralMember::kNone,
           "nothing armed is ngram only");
+    // (d) v0.3.6 L3: standalone Flash-Next MTP rt-dir via --draft-model <rt-dir>.
+    CHECK(hydragen::hybrid_neural_choice(false, true, 0, true, /*model_path_is_mtp_rt=*/true) ==
+              HybridNeuralMember::kMtp,
+          "an armed MTP rt-dir with mtp registered must select mtp even when n_mtp_layers == 0");
+    CHECK(hydragen::hybrid_neural_choice(false, true, 0, false, /*model_path_is_mtp_rt=*/true) ==
+              HybridNeuralMember::kNone,
+          "an armed MTP rt-dir without mtp registered must fall back to ngram only");
+    CHECK(hydragen::hybrid_neural_choice(true, true, 0, true, /*model_path_is_mtp_rt=*/true) ==
+              HybridNeuralMember::kDflash2,
+          "an injected neural drafter must still win over an MTP rt-dir path");
+    // (e) v0.3.6 L3: is_mtp_rt_pack_dir filesystem probe (pure, non-throwing).
+    {
+        std::error_code ec;
+        const std::filesystem::path base =
+            std::filesystem::temp_directory_path(ec) / "hg_v036_l3_mtp_rt_probe_test";
+        CHECK(!ec, "temp_directory_path failed");
+        std::filesystem::remove_all(base, ec);
+        ec.clear();
+        const std::filesystem::path rt_dir = base / "rt_pack";
+        const std::filesystem::path empty_dir = base / "empty_dir";
+        const std::filesystem::path plain_file = base / "pack.df2p";
+        const std::filesystem::path missing_path = base / "does_not_exist";
+        CHECK(std::filesystem::create_directories(rt_dir, ec) && !ec, "failed to create rt_dir");
+        ec.clear();
+        CHECK(std::filesystem::create_directories(empty_dir, ec) && !ec, "failed to create empty_dir");
+        {
+            std::ofstream ofs(rt_dir / "dense.txt");
+            ofs << "header\n";
+            CHECK(ofs.good(), "failed to write dense.txt fixture");
+        }
+        {
+            std::ofstream ofs(plain_file);
+            ofs << "df2p\n";
+            CHECK(ofs.good(), "failed to write regular file fixture");
+        }
+        CHECK(hydragen::is_mtp_rt_pack_dir(rt_dir.string()),
+              "directory containing regular file dense.txt must be detected as an MTP rt-pack dir");
+        CHECK(!hydragen::is_mtp_rt_pack_dir(empty_dir.string()),
+              "empty directory must not be detected as an MTP rt-pack dir");
+        CHECK(!hydragen::is_mtp_rt_pack_dir(plain_file.string()),
+              "regular file path must not be detected as an MTP rt-pack dir");
+        CHECK(!hydragen::is_mtp_rt_pack_dir(missing_path.string()),
+              "nonexistent path must return false without throwing");
+        CHECK(!hydragen::is_mtp_rt_pack_dir(""),
+              "empty path string must return false without throwing");
+        ec.clear();
+        std::filesystem::remove_all(base, ec);
+    }
     OK("hybrid neural choice: injected/model-path stays dflash2 (both precedence-1 arms, whatever the "
-       "model/registry say), n_mtp_layers > 0 + registry mtp takes mtp, everything else ngram only");
+       "model/registry say), standalone MTP rt-dir selects mtp when registered else ngram only (injected "
+       "still wins), is_mtp_rt_pack_dir probes dense.txt safely without throwing, n_mtp_layers > 0 + "
+       "registry mtp takes mtp, everything else ngram only");
 }
 
 // (7) §v0.3.3 Stage B Round 3: the STRATA_IDX_POOL_F16 ordering law.  qsa_real_shapes() reads that
@@ -11988,6 +12080,362 @@ static void test_v035_vision_mrope_and_cache() {
     if (g_failures == f0) OK("v0.3.5 Lane 2: the serve --vision laws pinned offline (pure CPU, compile-PENDING)");
 }
 
+// v0.3.6 Phase 1 Lane 1 (S1-S2): StateIOService unified host RAM budget, linear ancestor supersession,
+// ram_conversations_held(), manifest-coherent --park disk eviction, and boot zombie/orphan sweep.
+static void test_v036_stateio_budgets_and_eviction() {
+    std::printf("[v036 stateio_budgets_and_eviction]\n");
+    const int f0 = g_failures;
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "v036 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    const int64_t Q = geo.n_qsa_layers;
+    const int64_t P = geo.page_tokens;
+    const int64_t packed = geo.page_bytes;
+    CHECK(Q > 0 && P > 0 && packed > 0, "v036 geometry positive dims");
+    if (Q <= 0 || P <= 0 || packed <= 0) return;
+
+    auto make_host_blocks = [&](int64_t n_logical, uint8_t seed) {
+        std::vector<uint8_t*> hb((size_t) (n_logical * Q), nullptr);
+        for (int64_t i = 0; i < n_logical; ++i) {
+            for (int64_t q = 0; q < Q; ++q) {
+                const size_t idx = (size_t) (i * Q + q);
+                hb[idx] = (uint8_t*) std::malloc((size_t) packed);
+                std::memset(hb[idx], (int) ((seed + i * 19 + q * 3) & 0xFF), (size_t) packed);
+            }
+        }
+        return hb;
+    };
+    auto build_chain_keys = [&](const std::vector<int32_t>& toks, int64_t n_logical) {
+        std::vector<uint64_t> keys;
+        keys.reserve((size_t) (n_logical * Q));
+        uint64_t parent = 0;
+        for (int64_t i = 0; i < n_logical; ++i) {
+            parent = PrefixRadixIndex::seal_key(parent, toks.data() + i * P, P);
+            for (int64_t q = 0; q < Q; ++q) keys.push_back(parent);
+        }
+        return keys;
+    };
+    auto reap_blocks = [](StateIOService& sio) {
+        std::vector<PageId> rpages;
+        std::vector<StateIOService::RetiredBlock> rblocks;
+        if (sio.take_retired(rpages, rblocks)) {
+            for (const auto& b : rblocks) {
+                if (b.pinned) cudaFreeHost(b.p); else std::free(b.p);
+            }
+        }
+    };
+
+    // Unopened PagedKvPool is never dereferenced because every spill passes all-kNoPage holes + host_blocks.
+    PagedKvPool dummy_kv;
+
+    // 1. Unified RAM budget law: HostPagePool::set_budget_bytes + StateIOService dynamic budget coupling.
+    {
+        // 1a. Pure-CPU HostPagePool::set_budget_bytes (both explicit vector and callback/free paths).
+        HostPagePool hp;
+        CHECK(hp.open(geo, 4 * packed, err), "v036 hp open: %s", err.c_str());
+        struct CbState { int64_t count = 0; } cb_st;
+        auto cb = [](void* ctx, std::vector<HostPagePool::EvictedPage>& ev) {
+            auto* st = static_cast<CbState*>(ctx);
+            for (auto& e : ev) {
+                if (e.data) { ++st->count; std::free(e.data); e.data = nullptr; }
+            }
+            ev.clear();
+        };
+        hp.set_evict_callback(cb, &cb_st);
+        for (uint64_t i = 1; i <= 4; ++i) {
+            uint8_t* blk = (uint8_t*) std::malloc((size_t) packed);
+            std::memset(blk, (int) (0x10 + i), (size_t) packed);
+            bool dedup = false;
+            hp.put_page({i, 0}, blk, dedup);
+            CHECK(!dedup, "v036 hp put %llu", (unsigned long long) i);
+        }
+        CHECK(hp.pages() == 4 && hp.bytes_held() == 4 * packed, "v036 hp filled 4 pages");
+        std::vector<HostPagePool::EvictedPage> manual_ev;
+        hp.set_budget_bytes(2 * packed, &manual_ev);
+        CHECK(hp.pages() == 2 && hp.bytes_held() == 2 * packed, "v036 hp shrunk to 2 pages");
+        CHECK((int64_t) manual_ev.size() == 2 && cb_st.count == 0, "v036 hp returned 2 evicted blocks");
+        for (auto& e : manual_ev) std::free(e.data);
+        hp.set_budget_bytes(0, nullptr);
+        CHECK(hp.pages() == 0 && hp.bytes_held() == 0 && cb_st.count == 2,
+              "v036 hp set_budget_bytes(0, nullptr) invoked callback outside mu_ (count=%lld)",
+              (long long) cb_st.count);
+        hp.close();
+
+        // 1b. StateIOService unified RAM law: host_bytes_held() + ram_manifest_bytes_held() <= host_budget_bytes.
+        const int64_t budget = 2 * Q * packed;
+        const int64_t st_sz = packed * 2;
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+        c.host_budget_bytes = budget;
+        c.park_min_tokens = 1;
+        CHECK(sio.open(geo, c, err), "v036 S1 sio open: %s", err.c_str());
+
+        for (int64_t s = 0; s < 5; ++s) {
+            const std::vector<int32_t> toks = make_tokens(P, 0x3600ull + (uint64_t) s * 997ull);
+            const std::vector<uint64_t> keys = build_chain_keys(toks, 1);
+            std::vector<PageId> holes((size_t) Q, kNoPage);
+            char* sblk = (char*) std::malloc((size_t) st_sz);
+            std::memset(sblk, (int) (0x40 + s), (size_t) st_sz);
+            CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keys, P, sblk, st_sz, false, P,
+                                       make_host_blocks(1, (uint8_t) (0x20 + s))),
+                  "v036 S1 spill %lld", (long long) s);
+            sio.drain();
+            reap_blocks(sio);
+            const int64_t total_ram = sio.host_bytes_held() + sio.ram_manifest_bytes_held();
+            CHECK(total_ram <= budget,
+                  "v036 S1 unified budget violated after spill %lld: host=%lld + manifest=%lld = %lld > %lld",
+                  (long long) s, (long long) sio.host_bytes_held(),
+                  (long long) sio.ram_manifest_bytes_held(), (long long) total_ram, (long long) budget);
+        }
+        sio.close();
+        CHECK(sio.census().leaks == 0, "v036 S1 leaks=%lld", (long long) sio.census().leaks);
+        CHECK(sio.host_bytes_held() == 0 && sio.ram_manifest_bytes_held() == 0 && sio.ram_conversations_held() == 0,
+              "v036 S1 close zeroes live getters");
+    }
+
+    // 2. Linear ancestor supersession + ram_conversations_held().
+    {
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+        c.host_budget_bytes = 16 * Q * packed;
+        c.park_min_tokens = 1;
+        c.max_ram_manifests = 16;
+        CHECK(sio.open(geo, c, err), "v036 S1-anc sio open: %s", err.c_str());
+
+        const std::vector<int32_t> toksA = make_tokens(4 * P, 0x36A1ull);
+        for (int64_t depth = 1; depth <= 4; ++depth) {
+            const std::vector<uint64_t> keysA = build_chain_keys(toksA, depth);
+            std::vector<PageId> holes((size_t) (depth * Q), kNoPage);
+            char* sblk = (char*) std::malloc(256);
+            std::memset(sblk, (int) (0xA0 + depth), 256);
+            CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keysA, depth * P, sblk, 256, false,
+                                       depth * P, make_host_blocks(depth, 0x10)),
+                  "v036 S1-anc spill A depth %lld", (long long) depth);
+            sio.drain();
+            reap_blocks(sio);
+            const int64_t want_manifests = depth == 1 ? 1 : 2;
+            CHECK(sio.ram_manifests_held() == want_manifests,
+                  "v036 S1-anc depth %lld: ram_manifests_held=%lld want %lld",
+                  (long long) depth, (long long) sio.ram_manifests_held(), (long long) want_manifests);
+            CHECK(sio.ram_conversations_held() == 1,
+                  "v036 S1-anc depth %lld: ram_conversations_held=%lld want 1",
+                  (long long) depth, (long long) sio.ram_conversations_held());
+        }
+        // Depths 3 and 4 survive; shallower superseded depths 1 and 2 are gone from RAM.
+        StateIOService::Restore r4, r3, r1;
+        CHECK(sio.lookup_prefix(toksA, 4 * P, r4) && r4.logical_pages == 4, "v036 S1-anc tip depth 4 hits");
+        CHECK(sio.lookup_prefix(toksA, 3 * P, r3) && r3.logical_pages == 3, "v036 S1-anc immediate ancestor depth 3 hits");
+        CHECK(!sio.lookup_prefix(toksA, 1 * P, r1), "v036 S1-anc superseded depth 1 dropped");
+
+        // Add disjoint conversation B -> ram_conversations_held() becomes 2.
+        const std::vector<int32_t> toksB = make_tokens(P, 0x36B2ull);
+        const std::vector<uint64_t> keysB = build_chain_keys(toksB, 1);
+        std::vector<PageId> holesB((size_t) Q, kNoPage);
+        char* sblkB = (char*) std::malloc(256);
+        std::memset(sblkB, 0xBB, 256);
+        CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holesB, keysB, P, sblkB, 256, false,
+                                   P, make_host_blocks(1, 0x70)), "v036 S1-anc spill B");
+        sio.drain();
+        reap_blocks(sio);
+        CHECK(sio.ram_manifests_held() == 3 && sio.ram_conversations_held() == 2,
+              "v036 S1-anc with B: manifests=%lld (want 3) convs=%lld (want 2)",
+              (long long) sio.ram_manifests_held(), (long long) sio.ram_conversations_held());
+
+        sio.close();
+        CHECK(sio.census().leaks == 0, "v036 S1-anc leaks=%lld", (long long) sio.census().leaks);
+    }
+
+    // 3. Coherent --park disk eviction: tight park_budget_bytes evicts whole oldest manifests +
+    //    their unreferenced page files (drops_disk > 0), and 100% of surviving manifests restore cleanly.
+    {
+        namespace fs = std::filesystem;
+        const fs::path park = fs::temp_directory_path() / "hg_v036_s2_coherent_evict";
+        std::error_code ec;
+        fs::remove_all(park, ec);
+
+        const int64_t st_sz = 256;
+        // One 1-logical-page conversation on disk ~= Q * (packed + hdr + csum) + (ckpt_hdr + Q*8 + st_sz + csum).
+        // Set park_budget_bytes to fit ~2 complete conversations while spilling 5.
+        const int64_t approx_conv_disk = Q * (packed + 64) + (Q * 8 + st_sz + 128);
+        const int64_t park_budget = 2 * approx_conv_disk + approx_conv_disk / 4;
+
+        struct ConvSpec {
+            std::vector<int32_t> toks;
+            std::vector<uint64_t> keys;
+            uint8_t seed = 0;
+        };
+        std::vector<ConvSpec> convs;
+        for (int i = 0; i < 5; ++i) {
+            ConvSpec cs;
+            cs.toks = make_tokens(P, 0x36C0ull + (uint64_t) i * 131ull);
+            cs.keys = build_chain_keys(cs.toks, 1);
+            cs.seed = (uint8_t) (0x20 + i * 17);
+            convs.push_back(std::move(cs));
+        }
+
+        {
+            StateIOService sio;
+            StateIOService::Config c;
+            c.enabled = true;
+            c.park_dir = park.string();
+            c.host_budget_bytes = 8 * Q * packed;
+            c.park_budget_bytes = park_budget;
+            c.park_min_tokens = 1;
+            c.write_through = true;
+            CHECK(sio.open(geo, c, err), "v036 S2-evict sio open: %s", err.c_str());
+
+            for (size_t i = 0; i < convs.size(); ++i) {
+                std::vector<PageId> holes((size_t) Q, kNoPage);
+                char* sblk = (char*) std::malloc((size_t) st_sz);
+                std::memset(sblk, (int) (0x50 + i), (size_t) st_sz);
+                CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, convs[i].keys, P, sblk, st_sz, false,
+                                           P, make_host_blocks(1, convs[i].seed)),
+                      "v036 S2-evict spill %zu", i);
+                sio.drain();
+                reap_blocks(sio);
+            }
+            CHECK(sio.census().drops_disk > 0,
+                  "v036 S2-evict expected drops_disk > 0 under tight park_budget_bytes (got %lld)",
+                  (long long) sio.census().drops_disk);
+            sio.close();
+            CHECK(sio.census().leaks == 0, "v036 S2-evict sio1 leaks=%lld", (long long) sio.census().leaks);
+        }
+
+        // Reopen fresh service (empty RAM) on the same park_dir: zero zombies/orphans swept, and every
+        // surviving ckpt/*.bin restores 100% of its pages byte-exact.
+        {
+            StateIOService sio2;
+            StateIOService::Config c2;
+            c2.enabled = true;
+            c2.park_dir = park.string();
+            c2.host_budget_bytes = 8 * Q * packed;
+            c2.park_budget_bytes = park_budget;
+            c2.park_min_tokens = 1;
+            CHECK(sio2.open(geo, c2, err), "v036 S2-evict sio2 open: %s", err.c_str());
+            CHECK(sio2.census().swept_disk == 0,
+                  "v036 S2-evict coherent eviction left %lld zombie/orphan files behind",
+                  (long long) sio2.census().swept_disk);
+
+            int surviving_ckpts = 0;
+            for (size_t i = 0; i < convs.size(); ++i) {
+                const uint64_t bkey = convs[i].keys.back();
+                const bool on_disk = fs::exists(sio2.ckpt_file_path(bkey), ec);
+                if (!on_disk) continue;
+                ++surviving_ckpts;
+                StateIOService::Restore rs;
+                CHECK(sio2.lookup_prefix(convs[i].toks, P, rs) && rs.from_disk_pages == Q,
+                      "v036 S2-evict surviving conv %zu failed full disk lookup (from_disk=%lld)",
+                      i, (long long) rs.from_disk_pages);
+                std::vector<uint8_t> got((size_t) packed, 0);
+                for (int64_t q = 0; q < Q; ++q) {
+                    bool from_disk = false;
+                    const uint8_t want_byte = (uint8_t) ((convs[i].seed + q * 3) & 0xFF);
+                    CHECK(sio2.fetch_packed_page(bkey, (int32_t) q, got.data(), from_disk) &&
+                          from_disk && got[0] == want_byte && got.back() == want_byte,
+                          "v036 S2-evict conv %zu layer %lld byte mismatch", i, (long long) q);
+                }
+            }
+            CHECK(surviving_ckpts >= 1 && surviving_ckpts < (int) convs.size(),
+                  "v036 S2-evict surviving_ckpts=%d (expected 1..%zu)", surviving_ckpts, convs.size() - 1);
+            sio2.close();
+            CHECK(sio2.census().leaks == 0, "v036 S2-evict sio2 leaks=%lld", (long long) sio2.census().leaks);
+        }
+        fs::remove_all(park, ec);
+    }
+
+    // 4. Boot zombie & orphan sweep: missing-page manifest + unreferenced orphan page both unlinked at boot,
+    //    while valid restorable manifests survive untouched.
+    {
+        namespace fs = std::filesystem;
+        const fs::path park = fs::temp_directory_path() / "hg_v036_s2_boot_sweep";
+        std::error_code ec;
+        fs::remove_all(park, ec);
+
+        const std::vector<int32_t> toksGood = make_tokens(P, 0x36D1ull);
+        const std::vector<int32_t> toksZombie = make_tokens(P, 0x36D2ull);
+        const std::vector<uint64_t> keysGood = build_chain_keys(toksGood, 1);
+        const std::vector<uint64_t> keysZombie = build_chain_keys(toksZombie, 1);
+        const uint64_t keyGood = keysGood.back();
+        const uint64_t keyZombie = keysZombie.back();
+        const uint64_t orphanHash = 0xDEADBEEFCAFE0001ull;
+        std::string zombie_ckpt_path;
+        std::string orphan_page_path;
+
+        {
+            StateIOService sio;
+            StateIOService::Config c;
+            c.enabled = true;
+            c.park_dir = park.string();
+            c.host_budget_bytes = 8 * Q * packed;
+            c.park_budget_bytes = 0;
+            c.park_min_tokens = 1;
+            c.write_through = true;
+            CHECK(sio.open(geo, c, err), "v036 S2-sweep sio1 open: %s", err.c_str());
+
+            std::vector<PageId> holes((size_t) Q, kNoPage);
+            char* stGood = (char*) std::malloc(256);
+            std::memset(stGood, 0x61, 256);
+            CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keysGood, P, stGood, 256, false,
+                                       P, make_host_blocks(1, 0x33)), "v036 S2-sweep spill good");
+            char* stZom = (char*) std::malloc(256);
+            std::memset(stZom, 0x62, 256);
+            CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keysZombie, P, stZom, 256, false,
+                                       P, make_host_blocks(1, 0x44)), "v036 S2-sweep spill zombie");
+            sio.drain();
+            reap_blocks(sio);
+
+            // Plant an unreferenced orphan page file with a valid header + checksum.
+            std::vector<uint8_t> orphan_buf((size_t) packed, 0x99);
+            CHECK(sio.write_page_file({orphanHash, 0}, orphan_buf.data()), "v036 S2-sweep write orphan page");
+            zombie_ckpt_path = sio.ckpt_file_path(keyZombie);
+            orphan_page_path = sio.page_file_path(orphanHash, 0);
+            const std::string missing_page_path = sio.page_file_path(keyZombie, 0);
+            sio.close();
+
+            // Delete ONE required page of the zombie manifest so it becomes un-restorable on reboot.
+            CHECK(fs::remove(missing_page_path, ec) && !ec, "v036 S2-sweep unlink one zombie page");
+            CHECK(fs::exists(zombie_ckpt_path, ec) && fs::exists(orphan_page_path, ec),
+                  "v036 S2-sweep planted zombie manifest and orphan page exist before reopen");
+        }
+
+        // Reopen on the tampered park_dir: boot sweep must unlink zombie manifest + orphan page(s).
+        {
+            StateIOService sio2;
+            StateIOService::Config c2;
+            c2.enabled = true;
+            c2.park_dir = park.string();
+            c2.host_budget_bytes = 8 * Q * packed;
+            c2.park_budget_bytes = 0;
+            c2.park_min_tokens = 1;
+            CHECK(sio2.open(geo, c2, err), "v036 S2-sweep sio2 open: %s", err.c_str());
+            CHECK(sio2.census().swept_disk >= 2,
+                  "v036 S2-sweep expected swept_disk >= 2 (got %lld)",
+                  (long long) sio2.census().swept_disk);
+            CHECK(!fs::exists(zombie_ckpt_path, ec), "v036 S2-sweep zombie manifest unlinked at boot");
+            CHECK(!fs::exists(orphan_page_path, ec), "v036 S2-sweep orphan page unlinked at boot");
+
+            // Valid manifest survived untouched and restores byte-exact.
+            StateIOService::Restore rGood, rZom;
+            CHECK(sio2.lookup_prefix(toksGood, P, rGood) && rGood.from_disk_pages == Q,
+                  "v036 S2-sweep valid manifest survived boot sweep");
+            CHECK(!sio2.lookup_prefix(toksZombie, P, rZom), "v036 S2-sweep zombie lookup is clean miss");
+            std::vector<uint8_t> got((size_t) packed, 0);
+            bool from_disk = false;
+            CHECK(sio2.fetch_packed_page(keyGood, 0, got.data(), from_disk) && from_disk &&
+                  got[0] == 0x33 && got.back() == 0x33,
+                  "v036 S2-sweep valid page restored byte-exact");
+            sio2.close();
+            CHECK(sio2.census().leaks == 0, "v036 S2-sweep sio2 leaks=%lld", (long long) sio2.census().leaks);
+        }
+        fs::remove_all(park, ec);
+    }
+
+    if (g_failures == f0) OK("v0.3.6 S1-S2: unified host RAM budget, ancestor supersession, coherent --park eviction, and boot zombie sweep verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -12058,6 +12506,7 @@ int unit_tests() {
     test_c10a_kv_pressure_policy(); // v0.3.4 C10a: staged reclaim ladder + claim_page unwind accounting (compile-PENDING)
     test_c10b_wire_terminator_law(); // v0.3.4 C10b: single-terminator wire law (compile-PENDING)
     test_v035_vision_mrope_and_cache();  // v0.3.5 Lane 2: serve --vision laws, offline verbatim replica (pure CPU, compile-PENDING)
+    test_v036_stateio_budgets_and_eviction();  // v0.3.6 Phase 1 Lane 1: S1-S2 StateIOService unified budgets, supersession, coherent disk eviction, boot sweep
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

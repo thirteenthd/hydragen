@@ -1176,6 +1176,56 @@ class ReconfigureAndPrebuiltTests(unittest.TestCase):
             for tok in FORBIDDEN_TOKENS:
                 self.assertNotIn(tok, text, f"forbidden token {tok!r} found in {path}")
 
+    def test_install_ps1_typed_pyargs_and_vision_args_refresh(self):
+        """v0.3.6 S4: pin PowerShell 5.1 [string[]]$PyArgs splat safety and New-HydraGenConfig --vision arg."""
+        ps1_text = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+        self.assertIn("[string[]]$PyArgs = @()", ps1_text)
+        self.assertIn('[string[]]$PyArgs = if ($cand -eq "py") { [string[]]@("-3") } else { [string[]]@() }', ps1_text)
+        self.assertIn('$cfg["args"] = $argsList.ToArray()', ps1_text)
+
+        ps = _find_powershell()
+        if not ps:
+            return
+
+        # 1. Verify [string[]]$PyArgs splatting passes "-3" as a single argument (never split into "-", "3").
+        splat_probe = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "[string[]]$PyArgs = @()\n"
+            "$cand = 'py'\n"
+            "[string[]]$PyArgs = if ($cand -eq 'py') { [string[]]@('-3') } else { [string[]]@() }\n"
+            "if ($PyArgs.Count -ne 1 -or $PyArgs[0] -ne '-3') { throw 'bad PyArgs: ' + ($PyArgs -join ',') }\n"
+            "function Test-Splat { param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest) "
+            "  Write-Output ('ARGC=' + $Rest.Count + ' ARGV=' + ($Rest -join '|')) }\n"
+            "Test-Splat @PyArgs -m venv .venv\n"
+        )
+        r_splat = subprocess.run([ps, "-NoProfile", "-Command", splat_probe], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_splat.returncode, 0, r_splat.stdout + "\n" + r_splat.stderr)
+        self.assertIn("ARGC=4 ARGV=-3|-m|venv|.venv", r_splat.stdout)
+
+        # 2. Verify New-HydraGenConfig includes "--vision" in $cfg["args"] when Resolve-HydraGenVisionBlock succeeds.
+        vision_probe = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$src = Get-Content -Raw '{REPO_ROOT / 'install.ps1'}'\n"
+            "$m = [regex]::Match($src, '(?s)function New-HydraGenConfig \\{.*?\\n\\}')\n"
+            "if (-not $m.Success) { throw 'New-HydraGenConfig not found' }\n"
+            "Invoke-Expression $m.Value\n"
+            "function Resolve-HydraGenVisionBlock { return [ordered]@{ encoder = 'build-release/strata-vision.exe'; mmproj = 'm.gguf'; gpu = $false } }\n"
+            "$ModelDir = 'C:\\Models'; $RepoDir = 'C:\\Repo'; $ExpertMode = ''; $ExpertPinMib = ''; $ArenaPinGib = ''\n"
+            "$Mode = 'gguf'; $Pack = ''; $NativeGguf = 'C:\\Models\\m.gguf'; $PleGguf = ''; $ExpertProfile = ''\n"
+            "$VramReserveMib = 512; $ParkDir = 'C:\\Repo\\park-disk'; $ParkBudgetBytes = '17179869184'\n"
+            "$Drafter = 'auto'; $DraftModel = ''; $DraftVocab = ''; $Spec = 6\n"
+            "$BinPath = 'C:\\Repo\\build-release\\hydragen_serve.exe'; $ModelName = 'qwen4-35b-a3b-ud-q4_k_xl'\n"
+            "$Aliases = @('default'); $LogFile = 'C:\\Repo\\logs\\hydragen-serve.log'; $HostAddr = '127.0.0.1'\n"
+            "$Port = 8080; $GpuIndex = 0; $Tokenizer = ''; $Lan = $false\n"
+            "$cfg = New-HydraGenConfig\n"
+            "($cfg | ConvertTo-Json -Depth 5) | Write-Output\n"
+        )
+        r_vis = subprocess.run([ps, "-NoProfile", "-Command", vision_probe], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_vis.returncode, 0, r_vis.stdout + "\n" + r_vis.stderr)
+        cfg = _extract_json(r_vis.stdout)
+        self.assertIn("vision", cfg)
+        self.assertIn("--vision", cfg["args"])
+
     def test_engine_anchors_match_docstring(self):
         hg_env = (REPO_ROOT / "engine" / "include" / "hydragen" / "hg_env.hpp").read_text(encoding="utf-8")
         self.assertIn('hg_env_str("HG_HOST_EXPERT_MODE", "arena")', hg_env)

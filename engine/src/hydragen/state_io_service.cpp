@@ -60,6 +60,18 @@ std::string hex16(uint64_t v) {
     return std::string(b);
 }
 
+bool is_proper_prefix(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
+    if (a.empty() || a.size() >= b.size()) return false;
+    return std::memcmp(a.data(), b.data(), a.size() * sizeof(uint64_t)) == 0;
+}
+
+void erase_from_deque(std::deque<uint64_t>& dq, uint64_t val) {
+    for (auto it = dq.begin(); it != dq.end(); ) {
+        if (*it == val) it = dq.erase(it);
+        else ++it;
+    }
+}
+
 // v0.3.4 C8: the whole --park tree is created through std::filesystem, not a hand-rolled '/' split.  The v0.3.3
 // mkdir_p walked path[i] == '/' from i = 1 and created every prefix, so a drive-rooted park dir - which is exactly
 // what a Windows install hands --park - gave it its first prefix at i = 2: "C:", which MSVC's _stat64 refused and
@@ -246,6 +258,28 @@ bool HostPagePool::hold_page(const Hash64PageKey& k, Held& h) {
     return true;
 }
 
+void HostPagePool::set_budget_bytes(int64_t new_budget_bytes, std::vector<EvictedPage>* evicted) {
+    std::vector<EvictedPage> local_evicted;
+    EvictCallback cb = nullptr;
+    void* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        budget_ = std::max<int64_t>(0, new_budget_bytes);
+        if (!open_) return;
+        if (evicted) {
+            evict_to_budget_locked(evicted);
+            return;
+        }
+        cb = evict_cb_;
+        ctx = evict_ctx_;
+        evict_to_budget_locked(&local_evicted);
+    }
+    if (!local_evicted.empty()) {
+        if (cb) cb(ctx, local_evicted);
+        else for (auto& e : local_evicted) std::free(e.data);
+    }
+}
+
 void HostPagePool::release_held(const Hash64PageKey& k) {
     (void) k;   // M6-Win: the key is not needed to balance the guard count (MSVC C4100)
     std::vector<EvictedPage> evicted;
@@ -302,6 +336,9 @@ int64_t HostPagePool::bytes_held() const {
 bool StateIOService::open(const KvPageGeometry& geo, const Config& cfg, std::string& err) {
     if (open_) { err = "StateIOService already open"; return false; }
     cfg_ = cfg;
+    census_ = Census{};
+    disk_on_ = false;
+    stop_ = false;
     if (!cfg_.enabled) return true;                  // inert: 0 B, no stream, no thread
     geo_ = geo;
     geo_hash_ = geometry_hash(geo);
@@ -342,6 +379,37 @@ bool StateIOService::open(const KvPageGeometry& geo, const Config& cfg, std::str
     return true;
 }
 
+int64_t StateIOService::ram_conversations_held() const {
+    if (!open_ || !cfg_.enabled) return 0;
+    std::lock_guard<std::mutex> lk(manifest_mu_);
+    int64_t count = 0;
+    for (const auto& kv : manifests_) {
+        bool is_ancestor = false;
+        for (const auto& other : manifests_) {
+            if (other.first == kv.first) continue;
+            if (is_proper_prefix(kv.second.page_keys, other.second.page_keys)) {
+                is_ancestor = true;
+                break;
+            }
+        }
+        if (!is_ancestor) ++count;
+    }
+    return count;
+}
+
+std::vector<Hash64PageKey> StateIOService::unique_ckpt_pages(const std::vector<uint64_t>& page_keys) const {
+    std::vector<Hash64PageKey> out;
+    if (n_qsa_ <= 0 || page_keys.empty()) return out;
+    std::unordered_set<Hash64PageKey, Hash64PageKeyHash> seen;
+    seen.reserve(page_keys.size());
+    out.reserve(page_keys.size());
+    for (size_t i = 0; i < page_keys.size(); ++i) {
+        const Hash64PageKey pk{ page_keys[i], (int32_t) (i % (size_t) n_qsa_) };
+        if (seen.insert(pk).second) out.push_back(pk);
+    }
+    return out;
+}
+
 void StateIOService::index_park_dir() {
     if (!disk_on_ || cfg_.park_dir.empty()) return;
     namespace fs = std::filesystem;
@@ -349,57 +417,137 @@ void StateIOService::index_park_dir() {
     const int64_t packed = host_.packed_bytes();
     const int64_t expected_page_sz = (int64_t) sizeof(PageFileHdr) + packed + (int64_t) sizeof(uint64_t);
 
-    struct DiskPageRec { fs::file_time_type mtime; Hash64PageKey key; int64_t sz; };
-    struct DiskCkptRec { fs::file_time_type mtime; uint64_t key; int64_t sz; };
+    struct DiskPageRec { fs::file_time_type mtime; Hash64PageKey key; int64_t sz; fs::path path; };
+    struct DiskCkptRec {
+        fs::file_time_type mtime;
+        uint64_t key;
+        int64_t sz;
+        std::vector<uint64_t> page_keys;
+        std::vector<Hash64PageKey> uniq_pages;
+    };
     std::vector<DiskPageRec> found_pages;
     std::vector<DiskCkptRec> found_ckpts;
+    std::unordered_set<Hash64PageKey, Hash64PageKeyHash> valid_page_keys;
+    std::vector<fs::path> sweep_tmp;
+    std::vector<fs::path> sweep_bad_pages;
+    std::vector<fs::path> sweep_bad_ckpts;
 
     const fs::path pages_root = fs::path(cfg_.park_dir) / "pages";
+    ec.clear();
     if (fs::exists(pages_root, ec)) {
+        ec.clear();
         for (auto it = fs::recursive_directory_iterator(pages_root, ec);
              !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-            if (!it->is_regular_file(ec)) continue;
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) continue;
             const fs::path p = it->path();
             const std::string ext = p.extension().string();
-            if (ext == ".tmp") { fs::remove(p, ec); continue; }
+            if (ext == ".tmp") { sweep_tmp.push_back(p); continue; }
             if (ext != ".bin") continue;
-            const int64_t sz = (int64_t) it->file_size(ec);
-            if (ec || sz != expected_page_sz) continue;
-            FILE* f = std::fopen(p.string().c_str(), "rb");
-            if (!f) continue;
-            PageFileHdr h;
-            const bool rd = std::fread(&h, 1, sizeof h, f) == sizeof h;
-            std::fclose(f);
-            if (!rd || h.magic != kPageMagic || h.version != kTierVersion ||
-                h.geo_hash != geo_hash_ || h.bytes != packed) continue;
-            const auto mt = it->last_write_time(ec);
-            found_pages.push_back({mt, Hash64PageKey{h.hash, h.layer}, sz});
+            const int64_t sz = (int64_t) it->file_size(fec);
+            bool valid = (!fec && sz == expected_page_sz);
+            PageFileHdr h{};
+            if (valid) {
+                FILE* f = std::fopen(p.string().c_str(), "rb");
+                if (!f) {
+                    valid = false;
+                } else {
+                    valid = (std::fread(&h, 1, sizeof h, f) == sizeof h);
+                    std::fclose(f);
+                }
+            }
+            if (valid) {
+                valid = (h.magic == kPageMagic && h.version == kTierVersion &&
+                         h.geo_hash == geo_hash_ && h.bytes == packed &&
+                         h.layer >= 0 && h.layer < n_qsa_);
+            }
+            if (!valid) {
+                sweep_bad_pages.push_back(p);
+                continue;
+            }
+            fec.clear();
+            const auto mt = it->last_write_time(fec);
+            const Hash64PageKey k{h.hash, h.layer};
+            if (valid_page_keys.insert(k).second) {
+                found_pages.push_back({mt, k, sz, p});
+            }
         }
     }
 
     const fs::path ckpt_root = fs::path(cfg_.park_dir) / "ckpt";
+    ec.clear();
     if (fs::exists(ckpt_root, ec)) {
+        ec.clear();
         for (auto it = fs::directory_iterator(ckpt_root, ec);
              !ec && it != fs::directory_iterator(); it.increment(ec)) {
-            if (!it->is_regular_file(ec)) continue;
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) continue;
             const fs::path p = it->path();
             const std::string ext = p.extension().string();
-            if (ext == ".tmp") { fs::remove(p, ec); continue; }
+            if (ext == ".tmp") { sweep_tmp.push_back(p); continue; }
             if (ext != ".bin") continue;
-            const int64_t sz = (int64_t) it->file_size(ec);
-            if (ec || sz <= (int64_t) (sizeof(CkptFileHdr) + sizeof(uint64_t))) continue;
-            FILE* f = std::fopen(p.string().c_str(), "rb");
-            if (!f) continue;
-            CkptFileHdr h;
-            const bool rd = std::fread(&h, 1, sizeof h, f) == sizeof h;
-            std::fclose(f);
-            if (!rd || h.magic != kCkptMagic || h.version != kTierVersion ||
-                h.geo_hash != geo_hash_ || h.n_qsa != n_qsa_ || h.n_keys <= 0 || h.state_bytes < 0) continue;
-            const int64_t want_sz = (int64_t) sizeof(CkptFileHdr) + h.n_keys * 8 + h.state_bytes + (int64_t) sizeof(uint64_t);
-            if (sz != want_sz) continue;
-            const auto mt = it->last_write_time(ec);
-            found_ckpts.push_back({mt, h.key, sz});
+            const int64_t sz = (int64_t) it->file_size(fec);
+            bool valid = (!fec && sz > (int64_t) (sizeof(CkptFileHdr) + sizeof(uint64_t)));
+            CkptFileHdr h{};
+            std::vector<uint64_t> page_keys;
+            if (valid) {
+                FILE* f = std::fopen(p.string().c_str(), "rb");
+                if (!f) {
+                    valid = false;
+                } else {
+                    valid = (std::fread(&h, 1, sizeof h, f) == sizeof h);
+                    if (valid) {
+                        valid = (h.magic == kCkptMagic && h.version == kTierVersion &&
+                                 h.geo_hash == geo_hash_ && h.n_qsa == n_qsa_ &&
+                                 h.n_keys > 0 && h.n_keys <= (1ll << 24) &&
+                                 h.n_logical >= 0 && h.state_bytes >= 0);
+                    }
+                    if (valid) {
+                        const int64_t want_sz = (int64_t) sizeof(CkptFileHdr) + h.n_keys * 8 +
+                                                h.state_bytes + (int64_t) sizeof(uint64_t);
+                        valid = (sz == want_sz);
+                    }
+                    if (valid) {
+                        page_keys.resize((size_t) h.n_keys);
+                        valid = (std::fread(page_keys.data(), 1, (size_t) h.n_keys * 8, f) ==
+                                 (size_t) h.n_keys * 8);
+                    }
+                    std::fclose(f);
+                }
+            }
+            std::vector<Hash64PageKey> uniq_pages;
+            if (valid) {
+                uniq_pages = unique_ckpt_pages(page_keys);
+                for (const auto& pk : uniq_pages) {
+                    if (!valid_page_keys.count(pk)) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if (!valid) {
+                sweep_bad_ckpts.push_back(p);
+                continue;
+            }
+            fec.clear();
+            const auto mt = it->last_write_time(fec);
+            found_ckpts.push_back({mt, h.key, sz, std::move(page_keys), std::move(uniq_pages)});
         }
+    }
+
+    for (const auto& p : sweep_tmp) {
+        std::error_code rec;
+        fs::remove(p, rec);
+    }
+    for (const auto& p : sweep_bad_pages) {
+        std::error_code rec;
+        fs::remove(p, rec);
+        ++census_.swept_disk;
+    }
+    for (const auto& p : sweep_bad_ckpts) {
+        std::error_code rec;
+        fs::remove(p, rec);
+        ++census_.swept_disk;
     }
 
     std::sort(found_pages.begin(), found_pages.end(),
@@ -411,17 +559,52 @@ void StateIOService::index_park_dir() {
     for (const auto& r : found_pages) {
         if (disk_pages_.insert(r.key).second) {
             disk_page_bytes_[r.key] = r.sz;
+            disk_page_seq_[r.key] = ++disk_seq_;
             disk_bytes_held_ += r.sz;
             disk_page_lru_.push_back(r.key);
         }
     }
-    for (const auto& r : found_ckpts) {
+    for (auto& r : found_ckpts) {
         if (!disk_ckpt_bytes_.count(r.key)) {
             disk_ckpt_bytes_[r.key] = r.sz;
+            disk_ckpt_seq_[r.key] = ++disk_seq_;
             disk_bytes_held_ += r.sz;
+            disk_ckpt_bytes_total_ += r.sz;
             disk_ckpt_lru_.push_back(r.key);
+            for (const auto& pk : r.uniq_pages) ++disk_page_refs_[pk];
+            disk_ckpt_page_keys_[r.key] = std::move(r.page_keys);
+            disk_ckpt_pages_[r.key] = std::move(r.uniq_pages);
         }
     }
+
+    // Boot orphan page sweep: unlink any page file with zero manifest references.
+    bool swept_any_orphan = false;
+    for (const auto& r : found_pages) {
+        auto rit = disk_page_refs_.find(r.key);
+        if (rit == disk_page_refs_.end() || rit->second <= 0) {
+            std::error_code rec;
+            fs::remove(r.path, rec);
+            auto bit = disk_page_bytes_.find(r.key);
+            if (bit != disk_page_bytes_.end()) {
+                disk_bytes_held_ -= bit->second;
+                if (disk_bytes_held_ < 0) disk_bytes_held_ = 0;
+                disk_page_bytes_.erase(bit);
+            }
+            disk_pages_.erase(r.key);
+            disk_page_seq_.erase(r.key);
+            disk_page_refs_.erase(r.key);
+            ++census_.swept_disk;
+            swept_any_orphan = true;
+        }
+    }
+    if (swept_any_orphan) {
+        std::deque<Hash64PageKey> compacted;
+        for (const Hash64PageKey& k : disk_page_lru_) {
+            if (disk_pages_.count(k)) compacted.push_back(k);
+        }
+        disk_page_lru_.swap(compacted);
+    }
+
     disk_enforce_budget_locked();
 }
 
@@ -448,13 +631,6 @@ void StateIOService::flush_evicted_pages(std::vector<HostPagePool::EvictedPage>&
 void StateIOService::flush_ram_to_disk() {
     if (!disk_on_ || cfg_.write_through) return;
     int64_t wrote = 0;
-    const auto keys = host_.keys_snapshot();
-    for (const Hash64PageKey& k : keys) {
-        HostPagePool::Held h;
-        if (!host_.hold_page(k, h) || !h.data) continue;
-        const int64_t before = census_.disk_write_bytes;
-        if (write_page_file(k, h.data) && census_.disk_write_bytes > before) ++wrote;
-    }
     std::vector<std::pair<uint64_t, RamManifest>> mlist;
     {
         std::lock_guard<std::mutex> lk(manifest_mu_);
@@ -466,8 +642,10 @@ void StateIOService::flush_ram_to_disk() {
     for (const auto& kv : mlist) {
         const auto& m = kv.second;
         const int64_t before = census_.disk_write_bytes;
-        if (write_manifest_file(kv.first, m.pos_next, m.page_keys,
-                                m.state.empty() ? nullptr : m.state.data(), (int64_t) m.state.size()) &&
+        if (write_manifest_file_internal(kv.first, m.pos_next, m.page_keys,
+                                         m.state.empty() ? nullptr : m.state.data(),
+                                         (int64_t) m.state.size(),
+                                         /*require_pages_on_disk=*/true) &&
             census_.disk_write_bytes > before) {
             ++wrote;
         }
@@ -522,7 +700,26 @@ void StateIOService::close() {
         manifests_.clear();
         manifest_lru_.clear();
         manifest_bytes_held_ = 0;
+        manifest_seq_ = 0;
     }
+    {
+        std::lock_guard<std::mutex> lk(disk_mu_);
+        disk_pages_.clear();
+        disk_page_bytes_.clear();
+        disk_page_refs_.clear();
+        disk_page_seq_.clear();
+        disk_ckpt_bytes_.clear();
+        disk_ckpt_pages_.clear();
+        disk_ckpt_page_keys_.clear();
+        disk_ckpt_seq_.clear();
+        disk_page_lru_.clear();
+        disk_ckpt_lru_.clear();
+        disk_bytes_held_ = 0;
+        disk_ckpt_bytes_total_ = 0;
+        disk_seq_ = 0;
+    }
+    disk_on_ = false;
+    stop_ = false;
     census_.leaks = outstanding_claims_.load();       // must be 0: every temporary claim went back
     if (census_.leaks < 0) census_.leaks = 0;
 }
@@ -785,13 +982,15 @@ bool StateIOService::process_job(SpillJob& job) {
                 HostPagePool::Held h;
                 if (!host_.hold_page(job.page_keys[i], h) || !h.data) continue;
                 const int64_t before = census_.disk_write_bytes;
-                if (write_page_file(job.page_keys[i], h.data) && census_.disk_write_bytes > before) ++wrote;
+                if (write_page_file_internal(job.page_keys[i], h.data, /*enforce_budget=*/false) &&
+                    census_.disk_write_bytes > before) ++wrote;
             }
             for (size_t i = 0; i < job.host_block_keys.size(); ++i) {
                 HostPagePool::Held h;
                 if (!host_.hold_page(job.host_block_keys[i], h) || !h.data) continue;
                 const int64_t before = census_.disk_write_bytes;
-                if (write_page_file(job.host_block_keys[i], h.data) && census_.disk_write_bytes > before) ++wrote;
+                if (write_page_file_internal(job.host_block_keys[i], h.data, /*enforce_budget=*/false) &&
+                    census_.disk_write_bytes > before) ++wrote;
             }
             if (wrote > 0) ++census_.spills_disk;
         }
@@ -812,8 +1011,9 @@ bool StateIOService::process_job(SpillJob& job) {
                           (const uint8_t*) job.state_block, job.state_bytes);
         if (disk_on_ && cfg_.write_through) {
             const int64_t before = census_.disk_write_bytes;
-            if (write_manifest_file(job.ck_key, job.pos_next, job.all_keys,
-                                    (const uint8_t*) job.state_block, job.state_bytes) &&
+            if (write_manifest_file_internal(job.ck_key, job.pos_next, job.all_keys,
+                                             (const uint8_t*) job.state_block, job.state_bytes,
+                                             /*require_pages_on_disk=*/true) &&
                 census_.disk_write_bytes > before)
                 ++census_.spills_disk;
         }
@@ -841,6 +1041,10 @@ bool StateIOService::process_job(SpillJob& job) {
 }
 
 bool StateIOService::write_page_file(const Hash64PageKey& k, const uint8_t* packed) {
+    return write_page_file_internal(k, packed, /*enforce_budget=*/true);
+}
+
+bool StateIOService::write_page_file_internal(const Hash64PageKey& k, const uint8_t* packed, bool enforce_budget) {
     const int64_t packed_bytes = host_.packed_bytes();
     const int64_t expected_sz = (int64_t) sizeof(PageFileHdr) + packed_bytes + (int64_t) sizeof(uint64_t);
     const std::string path = page_file_path(k.hash, k.layer);
@@ -865,9 +1069,10 @@ bool StateIOService::write_page_file(const Hash64PageKey& k, const uint8_t* pack
                     std::lock_guard<std::mutex> lk(disk_mu_);
                     if (disk_pages_.insert(k).second) {
                         disk_page_bytes_[k] = expected_sz;
+                        disk_page_seq_[k] = ++disk_seq_;
                         disk_bytes_held_ += expected_sz;
                         disk_page_lru_.push_back(k);
-                        disk_enforce_budget_locked();
+                        if (enforce_budget) disk_enforce_budget_locked();
                     }
                     return true;
                 }
@@ -891,13 +1096,166 @@ bool StateIOService::write_page_file(const Hash64PageKey& k, const uint8_t* pack
         disk_bytes_held_ += expected_sz;
         disk_page_lru_.push_back(k);
     }
-    disk_enforce_budget_locked();
+    disk_page_seq_[k] = ++disk_seq_;
+    if (enforce_budget) disk_enforce_budget_locked();
     return true;
+}
+
+void StateIOService::disk_unlink_page_locked(const Hash64PageKey& k) {
+    std::error_code ec;
+    std::filesystem::remove(page_file_path(k.hash, k.layer), ec);
+    auto it = disk_page_bytes_.find(k);
+    if (it != disk_page_bytes_.end()) {
+        disk_bytes_held_ -= it->second;
+        if (disk_bytes_held_ < 0) disk_bytes_held_ = 0;
+        disk_page_bytes_.erase(it);
+    }
+    disk_pages_.erase(k);
+    disk_page_seq_.erase(k);
+    auto rit = disk_page_refs_.find(k);
+    if (rit != disk_page_refs_.end() && rit->second <= 0) {
+        disk_page_refs_.erase(rit);
+    }
+}
+
+void StateIOService::disk_remove_ckpt_locked(uint64_t key, bool unlink_file, bool count_drop) {
+    erase_from_deque(disk_ckpt_lru_, key);
+    auto bit = disk_ckpt_bytes_.find(key);
+    if (bit != disk_ckpt_bytes_.end()) {
+        if (unlink_file) {
+            std::error_code ec;
+            std::filesystem::remove(ckpt_file_path(key), ec);
+        }
+        disk_bytes_held_ -= bit->second;
+        if (disk_bytes_held_ < 0) disk_bytes_held_ = 0;
+        disk_ckpt_bytes_total_ -= bit->second;
+        if (disk_ckpt_bytes_total_ < 0) disk_ckpt_bytes_total_ = 0;
+        disk_ckpt_bytes_.erase(bit);
+        if (count_drop) ++census_.drops_disk;
+    }
+    disk_ckpt_seq_.erase(key);
+    disk_ckpt_page_keys_.erase(key);
+    auto pit = disk_ckpt_pages_.find(key);
+    if (pit != disk_ckpt_pages_.end()) {
+        std::vector<Hash64PageKey> pages = std::move(pit->second);
+        disk_ckpt_pages_.erase(pit);
+        for (const Hash64PageKey& pk : pages) {
+            auto rit = disk_page_refs_.find(pk);
+            if (rit != disk_page_refs_.end()) {
+                --rit->second;
+                if (rit->second <= 0) {
+                    disk_page_refs_.erase(rit);
+                    if (disk_pages_.count(pk)) disk_unlink_page_locked(pk);
+                }
+            }
+        }
+    }
+}
+
+void StateIOService::disk_register_ckpt_locked(uint64_t key, int64_t sz, const std::vector<uint64_t>& page_keys) {
+    std::vector<Hash64PageKey> new_pages = unique_ckpt_pages(page_keys);
+    auto bit = disk_ckpt_bytes_.find(key);
+    if (bit != disk_ckpt_bytes_.end()) {
+        // Increment new refs BEFORE decrementing old refs so shared pages never dip to 0 and get unlinked.
+        for (const Hash64PageKey& pk : new_pages) ++disk_page_refs_[pk];
+        auto old_pit = disk_ckpt_pages_.find(key);
+        if (old_pit != disk_ckpt_pages_.end()) {
+            for (const Hash64PageKey& pk : old_pit->second) {
+                auto rit = disk_page_refs_.find(pk);
+                if (rit != disk_page_refs_.end()) {
+                    --rit->second;
+                    if (rit->second <= 0) {
+                        disk_page_refs_.erase(rit);
+                        if (disk_pages_.count(pk)) disk_unlink_page_locked(pk);
+                    }
+                }
+            }
+        }
+        const int64_t delta = sz - bit->second;
+        bit->second = sz;
+        disk_bytes_held_ += delta;
+        if (disk_bytes_held_ < 0) disk_bytes_held_ = 0;
+        disk_ckpt_bytes_total_ += delta;
+        if (disk_ckpt_bytes_total_ < 0) disk_ckpt_bytes_total_ = 0;
+        erase_from_deque(disk_ckpt_lru_, key);
+        disk_ckpt_lru_.push_back(key);
+    } else {
+        disk_ckpt_bytes_[key] = sz;
+        disk_bytes_held_ += sz;
+        disk_ckpt_bytes_total_ += sz;
+        disk_ckpt_lru_.push_back(key);
+        for (const Hash64PageKey& pk : new_pages) ++disk_page_refs_[pk];
+    }
+    disk_ckpt_seq_[key] = ++disk_seq_;
+    disk_ckpt_page_keys_[key] = page_keys;
+    disk_ckpt_pages_[key] = std::move(new_pages);
+
+    // Disk ancestor supersession: keep at most kMaxKeptAncestors = 1 immediate proper prefix ancestor on disk.
+    // Supersession is cleanup, NOT counted as drops_disk.
+    struct DiskAncRec { uint64_t key; size_t n_keys; };
+    std::vector<DiskAncRec> ancestors;
+    for (const auto& kv : disk_ckpt_page_keys_) {
+        if (kv.first == key) continue;
+        if (is_proper_prefix(kv.second, page_keys)) {
+            ancestors.push_back({kv.first, kv.second.size()});
+        }
+    }
+    constexpr size_t kMaxKeptAncestors = 1;
+    if (ancestors.size() > kMaxKeptAncestors) {
+        std::sort(ancestors.begin(), ancestors.end(),
+                  [](const DiskAncRec& a, const DiskAncRec& b) { return a.n_keys < b.n_keys; });
+        const size_t n_drop = ancestors.size() - kMaxKeptAncestors;
+        for (size_t i = 0; i < n_drop; ++i) {
+            disk_remove_ckpt_locked(ancestors[i].key, /*unlink_file=*/true, /*count_drop=*/false);
+        }
+    }
+
+    disk_enforce_budget_locked();
 }
 
 bool StateIOService::write_manifest_file(uint64_t key, int64_t pos_next,
                                          const std::vector<uint64_t>& page_keys,
                                          const uint8_t* state, int64_t state_bytes) {
+    return write_manifest_file_internal(key, pos_next, page_keys, state, state_bytes,
+                                        /*require_pages_on_disk=*/false);
+}
+
+bool StateIOService::write_manifest_file_internal(uint64_t key, int64_t pos_next,
+                                                  const std::vector<uint64_t>& page_keys,
+                                                  const uint8_t* state, int64_t state_bytes,
+                                                  bool require_pages_on_disk) {
+    // Ensure any RAM-resident missing page files referenced by this manifest are written to disk first.
+    if (n_qsa_ > 0 && !page_keys.empty()) {
+        const std::vector<Hash64PageKey> uniq = unique_ckpt_pages(page_keys);
+        std::vector<Hash64PageKey> missing;
+        {
+            std::lock_guard<std::mutex> lk(disk_mu_);
+            for (const Hash64PageKey& pk : uniq) {
+                if (!disk_pages_.count(pk)) missing.push_back(pk);
+            }
+        }
+        for (const Hash64PageKey& pk : missing) {
+            HostPagePool::Held h;
+            if (host_.hold_page(pk, h) && h.data) {
+                write_page_file_internal(pk, h.data, /*enforce_budget=*/false);
+            }
+        }
+        if (require_pages_on_disk) {
+            bool all_present = true;
+            {
+                std::lock_guard<std::mutex> lk(disk_mu_);
+                for (const Hash64PageKey& pk : uniq) {
+                    if (!disk_pages_.count(pk)) { all_present = false; break; }
+                }
+                if (!all_present) {
+                    ++census_.drops_disk;
+                    disk_enforce_budget_locked();
+                }
+            }
+            if (!all_present) return false;
+        }
+    }
+
     const int64_t expected_sz = (int64_t) sizeof(CkptFileHdr) + (int64_t) page_keys.size() * 8 +
                                 state_bytes + (int64_t) sizeof(uint64_t);
     const std::string path = ckpt_file_path(key);
@@ -922,10 +1280,7 @@ bool StateIOService::write_manifest_file(uint64_t key, int64_t pos_next,
                 if (ok) {
                     std::lock_guard<std::mutex> lk(disk_mu_);
                     if (!disk_ckpt_bytes_.count(key)) {
-                        disk_ckpt_bytes_[key] = expected_sz;
-                        disk_bytes_held_ += expected_sz;
-                        disk_ckpt_lru_.push_back(key);
-                        disk_enforce_budget_locked();
+                        disk_register_ckpt_locked(key, expected_sz, page_keys);
                     }
                     return true;
                 }
@@ -954,101 +1309,230 @@ bool StateIOService::write_manifest_file(uint64_t key, int64_t pos_next,
         return false;
     census_.disk_write_bytes += expected_sz;   // §358 (c)
     std::lock_guard<std::mutex> lk(disk_mu_);
-    if (!disk_ckpt_bytes_.count(key)) {
-        disk_ckpt_bytes_[key] = expected_sz;
-        disk_bytes_held_ += expected_sz;
-        disk_ckpt_lru_.push_back(key);
-    }
-    disk_enforce_budget_locked();
+    disk_register_ckpt_locked(key, expected_sz, page_keys);
     return true;
 }
 
 void StateIOService::disk_enforce_budget_locked() {
-    if (cfg_.park_budget_bytes <= 0) return;
-    while (disk_bytes_held_ > cfg_.park_budget_bytes) {
-        if (!disk_page_lru_.empty()) {
+    const int64_t max_ckpts = std::max<int64_t>(1, cfg_.max_disk_manifests);
+
+    // 1. First unlink any zero-ref orphan page files strictly older than the oldest kept manifest when
+    //    over park_budget_bytes.  Never delete a page file with disk_page_refs_ > 0 out from under a
+    //    kept manifest, and never delete freshly staged pages ahead of their incoming manifest.
+    if (cfg_.park_budget_bytes > 0 && disk_bytes_held_ > cfg_.park_budget_bytes && !disk_ckpt_lru_.empty()) {
+        uint64_t oldest_ckpt_seq = 0;
+        {
+            auto sit = disk_ckpt_seq_.find(disk_ckpt_lru_.front());
+            if (sit != disk_ckpt_seq_.end()) oldest_ckpt_seq = sit->second;
+        }
+        std::deque<Hash64PageKey> keep;
+        while (!disk_page_lru_.empty() && disk_bytes_held_ > cfg_.park_budget_bytes) {
             const Hash64PageKey k = disk_page_lru_.front();
             disk_page_lru_.pop_front();
-            auto it = disk_page_bytes_.find(k);
-            if (it != disk_page_bytes_.end()) {
-                std::remove(page_file_path(k.hash, k.layer).c_str());
-                disk_bytes_held_ -= it->second;
-                disk_page_bytes_.erase(it);
-                disk_pages_.erase(k);
+            if (!disk_pages_.count(k)) continue;
+            auto rit = disk_page_refs_.find(k);
+            if (rit != disk_page_refs_.end() && rit->second > 0) {
+                keep.push_back(k);
+                continue;
             }
-            continue;
-        }
-        if (!disk_ckpt_lru_.empty()) {
-            const uint64_t key = disk_ckpt_lru_.front();
-            disk_ckpt_lru_.pop_front();
-            auto it = disk_ckpt_bytes_.find(key);
-            if (it != disk_ckpt_bytes_.end()) {
-                std::remove(ckpt_file_path(key).c_str());
-                disk_bytes_held_ -= it->second;
-                disk_ckpt_bytes_.erase(it);
+            auto psit = disk_page_seq_.find(k);
+            const uint64_t pseq = (psit != disk_page_seq_.end()) ? psit->second : 0;
+            if (pseq < oldest_ckpt_seq) {
+                disk_unlink_page_locked(k);
+            } else {
+                keep.push_back(k);
             }
-            continue;
         }
-        break;
+        while (!keep.empty()) {
+            disk_page_lru_.push_front(keep.back());
+            keep.pop_back();
+        }
+    }
+
+    // 2. Evict oldest whole manifests (+ any page files whose refcount drops to 0) until within byte
+    //    budget, manifest-share cap, and max_disk_manifests cap.
+    while (!disk_ckpt_lru_.empty()) {
+        int64_t single_ckpt_floor = 0;
+        {
+            auto bit = disk_ckpt_bytes_.find(disk_ckpt_lru_.back());
+            if (bit != disk_ckpt_bytes_.end()) single_ckpt_floor = bit->second;
+        }
+        const bool over_bytes = (cfg_.park_budget_bytes > 0 && disk_bytes_held_ > cfg_.park_budget_bytes);
+        const bool over_ckpt_bytes = (cfg_.park_budget_bytes > 0 &&
+            disk_ckpt_bytes_total_ > std::max<int64_t>(single_ckpt_floor, cfg_.park_budget_bytes / 2));
+        const bool over_ckpt_count = ((int64_t) disk_ckpt_lru_.size() > max_ckpts);
+        if (!over_bytes && !over_ckpt_bytes && !over_ckpt_count) break;
+
+        const uint64_t old_key = disk_ckpt_lru_.front();
+        disk_ckpt_lru_.pop_front();
+        disk_remove_ckpt_locked(old_key, /*unlink_file=*/true, /*count_drop=*/true);
+    }
+
+    // 3. Only if no manifests remain and we are still over byte budget, evict remaining unreferenced pages.
+    if (disk_ckpt_lru_.empty() && cfg_.park_budget_bytes > 0 && disk_bytes_held_ > cfg_.park_budget_bytes) {
+        std::deque<Hash64PageKey> keep;
+        while (!disk_page_lru_.empty() && disk_bytes_held_ > cfg_.park_budget_bytes) {
+            const Hash64PageKey k = disk_page_lru_.front();
+            disk_page_lru_.pop_front();
+            if (!disk_pages_.count(k)) continue;
+            auto rit = disk_page_refs_.find(k);
+            if (rit != disk_page_refs_.end() && rit->second > 0) {
+                keep.push_back(k);
+                continue;
+            }
+            disk_unlink_page_locked(k);
+        }
+        while (!keep.empty()) {
+            disk_page_lru_.push_front(keep.back());
+            keep.pop_back();
+        }
+    }
+
+    // Amortized compaction of stale entries from disk_page_lru_.
+    if (disk_page_lru_.size() > disk_pages_.size() * 2 + 64) {
+        std::deque<Hash64PageKey> compacted;
+        for (const Hash64PageKey& k : disk_page_lru_) {
+            if (disk_pages_.count(k)) compacted.push_back(k);
+        }
+        disk_page_lru_.swap(compacted);
+    }
+}
+
+void StateIOService::recouple_host_budget(int64_t manifest_bytes_held) {
+    const int64_t pool_budget = std::max<int64_t>(0, cfg_.host_budget_bytes - manifest_bytes_held);
+    std::vector<HostPagePool::EvictedPage> evicted_pages;
+    host_.set_budget_bytes(pool_budget, &evicted_pages);
+    if (!evicted_pages.empty()) {
+        if (disk_on_ && !cfg_.write_through) {
+            flush_evicted_pages(evicted_pages);
+        } else {
+            for (auto& e : evicted_pages) std::free(e.data);
+            evicted_pages.clear();
+        }
     }
 }
 
 void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
                                        const std::vector<uint64_t>& page_keys,
                                        const uint8_t* state, int64_t state_bytes) {
+    const int64_t actual_state_bytes = (state_bytes > 0 && state) ? state_bytes : 0;
+    const int64_t entry_bytes = (int64_t) page_keys.size() * (int64_t) sizeof(uint64_t) + actual_state_bytes;
     std::vector<std::pair<uint64_t, RamManifest>> evicted;
+    int64_t held_after = 0;
     {
         std::lock_guard<std::mutex> lk(manifest_mu_);
-        auto it = manifests_.find(key);
-        if (it != manifests_.end()) {
-            manifest_bytes_held_ -= (int64_t) (it->second.page_keys.size() * 8 + it->second.state.size());
-            it->second.pos_next = pos_next;
-            it->second.page_keys = page_keys;
-            if (state_bytes > 0 && state) it->second.state.assign(state, state + state_bytes);
-            else it->second.state.clear();
-            manifest_bytes_held_ += (int64_t) (page_keys.size() * 8 + state_bytes);
-            return;
-        }
-        RamManifest m;
-        m.pos_next = pos_next;
-        m.page_keys = page_keys;
-        if (state_bytes > 0 && state) m.state.assign(state, state + state_bytes);
-        m.seq = ++manifest_seq_;
-        manifest_bytes_held_ += (int64_t) (page_keys.size() * 8 + state_bytes);
-        manifests_.emplace(key, std::move(m));
-        manifest_lru_.push_back(key);
-        while (manifest_bytes_held_ > cfg_.host_budget_bytes && !manifest_lru_.empty()) {
-            const uint64_t old = manifest_lru_.front();
-            manifest_lru_.pop_front();
-            auto e = manifests_.find(old);
-            if (e != manifests_.end()) {
-                manifest_bytes_held_ -= (int64_t) (e->second.page_keys.size() * 8 + e->second.state.size());
-                if (disk_on_ && !cfg_.write_through) evicted.emplace_back(old, std::move(e->second));
-                manifests_.erase(e);
+        if (cfg_.host_budget_bytes > 0 && entry_bytes > cfg_.host_budget_bytes) {
+            auto it = manifests_.find(key);
+            if (it != manifests_.end()) {
+                manifest_bytes_held_ -= (int64_t) (it->second.page_keys.size() * 8 + it->second.state.size());
+                if (manifest_bytes_held_ < 0) manifest_bytes_held_ = 0;
+                manifests_.erase(it);
+                erase_from_deque(manifest_lru_, key);
             }
+            if (disk_on_ && !cfg_.write_through) {
+                RamManifest m;
+                m.pos_next = pos_next;
+                m.page_keys = page_keys;
+                if (actual_state_bytes > 0) m.state.assign(state, state + actual_state_bytes);
+                evicted.emplace_back(key, std::move(m));
+            }
+            held_after = manifest_bytes_held_;
+        } else {
+            auto it = manifests_.find(key);
+            if (it != manifests_.end()) {
+                manifest_bytes_held_ -= (int64_t) (it->second.page_keys.size() * 8 + it->second.state.size());
+                if (manifest_bytes_held_ < 0) manifest_bytes_held_ = 0;
+                it->second.pos_next = pos_next;
+                it->second.page_keys = page_keys;
+                if (actual_state_bytes > 0) it->second.state.assign(state, state + actual_state_bytes);
+                else it->second.state.clear();
+                it->second.seq = ++manifest_seq_;
+                manifest_bytes_held_ += entry_bytes;
+                erase_from_deque(manifest_lru_, key);
+                manifest_lru_.push_back(key);
+            } else {
+                RamManifest m;
+                m.pos_next = pos_next;
+                m.page_keys = page_keys;
+                if (actual_state_bytes > 0) m.state.assign(state, state + actual_state_bytes);
+                m.seq = ++manifest_seq_;
+                manifest_bytes_held_ += entry_bytes;
+                manifests_.emplace(key, std::move(m));
+                manifest_lru_.push_back(key);
+            }
+
+            // Linear ancestor supersession: keep at most kMaxKeptAncestors = 1 immediate (deepest)
+            // proper prefix ancestor in RAM; drop shallower ancestors without flushing them to disk.
+            struct AncRec { uint64_t key; size_t n_keys; };
+            std::vector<AncRec> ancestors;
+            for (const auto& kv : manifests_) {
+                if (kv.first == key) continue;
+                if (is_proper_prefix(kv.second.page_keys, page_keys)) {
+                    ancestors.push_back({kv.first, kv.second.page_keys.size()});
+                }
+            }
+            constexpr size_t kMaxKeptAncestors = 1;
+            if (ancestors.size() > kMaxKeptAncestors) {
+                std::sort(ancestors.begin(), ancestors.end(),
+                          [](const AncRec& a, const AncRec& b) { return a.n_keys < b.n_keys; });
+                const size_t n_drop = ancestors.size() - kMaxKeptAncestors;
+                for (size_t i = 0; i < n_drop; ++i) {
+                    const uint64_t ak = ancestors[i].key;
+                    auto ait = manifests_.find(ak);
+                    if (ait != manifests_.end()) {
+                        manifest_bytes_held_ -= (int64_t) (ait->second.page_keys.size() * 8 + ait->second.state.size());
+                        if (manifest_bytes_held_ < 0) manifest_bytes_held_ = 0;
+                        manifests_.erase(ait);
+                    }
+                    erase_from_deque(manifest_lru_, ak);
+                }
+            }
+
+            const size_t max_ram = (size_t) std::max<int64_t>(1, cfg_.max_ram_manifests);
+            const int64_t manifest_cap = cfg_.host_budget_bytes > 0
+                ? std::max<int64_t>(entry_bytes, cfg_.host_budget_bytes / 3)
+                : 0;
+            while (!manifest_lru_.empty() &&
+                   (manifests_.size() > max_ram ||
+                    (cfg_.host_budget_bytes > 0 && manifest_bytes_held_ > manifest_cap))) {
+                const uint64_t old = manifest_lru_.front();
+                manifest_lru_.pop_front();
+                if (old == key && manifests_.size() <= 1) {
+                    manifest_lru_.push_back(old);
+                    break;
+                }
+                auto e = manifests_.find(old);
+                if (e != manifests_.end()) {
+                    manifest_bytes_held_ -= (int64_t) (e->second.page_keys.size() * 8 + e->second.state.size());
+                    if (manifest_bytes_held_ < 0) manifest_bytes_held_ = 0;
+                    if (disk_on_ && !cfg_.write_through) evicted.emplace_back(old, std::move(e->second));
+                    manifests_.erase(e);
+                }
+            }
+            held_after = manifest_bytes_held_;
         }
     }
-    // M10-A3: flush RAM-evicted manifests (and any still-RAM-only pages they name) to park-disk outside manifest_mu_.
+
+    // M10-A3 + v0.3.6 S1: flush genuinely LRU-evicted manifests (and any still-RAM-only pages they reference)
+    // to --park disk outside manifest_mu_ before shrinking HostPagePool.
     if (!evicted.empty() && disk_on_ && !cfg_.write_through) {
         int64_t wrote = 0;
         for (const auto& kv : evicted) {
             const auto& m = kv.second;
-            for (size_t i = 0; i < m.page_keys.size(); ++i) {
-                const Hash64PageKey pk{ m.page_keys[i], (int32_t) (i % (size_t) n_qsa_) };
-                HostPagePool::Held h;
-                if (!host_.hold_page(pk, h) || !h.data) continue;
-                const int64_t before = census_.disk_write_bytes;
-                if (write_page_file(pk, h.data) && census_.disk_write_bytes > before) ++wrote;
-            }
             const int64_t before = census_.disk_write_bytes;
-            if (write_manifest_file(kv.first, m.pos_next, m.page_keys,
-                                    m.state.empty() ? nullptr : m.state.data(), (int64_t) m.state.size()) &&
+            if (write_manifest_file_internal(kv.first, m.pos_next, m.page_keys,
+                                             m.state.empty() ? nullptr : m.state.data(),
+                                             (int64_t) m.state.size(),
+                                             /*require_pages_on_disk=*/true) &&
                 census_.disk_write_bytes > before) {
                 ++wrote;
             }
         }
         if (wrote > 0) ++census_.spills_disk;
     }
+
+    // v0.3.6 S1: dynamically couple HostPagePool budget so host_.bytes_held() + manifest_bytes_held_ <= host_budget_bytes.
+    recouple_host_budget(held_after);
 }
 
 bool StateIOService::read_page_file(const std::string& path, uint64_t hash, int32_t layer, uint8_t* packed) {
@@ -1115,6 +1599,12 @@ bool StateIOService::read_manifest(const std::string& path, uint64_t expect_key,
     if (!ok) {
         ++census_.checksum_fails;
         std::remove(path.c_str());
+        if (disk_on_) {
+            std::lock_guard<std::mutex> lk(disk_mu_);
+            if (disk_ckpt_bytes_.count(expect_key)) {
+                disk_remove_ckpt_locked(expect_key, /*unlink_file=*/false, /*count_drop=*/false);
+            }
+        }
         return false;
     }
     pos_next = h.pos_next;
@@ -1243,6 +1733,7 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
                 if (census_.checksum_fails > cf_before) {
                     std::lock_guard<std::mutex> lk(disk_mu_);
                     disk_pages_.erase(k);
+                    disk_page_seq_.erase(k);
                     auto b = disk_page_bytes_.find(k);
                     if (b != disk_page_bytes_.end()) {
                         disk_bytes_held_ -= b->second;
@@ -1320,6 +1811,7 @@ bool StateIOService::fetch_packed_page(uint64_t hash, int32_t layer, uint8_t* ds
         if (census_.checksum_fails > cf_before) {
             std::lock_guard<std::mutex> lk(disk_mu_);
             disk_pages_.erase(k);
+            disk_page_seq_.erase(k);
             auto b = disk_page_bytes_.find(k);
             if (b != disk_page_bytes_.end()) {
                 disk_bytes_held_ -= b->second;
