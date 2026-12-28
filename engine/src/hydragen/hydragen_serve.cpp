@@ -118,6 +118,11 @@ int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_toke
                                    int n_decoders);
 // v0.4.0 M13-B Lane 2b: the prefill wave's SM-reserve row cap, same one-definition shape as the laws above.
 int64_t v2_pf_sm_reserve_cap_rows(int64_t chunk_rows, int sm_total, int sm_reserve, int n_decoders);
+// v0.4.0 M13 Lane 2c: the boot-time interleave slice WIDTH resolved from expert residency, same shape again.
+// open_expert_tier has already run when serve() asks, so the live slot count and the routed-expert total are
+// both known; the [m13 qasplit_interleave] unit grades the same definition the boot runs.
+int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set, int64_t prefill_chunk,
+                                           int64_t vram_expert_slots, int64_t total_routed_experts);
 }  // namespace hydragen
 
 namespace {
@@ -700,7 +705,8 @@ struct Slot {
     // server-side is ended, never held forever).
     bool co_hold = false, co_bcok = false, co_staged = false;
     double co_since = 0.0;
-    // v0.4.0 M13-A Lane 2: the interleave yield mark (HG_PREFILL_INTERLEAVE, default OFF).  The bulk pass sets it
+    // v0.4.0 M13-A Lane 2: the interleave yield mark (HG_PREFILL_INTERLEAVE, default ON since Lane 2c; =0 is the
+    // opt-out).  The bulk pass sets it
     // when an interleaved SLICE ended mid-prompt: the slot is admitted, it is mid-prompt, and it is back in the
     // bulk queue for the next slice, but it held the device for that slice and its remaining prompt belongs to a
     // bulk tick rather than to this window.  Every window-side guard below reads it the way co_hold reads a slot
@@ -945,7 +951,8 @@ struct Engine {
     int64_t basin_pool_kv_mib = 0;          // §380: whole-pool high-water at the same points (disclosure only)
     int64_t basin_pre_kv_mib = 0;           // the all-in-VRAM counterfactual at the same points (disclosure only)
     int64_t basin_copy_fail = 0;            // must stay 0; a spill that fails is disclosed, not hidden
-    // v0.4.0 M13-C Lane 2: event-gated deferred BasinKV spill reap (HG_BASINKV_ASYNC_SPILL, default OFF).
+    // v0.4.0 M13-C Lane 2: event-gated deferred BasinKV spill reap (HG_BASINKV_ASYNC_SPILL, default ON since
+    // Lane 2c; =0 is the opt-out).
     // Off, basin_spill_stream_ stays null, pending_basin_spills stays empty, and basin_spill executes the
     // shipped synchronous copy/publish/release path untouched.
     bool basin_async_spill = false;
@@ -983,15 +990,16 @@ struct Engine {
     bool live_census_dirty = false;
     int64_t live_census_emits = 0;
     // v0.4.0 M13-A Lane 2: the QaSplit time-share state - the bulk tenant's and the decode tenant's claim on one
-    // device (HG_PREFILL_INTERLEAVE, default OFF; the two companion keys are read here and nowhere else).  With the
-    // lever unset or =0 il_on is false: the bulk branch of the serve loop takes its shipped shape, no slice
+    // device (HG_PREFILL_INTERLEAVE, default ON since Lane 2c and =0 is the opt-out; the two companion keys are
+    // read here and nowhere else).  With the lever set =0 il_on is false: the bulk branch of the serve loop takes
+    // its shipped shape, no slice
     // arithmetic is ever computed, the two EWMA figures are never written, every counter below stays 0 and the
     // close line below never prints - the shipped prefill-a-whole-chunk-then-decode posture is byte-identical.
     // Read once at boot into these fields rather than per tick: the loop asks this question every window, and an
     // getenv on the decode side of a 57 ms window is a host cost the lever exists to remove elsewhere.
-    bool il_on = false;                  // HG_PREFILL_INTERLEAVE
+    bool il_on = false;                  // HG_PREFILL_INTERLEAVE (default ON; serve() resolves it)
     double il_smin = 0.25;               // HG_QASPLIT_SMIN: the decode tenant's floor share of device time
-    int64_t il_slice_tokens = 1536;      // HG_INTERLEAVE_CHUNK_TOKENS: the requested slice width, in rows
+    int64_t il_slice_tokens = 1536;      // HG_INTERLEAVE_CHUNK_TOKENS: resolved at boot by the residency law
     int pf_sm_reserve = 0;               // HG_PF_SM_RESERVE: SMs held back from a prefill wave (0 = off)
     int device_sms = 0;                  // cudaDevAttrMultiProcessorCount, queried only when pf_sm_reserve > 0
     double il_ewma_dec_ms = 0.0;         // the decode tenant's measured window EWMA (0 = never measured)
@@ -1271,6 +1279,26 @@ int count_decoding_slots(Engine& E) {
     for (const Slot& s : E.slots)
         if (s.active && !s.co_hold && s.pos >= s.prompt_tokens && s.pos < (int64_t) s.toks.size()) ++n;
     return n;
+}
+
+// v0.4.0 M13 Lane 2c: every VRAM headroom question serve asks goes through here, and the question it asks is
+// one the async spill made possible.  With HG_BASINKV_ASYNC_SPILL now default ON, a D2H spill batch can be
+// sitting in flight with its VRAM source pages still held alive by the pending batch (they are released only in
+// reap_basin_spills), so `free_bytes` reads tighter than the engine actually is.  CompositionHook's answer is a
+// hard refusal, and the Phase 2 A/B caught what that costs: with 52.5 MiB of deferred pages in flight across a
+// turn boundary, the elastic tier read the tight figure, shrank the ExpertCache from 3,829 slots to 3,746, and
+// the FP reduction order of every later layer moved with it - a greedy run's output changed with no lever
+// turned.  So: if a spill batch is pending AND the card is genuinely under the ask, retire the pending batches
+// synchronously first, then ask.  The overlap the async spill buys is untouched whenever VRAM is ample, because
+// the reap is inside a `free < need` guard and behind a non-empty-queue guard; the only cost is a wait on a
+// copy that was going to be waited on anyway.
+bool serve_ensure_vram_headroom(Engine& E, int64_t need_bytes, std::string& gerr) {
+    if (!E.pending_basin_spills.empty()) {
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && (int64_t) fb < need_bytes)
+            reap_basin_spills(E, true);
+    }
+    return E.hook.ensure_vram_headroom(need_bytes, gerr);
 }
 
 // Spill this slot's oldest sealed pages.  Returns the number of logical pages moved; 0 means nothing moved and
@@ -1744,7 +1772,7 @@ static int reclaim_kv_on_pressure(Engine& E, Slot* active_slot, int stage) {
         if (!E.hook.tier_released() && vram_guard()) {
             std::string gerr;
             const int64_t before = E.mc.experts().valid() ? E.mc.experts().mapped_bytes() : 0;
-            const bool ok = E.hook.ensure_vram_headroom(128ll << 20, gerr);
+            const bool ok = serve_ensure_vram_headroom(E, 128ll << 20, gerr);
             pp_refresh_b(E);
             const int64_t after = E.mc.experts().valid() ? E.mc.experts().mapped_bytes() : 0;
             return (ok && after < before) ? 1 : 0;
@@ -2667,7 +2695,7 @@ bool state_io_adopt(Engine& E, Slot& r) {
                 // back whole segments, then the KV pool re-reads its mapping - the shipped three-step order.
                 ck_drain_res(E, "sio-hybrid-restore");
                 std::string gerr;
-                if (E.hook.ensure_vram_headroom(target_free, gerr)) {
+                if (serve_ensure_vram_headroom(E, target_free, gerr)) {
                     pp_refresh_b(E);
                     reclaimed = true;
                     if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) return false;
@@ -3678,7 +3706,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     if (vram_guard()) {
         std::string gerr;
         ck_drain_res(E, "admission");   // §336-C2 (3): the guard retires tier segments; a batch writing them lands first
-        if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
+        if (!serve_ensure_vram_headroom(E, 512ll << 20, gerr))
             std::fprintf(stderr, "v2 vram guard (§336-A): admission shrink failed: %s\n", gerr.c_str());
         pp_refresh_b(E);   // §351 refresh point (c)
     }
@@ -3732,7 +3760,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }
         if (vram_guard()) {
             std::string gerr;
-            if (!E.hook.ensure_vram_headroom(hydragen::V2GdnScratch::kBindRetryHeadroomBytes, gerr))
+            if (!serve_ensure_vram_headroom(E, hydragen::V2GdnScratch::kBindRetryHeadroomBytes, gerr))
                 std::fprintf(stderr, "v2 vram guard (bind-retry): shrink failed: %s\n", gerr.c_str());
             pp_refresh_b(E);
         }
@@ -3966,7 +3994,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
             const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
             const int64_t kv_need = std::max<int64_t>(0,
                 std::min<int64_t>(want_open, need + rem) * E.geo.bytes_per_token_all_layers() - pool_free);
-            if (!E.hook.ensure_vram_headroom((512ll << 20) + kv_need, gerr))
+            if (!serve_ensure_vram_headroom(E, (512ll << 20) + kv_need, gerr))
                 std::fprintf(stderr, "v2 vram guard (bulk slot wave): shrink failed: %s\n", gerr.c_str());
             pp_refresh_b(E);   // §351 refresh point (c)
         }
@@ -4678,7 +4706,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_to
         const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
         const int64_t kv_need =
             std::max<int64_t>(0, total_need * E.geo.bytes_per_token_all_layers() - pool_free);
-        if (!E.hook.ensure_vram_headroom((512ll << 20) + kv_need, gerr))
+        if (!serve_ensure_vram_headroom(E, (512ll << 20) + kv_need, gerr))
             std::fprintf(stderr, "v2 vram guard (coalesce wave): shrink failed: %s\n", gerr.c_str());
         pp_refresh_b(E);   // §351 refresh point (c)
     }
@@ -6696,9 +6724,13 @@ int main(int argc, char** argv) {
         // `false` exactly as before.
         if (!E.basin.open(E.geo, bhost_bytes, E.err, E.basin_dedup || basin_ckpt_on()))
             { std::fprintf(stderr, "ERR basinkv open: %s\n", E.err.c_str()); return 3; }
-        // v0.4.0 M13-C Lane 2: optional least-priority non-blocking stream for deferred BasinKV D2H spills.
-        // Default OFF; off, no stream or event is allocated and basin_spill stays synchronous.
-        E.basin_async_spill = hg_env_bool("HG_BASINKV_ASYNC_SPILL", false);
+        // v0.4.0 M13-C Lane 2, shipped by Lane 2c: the least-priority non-blocking stream for deferred BasinKV
+        // D2H spills is now the shipped posture (HG_BASINKV_ASYNC_SPILL=0 is the opt-out).  The Phase 2 A/B
+        // priced it at nothing measurable: solo 16K cold TTFT 7.890 s against the 7.905 s baseline, and a
+        // byte-for-byte identical spill census (3 streams / 767 pages / 629.2 MiB D2H, copy_fails 0, leaks 0),
+        // with the fresh-boot restore returning the same continuation tokens in both postures.  Off, no stream
+        // or event is allocated and basin_spill stays synchronous - the pre-M13 path.
+        E.basin_async_spill = hg_env_bool("HG_BASINKV_ASYNC_SPILL", true);
         if (E.basin_on && E.basin_async_spill) {
             int least_prio = 0, greatest_prio = 0;
             if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess) {
@@ -6970,11 +7002,25 @@ int main(int argc, char** argv) {
     // probe certified.
     E.pingpong = hg_pingpong_on();
     E.pp_min_t = (int) std::max<int64_t>(2, hg_pingpong_min_t());
-    // v0.4.0 M13-A Lane 2: QaSplit interleave levers (all default OFF / shipped defaults).  Read once at boot
-    // into Engine state so the main loop never queries the environment on the decode side of a window.
-    E.il_on = hg_env_bool("HG_PREFILL_INTERLEAVE", false);
+    // v0.4.0 M13-A Lane 2, shipped by Lane 2c: the QaSplit interleave lever is default ON (HG_PREFILL_INTERLEAVE=0
+    // is the opt-out) and its slice WIDTH is resolved rather than configured.  Both are read once at boot into
+    // Engine state so the main loop never queries the environment on the decode side of a window, and
+    // HG_QASPLIT_SMIN keeps its shipped 0.25 floor.  HG_INTERLEAVE_CHUNK_TOKENS now means `auto` unless an
+    // operator sets a positive integer: unset, empty, "auto"/"AUTO" or any value <= 0 all resolve through
+    // v2_resolve_interleave_slice_tokens, which hands 1,536-token sub-chunks to a dense model or to a MoE whose
+    // routed experts are >= 85% VRAM-resident, and the whole prefill_chunk to a host-streaming MoE - where a fine
+    // slice re-prices the cold-expert PCIe sweep once per slice (+114% H2D per prefill token, measured).  A
+    // positive N stays a hard operator override.  open_expert_tier has already run, so both residency figures
+    // below are the live ones.
+    E.il_on = hg_env_bool("HG_PREFILL_INTERLEAVE", true);
     E.il_smin = hg_env_f64("HG_QASPLIT_SMIN", 0.25);
-    E.il_slice_tokens = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 1536);
+    {
+        const int64_t il_env_slice = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0);
+        const auto& il_geo = E.mc.runtime_geometry();
+        E.il_slice_tokens = hydragen::v2_resolve_interleave_slice_tokens(
+            il_env_slice, il_env_slice > 0, E.o.prefill_chunk, E.mc.expert_slots_live(),
+            (int64_t) il_geo.n_layers * (int64_t) il_geo.n_expert);
+    }
     // M13-B Lane 2b: wire HG_PF_SM_RESERVE (default 0 = off).  Off costs nothing: the SM-count attribute is
     // queried only when the lever is set, so the shipped posture issues zero extra CUDA calls.
     E.pf_sm_reserve = (int) hg_env_i64("HG_PF_SM_RESERVE", 0);
@@ -7314,7 +7360,8 @@ int main(int argc, char** argv) {
                     if (r.co_hold || r.co_staged) any_co = true;
                 }
             }
-            // v0.4.0 M13-A Lane 2: QaSplit interleave gate (HG_PREFILL_INTERLEAVE, default OFF).  When armed and
+            // v0.4.0 M13-A Lane 2: QaSplit interleave gate (HG_PREFILL_INTERLEAVE, default ON since Lane 2c).
+            // When armed and
             // at least one non-held active slot is already decoding, sort pending bulk slots ascending by remaining
             // prompt tokens (SRPT, tie-break by slot id) and consult v2_qasplit_should_decode.  With E.il_on false
             // nothing below runs and the shipped bulk branch executes verbatim.
@@ -7455,7 +7502,7 @@ int main(int argc, char** argv) {
         // cudaMemGetInfo fast path whenever the card already has the headroom (all of C1: 815 MiB free).
         if (vram_guard()) {
             std::string gerr;
-            if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
+            if (!serve_ensure_vram_headroom(E, 512ll << 20, gerr))
                 std::fprintf(stderr, "v2 vram guard (§336-A): window shrink failed: %s\n", gerr.c_str());
             pp_refresh_b(E);   // §351 refresh point (c)
         }

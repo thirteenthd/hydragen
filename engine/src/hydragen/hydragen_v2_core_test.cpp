@@ -97,6 +97,9 @@ bool v2_qasplit_should_decode(int n_decoders, int n_prefillers, double ewma_deco
                               double s_min, bool just_ran_bulk);                                       // v0.4.0 M13-A
 int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_tokens, int64_t page_tokens,
                                    int n_decoders);                                                   // v0.4.0 M13-A
+int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set, int64_t prefill_chunk,
+                                          int64_t vram_expert_slots,
+                                          int64_t total_routed_experts);                 // v0.4.0 M13 Lane 2c
 int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
 bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base,
                                int64_t& pre_last, bool& feed_dirty, std::vector<int32_t>& transcript);
@@ -2606,7 +2609,7 @@ static void test_basin_kv() {
         CHECK(b.copy_page_from_kv(kv, pages.data(), h, nullptr, err), "copy_page_from_kv: %s", err.c_str());
         for (int64_t q = 0; q < Q; ++q)
             for (int c = 0; c < kCompCount; ++c) {
-                const uint8_t* base = (const uint8_t*) b.dev_base((int) q, (KvComp) c);
+                const uint8_t* base = (const uint8_t*) b.host_base((int) q, (KvComp) c);
                 CHECK(base != nullptr, "layer %lld comp %d has a host view", (long long) q, c);
                 if (!base) continue;
                 const uint8_t* at = base + (int64_t) h * geo.comp_stride[c];
@@ -2630,7 +2633,7 @@ static void test_basin_kv() {
         {
             // Paint a sentinel over the layer-3 slot first, so "skipped" is proven rather than assumed: fresh
             // pinned memory is not guaranteed to be zero, and a zero read would prove nothing.
-            uint8_t* at = (uint8_t*) b.dev_base(3, kCompK) + (size_t) h2 * geo.comp_stride[kCompK];
+            uint8_t* at = (uint8_t*) b.host_base(3, kCompK) + (size_t) h2 * geo.comp_stride[kCompK];
             for (int64_t i = 0; i < geo.comp_stride[kCompK]; ++i) at[(size_t) i] = (uint8_t) 0xA5;
         }
         CHECK(b.copy_page_from_kv(kv, part.data(), h2, nullptr, err), "a partially mapped page copies: %s",
@@ -2640,7 +2643,7 @@ static void test_basin_kv() {
               "the census counts only what moved: pages %lld bytes %lld in_use %lld",
               (long long) c3.pages_spilled, (long long) c3.bytes_d2h, (long long) c3.in_use);
         {
-            const uint8_t* at = (const uint8_t*) b.dev_base(3, kCompK) + (size_t) h2 * geo.comp_stride[kCompK];
+            const uint8_t* at = (const uint8_t*) b.host_base(3, kCompK) + (size_t) h2 * geo.comp_stride[kCompK];
             bool kept = true;
             for (int64_t i = 0; i < geo.comp_stride[kCompK]; ++i)
                 if (at[(size_t) i] != (uint8_t) 0xA5) { kept = false; break; }
@@ -2759,7 +2762,7 @@ static void test_m9b_basin_dedup() {
             bool same = true;
             for (int64_t q = 0; q < Q && same; ++q)
                 for (int c = 0; c < kCompCount && same; ++c) {
-                    const uint8_t* at = (const uint8_t*) b.dev_base((int) q, (KvComp) c)
+                    const uint8_t* at = (const uint8_t*) b.host_base((int) q, (KvComp) c)
                                         + (size_t) h1 * geo.comp_stride[c];
                     for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
                         if (at[(size_t) i] != pat[(size_t) q][(size_t) c][(size_t) i]) { same = false; break; }
@@ -5053,6 +5056,46 @@ static void test_m13_qasplit_interleave() {
     CHECK(no_widen, "no chunk 256..7168 is ever widened by a slice width");
     OK("v2_interleave_slice_tokens: untouched postures, the 256-row floor, the chunk ceiling, page rounding DOWN, "
        "the one-page-block floor, no widening");
+
+    // (e) v0.4.0 M13 Lane 2c: the boot-time WIDTH law, which is residency-aware.  The shipped default is no
+    // longer a constant.  An explicit operator width passes through untouched; a dense model (no routed
+    // experts at all) and a MoE with >= 85% of its routed experts VRAM-resident get the fine 1,536-token
+    // sub-chunk, where the slice costs pure compute; a host-streaming MoE gets the whole prefill chunk,
+    // because on that class a fine slice re-prices the cold-expert PCIe sweep once per slice.  The 4032/24576
+    // pin is the measured boot (16.4% resident, +114% H2D per prefill token when it sliced at 1536); 84/100
+    // and 85/100 are the two sides of the boundary.
+    CHECK(v2_resolve_interleave_slice_tokens(2048, true, 7168, 0, 24576) == 2048,
+          "an explicit HG_INTERLEAVE_CHUNK_TOKENS overrides the residency law");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 0, 0) == 1536,
+          "a dense model (no routed experts) resolves to the fine sub-chunk");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, -1, 0) == 1536,
+          "a dense model with an unknown slot count still resolves to the fine sub-chunk");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 85, 100) == 1536,
+          "85/100 resident is on the fine side of the law");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 10240, 10240) == 1536,
+          "a fully resident MoE resolves to the fine sub-chunk");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 84, 100) == 7168,
+          "84/100 resident crosses to chunk-boundary slicing");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 4032, 24576) == 7168,
+          "the measured host-streaming boot (16.4% resident) resolves to the whole chunk");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 0, 4032, 24576) == 7168,
+          "an unset prefill chunk falls back to the shipped 7168 before the residency law");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 8192, 4032, 24576) == 8192,
+          "a configured 8192-token chunk slices at 8192 on a host-streaming MoE");
+    CHECK(v2_resolve_interleave_slice_tokens(1536, false, 7168, 4032, 24576) == 7168,
+          "the old 1536 constant is NOT an override: an unset or auto key still resolves by residency");
+    bool resolve_ok = true;
+    for (int64_t routed = 1; routed <= 400; ++routed) {
+        if (v2_resolve_interleave_slice_tokens(0, false, 7168, routed, routed) != 1536) resolve_ok = false;
+        if (v2_resolve_interleave_slice_tokens(0, false, 7168, 0, routed) != 7168) resolve_ok = false;
+        for (int64_t slots = 0; slots <= routed; ++slots) {
+            const int64_t want = slots * 100 >= routed * 85 ? 1536 : 7168;
+            if (v2_resolve_interleave_slice_tokens(0, false, 7168, slots, routed) != want) resolve_ok = false;
+        }
+    }
+    CHECK(resolve_ok, "the residency boundary is exactly slots*100 >= routed*85 across routed 1..400");
+    OK("v2_resolve_interleave_slice_tokens: explicit override, dense, >= 85% residency, host-streaming MoE, "
+       "the unset key is not an override, and the boundary is exact");
 }
 
 // v0.3.0 M10-A1: RuntimeGeometry + IModelArchAdapter plumbing (has_indexer == false, StreamStateSpec::total == 0)

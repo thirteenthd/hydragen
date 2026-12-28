@@ -529,6 +529,29 @@ int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_toke
     return want;
 }
 
+// v0.4.0 M13 Lane 2c: what width the boot should ASK that per-tick clamp for, resolved from the model's own
+// expert residency instead of from a constant.  The Phase 2 A/B settled why this cannot be one number: on a
+// host-streaming MoE - 4,032 of 24,576 routed expert slots resident here, 16.4% - one 1,536-token slice draws
+// 1,536 x top-8 = 12,288 expert selections per layer, which touches essentially every cold expert
+// (1 - (511/512)^12288 ~ 100%) and so pays the full PCIe cold-expert sweep once PER SLICE.  Measured on the
+// frozen binary: 24 bulk chunks at 7.61 MB of H2D per prefill token against 48-54 chunks at 14.46-16.30
+// MB/token, +114% PCIe amplification, and a slower prefill than the posture that never sliced.  A dense model
+// (no routed experts at all) and a MoE whose routed experts are essentially all in VRAM (>= 85% resident) pay
+// no such sweep; there the fine 1,536-token width is pure compute and buys the tightest decode windows.
+// So the law is residency-aware: an explicit operator width wins; else dense or >= 85% resident slices fine,
+// and a host-streaming MoE slices at the chunk boundary, which still opens a QaSplit decode window between
+// every prefill_chunk and amplifies PCIe by exactly nothing.  Pure CPU, no environment read - the serve boot
+// resolves it once and the [m13 qasplit_interleave] unit grades this same definition.
+int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set, int64_t prefill_chunk,
+                                           int64_t vram_expert_slots, int64_t total_routed_experts) {
+    if (env_set && env_slice_tokens > 0) return env_slice_tokens;   // an explicit HG_INTERLEAVE_CHUNK_TOKENS wins
+    const int64_t chunk = prefill_chunk > 0 ? prefill_chunk : 7168; // the shipped chunk, if none was configured
+    if (total_routed_experts <= 0) return 1536;                     // dense: there is no expert sweep to amplify
+    if (vram_expert_slots >= 0 && vram_expert_slots * 100 >= total_routed_experts * 85)
+        return 1536;                                                // >= 85% resident: sub-chunk slicing is free
+    return chunk;                                                   // host-streaming MoE: chunk-boundary slicing
+}
+
 /// v0.2.1 F5: stage one QSA layer's BasinKV host-spilled pages into an existing idle VRAM scratch region
 /// (0 extra cudaMalloc) and build a remapped granule page_table into a caller-owned PINNED host slice
 /// `pinned_pt_host[0..n_granules-1]` for genuinely non-blocking cudaMemcpyAsync.

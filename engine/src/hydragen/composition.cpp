@@ -217,12 +217,17 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     std::fprintf(stderr, "hydragen v2 composition: 336-C2 switches - SKIP_PROMPT_LOGITS %d BULK_TAIL %d "
                          "RES_ASYNC %d (0 = the dc5b2a0e path)\n",
                  (int) skip_prompt_logits_, (int) bulk_tail_, (int) res_async_);
-    // v0.4.0 M13-B: the stream-priority tier, read once here for the same reason (rule #4402).  Default OFF,
-    // and the range is queried ONLY when the lever is on, so the shipped posture issues no extra CUDA call
-    // and the serve log keeps every line above byte-for-byte (the parity driver diffs these lines).  It parses
-    // through hg_env_bool - the same parser WideBatchExecutor::open() uses for the same name - not through this
-    // file's env_on, so one spelling of the lever cannot arm one half of the feature and not the other.
-    stream_prio_ = hg_env_bool("HG_DECODE_STREAM_PRIO", false);
+    // v0.4.0 M13-B: the stream-priority tier, read once here for the same reason (rule #4402).  Lane 2c ships it
+    // ON - HG_DECODE_STREAM_PRIO=0 is the opt-out - because the Phase 2 A/B measured what the default-off
+    // posture costs a live decode tenant: a 7.5-7.8 s worst-case inter-token stall when a cold 16K prefill lands
+    // on 1-4 streaming decoders, against 0.47-1.85 s once the decode streams hold the greatest stream priority.
+    // The range query still runs ONLY when the lever is on, so the opt-out posture issues no extra CUDA call and
+    // keeps the pre-M13 log lines byte-for-byte; with the lever on, the shipped log gains the one line below and
+    // the parity harness must clear the key from the ambient shell rather than assume a compiled-in default.
+    // It parses through hg_env_bool - the same parser WideBatchExecutor::open() uses for the same name - not
+    // through this file's env_on, so one spelling of the lever cannot arm one half of the feature and not the
+    // other.
+    stream_prio_ = hg_env_bool("HG_DECODE_STREAM_PRIO", true);
     if (stream_prio_) {
         int least = 0, greatest = 0;
         if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) {

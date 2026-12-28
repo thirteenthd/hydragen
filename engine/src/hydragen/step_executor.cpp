@@ -77,12 +77,13 @@ bool WideBatchExecutor::open(int n_layers, std::vector<LayerHook*> hooks, std::s
     for (auto* h : hooks) if (!h) { err = "WideBatchExecutor::open: null layer hook"; return false; }
     n_layers_ = n_layers;
     hooks_ = std::move(hooks);
-    // v0.4.0 M13-B HG_DECODE_STREAM_PRIO (default OFF): the lever is read ONCE here, never in `run()`.  With
+    // v0.4.0 M13-B HG_DECODE_STREAM_PRIO (default ON since Lane 2c; =0 is the opt-out): the lever is read ONCE
+    // here, never in `run()`.  With
     // it on, both decode streams take the device's greatest stream priority and the captured graph replays on
     // `cap_` (which `stream()` returns, so serve-ordered work and the graph stay on one stream).  Off, the
     // short-circuit above issues no CUDA call at all and the two shipped creates below run unchanged.
     int least_prio = 0, greatest_prio = 0;
-    decode_prio_ = hg_env_bool("HG_DECODE_STREAM_PRIO", false) &&
+    decode_prio_ = hg_env_bool("HG_DECODE_STREAM_PRIO", true) &&
                    (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess);
     (void) least_prio;                       // M13-B: only the greatest tier is taken here; MSVC C4189
     if (decode_prio_) {

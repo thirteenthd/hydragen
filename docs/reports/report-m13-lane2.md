@@ -116,3 +116,76 @@ This closes the "Error-slot picker" leftover above.
 - One finding deliberately **not** changed in this lane (out of fence, pre-v0.4.0 code): `hydragen_v2_core_test.cpp`
   has four other CPU dereferences of `b.dev_base(...)` at lines 2609, 2633, 2643 and 2762 — the same WDDM/non-UVA
   hazard in v0.3.x-era BasinKV arms. They pass under Linux UVA. Flagged for adjudication, not silently widened.
+
+## Lane 2c addendum — Phase 2 adjudication: shipped defaults flipped, residency-aware slice width
+
+Phase 2 ran the four levers on a host-streaming MoE (512 routed experts per layer, `top-8`, an expert tier that
+holds 4,032 of 24,576 routed expert slots on a 12 GB card) with 2 and 4 active decoders plus cold 16K and 32K
+arrivals, and on a sequential `C=1` greedy replay boot. Two facts came back and both are now law in the source.
+
+**1. Slice width is a residency question, not a constant.** The prefill census in the A/B table prices the PCIe
+traffic per prefill token directly:
+
+| Arm | Levers | bulk chunks | prefill tok/s | H2D MiB | MB / prefill token |
+|---|---|---|---|---|---|
+| 0 | all four OFF | 24 | 2,309.4 | 951,132 | 7.61 |
+| 1/2/4 | interleave at 1,536 (+prio, +async spill) | 48-54 | 1,370-1,494 | 1.90-2.13 M | 14.46-16.30 |
+| 3 | interleave at 1,536 + `HG_PF_SM_RESERVE=16` | 70 | 1,076.7 | 2.31 M | 21.09 |
+
+Slicing at 1,536 tokens **doubled** the PCIe H2D bytes per prefill token (+114%), and the SM-reserve cap tripled
+the chunk count on top of that (+177%). The mechanism is coupon collection: `1,536 x 8 = 12,288` token-expert
+draws per layer against 512 experts cover `1 - (511/512)^12288 ~= 100%` of the routed set, so every slice pays the
+whole cold-expert sweep again instead of amortising it across a chunk. On this class of model the fine slice is
+strictly worse than the chunk; on a dense model, or a MoE whose routed experts are essentially all resident, the
+fine slice costs pure compute and is the right width. `HG_PF_SM_RESERVE` therefore stays OFF by default.
+
+`bulk_prefill.cpp` now carries the resolution law next to the width law:
+
+```cpp
+int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set, int64_t prefill_chunk,
+                                           int64_t vram_expert_slots, int64_t total_routed_experts);
+```
+
+An explicit operator width wins. Otherwise a dense model (no routed experts) or a MoE with
+`vram_expert_slots * 100 >= total_routed_experts * 85` gets the 1,536-token sub-chunk, and a host-streaming MoE
+gets the whole `prefill_chunk` — decode windows between chunks, `0%` H2D amplification. `serve()` calls it once at
+boot, after the expert tier is open, from `E.mc.expert_slots_live()` and
+`runtime_geometry().n_layers * n_expert`; `HG_INTERLEAVE_CHUNK_TOKENS` unset, empty, `auto`, or `<= 0` all mean
+"resolve it", which is why the boot no longer passes `1536` as the parse default — that constant would have been
+indistinguishable from an operator override.
+
+**2. An in-flight async spill makes the card look tighter than it is.** The sequential greedy replay was
+byte-reproducible across `HG_BASINKV_ASYNC_SPILL=0` and `=1` in one run and diverged in a later one with the same
+levers and `interleave slices=0`. The difference was 52.5 MiB of deferred KV pages still held by
+`pending_basin_spills` at the moment a VRAM headroom question was asked (`peak_vram_kv_mib 263.0` vs `210.0`):
+the elastic tier read that figure, shrank the expert cache from 3,829 slots to 3,746, and the VRAM-hit versus
+host-copy reduction order of every later layer moved with it. `serve_ensure_vram_headroom()` now sits in front of
+every headroom probe in `hydragen_serve.cpp` (7 call sites, and the hook itself is no longer reachable from the
+request path): if a spill batch is pending **and** the card really is under the ask, the batch is reaped first.
+When VRAM is ample the path is exactly the shipped zero-sync one.
+
+**Shipped posture after this lane:**
+
+| Lever | Before | Now | Opt-out |
+|---|---|---|---|
+| `HG_PREFILL_INTERLEAVE` | OFF | **ON** | `=0` |
+| `HG_DECODE_STREAM_PRIO` | OFF | **ON** (both tiers) | `=0` |
+| `HG_BASINKV_ASYNC_SPILL` | OFF | **ON** | `=0` |
+| `HG_INTERLEAVE_CHUNK_TOKENS` | `1536` | **`auto`** (residency law) | any positive integer |
+| `HG_QASPLIT_SMIN` | `0.25` | `0.25` | — |
+| `HG_PF_SM_RESERVE` | `0` | **`0`** (OFF) | positive integer |
+
+`hg_env_bool` treats any *set* value whose first character is not `0` as ON, so every `=0` opt-out above still
+works after the flip; the contract arm pins the flipped parse defaults and keeps the assertion that `serve` never
+re-reads `HG_DECODE_STREAM_PRIO`.
+
+**WDDM cleanup closed:** the four v0.3.x-era BasinKV arms flagged above (`hydragen_v2_core_test.cpp` 2609, 2633,
+2643, 2762) now read `b.host_base(...)`. The two remaining `dev_base` uses in that file are null checks, which are
+legal on any driver. A new contract arm fails if a CPU-side cast of `b.dev_base(` reappears.
+
+**Contract arms added to `engine/serve/test_v040_m13_interleave.py`:** `test_shipped_lever_defaults` (replaces the
+Phase 1 default-OFF arm), `test_residency_aware_slice_law_wired`,
+`test_vram_headroom_slow_path_reaps_pending_spills`,
+`test_basin_unit_never_dereferences_a_device_view_on_the_cpu`; the CJK scan now also covers `composition.cpp` and
+`step_executor.cpp`. 13/13 arms pass on the Windows worktree.
+

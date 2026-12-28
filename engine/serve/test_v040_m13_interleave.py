@@ -1,8 +1,10 @@
-"""Phase 1 structural and contract tests for v0.4.0 M13 Lane 2 (compile-PENDING C++ arms).
+"""Structural and contract tests for v0.4.0 M13 Lane 2 / Lane 2c (compile-PENDING C++ arms).
 
-Because C++/CUDA builds are held on the Windows worktree, these checks pin the
-default-OFF posture, multi-stream ordering guards, reap call sites, tap reuse
-lifetime, and pure-law wiring in source form without compiling.
+Because C++/CUDA builds are held on the Windows worktree, these checks pin the shipped
+posture (QaSplit interleave ON, async BasinKV spill ON, decode stream priority ON, SM
+reserve OFF, slice width RESOLVED from expert residency rather than a constant), the
+multi-stream ordering guards, reap call sites, tap reuse lifetime, and pure-law wiring in
+source form without compiling.
 """
 
 from __future__ import annotations
@@ -15,6 +17,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SERVE_CPP = REPO_ROOT / "engine" / "src" / "hydragen" / "hydragen_serve.cpp"
 BULK_CPP = REPO_ROOT / "engine" / "src" / "hydragen" / "bulk_prefill.cpp"
 TEST_CPP = REPO_ROOT / "engine" / "src" / "hydragen" / "hydragen_v2_core_test.cpp"
+COMPOSITION_CPP = REPO_ROOT / "engine" / "src" / "hydragen" / "composition.cpp"
+STEP_EXECUTOR_CPP = REPO_ROOT / "engine" / "src" / "hydragen" / "step_executor.cpp"
 
 
 def _read(path: pathlib.Path) -> str:
@@ -46,12 +50,28 @@ class TestM13Lane2Contracts(unittest.TestCase):
         cls.serve = _read(SERVE_CPP)
         cls.bulk = _read(BULK_CPP)
         cls.core_test = _read(TEST_CPP)
+        cls.composition = _read(COMPOSITION_CPP)
+        cls.step_executor = _read(STEP_EXECUTOR_CPP)
 
-    def test_all_new_levers_default_off_or_shipped_default(self) -> None:
-        self.assertIn('hg_env_bool("HG_PREFILL_INTERLEAVE", false)', self.serve)
+    def test_shipped_lever_defaults(self) -> None:
+        # Phase 2 adjudication: the three levers that were default-OFF in Lane 2 ship ON, HG_QASPLIT_SMIN
+        # keeps its 0.25 floor, HG_PF_SM_RESERVE stays OFF, and HG_INTERLEAVE_CHUNK_TOKENS no longer carries
+        # a constant default at all - an unset key means `auto` and the residency law resolves the width.
+        # hg_env_bool treats any SET value whose first character is not '0' as ON, so "=0" stays the opt-out
+        # for every lever below; that parser, not this test, is what keeps the escape hatch honest.
+        self.assertIn('hg_env_bool("HG_PREFILL_INTERLEAVE", true)', self.serve)
         self.assertIn('hg_env_f64("HG_QASPLIT_SMIN", 0.25)', self.serve)
-        self.assertIn('hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 1536)', self.serve)
-        self.assertIn('hg_env_bool("HG_BASINKV_ASYNC_SPILL", false)', self.serve)
+        self.assertIn('hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0)', self.serve)
+        self.assertIn('hg_env_bool("HG_BASINKV_ASYNC_SPILL", true)', self.serve)
+        self.assertIn('hg_env_i64("HG_PF_SM_RESERVE", 0)', self.serve)
+        self.assertNotIn('hg_env_bool("HG_PREFILL_INTERLEAVE", false)', self.serve)
+        self.assertNotIn('hg_env_bool("HG_BASINKV_ASYNC_SPILL", false)', self.serve)
+        self.assertNotIn('hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 1536)', self.serve)
+        # The stream-priority tier is read in exactly the two places that own a decode stream, both ON.
+        self.assertIn('hg_env_bool("HG_DECODE_STREAM_PRIO", true)', self.composition)
+        self.assertIn('hg_env_bool("HG_DECODE_STREAM_PRIO", true)', self.step_executor)
+        self.assertNotIn('hg_env_bool("HG_DECODE_STREAM_PRIO", false)', self.composition)
+        self.assertNotIn('hg_env_bool("HG_DECODE_STREAM_PRIO", false)', self.step_executor)
 
     def test_serve_never_rereads_decode_stream_prio_env(self) -> None:
         # Must ask E.ex.decode_prio_active(), never re-read HG_DECODE_STREAM_PRIO.
@@ -243,6 +263,51 @@ class TestM13Lane2Contracts(unittest.TestCase):
         run_win = _extract_function(self.serve, "bool run_window(Engine& E)")
         self.assertIn("if (!s.active || s.co_hold || s.bulk_yielded) continue;", run_win)
 
+    def test_residency_aware_slice_law_wired(self) -> None:
+        # Lane 2c: the interleave slice WIDTH is resolved from expert residency at boot, through one
+        # definition that serve, the bulk TU and the unit all see.
+        self.assertIn("int64_t v2_resolve_interleave_slice_tokens(", self.bulk)
+        self.assertIn("int64_t v2_resolve_interleave_slice_tokens(", self.serve)
+        self.assertIn("int64_t v2_resolve_interleave_slice_tokens(", self.core_test)
+        law = _extract_function(self.bulk, "int64_t v2_resolve_interleave_slice_tokens(")
+        self.assertIn("if (env_set && env_slice_tokens > 0) return env_slice_tokens;", law)
+        self.assertIn("if (total_routed_experts <= 0) return 1536;", law)
+        self.assertIn("vram_expert_slots * 100 >= total_routed_experts * 85", law)
+        self.assertIn("return chunk;", law)
+        # serve() asks once, only after the expert tier is open, and feeds it live residency.
+        self.assertIn('const int64_t il_env_slice = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0);', self.serve)
+        self.assertIn("E.mc.expert_slots_live(),", self.serve)
+        self.assertIn("(int64_t) il_geo.n_layers * (int64_t) il_geo.n_expert);", self.serve)
+        self.assertLess(
+            self.serve.index("E.mc.open_expert_tier(budget, reserve, E.err,"),
+            self.serve.index("hydragen::v2_resolve_interleave_slice_tokens("),
+        )
+        # The unit pins both sides of the boundary, the operator override, and the measured boot.
+        self.assertIn("v2_resolve_interleave_slice_tokens(0, false, 7168, 4032, 24576) == 7168", self.core_test)
+        self.assertIn("v2_resolve_interleave_slice_tokens(0, false, 7168, 85, 100) == 1536", self.core_test)
+        self.assertIn("v2_resolve_interleave_slice_tokens(2048, true, 7168, 0, 24576) == 2048", self.core_test)
+
+    def test_vram_headroom_slow_path_reaps_pending_spills(self) -> None:
+        # Lane 2c: an in-flight async spill still holds its VRAM source pages until reap, so a headroom
+        # question asked while one is pending reads the card tighter than the engine is.  The fix is a lazy
+        # reap behind a `free < need` guard, with EVERY headroom question routed through it.
+        helper = _extract_function(self.serve, "bool serve_ensure_vram_headroom(Engine& E,")
+        self.assertIn("if (!E.pending_basin_spills.empty()) {", helper)
+        self.assertIn("cudaMemGetInfo(&fb, &tb) == cudaSuccess", helper)
+        self.assertIn("(int64_t) fb < need_bytes", helper)
+        self.assertIn("reap_basin_spills(E, true);", helper)
+        self.assertIn("return E.hook.ensure_vram_headroom(need_bytes, gerr);", helper)
+        self.assertEqual(self.serve.count("E.hook.ensure_vram_headroom("), 1)
+        self.assertEqual(self.serve.count("serve_ensure_vram_headroom(E, "), 7)
+
+    def test_basin_unit_never_dereferences_a_device_view_on_the_cpu(self) -> None:
+        # Under WDDM / non-UVA drivers a CPU read of a device arena base is undefined.  The two dev_base
+        # calls left in the unit are null checks, which are legal; every byte compare reads the host view.
+        self.assertNotIn("(const uint8_t*) b.dev_base(", self.core_test)
+        self.assertNotIn("(uint8_t*) b.dev_base(", self.core_test)
+        self.assertIn("(const uint8_t*) b.host_base((int) q, (KvComp) c)", self.core_test)
+        self.assertIn("b.host_base(3, kCompK)", self.core_test)
+
     def test_no_unwanted_cjk_in_changed_sources(self) -> None:
         # Keep the scan self-contained for quick local checks.
         pat = re.compile(r"[\u3400-\u9fff]")
@@ -250,6 +315,8 @@ class TestM13Lane2Contracts(unittest.TestCase):
             (SERVE_CPP, self.serve),
             (BULK_CPP, self.bulk),
             (TEST_CPP, self.core_test),
+            (COMPOSITION_CPP, self.composition),
+            (STEP_EXECUTOR_CPP, self.step_executor),
         ):
             self.assertIsNone(pat.search(text), f"CJK character found in {path}")
 
