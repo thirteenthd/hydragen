@@ -3864,20 +3864,36 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     // is simply skipped and the drafter feeds from the window-path taps alone.
     CompositionHook::BulkTapCapture cap;
     bool cap_on = false;
+    bool want_cap = false;
+    int64_t cap_first = 0;
+    size_t cap_bytes = 0;
     if (E.draft_on && E.drafter && !E.drafter->taps().token_only() && (r.solo || E.specpilot) &&
         (r.pos < boundary || (r.pos == boundary && rem > 0 && vision_bulk_need(r) > r.pos))) {
-        const TapSpec ts = E.drafter->taps();
-        if (ts.ctx_window > 1 && ts.tap_row_floats > 0) {
-            const int64_t cap_win = r.solo ? (ts.ctx_window - 1) : std::min<int64_t>(ts.ctx_window - 1, 512);
-            const int64_t first = std::max<int64_t>(0, r.prompt_tokens - cap_win);
-            const size_t bytes = (size_t) (r.prompt_tokens - first) * (size_t) ts.tap_row_floats * sizeof(float);
-            if (bytes <= (size_t) 100 * 1024 * 1024 &&
-                cudaHostAlloc((void**) &cap.host, bytes, cudaHostAllocDefault) == cudaSuccess) {
-                cap.first_pos = first;
-                cap.n_rows = r.prompt_tokens - first;
-                cap_on = true;
-                r.df_host_taps = cap.host;
-                r.df_taps_first = first;
+        if (r.df_host_taps) {
+            // v0.4.0 M13-A Lane 2: reuse the pinned tap buffer an earlier slice of this turn allocated.
+            cap.host = (float*) r.df_host_taps;
+            cap.first_pos = r.df_taps_first;
+            cap.n_rows = r.prompt_tokens - r.df_taps_first;
+            cap_on = true;
+        } else {
+            const TapSpec ts = E.drafter->taps();
+            if (ts.ctx_window > 1 && ts.tap_row_floats > 0) {
+                const int64_t cap_win = r.solo ? (ts.ctx_window - 1) : std::min<int64_t>(ts.ctx_window - 1, 512);
+                const int64_t first = std::max<int64_t>(0, r.prompt_tokens - cap_win);
+                const size_t bytes = (size_t) (r.prompt_tokens - first) * (size_t) ts.tap_row_floats * sizeof(float);
+                if (bytes <= (size_t) 100 * 1024 * 1024) {
+                    cap_first = first;
+                    cap_bytes = bytes;
+                    want_cap = true;
+                    if (!il_slice &&
+                        cudaHostAlloc((void**) &cap.host, bytes, cudaHostAllocDefault) == cudaSuccess) {
+                        cap.first_pos = first;
+                        cap.n_rows = r.prompt_tokens - first;
+                        cap_on = true;
+                        r.df_host_taps = cap.host;
+                        r.df_taps_first = first;
+                    }
+                }
             }
         }
     }
@@ -4022,6 +4038,16 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
         // The pass does not stop at the boundary, so the prompt's last cells ride the chunk that was running
         // anyway and the routed-expert stream happens once.  With tail == 0 this is the dc5b2a0e call exactly
         // (snap_at -1, no block).
+        // v0.4.0 M13-A Lane 2: in multi-slice mode allocate the pinned tap buffer lazily once a slice actually
+        // reaches cap_first, so early slices pay zero host-pinned RAM and never allocate twice.
+        if (!cap_on && want_cap && pos + take + tail > cap_first &&
+            cudaHostAlloc((void**) &cap.host, cap_bytes, cudaHostAllocDefault) == cudaSuccess) {
+            cap.first_pos = cap_first;
+            cap.n_rows = r.prompt_tokens - cap_first;
+            cap_on = true;
+            r.df_host_taps = cap.host;
+            r.df_taps_first = cap_first;
+        }
         if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take + tail, pos, E.ex.stream(), E.err,
                                  0, nullptr, nullptr, (take > 0 && tail > 0) ? take : -1, snap,
                                  cap_on ? &cap : nullptr,
@@ -4109,12 +4135,16 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     }
     // §343 M4-2: the capture covered [first_pos, r.pos) - everything the pass actually ran.  The rows the
     // window path still owes (the unabsorbed tail, if any) arrive through the window feed rule instead.
-    if (cap_on && r.pos > cap.first_pos) {
-        r.df_taps_rows = r.pos - cap.first_pos;
-        r.df_taps_ready = true;
-    } else if (cap_on && r.df_host_taps) {
-        cudaFreeHost(r.df_host_taps);
-        r.df_host_taps = nullptr;
+    // v0.4.0 M13-A Lane 2: mark the capture ready (or free an empty one) only when the final bulk slice
+    // finishes; intermediate slices retain r.df_host_taps for reuse, and end_slot frees it on cancel/error.
+    if (bulk_done) {
+        if (cap_on && r.pos > cap.first_pos) {
+            r.df_taps_rows = r.pos - cap.first_pos;
+            r.df_taps_ready = true;
+        } else if (cap_on && r.df_host_taps) {
+            cudaFreeHost(r.df_host_taps);
+            r.df_host_taps = nullptr;
+        }
     }
     if (pd) {
         r.pr_bulk = true;
