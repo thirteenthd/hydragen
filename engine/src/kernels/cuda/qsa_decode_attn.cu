@@ -1084,10 +1084,12 @@ bool lane_cell_attn() {
 // 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 split K4V4, 5 split K8V4 (§590).  The two split postures CANNOT
 // be derived from pointer nullness: a nibble plane lives in k_q/v_q exactly where the int8 codes live, with the
 // scales in k_scale/v_scale exactly where the int8 scales live.  So a caller that wants one names it in
-// `kv_q4_split`; with that field 0 - every call that exists today - the mode is derived as it always was.
+// `kv_q4_split` - 2 = split K8V4, 3 = split K4V4, the pairing QsaAttnPools documents and the prompt dispatch uses;
+// this file's mode numbers differ from the prompt file's because 2 and 3 are its packed postures already.  With the
+// field 0 - every call that exists today - the mode is derived as it always was.
 int attn_kv_mode(const QsaAttnPools& p) {
-    if (p.kv_q4_split == 2) return 4;
-    if (p.kv_q4_split == 3) return 5;
+    if (p.kv_q4_split == 2) return 5;   // split K8V4: int8 K, nibble V
+    if (p.kv_q4_split == 3) return 4;   // split K4V4: nibbles on both sides
     return p.k_q4 != nullptr ? 2 : (p.k_q != nullptr && p.v_q4 != nullptr ? 3 : (p.k_q != nullptr ? 1 : 0));
 }
 

@@ -93,13 +93,14 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // KV_MODE 4 (Q4_0 K and V, `--kv q4_0`): mode 1 with a scale per 32 values - each q4_0 block's codes enter as exact
 // int8 (code - 8) and its fp16 scale is applied in FP32, as mode 1's are; the caller rotates q and un-rotates the
 // output (kv_q4.hpp).
-// KV_MODE 5 and 6 (M14 §590, the pool's SPLIT planes, `QsaAttnPools::kv_q4_split` 2 and 3): the same 4-bit values as
-// mode 4, read out of the pool's code and scale planes instead of ggml's packed 18-byte blocks - two values per byte
-// in `k_q`/`v_q`, one fp16 scale per 32 values in `k_scale`/`v_scale`, with the same nibble law as block_q4_0.  Mode 5
-// (split K4V4) is mode 4 with the two loads swapped, so the shared-memory footprint and everything downstream of the
-// gather is mode 4's.  Mode 6 (split K8V4) keeps mode 1's INT8 K and puts mode 4's nibble V in the V row: NG is 8 for
-// V's sake, so K's per-64 scale is written into the two 32-value groups it covers.  The rotation the caller owes is
-// the one for the posture, not for where the bytes live: mode 5 rotates q like mode 4, mode 6 like mode 3.
+// KV_MODE 5 and 6 (M14 §590, the pool's SPLIT planes: `QsaAttnPools::kv_q4_split` 3 is mode 5, 2 is mode 6): the
+// same 4-bit values as mode 4, read out of the pool's code and scale planes instead of ggml's packed 18-byte blocks
+// - two values per byte in `k_q`/`v_q`, one fp16 scale per 32 values in `k_scale`/`v_scale`, with the same nibble
+// law as block_q4_0.  Mode 5 (split K4V4) is mode 4 with the two loads swapped, so the shared-memory footprint and
+// everything downstream of the gather is mode 4's.  Mode 6 (split K8V4) keeps mode 1's INT8 K and puts mode 4's
+// nibble V in the V row: NG is 8 for V's sake, so K's per-64 scale is written into the two 32-value groups it
+// covers.  The rotation the caller owes is the one for the posture, not for where the bytes live: mode 5 rotates q
+// like mode 4, mode 6 like mode 3.
 template <int KV_MODE, bool PF = false>
 struct Smem {
     using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
@@ -2683,23 +2684,23 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         (!dense && cap <= 0) || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
-    // §590 M14: the two SPLIT-plane postures are NAMED (`QsaAttnPools::kv_q4_split`: 2 = K4V4, 3 = K8V4).  Their four
+    // §590 M14: the two SPLIT-plane postures are NAMED (`QsaAttnPools::kv_q4_split`: 2 = K8V4, 3 = K4V4).  Their four
     // planes are the same four pointers the shipped INT8 posture uses - `k_q`/`v_q` hold two values per byte,
     // `k_scale`/`v_scale` one fp16 per 32 values - so the pointer-nullness selection below cannot tell a split posture
-    // from the int8 one and this arm has to come first.  It serves them from the v1 tensor-core family
-    // (prompt_attn_kernel modes 5 and 6, sm_75+), including the BasinKV HOST instantiation: a spill copies the four
-    // component arenas verbatim, so a posture carries the host mirror exactly when it spilled.  What it refuses: a
-    // posture value that is neither 2 nor 3; a posture missing one of its four planes; one mixed with the packed
-    // `k_q4`/`v_q4` pair; and Volta - the m8n8k4 kernel has no split instantiation, and its INT8 modes would read
-    // nibbles as bytes.  The cp.async v2/v3 kernels are INT8-only as well, so no split call reaches them.
+    // from the int8 one and this arm has to come first.  It serves them from the v1 tensor-core family, including
+    // the BasinKV HOST instantiation (prompt_attn_kernel mode 6 for K8V4, mode 5 for K4V4, sm_75+): a spill copies
+    // the four component arenas verbatim, so a posture carries the host mirror exactly when it spilled.  What it
+    // refuses: a posture value that is neither 2 nor 3; a posture missing one of its four planes; one mixed with
+    // the packed `k_q4`/`v_q4` pair; and Volta - the m8n8k4 kernel has no split instantiation, and its INT8 modes
+    // would read nibbles as bytes.  The cp.async v2/v3 kernels are INT8-only as well, so no split call reaches them.
     if (pools.kv_q4_split != 0) {
         const bool planes = pools.k_q && pools.v_q && pools.k_scale && pools.v_scale;
         if ((pools.kv_q4_split != 2 && pools.kv_q4_split != 3) || !planes || pools.k_q4 || pools.v_q4 || volta)
             return false;
         const bool basin = pools.host_k_q && pools.host_v_q && pools.host_k_scale && pools.host_v_scale;
 #define STRATA_PA_SPLIT(HOSTF, GG_, DENSE_, ROWS_)                                                      \
-    (pools.kv_q4_split == 2 ? launch<5, false, HOSTF, GG_, DENSE_>(q, pools, ROWS_, steps, cap, s, attn, n_q, st) \
-                            : launch<6, false, HOSTF, GG_, DENSE_>(q, pools, ROWS_, steps, cap, s, attn, n_q, st))
+    (pools.kv_q4_split == 2 ? launch<6, false, HOSTF, GG_, DENSE_>(q, pools, ROWS_, steps, cap, s, attn, n_q, st) \
+                            : launch<5, false, HOSTF, GG_, DENSE_>(q, pools, ROWS_, steps, cap, s, attn, n_q, st))
         if (g_ratio == 8 && dense)
             return basin ? STRATA_PA_SPLIT(true, 8, true, nullptr) : STRATA_PA_SPLIT(false, 8, true, nullptr);
         if (g_ratio == 8)
