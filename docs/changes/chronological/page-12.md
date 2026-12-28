@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **15** (`§573 → §587`)
+> Entries on this page: **16** (`§573 → §588`)
 
-[Jump to latest (§587)](../newest/page-01.md#entry-587) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§588)](../newest/page-01.md#entry-588) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -173,5 +173,19 @@ Banked for v0.3.6 rather than folded into this release: the pre-existing text-re
 
 ---
 
-[Jump to latest (§587)](../newest/page-01.md#entry-587) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-588 label=§588 -->
+<a id="entry-588"></a>
+## §588 — HYDRAGEN v0.3.6 STATEIO UNIFIED RAM BUDGET, COHERENT PARK-DISK EVICTION, MONITOR CACHE TELEMETRY, PS 5.1 INSTALLER FIXES, AND STANDALONE FLASH-NEXT MTP RT-DIR (S1–S5) — FROZEN AT 2001e7ec AND CERTIFIED ON A LINUX RTX 3080 Ti 12 GB @ 260 W / RYZEN 9 5900X / 64 GB HOST
+
+Three-lane campaign off v0.3.5 (2642ffee) landed S1–S5 on feat/v036-stateio-cache-and-monitor and froze at 2001e7ec0997287f5dd06432f7996122181c54c9 (19 files, +1642/−170, 0 files under engine/src/kernels/ or engine/src/prefill/, 0 CJK / 0 forbidden-token hygiene hits) after line-by-line audit of all three lanes and one coordinator-approved version-assertion bump in hydragen_v2_core_test.cpp (0.3.5 → 0.3.6). Scope: S1 StateIOService unified host RAM budget coupling manifest metadata and HostPagePool pages under host_budget_bytes (manifest_bytes_held + host_bytes_held <= host_budget_bytes) plus linear ancestor supersession in both RAM and disk tiers and a dedicated ram_conversations_held() distinct-conversation counter; S2 coherent --park disk eviction (reference-counted disk pages, manifest-first whole-conversation LRU eviction unlinking zero-ref pages atomically with their owning manifest, 50% manifest-share cap, and boot-time index_park_dir() sweep of zombie manifests and unreferenced orphan page files tracked via drops_disk and swept_disk); S3 truthful Monitor Conversation cache (RAM) and Park disk tier cards in engine/serve/server.py and engine/serve/web/app.js separating active VRAM prefix state (active_prefix_convs, active_prefix_ram_bytes) from StateIO RAM occupancy, clamping parked <= slots, and displaying disk ckpt/page breakdown, drops, and swept counts with backward-compatible log parsing and 0.3.6 version stamps; S4 Windows PowerShell 5.1 [string[]]$PyArgs splat safety for py.exe -3 and New-HydraGenConfig --vision preservation in install.ps1/update.ps1; S5 standalone Flash-Next MTP rt/ pack directory support in MtpAdapter (external_rt_pack exempts n_mtp_layers == 0 while keeping dimension/RoPE guards enforced) and HybridDrafterAdapter (is_mtp_rt_pack_dir() probing dense.txt and 5-arg hybrid_neural_choice() routing standalone rt-dir to ngram+mtp while preserving injected and DF2P precedence).
+
+Phase 2 certification at frozen SHA 2001e7ec0997287f5dd06432f7996122181c54c9 (0 C++ bytes modified after freeze): Windows W1-Rel (T=16, sm_86, MSVC 19.44 + CUDA 13.5) hydragen_serve.exe md5 60019d2c384c6eea137384eb6f542dd7, hydragen_v2_core_test.exe md5 c6aae6e833ef01f132bbe88a46d04959, --unit PASS (0 failures). Linux T=16 (sm_86, GCC 15.2 + CUDA 13.1, RTX 3080 Ti 12 GB @ 260.00 W): hydragen_serve md5 576a76cc24d82372ca8998228e9d2e97, hydragen_v2_core_test md5 919647b7c2087ab076ac2f81b1327a6f; Gate A 2x --unit byte-identical PASS (0 failures, explicit PASS on [v036 stateio_budgets_and_eviction], mtp registry + geometry, and hybrid neural choice), --mtp-pool-latch PASS, ctest -L cpu -j 8 162/162 (0 failed, 9 expected skips, 75.40 s); Gate B tools/gate1_run.sh RC=0 (registered=282 = gpu 120 + cpu 162, serial 44 + parallel 238, fast path 187 s, failing set strictly {cuda_spill_guard, ple_parity}); Gate C Gate 2 8/8 PASS against banked pinned 8c14097c925655ef… and unpinned 5994c3dc0af604fc… hashes (nan=0, leaks=0, refused=[0], clearing=0, binary md5 unchanged across all 8 arms).
+
+Live gates on the frozen Linux binary: Gate D (S1–S3 StateIO + Monitor /metrics with 192 MiB host RAM budget, 320 MiB --park budget, planted zombie manifest and 4096 B orphan page) verified boot sweep (swept=2, both planted files unlinked), strict unified RAM enforcement (parked=1/2, bytes=201,292,936 <= 192 MiB, active_prefix_convs=6 separated), coherent disk eviction (drops=4, bytes=226,459,376 <= 320 MiB, 2 surviving ckpt manifests with 0 zombies), live disk-page restore on ConvB (restores_disk=1, pages_restored=192, disk_read_mib=4.2, checksum_fails=0), and clean shutdown with 0 leaks. Gate E (S5 standalone Flash-Next MTP rt-dir on IQ3_XXS, fixed 4096 MiB tier, --no-residency, HG_RES_ASYNC=0, HG_SPECPILOT=0, --spec 4) verified clean READY boot for both --drafter mtp (backend=flash-next-rt, vram=109 MiB, experts=host, 109/228 drafts accepted across P1–P3, mean_acc=2.60, 0 leaks) and --drafter hybrid (drafter pairing ngram+mtp, hybrid_ngram_rounds=18, hybrid_neural_rounds=76, 113/218 drafts accepted across prose/code/JSON, mean_acc=2.70, 0 leaks), matching --drafter none 64/64 on P2/P3 (mtp) and P3 (hybrid) with P1 token-8 tie-break [8, 7077, 3074] matching the shipped dflash2 control arm identically. Note for v0.3.7 follow-up: pre-existing v0.3.5 n_host==0 short-prompt (<24K) StateIO restore pricing (v2_sio_restore_fundable_bytes) still checks pool_free_chunks >= need and can refuse when chunks sit in PagedKvPool or after VRAM_ELASTIC release_free; Gate D exercised disk restore cleanly through the existing M9-B fix 4 deficit-pricing path.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§588)](../newest/page-01.md#entry-588) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
