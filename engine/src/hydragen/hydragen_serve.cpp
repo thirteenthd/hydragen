@@ -2046,7 +2046,8 @@ void emit_runtime_census(Engine& E, int64_t ck_entries, int64_t ck_pins, int64_t
                              "checksum_fails=%lld leaks=%lld spilled_direct_host=%lld "
                              "bytes_direct_host_mib=%.1f restored_host_arena=%lld bytes_host_arena_mib=%.1f "
                              "host_pages_live=%lld host_bytes_live=%lld ram_manifests_live=%lld "
-                             "ram_manifest_bytes_live=%lld\n",
+                             "ram_manifest_bytes_live=%lld ram_convs_live=%lld drops_disk=%lld "
+                             "swept_disk=%lld\n",
                      (int) E.state_io_on,
                      (long long) (E.state_io.config().host_budget_bytes >> 20),
                      (int) E.state_io.disk_on(),
@@ -2066,7 +2067,10 @@ void emit_runtime_census(Engine& E, int64_t ck_entries, int64_t ck_pins, int64_t
                      (long long) E.state_io.host_pages_held(),
                      (long long) E.state_io.host_bytes_held(),
                      (long long) E.state_io.ram_manifests_held(),
-                     (long long) E.state_io.ram_manifest_bytes_held());
+                     (long long) E.state_io.ram_manifest_bytes_held(),
+                     (long long) E.state_io.ram_conversations_held(),
+                     (long long) sio.drops_disk,
+                     (long long) sio.swept_disk);
     }
     {
         const auto bk = E.basin.census();
@@ -6841,7 +6845,7 @@ int main(int argc, char** argv) {
         // the version at server.py), and the posture keys carry the flipped defaults' engagement into the
         // wrapper and the Monitor without a second census read.
 #ifndef HYDRAGEN_VERSION
-#define HYDRAGEN_VERSION "0.3.5"
+#define HYDRAGEN_VERSION "0.3.6"
 #endif
         // §v0.3.3 Stage B 4b: when the MTP drafter is active - standalone, or as the hybrid's neural
         // member - the engine names it "mtp" natively, so server.py's shipped draft_mode mapping yields

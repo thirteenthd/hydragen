@@ -11,7 +11,7 @@ logs\, or models\.
 
 .EXAMPLE
 .\update.ps1
-.\update.ps1 -Tag v0.3.5
+.\update.ps1 -Tag v0.3.6
 .\update.ps1 -Main -ForceRebuild
 .\update.ps1 -Reconfigure
 .\update.ps1 -DryRun
@@ -84,7 +84,7 @@ if ($Reconfigure) {
   if (-not $CfgPy) {
     Write-Error "update.ps1: Python not found; cannot run engine\tools\configure.py"
   }
-  $cfgArgs = @()
+  [string[]]$cfgArgs = @()
   if ($IsPyLauncher) { $cfgArgs += "-3" }
   $cfgArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--config", $ConfigPath)
   if ($Model) { $cfgArgs += @("--model", $Model) }
