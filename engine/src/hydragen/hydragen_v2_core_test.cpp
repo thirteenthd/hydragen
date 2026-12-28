@@ -4677,7 +4677,7 @@ static void test_m10_arch_adapter() {
 // Pure CPU, exactly like [m10 arch_adapter]: a quantized KV page is host-side byte arithmetic.  The zero-GPU law
 // keeps KvPageGeometry::from_spec out of this unit - it asks the driver for the physical chunk (paged_kv.cpp:115-116)
 // - so the 2 MiB law is graded on the spec's OWN pure-arithmetic check, KvPageSpec::vmm_2mib_aligned()
-// (arch_adapter.hpp:321-334), against the same constant the pool asks the driver for (arch_adapter.hpp:47's
+// (arch_adapter.hpp:333-346), against the same constant the pool asks the driver for (arch_adapter.hpp:47's
 // kVmmChunkBytes).  The group law from_spec derives (paged_kv.cpp:132-153) is re-derived here plane by plane from
 // that constant and pinned for all six posture/model pairs.  What this unit does NOT do is open a pool, bind a stream
 // or launch a kernel: Phase 2 owns those receipts, and nothing below claims one.
@@ -4707,7 +4707,7 @@ static void m14_group_law(const KvPageSpec& s, int64_t ppc[kCompCount], int64_t&
 }
 
 /// A family that has NOT opted in to the quantized postures: it implements only the 3-arg page, so the base 4-arg
-/// body (arch_adapter.hpp:380-384) is what answers it.  That body is the point of the non-pure virtual - such a
+/// body (arch_adapter.hpp:392-396) is what answers it.  That body is the point of the non-pure virtual - such a
 /// family REFUSES a format it cannot carve rather than answering its int8 page under a 4-bit name.
 class M14StubAdapter final : public IModelArchAdapter {
 public:
@@ -4749,7 +4749,7 @@ static void test_m14_quantized_kv() {
     std::printf("[m14 quantized_kv]\n");
     std::string err;
 
-    // (a) THE NAME TABLE (--kv / HG_KV_FORMAT), verbatim arch_adapter.hpp:228-236.  serve adds no dialect of its
+    // (a) THE NAME TABLE (--kv / HG_KV_FORMAT), verbatim arch_adapter.hpp:240-248.  serve adds no dialect of its
     //     own: parse_kv_format_name() is the only place the refusal string is written.
     {
         struct Pair { const char* name; KvFormat want; };
@@ -4936,7 +4936,7 @@ static void test_m14_quantized_kv() {
             CHECK(e.empty() && s.page_bytes == 37888, "qwen4exp int8 page on head_dim 128: want 37,888 B, got %lld (%s)",
                   (long long) s.page_bytes, e.c_str());
         }
-        {   // kv_cells that the 64- and 32-value scale groups do not divide (arch_adapter.hpp:265-269).
+        {   // kv_cells that the 64- and 32-value scale groups do not divide (arch_adapter.hpp:277-281).
             KvPlaneLayout pl; std::string e;
             CHECK(!kv_plane_layout(520, 64, KvFormat::kK8V4, pl, e) && !e.empty(),
                   "kv_cells 520 (not a multiple of 64) must be refused for k8v4");
@@ -4951,7 +4951,7 @@ static void test_m14_quantized_kv() {
             CHECK(!kv_plane_layout(512, 0, KvFormat::kQ4, pl, e) && !e.empty(), "page_tokens 0 must be refused");
         }
         {   // A family that has NOT opted in: the base 4-arg body refuses the format it cannot carve
-            // (arch_adapter.hpp:380-384) and still answers the int8 request from its own 3-arg body.
+            // (arch_adapter.hpp:392-396) and still answers the int8 request from its own 3-arg body.
             M14StubAdapter stub;
             ModelGeometry g{}; RuntimeGeometry srg; std::string e;
             CHECK(stub.derive_geometry(g, srg, e), "stub derive_geometry");
@@ -4979,6 +4979,29 @@ static void test_m14_quantized_kv() {
         }
         OK("refusals: head_dim 128 under k8v4/q4 (empty spec), kv_cells 520 and 0, page 66, and the base 4-arg body "
            "for a family that has not opted in");
+    }
+
+    // (g) THE PREFIX-CACHE ROOT SEED'S FORMAT TERM (Lane 2b audit fixup 2).  hydragen serve's slot_prefix_seed()
+    //     (hydragen_serve.cpp:1189-1194) folds this term into combine_prefix_seed(schedule_seed, lseed) behind a
+    //     `fseed == 0ull` short-circuit, so the INT8 posture - every shipped Hash64PageKeys receipt, every Gate 2
+    //     hash, every existing --park cache - answers with exactly the seed it answered with before the term existed,
+    //     while a k8v4 or q4 page seals under its own domain and can never adopt a checkpoint carved in another
+    //     format.
+    {
+        CHECK(kv_format_prefix_seed(KvFormat::kInt8) == 0ull, "the int8 format term must be 0ull (the shipped seed), "
+              "got %llu", (unsigned long long) kv_format_prefix_seed(KvFormat::kInt8));
+        const uint64_t s_k8v4 = kv_format_prefix_seed(KvFormat::kK8V4);
+        const uint64_t s_q4 = kv_format_prefix_seed(KvFormat::kQ4);
+        CHECK(s_k8v4 == 0x4d31345f4b385634ull, "the k8v4 format term must be 0x4d31345f4b385634, got %llu",
+              (unsigned long long) s_k8v4);
+        CHECK(s_q4 == 0x4d31345f4b345634ull, "the q4 format term must be 0x4d31345f4b345634, got %llu",
+              (unsigned long long) s_q4);
+        CHECK(s_k8v4 != 0ull && s_q4 != 0ull && s_k8v4 != s_q4, "the two quantized format terms must each be non-zero "
+              "and differ from each other (k8v4 %llu, q4 %llu)", (unsigned long long) s_k8v4,
+              (unsigned long long) s_q4);
+        CHECK(kv_format_prefix_seed(KvFormat::kInt8) != s_k8v4 && kv_format_prefix_seed(KvFormat::kInt8) != s_q4,
+              "no quantized format term may collide with the int8 term (0ull)");
+        OK("format seeds: int8 0ull, k8v4 0x4d31345f4b385634, q4 0x4d31345f4b345634, all three distinct");
     }
 }
 

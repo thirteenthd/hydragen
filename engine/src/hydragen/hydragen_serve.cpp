@@ -253,7 +253,7 @@ bool parse_kv_format_name(const std::string& name, KvFormat& out, std::string& e
 // q4|q4_0|k4v4, case-insensitive).  An unknown name is a start-up refusal that lists the accepted names: a serve
 // process never answers a format it cannot carve with the shipped one, because a caller that believed it was running
 // a 4-bit page and got an 8-bit page would read every KV byte of the receipt wrong.  The adapter side is the same
-// law: a 4-arg kv_page_spec for a format an adapter has no arm for refuses (arch_adapter.hpp:380-384), and both
+// law: a 4-arg kv_page_spec for a format an adapter has no arm for refuses (arch_adapter.hpp:392-396), and both
 // quantized adapters refuse a head_dim other than 256 rather than returning a page the kernels cannot address.
 bool resolve_kv_format(const Options& o, KvFormat& out, std::string& err) {
     std::string name = o.kv;
@@ -1184,9 +1184,13 @@ bool claim_page(Engine& E, Slot& r) {
 
 // M12-A + M12-B: prefix-cache root seed (0ull for identity linear schedule with no active LoRA / visit overrides,
 // preserving exact shipped Hash64PageKeys; distinct non-zero digest for looped schedules or active LoRAs).
+// v0.4.0 M14 Lane 2b adds the KvFormat term: a quantized page seals under its own format seed, and at kInt8 that term
+// is 0ull, so the shipped seed is returned verbatim.
 uint64_t slot_prefix_seed(const Engine& E, const Slot& r) {
     const uint64_t lseed = E.lora_on ? E.lora.prefix_seed(r.lora_id) : 0ull;
-    return combine_prefix_seed(E.schedule_seed, lseed);
+    const uint64_t base = combine_prefix_seed(E.schedule_seed, lseed);
+    const uint64_t fseed = kv_format_prefix_seed(E.kv_format);
+    return fseed == 0ull ? base : combine_prefix_seed(base, fseed);
 }
 
 void seal_pages(Engine& E, Slot& r, int64_t logical) {
@@ -6592,22 +6596,6 @@ int main(int argc, char** argv) {
         }
     }
     if (!draft_req.empty() && draft_req != "none" && draft_req != "off") {
-        // v0.4.0 M14 (§590): a SPLIT KV page and a drafter are not wired together, so the combination is refused at
-        // start-up instead of running unmeasured.  The draft layer keeps its OWN dense FP16 K/V ring and its own
-        // attention pools - kv_append_step on uint16 pools at mtp_adapter.cpp:1911, QsaAttnPools with only
-        // k_pool/v_pool set at :1946-1948, and never a kv_q4_split posture - while the target lane's append and
-        // attention now branch on the pool's quantized format.  Nothing in Phase 1 measured a spec window whose
-        // target pages are nibbles, so the boot says no here (the same exit code as every other drafter boot refusal)
-        // rather than putting a quantized target next to an unwired draft.  INT8 - every shipped drafting receipt -
-        // takes none of these branches.
-        if (E.kv_format != KvFormat::kInt8) {
-            std::fprintf(stderr, "ERR --kv %s with --drafter %s: speculative decode is not wired for a quantized KV "
-                                 "page.  A draft layer runs its own FP16 K/V ring (mtp_adapter.cpp:1911 kv_append_step, "
-                                 ":1946 QsaAttnPools k_pool/v_pool) and never names a split posture; run the int8 page "
-                                 "or --drafter none.\n",
-                         kv_format_name(E.kv_format), draft_req.c_str());
-            return 3;
-        }
         E.drafter = hydragen::DrafterRegistry::instance().create(draft_req);
         if (!E.drafter) {
             std::string avail_str;
@@ -6716,7 +6704,7 @@ int main(int argc, char** argv) {
         // call the shipped boot made (the 3-arg overload is what a pre-M14 boot ran, and a kInt8 spec is what every
         // shipped page was carved from), so the INT8 geometry, the arena strides and every downstream hash stay
         // exactly as they were.  A quantized name goes to the adapter, and an adapter that has no arm for it refuses
-        // (arch_adapter.hpp:380-384) rather than handing back an INT8 page under a 4-bit name.
+        // (arch_adapter.hpp:392-396) rather than handing back an INT8 page under a 4-bit name.
         KvPageSpec kv_spec = arch_adapter->kv_page_spec(E.rg, 64, E.kv_format, E.err);
         if (!E.err.empty()) { std::fprintf(stderr, "ERR kv_page_spec: %s\n", E.err.c_str()); return 3; }
         kv_spec.n_kv_layers = n_qsa_visits;

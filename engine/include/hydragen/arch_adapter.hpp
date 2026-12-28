@@ -222,6 +222,18 @@ inline const char* kv_format_name(KvFormat f) {
     }
 }
 
+/// The KV-format term of the prefix-cache root seed (M14 Lane 2b).  A quantized page seals under its own domain, so a
+/// `--park` directory or a `PrefixRadixIndex` root shared across postures can never let an INT8 checkpoint be adopted
+/// for a nibble page (or the other way round).  `kInt8` answers 0, which is the "no term" value `slot_prefix_seed`
+/// short-circuits on: the shipped Hash64PageKeys, every Gate 2 hash and every existing park cache are unchanged.
+inline uint64_t kv_format_prefix_seed(KvFormat f) {
+    switch (f) {
+        case KvFormat::kK8V4: return 0x4d31345f4b385634ull;  // "M14_K8V4"
+        case KvFormat::kQ4:   return 0x4d31345f4b345634ull;  // "M14_K4V4"
+        default:              return 0ull;                   // kInt8: preserves shipped Hash64PageKeys
+    }
+}
+
 /// The `--kv`-style name -> format, case-insensitive: `int8`, `k8v8`, `q8_0`, `q8` select the shipped posture;
 /// `k8v4`, `hybrid` select the asymmetric one; `q4`, `q4_0`, `k4v4` select the symmetric one.  False (and an
 /// untouched `out`) for any other name, so a caller keeps its own refusal message for an unknown option.
