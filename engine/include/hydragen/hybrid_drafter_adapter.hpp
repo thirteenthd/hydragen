@@ -13,8 +13,10 @@
 #include "hydragen/ngram_suffix_adapter.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -31,16 +33,38 @@ enum class HybridNeuralMember {
     kMtp = 2,      ///< MtpAdapter (the target model's own blk.<mtp>.* layer)
 };
 
+/// v0.3.6 L3: detects whether `model_path` points to a standalone Flash-Next MTP rt-dir
+/// (tools/mtp_rt.py output containing dense.txt).  Pure host filesystem probe using std::error_code
+/// so nonexistent paths, regular files (such as .df2p packs), or permission errors return false
+/// without throwing.
+inline bool is_mtp_rt_pack_dir(const std::string& model_path) {
+    if (model_path.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path dir(model_path);
+    if (!std::filesystem::is_directory(dir, ec) || ec) return false;
+    ec.clear();
+    return std::filesystem::is_regular_file(dir / "dense.txt", ec) && !ec;
+}
+
 /// The pairing decision, in the task's precedence order:
-///   1. a DF2P pack is armed (model_path non-empty) or a neural drafter was injected -> stay dflash2,
-///      byte-identically (the exact fallback message texts included);
-///   2. else the model reports an MTP layer (n_mtp_layers > 0) AND the registry carries "mtp" -> mtp;
-///   3. else ngram only.
-/// Pure: no registry, no CUDA, no engine state - the caller reads the two facts (geometry, registry)
-/// and passes them in.
+///   1. a neural drafter was injected -> stay dflash2, byte-identically;
+///   2. a standalone Flash-Next MTP rt-dir is armed (model_path_set && model_path_is_mtp_rt) ->
+///      mtp when the registry carries "mtp", else ngram only;
+///   3. any other armed model_path (a DF2P pack) -> stay dflash2, byte-identically (the exact
+///      fallback message texts included);
+///   4. else the model reports an MTP layer (n_mtp_layers > 0) AND the registry carries "mtp" -> mtp;
+///   5. else ngram only.
+/// Pure: no registry, no CUDA, no engine state - the caller reads the facts (geometry, registry,
+/// rt-dir probe) and passes them in.  The defaulted 5th parameter keeps every existing 4-argument
+/// call 100% bit-identical.
 inline HybridNeuralMember hybrid_neural_choice(bool neural_injected, bool model_path_set,
-                                               int64_t n_mtp_layers, bool mtp_registered) {
-    if (neural_injected || model_path_set) return HybridNeuralMember::kDflash2;
+                                               int64_t n_mtp_layers, bool mtp_registered,
+                                               bool model_path_is_mtp_rt = false) {
+    if (neural_injected) return HybridNeuralMember::kDflash2;
+    if (model_path_set && model_path_is_mtp_rt) {
+        return mtp_registered ? HybridNeuralMember::kMtp : HybridNeuralMember::kNone;
+    }
+    if (model_path_set) return HybridNeuralMember::kDflash2;
     if (n_mtp_layers > 0 && mtp_registered) return HybridNeuralMember::kMtp;
     return HybridNeuralMember::kNone;
 }

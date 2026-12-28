@@ -90,7 +90,14 @@ struct MtpGeometry {
 /// Derives the MTP geometry from the target's RuntimeGeometry.  False (with `err`) when the target
 /// reports no MTP layer or any dimension the layer cannot run (non-positive, n_head not a multiple
 /// of n_head_kv, n_rot out of (0, head_dim]).
-bool mtp_geometry_from_runtime(const RuntimeGeometry& rg, MtpGeometry& out, std::string& err);
+/// v0.3.6 L3 (the standalone Flash-Next rt-dir guard): `external_rt_pack` is the rt-pack exemption the
+/// adapter passes when the MTP layer ships OUTSIDE the trunk GGUF (tools/mtp_rt.py's experts.bin +
+/// dense.bin + dense.txt).  Such a trunk legitimately reports n_mtp_layers == 0, so ONLY that one
+/// refusal is skipped when the caller declares an external rt pack; every dimension, head-multiple,
+/// n_rot, head_dim and shared-FF check still runs in both postures.  The defaulted parameter keeps
+/// every existing 3-argument call (and the synthetic unit-test branch) bit-identical.
+bool mtp_geometry_from_runtime(const RuntimeGeometry& rg, MtpGeometry& out, std::string& err,
+                               bool external_rt_pack = false);
 
 /// The QsaShapes the draft layer hands the shipped QSA kernel family: kv_append_step's append and
 /// qsa_decode_attn_batch's dense window attention - the adapter's only two kernel-family entry

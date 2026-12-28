@@ -10244,9 +10244,51 @@ static void test_mtp_registry_geometry() {
     refuses("head_dim 512 must refuse (outside {128, 256})", [](hydragen::RuntimeGeometry& rg) { rg.head_dim = 512; });
     refuses("n_ff_shared 256 != n_ff 512 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_ff_shared = 256; });
     refuses("n_embd 0 must refuse", [](hydragen::RuntimeGeometry& rg) { rg.n_embd = 0; });
+    // (d) v0.3.6 L3: standalone Flash-Next rt-dir exemption (external_rt_pack = true).
+    // A trunk GGUF paired with an external rt/ pack legitimately reports n_mtp_layers = 0, so
+    // external_rt_pack = true accepts it while external_rt_pack = false still refuses; every other
+    // dimension/rope/shared-FF guard stays enforced even with external_rt_pack = true.
+    {
+        auto rg = synth();
+        rg.n_mtp_layers = 0;
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(!hydragen::mtp_geometry_from_runtime(rg, g, err, /*external_rt_pack=*/false),
+              "n_mtp_layers = 0 with external_rt_pack = false must still refuse");
+        CHECK(!err.empty(), "n_mtp_layers = 0 refusal with external_rt_pack = false must carry a reason");
+        err.clear();
+        CHECK(hydragen::mtp_geometry_from_runtime(rg, g, err, /*external_rt_pack=*/true),
+              "n_mtp_layers = 0 with external_rt_pack = true must succeed: %s", err.c_str());
+        CHECK(g.n_embd == 2048 && g.n_ff == 512 && g.n_expert == 256 && g.k_expert == 8 && g.hc == 4 &&
+                  g.hc_lr == 256 && g.head_dim == 256 && g.n_head == 16 && g.n_head_kv == 2 && g.n_rot == 64 &&
+                  g.hc_dim() == 8192,
+              "external_rt_pack derived geometry mismatch (N=%lld H=%lld)", (long long) g.n_embd,
+              (long long) g.hc_dim());
+    }
+    {
+        auto rg = synth();
+        rg.n_mtp_layers = 0;
+        rg.n_rot = 32;
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(!hydragen::mtp_geometry_from_runtime(rg, g, err, /*external_rt_pack=*/true),
+              "n_rot = 32 must still refuse even with external_rt_pack = true");
+        CHECK(!err.empty(), "n_rot = 32 refusal with external_rt_pack = true must carry a reason");
+    }
+    {
+        auto rg = synth();
+        rg.n_mtp_layers = 0;
+        rg.n_embd = 0;
+        hydragen::MtpGeometry g;
+        std::string err;
+        CHECK(!hydragen::mtp_geometry_from_runtime(rg, g, err, /*external_rt_pack=*/true),
+              "n_embd = 0 must still refuse even with external_rt_pack = true");
+        CHECK(!err.empty(), "n_embd = 0 refusal with external_rt_pack = true must carry a reason");
+    }
     OK("mtp registry + geometry: \"mtp\" registered and creates with CPU-safe pre-open taps; the synthetic "
        "Qwen4 geometry derives N=2048/FF=512/NE=256/K=8/HC=4/LR=256/HD=256/NH=16/NKV=2/n_rot=64/H=8192; "
-       "head_dim 128 accepted; no-MTP-layer, head multiple, n_rot, head_dim, FF-shared and zero-dim refuse");
+       "head_dim 128 accepted; no-MTP-layer, head multiple, n_rot, head_dim, FF-shared and zero-dim refuse; "
+       "external_rt_pack = true exempts n_mtp_layers = 0 while keeping dimension and rope guards enforced");
 }
 
 // (6) The kernel-shape law and the invalidate re-seed - the guard for the 0.3.3 MTP-arm regression:
@@ -10387,8 +10429,58 @@ static void test_hybrid_neural_choice() {
           "an MTP layer without the registry arm must stay ngram only");
     CHECK(hydragen::hybrid_neural_choice(false, false, 0, false) == HybridNeuralMember::kNone,
           "nothing armed is ngram only");
+    // (d) v0.3.6 L3: standalone Flash-Next MTP rt-dir via --draft-model <rt-dir>.
+    CHECK(hydragen::hybrid_neural_choice(false, true, 0, true, /*model_path_is_mtp_rt=*/true) ==
+              HybridNeuralMember::kMtp,
+          "an armed MTP rt-dir with mtp registered must select mtp even when n_mtp_layers == 0");
+    CHECK(hydragen::hybrid_neural_choice(false, true, 0, false, /*model_path_is_mtp_rt=*/true) ==
+              HybridNeuralMember::kNone,
+          "an armed MTP rt-dir without mtp registered must fall back to ngram only");
+    CHECK(hydragen::hybrid_neural_choice(true, true, 0, true, /*model_path_is_mtp_rt=*/true) ==
+              HybridNeuralMember::kDflash2,
+          "an injected neural drafter must still win over an MTP rt-dir path");
+    // (e) v0.3.6 L3: is_mtp_rt_pack_dir filesystem probe (pure, non-throwing).
+    {
+        std::error_code ec;
+        const std::filesystem::path base =
+            std::filesystem::temp_directory_path(ec) / "hg_v036_l3_mtp_rt_probe_test";
+        CHECK(!ec, "temp_directory_path failed");
+        std::filesystem::remove_all(base, ec);
+        ec.clear();
+        const std::filesystem::path rt_dir = base / "rt_pack";
+        const std::filesystem::path empty_dir = base / "empty_dir";
+        const std::filesystem::path plain_file = base / "pack.df2p";
+        const std::filesystem::path missing_path = base / "does_not_exist";
+        CHECK(std::filesystem::create_directories(rt_dir, ec) && !ec, "failed to create rt_dir");
+        ec.clear();
+        CHECK(std::filesystem::create_directories(empty_dir, ec) && !ec, "failed to create empty_dir");
+        {
+            std::ofstream ofs(rt_dir / "dense.txt");
+            ofs << "header\n";
+            CHECK(ofs.good(), "failed to write dense.txt fixture");
+        }
+        {
+            std::ofstream ofs(plain_file);
+            ofs << "df2p\n";
+            CHECK(ofs.good(), "failed to write regular file fixture");
+        }
+        CHECK(hydragen::is_mtp_rt_pack_dir(rt_dir.string()),
+              "directory containing regular file dense.txt must be detected as an MTP rt-pack dir");
+        CHECK(!hydragen::is_mtp_rt_pack_dir(empty_dir.string()),
+              "empty directory must not be detected as an MTP rt-pack dir");
+        CHECK(!hydragen::is_mtp_rt_pack_dir(plain_file.string()),
+              "regular file path must not be detected as an MTP rt-pack dir");
+        CHECK(!hydragen::is_mtp_rt_pack_dir(missing_path.string()),
+              "nonexistent path must return false without throwing");
+        CHECK(!hydragen::is_mtp_rt_pack_dir(""),
+              "empty path string must return false without throwing");
+        ec.clear();
+        std::filesystem::remove_all(base, ec);
+    }
     OK("hybrid neural choice: injected/model-path stays dflash2 (both precedence-1 arms, whatever the "
-       "model/registry say), n_mtp_layers > 0 + registry mtp takes mtp, everything else ngram only");
+       "model/registry say), standalone MTP rt-dir selects mtp when registered else ngram only (injected "
+       "still wins), is_mtp_rt_pack_dir probes dense.txt safely without throwing, n_mtp_layers > 0 + "
+       "registry mtp takes mtp, everything else ngram only");
 }
 
 // (7) §v0.3.3 Stage B Round 3: the STRATA_IDX_POOL_F16 ordering law.  qsa_real_shapes() reads that

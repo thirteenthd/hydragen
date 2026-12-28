@@ -48,14 +48,19 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
 
     if (!ngram_.open(cfg, err)) return false;
 
-    // §v0.3.3 Stage B 4b: the neural member comes from the one pure decision (hybrid_neural_choice,
-    // the header): a DF2P pack (cfg.model_path) or an injected drafter stays dflash2 byte-identically;
-    // else an MTP-layer model with the registry's "mtp" arm takes the MTP adapter; else ngram only.
-    // The registry is read here and now - the decision function stays pure.
+    // §v0.3.3 Stage B 4b / v0.3.6 L3: the neural member comes from the one pure decision
+    // (hybrid_neural_choice, the header): an injected drafter stays dflash2 byte-identically;
+    // a standalone Flash-Next MTP rt-dir (--draft-model <rt-dir>, containing dense.txt) pairs
+    // ngram+mtp when "mtp" is registered; any other model_path (a DF2P pack) stays dflash2
+    // byte-identically; else an MTP-layer model with the registry's "mtp" arm takes the MTP
+    // adapter; else ngram only.  The registry and filesystem probe stay here - the decision
+    // function stays pure.
     const bool mtp_registered = DrafterRegistry::instance().has("mtp");
     const int64_t n_mtp_layers = cfg.geometry ? cfg.geometry->n_mtp_layers : 0;
+    const bool model_path_is_mtp_rt = is_mtp_rt_pack_dir(cfg.model_path);
     const HybridNeuralMember member =
-        hybrid_neural_choice(neural_injected_, !cfg.model_path.empty(), n_mtp_layers, mtp_registered);
+        hybrid_neural_choice(neural_injected_, !cfg.model_path.empty(), n_mtp_layers, mtp_registered,
+                             model_path_is_mtp_rt);
     // The member's registry name; dflash2's messages below stay byte-identical to the M11-C texts.
     const char* member_name = (member == HybridNeuralMember::kMtp) ? "mtp" : "dflash2";
 
