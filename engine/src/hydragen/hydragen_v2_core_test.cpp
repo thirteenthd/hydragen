@@ -4724,6 +4724,9 @@ public:
     bool validate_kernel_support(const RuntimeGeometry& rg, std::string& err) const override {
         (void) rg; (void) err; return true;
     }
+    // The 3-arg override below hides the base's 4-arg overload; the test grades that base body
+    // (arch_adapter.hpp:392-396) refusing a format this family has not opted into, so bring it back.
+    using IModelArchAdapter::kv_page_spec;
     KvPageSpec kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, std::string& err) const override {
         (void) err;
         KvPageSpec s;
