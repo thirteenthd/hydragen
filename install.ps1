@@ -80,7 +80,7 @@ if ($Reconfigure) {
   if (-not $CfgPyRc) {
     Write-Error "install.ps1: Python not found; cannot run engine\tools\configure.py"
   }
-  $rcArgs = @()
+  [string[]]$rcArgs = @()
   if ($IsPyLauncherRc) { $rcArgs += "-3" }
   $rcArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--config", $ConfigPath)
   if ($Model) { $rcArgs += @("--model", $Model) }
@@ -315,7 +315,7 @@ if (-not $ReleaseTag) {
   if ($env:HYDRAGEN_RELEASE_TAG) {
     $ReleaseTag = $env:HYDRAGEN_RELEASE_TAG
   } else {
-    $hgVer = "0.3.5"
+    $hgVer = "0.3.6"
     $cmPath = Join-Path $RepoDir "engine\CMakeLists.txt"
     if (Test-Path $cmPath) {
       $verLine = Get-Content $cmPath | Where-Object { $_ -match '^set\(HYDRAGEN_VERSION "([^"]+)"\)' } | Select-Object -First 1
@@ -367,7 +367,7 @@ if (Test-Path $VenvPyProbe) {
 }
 if ($CfgPyHost) {
   if ($ExpertProfile) {
-    $valArgs = @()
+    [string[]]$valArgs = @()
     if ($CfgPyIsLauncher) { $valArgs += "-3" }
     $valArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--validate-expert-profile", $ExpertProfile)
     & $CfgPyHost @valArgs | Out-Null
@@ -375,20 +375,20 @@ if ($CfgPyHost) {
       Write-Error "install.ps1: invalid -ExpertProfile '$ExpertProfile' (failed STRP header validation)"
     }
   }
-  $vrArgs = @()
+  [string[]]$vrArgs = @()
   if ($CfgPyIsLauncher) { $vrArgs += "-3" }
   $vrArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--vram-reserve", "--vram-mib", "$VramMib", "--platform", "windows")
   if ($DisplayActive) { $vrArgs += "--display-active" }
   $vrOut = (& $CfgPyHost @vrArgs)
   if ($LASTEXITCODE -eq 0 -and $vrOut) { $VramReserveMib = [int]("$vrOut".Trim()) }
 
-  $pbArgs = @()
+  [string[]]$pbArgs = @()
   if ($CfgPyIsLauncher) { $pbArgs += "-3" }
   $pbArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--park-budget", "--park-dir", $ParkDir)
   $pbOut = (& $CfgPyHost @pbArgs)
   if ($LASTEXITCODE -eq 0 -and $pbOut) { $ParkBudgetBytes = "$pbOut".Trim() }
 
-  $cfgArgs = @()
+  [string[]]$cfgArgs = @()
   if ($CfgPyIsLauncher) { $cfgArgs += "-3" }
   $cfgArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--model", $ModelName, "--ram-mib", "$RamMib", "--platform", "windows", "--format", "env")
   if ($Gguf) { $cfgArgs += @("--gguf", $Gguf) }
@@ -461,7 +461,7 @@ $NvccPath = if ($CudaDir) { Join-Path $CudaDir "bin\nvcc.exe" } else { "nvcc.exe
 function Resolve-HydraGenVisionBlock {
   if (-not $CfgPyHost) { return $null }
   if ($Vision -eq "off") { return $null }
-  $vArgs = @()
+  [string[]]$vArgs = @()
   if ($CfgPyIsLauncher) { $vArgs += "-3" }
   $vArgs += @((Join-Path $RepoDir "engine\tools\configure.py"), "--format", "json", "--gguf", $NativeGguf, "--platform", "windows")
   if ($Mmproj) { $vArgs += @("--mmproj", $Mmproj) }
@@ -544,7 +544,10 @@ function New-HydraGenConfig {
   $visionBlock = Resolve-HydraGenVisionBlock
   if ($visionBlock) {
     $cfg["vision"] = $visionBlock
-    if (-not $argsList.Contains("--vision")) { $argsList.Add("--vision") }
+    if (-not $argsList.Contains("--vision")) {
+      $argsList.Add("--vision")
+      $cfg["args"] = $argsList.ToArray()
+    }
   }
   return $cfg
 }
@@ -824,15 +827,15 @@ if ($DryRun) {
 
 # ------------------------------------------------------------------ Python + self-contained .venv
 $PyExe = $null
-$PyArgs = @()
+[string[]]$PyArgs = @()
 foreach ($cand in @("py", "python")) {
   $cmd = Get-Command $cand -ErrorAction SilentlyContinue
   if (-not $cmd) { continue }
-  $checkArgs = if ($cand -eq "py") { @("-3", "-c", "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)") } else { @("-c", "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)") }
+  [string[]]$checkArgs = if ($cand -eq "py") { [string[]]@("-3", "-c", "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)") } else { [string[]]@("-c", "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)") }
   & $cmd.Source @checkArgs 2>$null
   if ($LASTEXITCODE -eq 0) {
     $PyExe = $cmd.Source
-    $PyArgs = if ($cand -eq "py") { @("-3") } else { @() }
+    [string[]]$PyArgs = if ($cand -eq "py") { [string[]]@("-3") } else { [string[]]@() }
     break
   }
 }
