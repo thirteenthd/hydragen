@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.3.5` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B–100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
+HydraGen `v0.3.6` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B–100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
 
 ---
 
@@ -216,7 +216,8 @@ To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path
 ## Roadmap
 
 - **`v0.3.0` / `v0.3.1`:** `v0.3.0` (modular `IModelArchAdapter` + Direct `--gguf`, `DFlash2` `S1`/`S2` + zero-VRAM `NgramSuffixAdapter` + two-threshold `HybridDrafterAdapter`, adaptive byte-budget `BasinKV`, `M12` looped-core schedules & GPU multi-LoRA), and `v0.3.1` (direct `--gguf` support for published 2-shard `unsloth/Qwen4-35B-A3B-GGUF` models with `nextn_predict_layers` MTP subtraction, merged `attn_qkv_gate`/`hc_*_down_inject`/`ssm_beta_alpha` & quantized dense loading, runtime `head_dim=128` `PleTable` + runtime PLE/HC dims, and `tokenizer.ggml.pre == "qwen4"` `ignore_merges=True` parity).
-- **`v0.3.5` (current):** multimodal vision support (`V1`–`V5`) — a `--vision` arm on the serve protocol (`GENI`/`BGENI`) that reads the encoder's `SVE1` embedding file for a prompt's image pads, `M-RoPE` position advance for pictures that ride the bulk prefill pass, a conversation-cache view of picture cells so a repeated picture is adopted rather than recomputed, and a vision encoder that runs CPU-default and unconditional (`strata-vision` with no `--gpu`, holding host RAM and no CUDA context).  The encoder's picture reader is selectable between this project's tower and the upstream `mtmd` tower, and both answer the same facts on the same pictures.
+- **`v0.3.5`:** multimodal vision support (`V1`–`V5`) — a `--vision` arm on the serve protocol (`GENI`/`BGENI`) that reads the encoder's `SVE1` embedding file for a prompt's image pads, `M-RoPE` position advance for pictures that ride the bulk prefill pass, a conversation-cache view of picture cells so a repeated picture is adopted rather than recomputed, and a vision encoder that runs CPU-default and unconditional (`strata-vision` with no `--gpu`, holding host RAM and no CUDA context).  The encoder's picture reader is selectable between this project's tower and the upstream `mtmd` tower, and both answer the same facts on the same pictures.
+- **`v0.3.6` (current):** `StateIOService` unified host RAM budget (`manifest_bytes + HostPagePool <= host_budget_bytes`) with linear ancestor supersession and coherent `--park` manifest-first disk eviction + boot zombie/orphan sweep (`S1`–`S2`), truthful Monitor `Conversation cache (RAM)` and `Park disk tier` telemetry cards separating active VRAM prefix state from the StateIO RAM tier (`S3`), Windows PowerShell 5.1 `py.exe -3` splatting and `New-HydraGenConfig --vision` installer fixes (`S4`), and standalone `Qwen3.8-Flash-Next` MTP `rt/` pack support in both `--drafter mtp` and `--drafter hybrid` (`ngram+mtp`, `S5`).
 - **`v0.4.0` (planned):** Chunk-sliced prefill/decode interleaving (`M13`), `INT8`/`K8V4` quantized PagedKV (`M14`), high-VRAM (`>= 16–24 GB`) auto-tiered fast paths & fused LoRA kernels (`M15`), and intra-window `DFlash2`/MTP → `ngram` tail chaining + dynamic 4-ring `SpecPilot` (`M16`).
 
 ---

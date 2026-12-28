@@ -901,6 +901,7 @@ class ConvCacheLog:
     V2STATE_LIVE = re.compile(
         r"\bhost_pages_live=(?P<hp>\d+)\s+host_bytes_live=(?P<hb>\d+)\s+"
         r"ram_manifests_live=(?P<rm>\d+)\s+ram_manifest_bytes_live=(?P<rmb>\d+)"
+        r"(?:.*?\bram_convs_live=(?P<ram_convs_live>\d+))?"
     )
     V2STATE_IO_COUNTS = re.compile(r"\bspills_host=(?P<sh>\d+)\b.*?\brestores_host=(?P<rh>\d+)\b")
     # §487 M7-C (Card 1.5): the serve binary's banners dropped the "v2" ("hydragen serve prefix cache:"); the older
@@ -918,6 +919,7 @@ class ConvCacheLog:
                                          "hydragen": False, "pinned_kv_tokens": None,
                                          "pinned_kv_budget_tokens": None, "pinned_kv_live_tokens": 0,
                                          "entries": 0,
+                                         "active_prefix_convs": 0, "active_prefix_ram_bytes": 0,
                                          "v2_prefix_on": None, "v2_slots": None,
                                          "v2_state_io_on": None, "v2_host_mib": None}
         self._v2_vram_convs = 0
@@ -926,18 +928,24 @@ class ConvCacheLog:
         self._v2_host_bytes_live = 0
         self._v2_ram_manifests_live = 0
         self._v2_ram_manifest_bytes_live = 0
+        self._v2_ram_convs_live = 0
+        self._v2_has_ram_convs_live = False
         self._v2_has_live_fields = False
 
     def _recompute_v2(self):
         st = self.state
         if not self._v2_has_live_fields:
             return
-        st["parked"] = self._v2_vram_convs + self._v2_ram_manifests_live
+        st["active_prefix_convs"] = self._v2_vram_convs
+        st["active_prefix_ram_bytes"] = self._v2_ckpt_ram_bytes
         if st.get("v2_state_io_on") is False:
+            st["parked"] = self._v2_vram_convs
             st["bytes"] = self._v2_pinned_kv_bytes + self._v2_ckpt_ram_bytes
         else:
-            st["bytes"] = (self._v2_ckpt_ram_bytes + self._v2_host_bytes_live
-                           + self._v2_ram_manifest_bytes_live)
+            slots_cap = int(st.get("v2_slots") or st.get("slots") or 0)
+            raw_convs = self._v2_ram_convs_live if self._v2_has_ram_convs_live else self._v2_ram_manifests_live
+            st["parked"] = min(slots_cap, raw_convs) if slots_cap > 0 else raw_convs
+            st["bytes"] = self._v2_host_bytes_live + self._v2_ram_manifest_bytes_live
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -1003,6 +1011,7 @@ class ConvCacheLog:
                 st["v2_prefix_on"] = m.group("state") == "on"
                 if m.group("entries") is not None:
                     st["v2_slots"] = int(m.group("entries"))
+                    self._recompute_v2()
                 if m.group("pinned_tok") is not None:
                     budget_tok = int(m.group("pinned_tok"))
                     st["pinned_kv_budget_tokens"] = budget_tok
@@ -1018,6 +1027,12 @@ class ConvCacheLog:
                     self._v2_host_bytes_live = int(ml.group("hb"))
                     self._v2_ram_manifests_live = int(ml.group("rm"))
                     self._v2_ram_manifest_bytes_live = int(ml.group("rmb"))
+                    if ml.group("ram_convs_live") is not None:
+                        self._v2_ram_convs_live = int(ml.group("ram_convs_live"))
+                        self._v2_has_ram_convs_live = True
+                    else:
+                        self._v2_ram_convs_live = self._v2_ram_manifests_live
+                        self._v2_has_ram_convs_live = False
                     self._v2_has_live_fields = True
                 mc = self.V2STATE_IO_COUNTS.search(line)
                 if mc:
@@ -1106,7 +1121,9 @@ class ParkDiskLog:
     V2STATE = re.compile(r"(?:hydragen |v2 )serve state_io: on=(?P<on>\d+) host_mib=(?P<host_mib>\d+) disk=(?P<disk>\d+).*?"
                          r"spills_host=(?P<spills_host>\d+) spills_disk=(?P<spills_disk>\d+) "
                          r"restores_host=(?P<restores_host>\d+) restores_disk=(?P<restores_disk>\d+).*?"
-                         r"disk_write_mib=(?P<dw>[\d.]+) disk_read_mib=(?P<dr>[\d.]+)")
+                         r"disk_write_mib=(?P<dw>[\d.]+) disk_read_mib=(?P<dr>[\d.]+)"
+                         r"(?:.*?\bdrops_disk=(?P<drops_disk>\d+))?"
+                         r"(?:.*?\bswept_disk=(?P<swept_disk>\d+))?")
     DEDUP = re.compile(r"park disk: dedup: ([\d.]+) GiB skipped as existing chunks \(store (\d+) chunks, ([\d.]+) GiB\)")
     SWEPT = re.compile(r"park disk: swept (\d+) orphan chunk file")
     READ_MAX = 1 << 20
@@ -1124,7 +1141,8 @@ class ParkDiskLog:
                       "written_bytes": 0, "budget_mib": None,
                       "min_free_mib": None, "refused": 0, "spills": 0, "restores": 0, "drops": 0,
                       "skips": 0, "refuses": 0, "fails": 0, "last_event": None, "last_tokens": None,
-                      "v2": False, "hydragen": False, "chunks": 0, "chunk_bytes": 0, "saved_mib": 0, "swept": 0,
+                      "v2": False, "hydragen": False, "chunks": 0, "chunk_bytes": 0, "ckpt_bytes": 0,
+                      "saved_mib": 0, "swept": 0,
                       "last_mib": None, "last_ms": None, "last_at": None}
 
     @staticmethod
@@ -1201,6 +1219,10 @@ class ParkDiskLog:
                 st["hydragen"] = True
                 st["spills"] = max(int(st["spills"]), int(m.group("spills_disk")))
                 st["restores"] = max(int(st["restores"]), int(m.group("restores_disk")))
+                if m.group("drops_disk") is not None:
+                    st["drops"] = max(int(st.get("drops") or 0), int(m.group("drops_disk")))
+                if m.group("swept_disk") is not None:
+                    st["swept"] = max(int(st.get("swept") or 0), int(m.group("swept_disk")))
                 self._log_bytes = max(self._log_bytes, round(float(m.group("dw")) * (1 << 20)))
                 # v0.3.5 Lane 5 (A2): disk_write_mib is what the engine has WRITTEN this run, not what the tier
                 # holds now - a chunk the dedup tier skipped, a sweep or a drop all separate the two.  It reports
@@ -1275,6 +1297,7 @@ class ParkDiskLog:
                 else:
                     _, _, entries, ckpt_bytes, chunks, chunk_bytes = cache
                 st["entries"] = entries
+                st["ckpt_bytes"] = ckpt_bytes
                 st["chunks"] = chunks
                 st["chunk_bytes"] = chunk_bytes
                 st["bytes"] = ckpt_bytes + chunk_bytes      # the truthful bar: the bytes the park directory holds now

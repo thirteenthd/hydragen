@@ -138,19 +138,24 @@ class LiveCensusScraperTests(unittest.TestCase):
                 self.assertEqual(cc0["budget_mib"], 2048)
                 self.assertEqual(cc0["parked"], 0)
                 self.assertEqual(cc0["bytes"], 0)
+                self.assertEqual(cc0["active_prefix_convs"], 0)
+                self.assertEqual(cc0["active_prefix_ram_bytes"], 0)
                 self.assertEqual(cc0["pinned_kv_tokens"], 65536)
                 self.assertEqual(cc0["pinned_kv_budget_tokens"], 65536)
                 self.assertEqual(cc0["pinned_kv_live_tokens"], 0)
 
-                # 2. Live runtime census arrives: 2 VRAM convs (6 entries) + 1 RAM manifest = 3 parked, 512 MiB RAM
+                # 2. Live runtime census arrives: 2 active VRAM prefix convs (128 MiB ckpt RAM) tracked separately;
+                #    StateIO RAM tier holds 1 manifest (384 MiB = host_bytes_live + ram_manifest_bytes_live)
                 with open(log, "a", encoding="utf-8") as f:
                     f.write(LIVE_CENSUS_ACTIVE)
                 with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
                     m1 = json.loads(r.read())
                 cc1 = m1["conversation_cache"]
-                self.assertEqual(cc1["parked"], 3)
+                self.assertEqual(cc1["parked"], 1)
                 self.assertEqual(cc1["entries"], 6)
-                self.assertEqual(cc1["bytes"], 134217728 + 335544320 + 67108864)
+                self.assertEqual(cc1["bytes"], 335544320 + 67108864)
+                self.assertEqual(cc1["active_prefix_convs"], 2)
+                self.assertEqual(cc1["active_prefix_ram_bytes"], 134217728)
                 self.assertEqual(cc1["parks"], 8)
                 self.assertEqual(cc1["restores"], 5)
                 self.assertEqual(cc1["evictions"], 1)
@@ -181,6 +186,8 @@ class LiveCensusScraperTests(unittest.TestCase):
                 self.assertEqual(cc2["parked"], 0)
                 self.assertEqual(cc2["entries"], 0)
                 self.assertEqual(cc2["bytes"], 0)
+                self.assertEqual(cc2["active_prefix_convs"], 0)
+                self.assertEqual(cc2["active_prefix_ram_bytes"], 0)
                 self.assertEqual(cc2["pinned_kv_live_tokens"], 0)
                 self.assertEqual(cc2["pinned_kv_tokens"], 65536)
                 self.assertEqual(cc2["evictions"], 4)
@@ -278,11 +285,11 @@ class LiveCensusScraperTests(unittest.TestCase):
             "conversations %lld ckpt_ram_bytes %lld pinned_kv_bytes %lld",
             "host_pages_live=%lld host_bytes_live=%lld ram_manifests_live=%lld",
             "ram_manifest_bytes_live=%lld",
-            '#define HYDRAGEN_VERSION "0.3.5"',
+            '#define HYDRAGEN_VERSION "0.3.6"',
         ):
             self.assertIn(token, serve_cpp, token)
         cm = (engine_dir / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('set(HYDRAGEN_VERSION "0.3.5")', cm)
+        self.assertIn('set(HYDRAGEN_VERSION "0.3.6")', cm)
         self.assertIn("project(strata VERSION 0.1.60", cm)
 
     def test_engine_source_expert_census_reports_the_live_tier_u7(self):
@@ -342,7 +349,7 @@ const extractFn = (name) => {
 };
 const sandbox = { $, facts, fmt, gb, Date, Math, Number, Object, Array, String };
 vm.createContext(sandbox);
-for (const fn of ['since', 'renderConvCache', 'renderHydraGen']) {
+for (const fn of ['since', 'fmtStorage', 'renderConvCache', 'renderHydraGen']) {
   vm.runInContext(extractFn(fn), sandbox);
 }
 

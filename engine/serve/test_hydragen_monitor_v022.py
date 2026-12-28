@@ -108,6 +108,7 @@ class ParkDiskAndConvCacheBootTests(unittest.TestCase):
                 self.assertEqual(pd["dir"], str(park_dir))
                 self.assertEqual(pd["budget_mib"], 16384)
                 self.assertEqual(pd["entries"], 2)
+                self.assertEqual(pd["ckpt_bytes"], 1024 + 2048)
                 self.assertEqual(pd["chunks"], 3)
                 self.assertEqual(pd["chunk_bytes"], 16384)
                 self.assertEqual(pd["bytes"], 1024 + 2048 + 16384)
@@ -324,7 +325,7 @@ const extractFn = (name) => {
 };
 const sandbox = { $, facts, fmt, gb, Date, Math, Number, Object, Array, String };
 vm.createContext(sandbox);
-for (const fn of ['since', 'renderConvCache', 'renderParkDisk', 'renderHydraGen']) {
+for (const fn of ['since', 'fmtStorage', 'renderConvCache', 'renderParkDisk', 'renderHydraGen']) {
   vm.runInContext(extractFn(fn), sandbox);
 }
 // 1. HydraGen boot-only BasinKV + Ping-Pong

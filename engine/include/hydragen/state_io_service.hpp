@@ -55,6 +55,11 @@ public:
     /// Register an optional callback invoked OUTSIDE `mu_` when `release_held()` triggers deferred eviction.
     void set_evict_callback(EvictCallback cb, void* ctx) { evict_cb_ = cb; evict_ctx_ = ctx; }
 
+    /// v0.3.6 S1: dynamically update the byte budget and evict LRU pages if over budget.  When `evicted == nullptr`,
+    /// evicted blocks are collected under `mu_` and passed to `evict_cb_` (or freed via std::free) OUTSIDE `mu_`
+    /// so `disk_mu_` is never acquired while holding `HostPagePool::mu_`.
+    void set_budget_bytes(int64_t new_budget_bytes, std::vector<EvictedPage>* evicted = nullptr);
+
     bool has_page(const Hash64PageKey& k) const;
     int64_t packed_bytes() const { return packed_bytes_; }
 
@@ -121,6 +126,8 @@ public:
         int64_t park_min_tokens = 1024;    // --park-min-tokens: skip spilling boundaries below this
         bool write_through = false;        // M10-A3: false = lazy write-back (eviction + close); true = HG_PARK_WRITE_THROUGH=1
         uint64_t schedule_seed = 0;        // M12-A: 0 for identity schedule (unchanged geo_hash); non-zero for looped schedules
+        int64_t max_ram_manifests = 16;    // v0.3.6 S1: cap on RAM-resident checkpoint manifests
+        int64_t max_disk_manifests = 64;   // v0.3.6 S2: cap on --park disk checkpoint manifests
     };
 
     /// The census, printed verbatim on the serve's exit line (all zeros when enabled == false).
@@ -135,6 +142,9 @@ public:
         // all zero unless the hybrid levers were armed.
         int64_t pages_spilled_direct_host = 0, bytes_direct_host = 0;
         int64_t pages_restored_host_arena = 0, bytes_host_arena = 0;
+        // v0.3.6 S2: manifest-coherent --park disk eviction and boot zombie/orphan sweep counters.
+        int64_t drops_disk = 0;            // manifests evicted from --park disk to enforce budget/cap
+        int64_t swept_disk = 0;            // incomplete/zombie manifests or unreferenced orphan page files unlinked at boot
     };
 
     bool open(const KvPageGeometry& geo, const Config& cfg, std::string& err);
@@ -162,6 +172,9 @@ public:
         std::lock_guard<std::mutex> lk(manifest_mu_);
         return manifest_bytes_held_;
     }
+    /// v0.3.6 S1: count of distinct active conversation chains currently held in `manifests_`
+    /// (manifests that are NOT proper prefix ancestors of another deeper manifest in `manifests_`).
+    int64_t ram_conversations_held() const;
 
     /// Hot-lane entry, called by the eviction site BEFORE it releases the checkpoint's page pins.
     /// `pages`/`keys` are the CkEntry's per-QSA-layer interleaved lists.  For every page not already
@@ -266,6 +279,16 @@ private:
     void flush_ram_to_disk();                         // M10-A3: graceful close() flush of remaining RAM tier to disk
     static void on_host_evict(void* ctx, std::vector<HostPagePool::EvictedPage>& evicted);
     void disk_enforce_budget_locked();
+    bool write_page_file_internal(const Hash64PageKey& k, const uint8_t* packed, bool enforce_budget);
+    bool write_manifest_file_internal(uint64_t key, int64_t pos_next,
+                                      const std::vector<uint64_t>& page_keys,
+                                      const uint8_t* state, int64_t state_bytes,
+                                      bool require_pages_on_disk);
+    std::vector<Hash64PageKey> unique_ckpt_pages(const std::vector<uint64_t>& page_keys) const;
+    void disk_unlink_page_locked(const Hash64PageKey& k);
+    void disk_remove_ckpt_locked(uint64_t key, bool unlink_file, bool count_drop);
+    void disk_register_ckpt_locked(uint64_t key, int64_t sz, const std::vector<uint64_t>& page_keys);
+    void recouple_host_budget(int64_t manifest_bytes_held);
     bool page_present(const Hash64PageKey& k);   // takes disk_mu_ itself: callers must NOT hold it   // RAM or disk file (no read)
     void remember_manifest(uint64_t key, int64_t pos_next, const std::vector<uint64_t>& page_keys,
                            const uint8_t* state, int64_t state_bytes);
@@ -288,14 +311,21 @@ private:
     uint8_t* ring_ = nullptr;                          // pinned bounce ring, allocated once at open
     int64_t ring_bytes_ = 0;
 
-    // Disk accounting (guarded by disk_mu_): bytes held, LRU order, the set of page files on disk.
+    // Disk accounting (guarded by disk_mu_): bytes held, LRU order, refcounts, and manifest ownership on disk.
     std::mutex disk_mu_;
     std::unordered_set<Hash64PageKey, Hash64PageKeyHash> disk_pages_;
     std::unordered_map<Hash64PageKey, int64_t, Hash64PageKeyHash> disk_page_bytes_;
+    std::unordered_map<Hash64PageKey, int32_t, Hash64PageKeyHash> disk_page_refs_;
+    std::unordered_map<Hash64PageKey, uint64_t, Hash64PageKeyHash> disk_page_seq_;
     std::unordered_map<uint64_t, int64_t> disk_ckpt_bytes_;
+    std::unordered_map<uint64_t, std::vector<Hash64PageKey>> disk_ckpt_pages_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> disk_ckpt_page_keys_;
+    std::unordered_map<uint64_t, uint64_t> disk_ckpt_seq_;
     std::deque<Hash64PageKey> disk_page_lru_;
     std::deque<uint64_t> disk_ckpt_lru_;
     int64_t disk_bytes_held_ = 0;
+    int64_t disk_ckpt_bytes_total_ = 0;
+    uint64_t disk_seq_ = 0;
 
     // RAM manifests (guarded by manifest_mu_).
     mutable std::mutex manifest_mu_;
