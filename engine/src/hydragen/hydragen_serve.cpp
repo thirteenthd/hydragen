@@ -698,6 +698,17 @@ struct Slot {
     // server-side is ended, never held forever).
     bool co_hold = false, co_bcok = false, co_staged = false;
     double co_since = 0.0;
+    // v0.4.0 M13-A Lane 2: the interleave yield mark (HG_PREFILL_INTERLEAVE, default OFF).  The bulk pass sets it
+    // when an interleaved SLICE ended mid-prompt: the slot is admitted, it is mid-prompt, and it is back in the
+    // bulk queue for the next slice, but it held the device for that slice and its remaining prompt belongs to a
+    // bulk tick rather than to this window.  Every window-side guard below reads it the way co_hold reads a slot
+    // that owes no rows: without it a sliced prefiller counts as an active prefilling stream, pure_decode goes
+    // false at serve.cpp's draft accounting, and every SpecPilot / Hybrid draft window in the batch dies for the
+    // whole length of a sliced prompt - the drafting loss the QaSplit law exists to prevent (Catch 1 of the M13-A
+    // interleave board).  The mark describes ONE serve-loop pass: it is cleared at the top of each pass and by the
+    // r = Slot{} that ends or re-admits the slot.  With the lever off nothing ever sets it, so each guard below is
+    // one load and a not-taken branch and the shipped loops are the shipped loops.
+    bool bulk_yielded = false;
     // §353 M2-B BasinKV: this slot's spilled pages.  `basin_host` is parallel to `sealed` by LOGICAL page
     // (index i = the i-th 64-token page, one entry covering all 12 QSA layers of it): -1 means the page is in
     // VRAM as always, >= 0 names its BasinKV host slot.  `basin_spilled` counts the entries that are not -1,
@@ -939,6 +950,22 @@ struct Engine {
     double last_live_census_ms = 0.0;
     bool live_census_dirty = false;
     int64_t live_census_emits = 0;
+    // v0.4.0 M13-A Lane 2: the QaSplit time-share state - the bulk tenant's and the decode tenant's claim on one
+    // device (HG_PREFILL_INTERLEAVE, default OFF; the two companion keys are read here and nowhere else).  With the
+    // lever unset or =0 il_on is false: the bulk branch of the serve loop takes its shipped shape, no slice
+    // arithmetic is ever computed, the two EWMA figures are never written, every counter below stays 0 and the
+    // close line below never prints - the shipped prefill-a-whole-chunk-then-decode posture is byte-identical.
+    // Read once at boot into these fields rather than per tick: the loop asks this question every window, and an
+    // getenv on the decode side of a 57 ms window is a host cost the lever exists to remove elsewhere.
+    bool il_on = false;                  // HG_PREFILL_INTERLEAVE
+    double il_smin = 0.25;               // HG_QASPLIT_SMIN: the decode tenant's floor share of device time
+    int64_t il_slice_tokens = 1536;      // HG_INTERLEAVE_CHUNK_TOKENS: the requested slice width, in rows
+    double il_ewma_dec_ms = 0.0;         // the decode tenant's measured window EWMA (0 = never measured)
+    double il_ewma_pre_ms = 0.0;         // the prefill tenant's measured bulk-tick wall EWMA
+    bool il_bulk_last = false;           // the alternation guard: a slice ended mid-prompt on the last bulk tick
+    int64_t il_slices = 0, il_slice_rows = 0;             // slices run, and the rows they read
+    int64_t il_decode_ticks = 0, il_bulk_ticks = 0;      // the two answers QaSplit gave
+    double il_slice_ms_sum = 0.0, il_decode_ms_sum = 0.0;
 };
 
 // v0.3.2 U5: throttled zero-sync live runtime census helpers (defined below prefix_touch_owner).
@@ -4942,8 +4969,13 @@ int run_spec_window_multi(Engine& E) {
     std::vector<Slot*> act;
     // §347 M3-1: a co_hold slot owes no rows to any window until its BGEN adopts; it never rides a spec window.
     // §347 round 4: a deferred slot (finishing-peer guard) likewise owes no rows until the peers land.
+    // v0.4.0 M13-A Lane 2: a slot that just yielded an interleave slice owes no rows either - its next rows are the
+    // next bulk slice, and letting it into a drafted window would put a mid-prompt stream inside a plan built for
+    // pure decoding (the pure_decode bar below is what keeps that invariant shipped; this guard keeps it true while
+    // the lever is on).
     for (auto& r : E.slots)
-        if (r.active && !r.co_hold && !co_deferred(E, r) && r.pos < (int64_t) r.toks.size()) act.push_back(&r);
+        if (r.active && !r.co_hold && !r.bulk_yielded && !co_deferred(E, r) && r.pos < (int64_t) r.toks.size())
+            act.push_back(&r);
     const int C = (int) act.size();
     if (C < 2 || C > 4) return 0;
     if (!E.drafter || !E.spec_sched) return 0;
@@ -5458,11 +5490,16 @@ bool run_window(Engine& E) {
     // §343 M4-2: C1 engage / C4 safe fallback, before any row is built.  A pure single-slot decode window
     // drafts; every other window shape runs the standard path, and the first such window after a drafted
     // run drops the ring epoch once so the next C1 turn starts clean (M4-3 moves the multi-stream rings).
+    // v0.4.0 M13-A Lane 2 (Catch 1): the bulk_yielded term is what keeps this law alive under interleaving.  A
+    // slot sitting mid-prompt flips pure_decode false, and with it the C = 1 engage below, the C = 2..sp_max_c
+    // multi engage, and the drafter's ring state - so a 16k-token prompt sliced across a dozen ticks would cost
+    // every decoding stream its drafting for the whole prompt.  A yielded slot is mid-prompt BY THE TIME-SHARE
+    // LAW (its next cells belong to the next bulk slice), so it is not a stream this window is deciding for.
     if (E.draft_on) {
         int n_act = 0, only = -1;
         bool pure_decode = true;
         for (auto& r : E.slots)
-            if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size()) {
+            if (r.active && !r.co_hold && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) {
                 ++n_act; only = r.id;
                 if (r.pos < r.prompt_tokens) pure_decode = false;
             }
@@ -5582,11 +5619,16 @@ bool run_window(Engine& E) {
     std::vector<StepRow> srows;
     int n_feeding = 0;
     // §347 M3-1: a co_hold slot is mid-prompt but owes no rows to any window until its BGEN lands.
-    for (const auto& r : E.slots) if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size()) ++n_feeding;
+    // v0.4.0 M13-A Lane 2: a bulk_yielded slot is mid-prompt for the same reason - it is paused at a page boundary
+    // by the interleave law and its next cells are the next bulk slice's, not this window's.  Both terms are false
+    // on every shipped slot, so the counts are the shipped counts with the lever off.
+    for (const auto& r : E.slots)
+        if (r.active && !r.co_hold && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) ++n_feeding;
     // §331d: record the width of the window on every stream riding it, so a request's wave bucket is a fact about
     // the windows it actually shared rather than an assumption about which bench wave sent it.
     for (auto& r : E.slots)
-        if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size() && r.conc_max < (int64_t) n_feeding)
+        if (r.active && !r.co_hold && !r.bulk_yielded && r.pos < (int64_t) r.toks.size() &&
+            r.conc_max < (int64_t) n_feeding)
             r.conc_max = (int64_t) n_feeding;
     // UnifiedScheduler fairness: the row budget is the window's, not the first stream's.  A stream claims at
     // most floor(kWindowMaxT / feeding_streams) prompt cells, so four streams take four cells each and a lone
@@ -5602,7 +5644,7 @@ bool run_window(Engine& E) {
     int64_t n_prefill = 0, n_decode = 0;
     if (sched_prefill_share())
         for (const auto& r : E.slots) {
-            if (!r.active || r.co_hold) continue;
+            if (!r.active || r.co_hold || r.bulk_yielded) continue;   // a yielded slot owes no row: charge it for none
             if (r.pos < r.prompt_tokens) ++n_prefill;
             else if (r.pos < (int64_t) r.toks.size()) ++n_decode;
         }
@@ -5610,7 +5652,8 @@ bool run_window(Engine& E) {
         ? std::max<int64_t>(1, ((int64_t) strata::kernels::kWindowMaxT - n_decode) / std::max<int64_t>(1, n_prefill))
         : std::max<int64_t>(1, (int64_t) strata::kernels::kWindowMaxT / std::max(1, n_feeding));
     for (auto& r : E.slots) {
-        if (!r.active || r.co_hold || co_deferred(E, r) || r.pos >= (int64_t) r.toks.size()) continue;
+        if (!r.active || r.co_hold || r.bulk_yielded || co_deferred(E, r) || r.pos >= (int64_t) r.toks.size())
+            continue;
         const int64_t pos = r.pos;
         // A stream inside its prompt rides several rows of this window.  The composition's row law is 'each
         // row is that stream's next cell' and begin_window advances pos_next per row, so these rows are
@@ -5767,8 +5810,11 @@ bool run_window(Engine& E) {
             if (w.pos < E.slots[(size_t) w.stream_id].prompt_tokens) { all_decode = false; break; }
         if (all_decode) {
             int n_cls = 0;
+            // v0.4.0 M13-A Lane 2: the plan is priced by the streams this window actually ran rows for.  A slot
+            // that yielded an interleave slice is active but rode nothing, so counting it would tell the scheduler
+            // a wider band than the window had.  Off lever: the term is false on every slot.
             for (const auto& r : E.slots)
-                if (r.active && r.pos < (int64_t) r.toks.size()) ++n_cls;
+                if (r.active && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) ++n_cls;
             E.spec_sched->note_window(n_cls, (int) wrows.size(), st.ms_window);
             sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
         }
@@ -6919,6 +6965,11 @@ int main(int argc, char** argv) {
     E.last_live_census_ms = last_beat;
 
     while (!g_stop_run) {
+        // v0.4.0 M13-A Lane 2: the interleave yield mark describes one pass (see Slot::bulk_yielded).  A slot that
+        // yielded its slice gets its next slice from the bulk branch of the next pass, and in between it is an
+        // ordinary active slot again - so the mark can never outlive the tick it describes, and a slot can never be
+        // silently skipped twice.  Off lever: nothing has ever set the flag, so this is a load per slot.
+        for (auto& r : E.slots) if (r.bulk_yielded) r.bulk_yielded = false;
         // Is anything decoding?  This decides whether the loop may idle at all.
         bool any = false;
         for (auto& r : E.slots) if (r.active) { any = true; break; }
