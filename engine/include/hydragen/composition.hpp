@@ -163,6 +163,15 @@ public:
         /// full-row path byte-for-byte.  serve arms it from HG_GPU_TOPK (default ON there, legal only
         /// because the §346 gate 2 proves byte-identical output at ON - the §344 SPEC_GRAPH precedent).
         bool gpu_topk = false;
+        /// v0.4.0 M14 (§590): the quantized KV page posture every stream this hook binds runs in.  It comes from
+        /// hydragen serve's `--kv` / HG_KV_FORMAT resolution (hydragen_serve.cpp), and bind_stream turns it into the
+        /// existing `strata::core::QsaState` quantization flags (kv_int8 / kv_hybrid / kv_q4 / kv_rot) plus the
+        /// attention pools' `kv_q4_split` posture - so the format travels on the flags the kernels already read and
+        /// no new state field, no new arena and no new layout law exists.  KvFormat::kInt8 is the shipped default
+        /// and is the exact posture every pre-M14 receipt ran: at that value bind_stream sets the one flag it always
+        /// set, the pool selection takes the same branch it always took, the KV append kernel is the same launch,
+        /// and the hook is byte-identical.
+        KvFormat kv_format = KvFormat::kInt8;
         // ---- §366 (350 M5-A): the standalone 2-lane ping-pong probe's BORROW knobs.  Every one defaults to
         // 0/nullptr, and at those defaults open() takes the shipped OWNING path byte for byte: it constructs
         // its own ExpertPool, cudaMallocs + fills + registers its own RoPE tables, opens its own PLE shard,

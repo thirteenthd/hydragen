@@ -4672,6 +4672,316 @@ static void test_m10_arch_adapter() {
     OK("registry: 6 known arch strings + 2 families resolve; unknown name/family -> nullptr");
 }
 
+// ---------------------------------------------------------------- §590 M14: [m14 quantized_kv]
+//
+// Pure CPU, exactly like [m10 arch_adapter]: a quantized KV page is host-side byte arithmetic.  The zero-GPU law
+// keeps KvPageGeometry::from_spec out of this unit - it asks the driver for the physical chunk (paged_kv.cpp:115-116)
+// - so the 2 MiB law is graded on the spec's OWN pure-arithmetic check, KvPageSpec::vmm_2mib_aligned()
+// (arch_adapter.hpp:321-334), against the same constant the pool asks the driver for (arch_adapter.hpp:47's
+// kVmmChunkBytes).  The group law from_spec derives (paged_kv.cpp:132-153) is re-derived here plane by plane from
+// that constant and pinned for all six posture/model pairs.  What this unit does NOT do is open a pool, bind a stream
+// or launch a kernel: Phase 2 owns those receipts, and nothing below claims one.
+
+/// The group law PagedKvPool runs (paged_kv.cpp:132-153, paged_kv.hpp:136, paged_kv.cpp:194-202), re-derived from
+/// the constant chunk: comp_ppc[c] = chunk / stride[c]; the backing unit is the BINDING code plane,
+/// min(comp_ppc[kCompK], comp_ppc[kCompV]); a component is whole-group iff its chunk holds exactly one group's slots
+/// (bit set in `whole`), and the pool refuses a component whose chunk holds FEWER slots than one group (`under`).
+static void m14_group_law(const KvPageSpec& s, int64_t ppc[kCompCount], int64_t& group, int& whole, int& under) {
+    group = 0; whole = 0; under = 0;
+    for (int c = 0; c < kCompCount; ++c) {
+        if (c == kCompIdx && !s.has_indexer) { ppc[c] = 0; continue; }
+        const int64_t stride = c == kCompK   ? s.eff_k_codes()
+                             : c == kCompV   ? s.eff_v_codes()
+                             : c == kCompKS  ? s.eff_k_scale()
+                             : c == kCompVS  ? s.eff_v_scale() : s.idx_key_bytes;
+        ppc[c] = (stride > 0 && kVmmChunkBytes % stride == 0) ? kVmmChunkBytes / stride : 0;
+        if (ppc[c] == 0) { under |= 1 << c; continue; }                 // the stride does not divide the chunk
+        if (c == kCompK || c == kCompV)
+            group = group == 0 ? ppc[c] : std::min(group, ppc[c]);
+    }
+    for (int c = 0; c < kCompCount; ++c) {
+        if (ppc[c] == 0) continue;
+        if (ppc[c] == group) whole |= 1 << c;
+        else if (ppc[c] < group) under |= 1 << c;                       // PagedKvPool::open's refusal
+    }
+}
+
+/// A family that has NOT opted in to the quantized postures: it implements only the 3-arg page, so the base 4-arg
+/// body (arch_adapter.hpp:380-384) is what answers it.  That body is the point of the non-pure virtual - such a
+/// family REFUSES a format it cannot carve rather than answering its int8 page under a 4-bit name.
+class M14StubAdapter final : public IModelArchAdapter {
+public:
+    ArchFamily family() const override { return ArchFamily::kUnknown; }
+    const char* name() const override { return "m14-stub"; }
+    bool matches_gguf_arch(const std::string& arch) const override { return arch == "m14_stub"; }
+    bool derive_geometry(const strata::core::ModelGeometry& g, RuntimeGeometry& out, std::string& err) const override {
+        (void) g; (void) err;
+        out = RuntimeGeometry{};
+        out.n_layers = 4; out.n_kv_layers = 4; out.qsa_interval = 1; out.n_head_kv = 2; out.head_dim = 256;
+        out.idx_block = 4; out.idx_dim = 128; out.has_indexer = false;
+        return true;
+    }
+    bool validate_kernel_support(const RuntimeGeometry& rg, std::string& err) const override {
+        (void) rg; (void) err; return true;
+    }
+    KvPageSpec kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, std::string& err) const override {
+        (void) err;
+        KvPageSpec s;
+        s.page_tokens = page_tokens; s.n_kv_layers = rg.n_kv_layers; s.native_granule = rg.idx_block;
+        s.has_indexer = false;
+        const int64_t cells = rg.n_head_kv * rg.head_dim;
+        s.kv_codes_bytes = page_tokens * cells * 2;
+        s.kv_scale_bytes = page_tokens * (cells * 2 / 64) * 2;
+        s.idx_key_bytes = 0;
+        s.page_bytes = s.kv_codes_bytes + s.kv_scale_bytes;
+        return s;
+    }
+    StreamStateSpec stream_state_spec(const RuntimeGeometry& rg, bool gdn_bf16) const override {
+        (void) rg; (void) gdn_bf16; return StreamStateSpec{};
+    }
+    std::vector<std::string> required_dense_tensors(const RuntimeGeometry& rg, int layer) const override {
+        (void) rg; (void) layer; return {};
+    }
+    bool supports_direct_gguf() const override { return false; }
+};
+
+static void test_m14_quantized_kv() {
+    std::printf("[m14 quantized_kv]\n");
+    std::string err;
+
+    // (a) THE NAME TABLE (--kv / HG_KV_FORMAT), verbatim arch_adapter.hpp:228-236.  serve adds no dialect of its
+    //     own: parse_kv_format_name() is the only place the refusal string is written.
+    {
+        struct Pair { const char* name; KvFormat want; };
+        const Pair pairs[] = {{"int8", KvFormat::kInt8}, {"k8v8", KvFormat::kInt8}, {"q8_0", KvFormat::kInt8},
+                              {"q8", KvFormat::kInt8},   {"k8v4", KvFormat::kK8V4}, {"hybrid", KvFormat::kK8V4},
+                              {"q4", KvFormat::kQ4},     {"q4_0", KvFormat::kQ4},   {"k4v4", KvFormat::kQ4}};
+        for (const Pair& p : pairs) {
+            KvFormat got = (p.want == KvFormat::kInt8 ? KvFormat::kQ4 : KvFormat::kInt8);   // seeded WRONG
+            CHECK(parse_kv_format(p.name, got) && got == p.want, "parse_kv_format(\"%s\") -> %s",
+                  p.name, kv_format_name(got));
+            std::string up;
+            for (char ch : std::string(p.name)) up.push_back((char) (ch >= 'a' ? ch - ('a' - 'A') : ch));
+            got = (p.want == KvFormat::kInt8 ? KvFormat::kQ4 : KvFormat::kInt8);
+            CHECK(parse_kv_format(up, got) && got == p.want, "parse_kv_format(\"%s\") must be case-insensitive",
+                  up.c_str());
+        }
+        for (const char* bad : {"", "int4", "q8_1", "k4", "hybrid4", "q4_1", "fp16", "int8_k8v4"}) {
+            KvFormat untouched = KvFormat::kK8V4;      // a refused name must NOT move the format at all
+            CHECK(!parse_kv_format(bad, untouched), "parse_kv_format(\"%s\") must be refused", bad);
+            CHECK(untouched == KvFormat::kK8V4, "a refused parse must leave `out` untouched (\"%s\")", bad);
+        }
+        CHECK(std::string(kv_format_name(KvFormat::kInt8)) == "int8" &&
+              std::string(kv_format_name(KvFormat::kK8V4)) == "k8v4" &&
+              std::string(kv_format_name(KvFormat::kQ4)) == "q4",
+              "kv_format_name must be the three names the boot echo and the adapter errors print");
+        OK("names: 9 accepted spellings + case-insensitivity + 8 refusals leaving `out` untouched");
+    }
+
+    // (b) THE DEFAULT POSTURE: nothing in the engine opts a run into a quantized page.  CompositionHook::Config is
+    //     what hydragen serve fills (hc.kv_format) and what bind_stream reads; its default is the shipped int8 page.
+    {
+        CompositionHook::Config hc;
+        CHECK(hc.kv_format == KvFormat::kInt8, "CompositionHook::Config must default to int8, got %s",
+              kv_format_name(hc.kv_format));
+        KvPageGeometry g{};
+        CHECK(g.kv_format == KvFormat::kInt8, "KvPageGeometry must default to int8, got %s", kv_format_name(g.kv_format));
+        KvPageSpec s{};
+        CHECK(s.kv_format == KvFormat::kInt8, "KvPageSpec must default to int8, got %s", kv_format_name(s.kv_format));
+        OK("defaults: Config / KvPageGeometry / KvPageSpec all default to the shipped int8 page");
+    }
+
+    // (c) THE BYTE-IDENTITY LAW: asking the adapter for kInt8 through the NEW 4-arg door answers with the OLD page,
+    //     field for field, including the four plane fields left ZERO so eff_*() keeps the shipped symmetric split.
+    const ModelGeometry gfn{};
+    Qwen4ExpAdapter q4;
+    RuntimeGeometry rg;
+    CHECK(q4.derive_geometry(gfn, rg, err), "qwen4exp derive_geometry refused a Flash-Next geometry: %s", err.c_str());
+    {
+        std::string e3, e4;
+        const KvPageSpec three = q4.kv_page_spec(rg, 64, e3);
+        const KvPageSpec four  = q4.kv_page_spec(rg, 64, KvFormat::kInt8, e4);
+        CHECK(e3.empty() && e4.empty(), "both doors must carve the int8 page: %s / %s", e3.c_str(), e4.c_str());
+        CHECK(four.page_bytes == three.page_bytes && four.kv_codes_bytes == three.kv_codes_bytes &&
+              four.kv_scale_bytes == three.kv_scale_bytes && four.idx_key_bytes == three.idx_key_bytes &&
+              four.page_tokens == three.page_tokens && four.n_kv_layers == three.n_kv_layers &&
+              four.native_granule == three.native_granule && four.kv_format == three.kv_format,
+              "the 4-arg int8 page differs from the shipped 3-arg page: %lld vs %lld B",
+              (long long) four.page_bytes, (long long) three.page_bytes);
+        CHECK(four.k_codes_bytes == 0 && four.v_codes_bytes == 0 && four.k_scale_bytes == 0 &&
+              four.v_scale_bytes == 0, "the int8 page must leave the plane fields unset (the shipped law)");
+        CHECK(four.eff_k_codes() == three.kv_codes_bytes / 2 && four.eff_v_codes() == three.kv_codes_bytes / 2 &&
+              four.eff_k_scale() == three.kv_scale_bytes / 2 && four.eff_v_scale() == three.kv_scale_bytes / 2,
+              "eff_*() must answer the shipped symmetric split for an int8 page");
+        CHECK(four.page_bytes == 71680 && four.bytes_per_token_all_layers() == 13440,
+              "the shipped int8 page must still be 71,680 B/page and 13,440 B/token, got %lld / %lld",
+              (long long) four.page_bytes, (long long) four.bytes_per_token_all_layers());
+        OK("int8 through the 4-arg door == the shipped 3-arg page, field for field (71,680 B / 13,440 B per token)");
+    }
+
+    // (d) THE FLASH-NEXT LEDGER (12 paged layers, kv_cells 512, indexer rows co-paged): the three postures side by
+    //     side.  13,440 -> 10,560 -> 7,680 B/token is the ledger the Phase 2 gates will price against a same-day
+    //     int8 run; the plane strides are what KvPageGeometry::from_spec hands the kernels (paged_kv.cpp:127-131).
+    struct Ledger { KvFormat fmt; int64_t k, v, ks, vs, idx, page, bpt; int whole; };
+    const int64_t G = kVmmChunkBytes;
+    {
+        const Ledger want[] = {
+            {KvFormat::kInt8, 32768, 32768, 1024, 1024, 4096, 71680, 13440, (1 << kCompK) | (1 << kCompV)},
+            {KvFormat::kK8V4, 32768, 16384, 1024, 2048, 4096, 56320, 10560, (1 << kCompK)},
+            {KvFormat::kQ4,   16384, 16384, 2048, 2048, 4096, 40960,  7680, (1 << kCompK) | (1 << kCompV)},
+        };
+        for (const Ledger& w : want) {
+            std::string e;
+            const KvPageSpec s = q4.kv_page_spec(rg, 64, w.fmt, e);
+            CHECK(e.empty(), "%s page refused on qwen4exp: %s", kv_format_name(w.fmt), e.c_str());
+            CHECK(s.kv_format == w.fmt, "%s page: the spec did not name its format (%s)", kv_format_name(w.fmt),
+                  kv_format_name(s.kv_format));
+            CHECK(s.eff_k_codes() == w.k && s.eff_v_codes() == w.v && s.eff_k_scale() == w.ks &&
+                  s.eff_v_scale() == w.vs && s.idx_key_bytes == w.idx && s.page_bytes == w.page,
+                  "%s page: want K %lld / V %lld / K-scale %lld / V-scale %lld / idx %lld = %lld B, got "
+                  "%lld / %lld / %lld / %lld / %lld = %lld", kv_format_name(w.fmt), (long long) w.k, (long long) w.v,
+                  (long long) w.ks, (long long) w.vs, (long long) w.idx, (long long) w.page,
+                  (long long) s.eff_k_codes(), (long long) s.eff_v_codes(), (long long) s.eff_k_scale(),
+                  (long long) s.eff_v_scale(), (long long) s.idx_key_bytes, (long long) s.page_bytes);
+            CHECK(s.bytes_per_token_all_layers() == w.bpt, "%s page: want %lld B/token, got %lld",
+                  kv_format_name(w.fmt), (long long) w.bpt, (long long) s.bytes_per_token_all_layers());
+            CHECK(s.vmm_2mib_aligned(), "%s page must satisfy the 2 MiB stride law", kv_format_name(w.fmt));
+            // Per token per layer (kv_q4.hpp:77-79's "per cell" figure): int8 1,056 B, K8V4 816 B, K4V4 576 B.
+            const int64_t per_cell = (s.page_bytes - s.idx_key_bytes) / s.page_tokens;
+            const int64_t want_cell = w.fmt == KvFormat::kInt8 ? 1056 : (w.fmt == KvFormat::kK8V4 ? 816 : 576);
+            CHECK(per_cell == want_cell, "%s page: want %lld B per cell (kv_q4.hpp:77-79), got %lld",
+                  kv_format_name(w.fmt), (long long) want_cell, (long long) per_cell);
+            int64_t ppc[kCompCount]; int whole = 0, under = 0; int64_t group = 0;
+            m14_group_law(s, ppc, group, whole, under);
+            CHECK(group == (w.fmt == KvFormat::kQ4 ? 128 : 64), "%s page: the group is %lld slots, want %lld",
+                  kv_format_name(w.fmt), (long long) group, (long long) (w.fmt == KvFormat::kQ4 ? 128 : 64));
+            CHECK(whole == w.whole, "%s page: whole-group set is 0x%x, want 0x%x (K %lld ppc, V %lld ppc)",
+                  kv_format_name(w.fmt), whole, w.whole, (long long) ppc[kCompK], (long long) ppc[kCompV]);
+            CHECK(under == 0, "%s page: a component chunk holds fewer slots than a group (0x%x)",
+                  kv_format_name(w.fmt), under);
+            CHECK(ppc[kCompK] == G / s.eff_k_codes() && ppc[kCompV] == G / s.eff_v_codes() &&
+                  ppc[kCompKS] == G / s.eff_k_scale() && ppc[kCompVS] == G / s.eff_v_scale() &&
+                  ppc[kCompIdx] == G / s.idx_key_bytes, "%s page: ppc arithmetic drifted", kv_format_name(w.fmt));
+        }
+        // The asymmetric page is the one the pool's group law DERIVES rather than names (paged_kv.hpp:122-127): K8V4's
+        // V plane is half its K plane, so 128 V slots fit one chunk while the group stays 64 - V rides the fractional
+        // refcounts, K stays one whole chunk per group.  A packed block_q4_0 page cannot even be carved this way.
+        OK("Flash-Next ledger: 71,680/13,440 int8, 56,320/10,560 k8v4, 40,960/7,680 q4 B per page/token; group 64/64"
+           "/128, whole-group K+V / K / K+V");
+    }
+
+    // (e) THE PURE-ATTENTION LEDGER (Qwen3.6-35B-A3B shape: 40 layers at interval 4 -> 10 paged GQA layers, no
+    //     indexer, no PLE).  10,560 -> 8,160 -> 5,760 B/token.  NOTE: 8,160 is what the tree's arithmetic yields
+    //     (52,224 B/page * 10 / 64); the 8,320 B/token the kickoff quoted for this posture is not what
+    //     kv_plane_layout() produces - it is 1,024 B/page MORE than the page actually is, i.e. one V-scale plane
+    //     counted twice.  The tree's number is pinned here, not the kickoff's.
+    {
+        Qwen35MoeAdapter q35;
+        ModelGeometry g36{};
+        g36.family = strata::ModelFamily::Qwen35Moe;
+        g36.n_layers = 40; g36.n_embd = 2048; g36.n_head = 16; g36.n_head_kv = 2;
+        g36.hc = 0; g36.hc_lr = 0; g36.idx_q_heads = 0; g36.idx_key_dim = 0;
+        g36.n_expert = 256; g36.n_expert_used = 8; g36.n_ff = 512; g36.n_ff_shexp = 512;
+        RuntimeGeometry rg36;
+        CHECK(q35.derive_geometry(g36, rg36, err), "qwen35moe refused the 3.6-35B-A3B shape: %s", err.c_str());
+        const Ledger want[] = {
+            {KvFormat::kInt8, 32768, 32768, 1024, 1024, 0, 67584, 10560, (1 << kCompK) | (1 << kCompV)},
+            {KvFormat::kK8V4, 32768, 16384, 1024, 2048, 0, 52224,  8160, (1 << kCompK)},
+            {KvFormat::kQ4,   16384, 16384, 2048, 2048, 0, 36864,  5760, (1 << kCompK) | (1 << kCompV)},
+        };
+        for (const Ledger& w : want) {
+            std::string e;
+            const KvPageSpec s = q35.kv_page_spec(rg36, 64, w.fmt, e);
+            CHECK(e.empty() && s.n_kv_layers == 10 && s.idx_key_bytes == 0 && !s.has_indexer,
+                  "3.6-35B-A3B %s page refused or mis-layered: %s", kv_format_name(w.fmt), e.c_str());
+            CHECK(s.eff_k_codes() == w.k && s.eff_v_codes() == w.v && s.eff_k_scale() == w.ks &&
+                  s.eff_v_scale() == w.vs && s.page_bytes == w.page && s.bytes_per_token_all_layers() == w.bpt,
+                  "3.6-35B-A3B %s page: want %lld/%lld/%lld/%lld = %lld B (%lld B/token), got %lld/%lld/%lld/%lld "
+                  "= %lld (%lld)", kv_format_name(w.fmt), (long long) w.k, (long long) w.v, (long long) w.ks,
+                  (long long) w.vs, (long long) w.page, (long long) w.bpt, (long long) s.eff_k_codes(),
+                  (long long) s.eff_v_codes(), (long long) s.eff_k_scale(), (long long) s.eff_v_scale(),
+                  (long long) s.page_bytes, (long long) s.bytes_per_token_all_layers());
+            CHECK(s.vmm_2mib_aligned(), "3.6-35B-A3B %s page must satisfy the 2 MiB stride law",
+                  kv_format_name(w.fmt));
+            int64_t ppc[kCompCount]; int whole = 0, under = 0; int64_t group = 0;
+            m14_group_law(s, ppc, group, whole, under);
+            CHECK(whole == w.whole && under == 0 && ppc[kCompIdx] == 0,
+                  "3.6-35B-A3B %s page: whole-group 0x%x, fractional-under 0x%x, idx ppc %lld",
+                  kv_format_name(w.fmt), whole, under, (long long) ppc[kCompIdx]);
+            CHECK(group == (w.fmt == KvFormat::kQ4 ? 128 : 64), "3.6-35B-A3B %s group %lld", kv_format_name(w.fmt),
+                  (long long) group);
+        }
+        // The whole-group/fractional classification the pool DERIVES (paged_kv.hpp:136) is the same for a family
+        // with no indexer component: the kCompIdx term is simply inactive (comp_stride 0, comp_ppc 0,
+        // paged_kv.cpp:134-137), and nothing about the quantized planes changes it.
+        OK("3.6-35B-A3B ledger: 67,584/10,560 int8, 52,224/8,160 k8v4, 36,864/5,760 q4 B per page/token (idx 0)");
+    }
+
+    // (f) THE REFUSALS.  A quantized posture is only instantiated for the head width the kernels are compiled at, so
+    //     an adapter that was asked for nibbles on a 128-wide head refuses instead of returning a page no kernel can
+    //     address (qwen4_exp_adapter.cpp:156-160, qwen35_moe_adapter.cpp:150-154), and a refusal yields an EMPTY spec
+    //     so a caller that ignored `err` cannot mistake it for a carvable page.
+    {
+        RuntimeGeometry rg128 = rg;
+        rg128.head_dim = 128;
+        for (const KvFormat f : {KvFormat::kK8V4, KvFormat::kQ4}) {
+            std::string e;
+            const KvPageSpec s = q4.kv_page_spec(rg128, 64, f, e);
+            CHECK(!e.empty() && s.page_bytes == 0, "qwen4exp %s page on head_dim 128 must be refused with an empty "
+                  "spec (page_bytes %lld)", kv_format_name(f), (long long) s.page_bytes);
+        }
+        {   // The INT8 door is NOT narrowed by that guard: the shipped 3-arg page still carves head_dim 128.
+            std::string e;
+            const KvPageSpec s = q4.kv_page_spec(rg128, 64, e);
+            CHECK(e.empty() && s.page_bytes == 37888, "qwen4exp int8 page on head_dim 128: want 37,888 B, got %lld (%s)",
+                  (long long) s.page_bytes, e.c_str());
+        }
+        {   // kv_cells that the 64- and 32-value scale groups do not divide (arch_adapter.hpp:265-269).
+            KvPlaneLayout pl; std::string e;
+            CHECK(!kv_plane_layout(520, 64, KvFormat::kK8V4, pl, e) && !e.empty(),
+                  "kv_cells 520 (not a multiple of 64) must be refused for k8v4");
+            CHECK(!kv_plane_layout(520, 64, KvFormat::kQ4, pl, e) && !e.empty(),
+                  "kv_cells 520 must be refused for q4");
+            CHECK(kv_plane_layout(520, 64, KvFormat::kInt8, pl, e) && e.empty() && pl.k_codes == 64 * 520 &&
+                  pl.k_scale == 64 * (520 / 64) * 2, "kv_cells 520 stays carvable for int8 (the shipped quantizer's "
+                  "own group law is graded in the kernel, not here)");
+            pl = KvPlaneLayout{}; e.clear();
+            CHECK(!kv_plane_layout(0, 64, KvFormat::kInt8, pl, e) && !e.empty(), "kv_cells 0 must be refused");
+            pl = KvPlaneLayout{}; e.clear();
+            CHECK(!kv_plane_layout(512, 0, KvFormat::kQ4, pl, e) && !e.empty(), "page_tokens 0 must be refused");
+        }
+        {   // A family that has NOT opted in: the base 4-arg body refuses the format it cannot carve
+            // (arch_adapter.hpp:380-384) and still answers the int8 request from its own 3-arg body.
+            M14StubAdapter stub;
+            ModelGeometry g{}; RuntimeGeometry srg; std::string e;
+            CHECK(stub.derive_geometry(g, srg, e), "stub derive_geometry");
+            for (const KvFormat f : {KvFormat::kK8V4, KvFormat::kQ4}) {
+                std::string ee;
+                const KvPageSpec s = stub.kv_page_spec(srg, 64, f, ee);
+                CHECK(!ee.empty() && s.page_bytes == 0, "the base 4-arg body must refuse %s (page_bytes %lld)",
+                      kv_format_name(f), (long long) s.page_bytes);
+                CHECK(ee.find(kv_format_name(f)) != std::string::npos && ee.find("m14-stub") != std::string::npos,
+                      "the refusal must name the format and the adapter: %s", ee.c_str());
+            }
+            std::string ee;
+            const KvPageSpec s = stub.kv_page_spec(srg, 64, KvFormat::kInt8, ee);
+            CHECK(ee.empty() && s.page_bytes == stub.kv_page_spec(srg, 64, ee).page_bytes && s.page_bytes == 67584,
+                  "the base 4-arg int8 arm must answer the family's own page (got %lld)", (long long) s.page_bytes);
+        }
+        {   // The page over the chunk is refused too: 128-token pages at these strides do not fit one 2 MiB chunk.
+            std::string e;
+            const KvPageSpec s = q4.kv_page_spec(rg, 128, KvFormat::kQ4, e);
+            CHECK(e.empty() && s.page_bytes == 81920 && s.vmm_2mib_aligned(),
+                  "the q4 page at 128 tokens must still carve (81,920 B), got %lld (%s)", (long long) s.page_bytes,
+                  e.c_str());
+            const KvPageSpec b = q4.kv_page_spec(rg, 66, KvFormat::kQ4, e);
+            CHECK(!e.empty() && b.page_bytes == 0, "page 66 (not a multiple of the granule 4) must be refused");
+        }
+        OK("refusals: head_dim 128 under k8v4/q4 (empty spec), kv_cells 520 and 0, page 66, and the base 4-arg body "
+           "for a family that has not opted in");
+    }
+}
+
 // ---------------------------------------------------------------- §364 M12: [m12 layer_schedule]
 
 static void test_m12_layer_schedule() {
@@ -12700,6 +13010,7 @@ int unit_tests() {
     test_m6win4_pool_threads();
     test_v021_f4_f5();
     test_m10_arch_adapter();
+    test_m14_quantized_kv();          // v0.4.0 M14 Lane 2: the quantized KV page ledger, names and refusals (pure CPU)
     test_m12_layer_schedule();
     test_m13_streams_and_basin();      // v0.4.0 M13: the SM-reserve row cap (pure CPU) + the async BasinKV copy
     test_m13_qasplit_interleave();     // v0.4.0 M13 Lane 2: the QaSplit time share + the interleave slice width (pure CPU)

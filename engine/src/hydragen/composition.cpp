@@ -1085,9 +1085,29 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         return false;
     }
     const int64_t pooled_rows = sh_.idx_block > 0 ? (cfg_.max_cells / sh_.idx_block + 2) : 0;
+    // v0.4.0 M14 (§590): the hook's KV posture and the pool's page geometry must answer the SAME format, or the four
+    // arena planes this loop hands the kernels are not the planes the kernels would read.  hydragen serve resolves
+    // the format once (--kv / HG_KV_FORMAT), asks the adapter for that page, and opens PagedKvPool from the geometry
+    // the adapter answered; a hook configured for a posture the pool was not carved for is a wiring error, so it is
+    // refused here instead of being answered with the int8 planes under a quantized flag.
+    if (kv_->geometry().kv_format != cfg_.kv_format) {
+        err = "CompositionHook::bind_stream: the hook asks for " + std::string(kv_format_name(cfg_.kv_format)) +
+              " KV pages, the paged pool was opened as " + std::string(kv_format_name(kv_->geometry().kv_format));
+        free_stream(c);
+        return false;
+    }
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
         sc::QsaState st{};
+        // THE QUANTIZATION FLAGS THE SHIPPED WINDOW PATH ALREADY READS (§590).  kInt8 - every pre-M14 receipt and
+        // every arm that does not pass --kv - sets the one flag it always set, and nothing else: byte-identical.
+        // The two split postures reuse the flag PAIRS the shipped code already branches on (kv_int8+kv_hybrid for
+        // K8V4, kv_int8+kv_q4 for K4V4, plus the Walsh-Hadamard rotation the 4-bit quantizer requires) because those
+        // are the flags graph_shape (:1911-1917) hashes per bound stream and the flags basin_pools (:2825) tests.  A
+        // posture that left them where kInt8 left them would replay a captured graph whose branches are the wrong
+        // ones; no new flag, no new graph_shape term, no new cache key exists here.
         st.kv_int8 = true;
+        if (cfg_.kv_format == KvFormat::kK8V4) st.kv_hybrid = true;
+        else if (cfg_.kv_format == KvFormat::kQ4) { st.kv_q4 = true; st.kv_rot = true; }
         st.k_q = (int8_t*) kv_->arena_base((int) qi, kCompK);
         st.v_q = (int8_t*) kv_->arena_base((int) qi, kCompV);
         st.k_scale = (uint16_t*) kv_->arena_base((int) qi, kCompKS);
@@ -3716,7 +3736,21 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         auto attn_pools = [this, qsa_i](const sc::QsaState& st, const StreamCtx& c) {
             sk::QsaAttnPools p{};
             p.page_table = st.page_table;
-            if (st.kv_hybrid) { p.k_q = st.k_q; p.k_scale = st.k_scale; p.v_q4 = st.v_q4; }
+            // v0.4.0 M14 (§590): the SPLIT postures are selected by the POOL'S OWN format, not by a flag pair, because
+            // the geometry the pages were carved from is the only authority on what the four arenas hold.  The nibble
+            // planes live in k_q/v_q and k_scale/v_scale - the same fields the INT8 posture uses, at the strides
+            // KvPageGeometry::from_spec derived for the format - and `kv_q4_split` names the layout to the attention
+            // kernels (2 = K8V4: int8 K + nibble V, 3 = K4V4: nibbles both sides; qsa_decode_attn.hpp:23-40, and the
+            // decode kernel's attn_kv_mode maps them to its modes 5 and 4, the prompt dispatch to its 6 and 5).  The
+            // two packed arms below are UNTOUCHED and stay reachable exactly as they were: they answer the packed
+            // block_q4_0 postures of the other lanes, which a pool carved as int8 or as a split format keeps
+            // addressing through their own planes (p.k_q4/p.v_q4), never through these four.
+            const KvFormat fmt = kv_->geometry().kv_format;
+            if (fmt == KvFormat::kK8V4 || fmt == KvFormat::kQ4) {
+                p.k_q = st.k_q; p.v_q = st.v_q; p.k_scale = st.k_scale; p.v_scale = st.v_scale;
+                p.kv_q4_split = fmt == KvFormat::kK8V4 ? 2 : 3;
+            }
+            else if (st.kv_hybrid) { p.k_q = st.k_q; p.k_scale = st.k_scale; p.v_q4 = st.v_q4; }
             else if (st.kv_q4) { p.k_q4 = st.k_q4; p.v_q4 = st.v_q4; }
             else if (st.kv_int8) { p.k_q = st.k_q; p.v_q = st.v_q; p.k_scale = st.k_scale; p.v_scale = st.v_scale; }
             else { p.k_pool = st.k_pool; p.v_pool = st.v_pool; }
@@ -3727,9 +3761,25 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             StreamCtx& cx = sm().at(rows_[t].stream_id);
             sc::QsaState& sx = cx.qsa[(size_t) qsa_i];
             if (sx.kv_mode != 0) { failed_ = true; err_ = "execute: KV streaming is not wired in the v2 core"; return; }
-            sk::kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
-                                  step_dev_ + t * sk::kStepCount, kcur_ + (size_t) t * NKV * HD,
-                                  vcur_ + (size_t) t * NKV * HD, sh_, (void*) s, &sx.host);
+            if (kv_->geometry().kv_format == KvFormat::kK8V4 || kv_->geometry().kv_format == KvFormat::kQ4) {
+                // v0.4.0 M14 (§590): the split append.  The K/V rotation this lane already ran (:3688-3693 - K4V4
+                // rotates both, K8V4 rotates V only, exactly kv_q4.hpp:81-84's contract) put the rows in the posture's
+                // own basis, and these writers quantize what they are handed.  No host mirror: st.host is bound empty
+                // (:1148) and KV streaming is refused for this posture below, so a split page has no host copy to keep
+                // and KvSplitHostPools stays the nullptr default kv_q4.hpp documents.
+                if (kv_->geometry().kv_format == KvFormat::kK8V4)
+                    sk::kv_append_k8v4_split_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                                  step_dev_ + t * sk::kStepCount, kcur_ + (size_t) t * NKV * HD,
+                                                  vcur_ + (size_t) t * NKV * HD, sh_, (void*) s);
+                else
+                    sk::kv_append_q4_split_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                                step_dev_ + t * sk::kStepCount, kcur_ + (size_t) t * NKV * HD,
+                                                vcur_ + (size_t) t * NKV * HD, sh_, (void*) s);
+            } else {
+                sk::kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                      step_dev_ + t * sk::kStepCount, kcur_ + (size_t) t * NKV * HD,
+                                      vcur_ + (size_t) t * NKV * HD, sh_, (void*) s, &sx.host);
+            }
             if (has_idx) {
                 const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
                 sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
@@ -3755,7 +3805,16 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                           (void*) s);
             }
         }
-        if (st0.kv_rot) sk::fwht256_inplace_cuda(attn_, (int64_t) n * NH, (void*) s);   // back: H^-1 = H
+        // v0.4.0 M14 (§590) THE INVERSE-HADAMARD GAP, FIXED.  A lane that stores ROTATED V must rotate the attention
+        // output back: the output is the probability-weighted mix of the stored rows, so it lives in whatever basis
+        // the V plane was written in.  The shipped code rotated V for the hybrid posture at :3692 and applied the
+        // inverse only under kv_rot (:3808 as it stood), which is consistent for the packed K4V4 posture - where the
+        // same flag also rotates q at :3706 - and wrong for any lane that set kv_hybrid without kv_rot: pre-M14 the
+        // pair never occurred in this lane (bind_stream set kv_int8 alone), so no shipped receipt carries the bug, and
+        // the K8V4 posture wired here is the first lane that would.  kv_q4.hpp:81-84 states the contract this closes -
+        // K8V4 leaves K unrotated INT8, quantizes ROTATED V, and "the caller only rotates the output back
+        // (layer.cpp st.kv_rot || st.kv_hybrid)".  K4V4 (kv_rot) is unchanged; kInt8 sets neither flag and stays out.
+        if (st0.kv_rot || st0.kv_hybrid) sk::fwht256_inplace_cuda(attn_, (int64_t) n * NH, (void*) s);   // back: H^-1 = H
         if (qb) sk::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (n * NH), (int) HD, (void*) s);
         else for (int t = 0; t < n; ++t)
             sk::native_qsa_gate_apply(attn_ + (size_t) t * NH * HD, qfull_ + (size_t) t * NH * 2 * HD,
