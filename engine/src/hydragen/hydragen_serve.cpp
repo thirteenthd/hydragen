@@ -3710,7 +3710,7 @@ static bool build_chunk_vision(const Engine& E, const Slot& r, int64_t pos, int6
 // CompositionHook::bulk_prefill up to the deepest 64-token page boundary below prompt_tokens, sealing
 // pages AFTER each chunk writes them, saving the conversation checkpoint at that boundary, and leaving
 // the final 1..64 prompt tokens for run_window (so T/DONE/BADM/sampling stay in one code path).
-bool run_bulk_prefill_slot(Engine& E, Slot& r) {
+bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     // v0.3.5 Lane 2: a picture is staged by the bulk pass or it is not staged at all (see build_chunk_vision
     // above), and every `return true` below hands the rest of the prompt to the window path.  A fallback that
     // would leave a patch run in a window-fed cell is therefore refused HERE with one terminator line - the
@@ -3759,8 +3759,10 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         if (vision_window_refused(r.pos)) return false;
         return true;
     }
+    const bool il_slice = (slice_cap_tok > 0);
+    const int64_t eff_chunk = il_slice ? std::min<int64_t>(E.o.prefill_chunk, slice_cap_tok) : E.o.prefill_chunk;
     const int64_t need = std::max<int64_t>(0, boundary - r.pos);
-    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
+    int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
     // §349 M3-3: the PF_BORROW fit ladder the coalesce wave has run since §347 r6/r7, ported to the per-slot
     // path (the same shared predicate, so one arithmetic).  A wide open on a tier that cannot fund it steps
     // down 7168 -> 5120/4096/3584 instead of forcing the shipped release path - and the release path is the one
@@ -3842,7 +3844,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                 return false;
             }
-            const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+            const int64_t max_chunk = (std::min<int64_t>(eff_chunk, E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
         std::fprintf(stderr, "hydragen serve bulk: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
@@ -4093,8 +4095,16 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         else
             std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens, pp_dt);
         std::fflush(stdout);
+        // v0.4.0 M13-A Lane 2: in interleave mode a bulk tick executes at most one chunk slice, then returns
+        // to the serve loop so fresh commands drain and the decode tenant gets the next tick.
+        if (il_slice) break;
     }
-    if (r.pos == boundary && r.pos > pr_pos0 && !r.keys.empty()) {
+    const bool bulk_done = !(r.pos < boundary || (r.pos == boundary && rem > 0 && vision_bulk_need(r) > r.pos));
+    if (il_slice) {
+        ++E.il_slices;
+        E.il_slice_rows += (r.pos - pr_pos0);
+    }
+    if (bulk_done && r.pos == boundary && r.pos > pr_pos0 && !r.keys.empty()) {
         ck_save(E, r, "bulk-end");
     }
     // §343 M4-2: the capture covered [first_pos, r.pos) - everything the pass actually ran.  The rows the
@@ -4115,7 +4125,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // v0.3.5 Lane 2 (V2-5): the pass left this stream's rotary advance on the hook's stream context; the drafter
     // stages its rows with a copy of it that begin_turn / invalidate zeroed.  Sync it before the first draft round
     // feeds the prompt's taps (df_draft below), so the tap rows the bulk pass captured land at the mtmd positions.
-    sync_drafter_mrope(E, r);
+    if (bulk_done) sync_drafter_mrope(E, r);
     return true;
 }
 
@@ -4366,7 +4376,7 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
     return true;
 }
 
-bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
+bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_tok = 0) {
     const int64_t pt = E.geo.page_tokens;
     // v0.3.5 Lane 2 (V2-4): a coalesced pass never reads a segment's final partial page - coalesce_plan packs
     // each segment's rows up to its page boundary and the tail cells always ride the window path - so a
@@ -4425,7 +4435,9 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     if (announce) for (Slot* r : pend) if (!r->co_hold) { reader_slot = r; break; }
     // ---- one open for the wave.  The width is asked for the whole pending total; the 12 GB fit retry
     // inside bulk_open may grant less, and the packing below adapts to the granted width.
-    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, total_need));
+    const bool il_slice = (slice_cap_tok > 0);
+    const int64_t eff_chunk = il_slice ? std::min<int64_t>(E.o.prefill_chunk, slice_cap_tok) : E.o.prefill_chunk;
+    int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, total_need));
     ck_drain_res(E, "co-bulk-open");
     // §347 M3-1 round 6 (ruling msg_ab48fcdd24b9): pay for the wave's KV pages BEFORE bulk_open
     // borrows the tier's tail.  The shipped path pays at admission (§336-A); the coalesce wave is
@@ -4508,7 +4520,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             for (Slot* r : pend) r->co_staged = false;   // the shipped per-slot path picks them up next pass
             return true;   // non-fatal: staged slots wait for the stale guard, plain slots ride run_window
         }
-    const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+    const int64_t max_chunk = (std::min<int64_t>(eff_chunk, E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
         std::fprintf(stderr, "hydragen serve coalesce: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
@@ -4548,21 +4560,21 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             const double pr_l0 = pd ? now_ms() : 0.0;
             if (!co_chunk(E, one, c.take, reader_slot)) return false;
             if (pd) L->pr_chunks += now_ms() - pr_l0;
+            if (il_slice) break;   // one co_chunk slice per interleave bulk tick
         }
-        if (L->pos == lend && !L->keys.empty()) {
+        if (((il_slice && L->pos <= lend) || L->pos == lend) && !L->keys.empty()) {
             ck_save(E, *L, "co-dedup");   // the state at the shared boundary, filed under the deepest page key
             for (Slot* f : pend) {
                 if (f == L || f->lora_id != L->lora_id) continue;
+                const int64_t f_pos0 = f->pos;
                 if (f->pos == 0 && f->keys.empty() && f->cur.empty() && ck_adopt(E, *f) && push_tables(E, *f)) {
                     // v0.3.5 Lane 2 (V2-6): a follower whose adopt matched the leader's pages - digest cells included,
                     // so a picture that differs adopted the text in front of it and nothing more - starts behind that
                     // picture with nothing carrying its advance: pure VRAM adoption stages no state load, and
                     // begin_turn below (or the first draft round) would stage the follower's own rows at cell indices.
                     arm_vision_mrope(E, *f);
-                    if (f->pos >= pl.dedup_prefix) {
-                        ++E.co_adopted_full;
-                        E.co_dedup_tokens += f->pos;
-                    }
+                    if (f->pos >= pl.dedup_prefix) ++E.co_adopted_full;
+                    if (f->pos > f_pos0) E.co_dedup_tokens += f->pos - f_pos0;
                 }
             }
         }
@@ -4570,6 +4582,19 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     };
     for (int rounds = 0; plan.dedup_prefix > 0 && !plan.leader_prefix.empty(); ++rounds) {
         if (!run_phase1(plan)) return false;
+        if (il_slice) {
+            for (Slot* r : pend) {
+                const int64_t b = ((r->prompt_tokens - 1) / pt) * pt;
+                if ((r->co_hold || r->co_staged) && !r->co_bcok && r->pos == b && !r->keys.empty()) {
+                    r->co_bcok = true;
+                    std::printf("BCOK %d %lld\n", r->id, (long long) r->pos);
+                    std::fflush(stdout);
+                }
+                if (r->pos >= b) r->co_staged = false;
+            }
+            ++E.il_slices;
+            return true;
+        }
         if (rounds >= 64) {   // cannot happen: every round advances a pos by >= pt against a bounded prompt
             std::fprintf(stderr, "ERR coalesce: phase-1 rounds exceeded the bound\n");
             std::fflush(stderr);
@@ -4602,6 +4627,11 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             E.co_segs += (int64_t) chunk.size();
             for (int64_t t : c.take) E.co_rows += t;
         }
+        if (il_slice) {
+            ++E.il_slices;
+            for (int64_t t : c.take) E.il_slice_rows += t;
+            break;   // one co_chunk slice per interleave bulk tick
+        }
     }
     // ---- BCOK: a staged slot whose prompt is read to its page boundary holds a waiting prompt.
     for (Slot* r : pend) {
@@ -4612,7 +4642,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             std::fflush(stdout);
         }
         // This wave WAS this prompt's read; a later turn on the same slot rides the shipped path.
-        r->co_staged = false;
+        if (!il_slice || r->pos >= b) r->co_staged = false;
     }
     return true;
 }
@@ -6707,6 +6737,11 @@ int main(int argc, char** argv) {
     // probe certified.
     E.pingpong = hg_pingpong_on();
     E.pp_min_t = (int) std::max<int64_t>(2, hg_pingpong_min_t());
+    // v0.4.0 M13-A Lane 2: QaSplit interleave levers (all default OFF / shipped defaults).  Read once at boot
+    // into Engine state so the main loop never queries the environment on the decode side of a window.
+    E.il_on = hg_env_bool("HG_PREFILL_INTERLEAVE", false);
+    E.il_smin = hg_env_f64("HG_QASPLIT_SMIN", 0.25);
+    E.il_slice_tokens = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 1536);
     if (E.pingpong) {
         CompositionHook::Config bc = hc;
         bc.shared_pool = E.hook.expert_pool();
@@ -7011,6 +7046,8 @@ int main(int argc, char** argv) {
             }
             continue;
         }
+        bool il_did_decode = false;
+        double il_win_t0 = 0.0;
         if (E.o.prefill_chunk > 256) {
             bool did_bulk = false;
             bool bulk_err = false;
@@ -7029,8 +7066,40 @@ int main(int argc, char** argv) {
                     if (r.co_hold || r.co_staged) any_co = true;
                 }
             }
-            const double f3_bulk_t0 = pend.empty() ? 0.0 : now_ms();
-            if (any_co || (co_defer_on() && pend.size() >= 2)) {
+            // v0.4.0 M13-A Lane 2: QaSplit interleave gate (HG_PREFILL_INTERLEAVE, default OFF).  When armed and
+            // at least one non-held active slot is already decoding, sort pending bulk slots ascending by remaining
+            // prompt tokens (SRPT, tie-break by slot id) and consult v2_qasplit_should_decode.  With E.il_on false
+            // nothing below runs and the shipped bulk branch executes verbatim.
+            int64_t il_slice_cap = 0;
+            bool il_yield_to_decode = false;
+            if (E.il_on && !pend.empty()) {
+                int n_active_decoders = 0;
+                for (const auto& s : E.slots)
+                    if (s.active && !s.co_hold && s.pos >= s.prompt_tokens && s.pos < (int64_t) s.toks.size())
+                        ++n_active_decoders;
+                if (n_active_decoders > 0) {
+                    std::sort(pend.begin(), pend.end(), [](const Slot* a, const Slot* b) {
+                        const int64_t ra = a->prompt_tokens - a->pos;
+                        const int64_t rb = b->prompt_tokens - b->pos;
+                        return ra != rb ? ra < rb : a->id < b->id;
+                    });
+                    if (v2_qasplit_should_decode(n_active_decoders, (int) pend.size(),
+                                                 E.il_ewma_dec_ms, E.il_ewma_pre_ms,
+                                                 E.il_smin, E.il_bulk_last)) {
+                        il_yield_to_decode = true;
+                        for (Slot* r : pend) r->bulk_yielded = true;
+                        ++E.il_decode_ticks;
+                        il_did_decode = true;
+                        il_win_t0 = now_ms();
+                    } else {
+                        il_slice_cap = v2_interleave_slice_tokens(
+                            E.o.prefill_chunk, E.il_slice_tokens, E.geo.page_tokens, n_active_decoders);
+                        ++E.il_bulk_ticks;
+                    }
+                }
+            }
+            const double f3_bulk_t0 = (pend.empty() || il_yield_to_decode) ? 0.0 : now_ms();
+            if (!il_yield_to_decode && (any_co || (co_defer_on() && pend.size() >= 2))) {
                 // §347 round 5 (A3, ledger 7499feaf): with the defer guard on, >= 2 slots released together
                 // ride ONE shared wave even when none is BCO-staged - the wave predicate no longer depends
                 // on server.py emitting BCO lines (bco_cmds becomes report-only for round 5).
@@ -7052,28 +7121,32 @@ int main(int argc, char** argv) {
                 if (!wave_pend.empty()) {
                     did_bulk = true;
                     if (prime_diag()) for (Slot* r : wave_pend) bulked.push_back(r->id);
-                    if (!run_coalesce_wave(E, wave_pend)) {
+                    if (!run_coalesce_wave(E, wave_pend, il_slice_cap)) {
                         for (Slot* r : wave_pend)
                             if (r->active) end_slot(E, *r, "error", !r->co_hold);
                         bulk_err = true;
                     }
                 }
-                for (Slot* r : solo_bulk_pend) {
-                    did_bulk = true;
-                    if (prime_diag()) bulked.push_back(r->id);
-                    if (!run_bulk_prefill_slot(E, *r)) {
-                        end_slot(E, *r, "error");
-                        bulk_err = true;
+                if (!(il_slice_cap > 0 && did_bulk)) {
+                    for (Slot* r : solo_bulk_pend) {
+                        did_bulk = true;
+                        if (prime_diag()) bulked.push_back(r->id);
+                        if (!run_bulk_prefill_slot(E, *r, il_slice_cap)) {
+                            end_slot(E, *r, "error");
+                            bulk_err = true;
+                        }
+                        if (il_slice_cap > 0) break;   // one slice per interleave bulk tick
                     }
                 }
-            } else {
+            } else if (!il_yield_to_decode) {
                 for (Slot* r : pend) {
                     did_bulk = true;
                     if (prime_diag()) bulked.push_back(r->id);
-                    if (!run_bulk_prefill_slot(E, *r)) {
+                    if (!run_bulk_prefill_slot(E, *r, il_slice_cap)) {
                         end_slot(E, *r, "error");
                         bulk_err = true;
                     }
+                    if (il_slice_cap > 0) break;   // one slice of the front SRPT slot per interleave bulk tick
                 }
             }
             if (did_bulk) {
@@ -7113,6 +7186,13 @@ int main(int argc, char** argv) {
                     for (auto& s_r : E.slots)
                         if (s_r.active && s_r.admission_done) s_r.bulk_pause_ms += f3_bulk_wall;
                 }
+                if (il_slice_cap > 0) {
+                    const double bw = f3_bulk_wall > 0.0 ? f3_bulk_wall : 0.0;
+                    E.il_ewma_pre_ms = E.il_ewma_pre_ms * 0.85 + bw;
+                    E.il_ewma_dec_ms *= 0.85;
+                    E.il_bulk_last = true;
+                    E.il_slice_ms_sum += bw;
+                }
                 E.live_census_dirty = true;
                 if (live_census_due(E)) emit_runtime_census(E);
             }
@@ -7120,7 +7200,7 @@ int main(int argc, char** argv) {
             // here - the shipped fall-through into run_window dripped prompt cells from the slots that were
             // NOT in this pass right after the wave, re-staggering the peers the defer guard exists to
             // align.  Gated on co_defer_on(): with coalesce off this is the shipped `if (bulk_err)`.
-            if (bulk_err || (did_bulk && co_defer_on())) continue;
+            if (bulk_err || (did_bulk && (co_defer_on() || il_slice_cap > 0))) continue;
         }
         // §336-A amendment: enter every decode window with >= 512 MiB card free, so iq_embed_rows and the
         // T=4 decode scratch can never OOM.  The guard waits for the device before it shrinks, and it is a
@@ -7134,6 +7214,13 @@ int main(int argc, char** argv) {
         if (!run_window(E)) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
             continue;
+        }
+        if (il_did_decode) {
+            const double dw = std::max(0.0, now_ms() - il_win_t0);
+            E.il_ewma_dec_ms = E.il_ewma_dec_ms * 0.85 + dw;
+            E.il_ewma_pre_ms *= 0.85;
+            E.il_bulk_last = false;
+            E.il_decode_ms_sum += dw;
         }
         E.live_census_dirty = true;
         if (live_census_due(E)) emit_runtime_census(E);
@@ -7369,6 +7456,16 @@ int main(int argc, char** argv) {
                          E.ck_save_n ? E.ck_save_ms / (double) E.ck_save_n : 0.0,
                          (long long) E.ck_load_ms,
                          E.ck_load_n ? E.ck_load_ms / (double) E.ck_load_n : 0.0);
+    }
+    if (E.il_on) {
+        std::fprintf(stderr, "hydragen serve interleave: on=1 smin=%.3f slice_tok=%lld "
+                             "decode_ticks=%lld bulk_ticks=%lld slices=%lld slice_rows=%lld "
+                             "ewma_dec_ms=%.2f ewma_pre_ms=%.2f slice_ms_sum=%.1f decode_ms_sum=%.1f\n",
+                     E.il_smin, (long long) E.il_slice_tokens,
+                     (long long) E.il_decode_ticks, (long long) E.il_bulk_ticks,
+                     (long long) E.il_slices, (long long) E.il_slice_rows,
+                     E.il_ewma_dec_ms, E.il_ewma_pre_ms, E.il_slice_ms_sum, E.il_decode_ms_sum);
+        std::fflush(stderr);
     }
     const auto& bs = E.hook.bulk_stats();
     if (bs.chunks > 0) {
