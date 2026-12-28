@@ -253,7 +253,7 @@ bool parse_kv_format_name(const std::string& name, KvFormat& out, std::string& e
 // q4|q4_0|k4v4, case-insensitive).  An unknown name is a start-up refusal that lists the accepted names: a serve
 // process never answers a format it cannot carve with the shipped one, because a caller that believed it was running
 // a 4-bit page and got an 8-bit page would read every KV byte of the receipt wrong.  The adapter side is the same
-// law: a 4-arg kv_page_spec for a format an adapter has no arm for refuses (arch_adapter.hpp:392-396), and both
+// law: a 4-arg kv_page_spec for a format an adapter has no arm for refuses (arch_adapter.hpp:393-397), and both
 // quantized adapters refuse a head_dim other than 256 rather than returning a page the kernels cannot address.
 bool resolve_kv_format(const Options& o, KvFormat& out, std::string& err) {
     std::string name = o.kv;
@@ -6704,7 +6704,7 @@ int main(int argc, char** argv) {
         // call the shipped boot made (the 3-arg overload is what a pre-M14 boot ran, and a kInt8 spec is what every
         // shipped page was carved from), so the INT8 geometry, the arena strides and every downstream hash stay
         // exactly as they were.  A quantized name goes to the adapter, and an adapter that has no arm for it refuses
-        // (arch_adapter.hpp:392-396) rather than handing back an INT8 page under a 4-bit name.
+        // (arch_adapter.hpp:393-397) rather than handing back an INT8 page under a 4-bit name.
         KvPageSpec kv_spec = arch_adapter->kv_page_spec(E.rg, 64, E.kv_format, E.err);
         if (!E.err.empty()) { std::fprintf(stderr, "ERR kv_page_spec: %s\n", E.err.c_str()); return 3; }
         kv_spec.n_kv_layers = n_qsa_visits;

@@ -4677,7 +4677,7 @@ static void test_m10_arch_adapter() {
 // Pure CPU, exactly like [m10 arch_adapter]: a quantized KV page is host-side byte arithmetic.  The zero-GPU law
 // keeps KvPageGeometry::from_spec out of this unit - it asks the driver for the physical chunk (paged_kv.cpp:115-116)
 // - so the 2 MiB law is graded on the spec's OWN pure-arithmetic check, KvPageSpec::vmm_2mib_aligned()
-// (arch_adapter.hpp:333-346), against the same constant the pool asks the driver for (arch_adapter.hpp:47's
+// (arch_adapter.hpp:334-347), against the same constant the pool asks the driver for (arch_adapter.hpp:47's
 // kVmmChunkBytes).  The group law from_spec derives (paged_kv.cpp:132-153) is re-derived here plane by plane from
 // that constant and pinned for all six posture/model pairs.  What this unit does NOT do is open a pool, bind a stream
 // or launch a kernel: Phase 2 owns those receipts, and nothing below claims one.
@@ -4707,7 +4707,7 @@ static void m14_group_law(const KvPageSpec& s, int64_t ppc[kCompCount], int64_t&
 }
 
 /// A family that has NOT opted in to the quantized postures: it implements only the 3-arg page, so the base 4-arg
-/// body (arch_adapter.hpp:392-396) is what answers it.  That body is the point of the non-pure virtual - such a
+/// body (arch_adapter.hpp:393-397) is what answers it.  That body is the point of the non-pure virtual - such a
 /// family REFUSES a format it cannot carve rather than answering its int8 page under a 4-bit name.
 class M14StubAdapter final : public IModelArchAdapter {
 public:
@@ -4725,7 +4725,7 @@ public:
         (void) rg; (void) err; return true;
     }
     // The 3-arg override below hides the base's 4-arg overload; the test grades that base body
-    // (arch_adapter.hpp:392-396) refusing a format this family has not opted into, so bring it back.
+    // (arch_adapter.hpp:393-397) refusing a format this family has not opted into, so bring it back.
     using IModelArchAdapter::kv_page_spec;
     KvPageSpec kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, std::string& err) const override {
         (void) err;
@@ -4939,7 +4939,7 @@ static void test_m14_quantized_kv() {
             CHECK(e.empty() && s.page_bytes == 37888, "qwen4exp int8 page on head_dim 128: want 37,888 B, got %lld (%s)",
                   (long long) s.page_bytes, e.c_str());
         }
-        {   // kv_cells that the 64- and 32-value scale groups do not divide (arch_adapter.hpp:277-281).
+        {   // kv_cells that the 64- and 32-value scale groups do not divide (arch_adapter.hpp:278-282).
             KvPlaneLayout pl; std::string e;
             CHECK(!kv_plane_layout(520, 64, KvFormat::kK8V4, pl, e) && !e.empty(),
                   "kv_cells 520 (not a multiple of 64) must be refused for k8v4");
@@ -4954,7 +4954,7 @@ static void test_m14_quantized_kv() {
             CHECK(!kv_plane_layout(512, 0, KvFormat::kQ4, pl, e) && !e.empty(), "page_tokens 0 must be refused");
         }
         {   // A family that has NOT opted in: the base 4-arg body refuses the format it cannot carve
-            // (arch_adapter.hpp:392-396) and still answers the int8 request from its own 3-arg body.
+            // (arch_adapter.hpp:393-397) and still answers the int8 request from its own 3-arg body.
             M14StubAdapter stub;
             ModelGeometry g{}; RuntimeGeometry srg; std::string e;
             CHECK(stub.derive_geometry(g, srg, e), "stub derive_geometry");

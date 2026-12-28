@@ -210,9 +210,9 @@ every shipped receipt already carries, and a "no term" value is the only way to 
 
 ## The byte ledger
 
-These are read out of the tree's formulas (`arch_adapter.hpp:301-347` — `KvPageSpec`, its `eff_*` accessors and
+These are read out of the tree's formulas (`arch_adapter.hpp:302-348` — `KvPageSpec`, its `eff_*` accessors and
 `vmm_2mib_aligned()`, `qwen4_exp_adapter.cpp:105-181`,
-`qwen35_moe_adapter.cpp`, `KvPlaneLayout` and `kv_plane_layout()` at `arch_adapter.hpp:255-296`) and pinned by the C++
+`qwen35_moe_adapter.cpp`, `KvPlaneLayout` and `kv_plane_layout()` at `arch_adapter.hpp:255-297`) and pinned by the C++
 section `[m14 quantized_kv]`. They are static analysis, not measurement — no page was carved, and no GPU was involved.
 
 Qwen3.8-Flash-Next shape (12 paged layers, `kv_cells` 512, indexer rows co-paged at 4,096 B):
@@ -232,7 +232,7 @@ Qwen3.6-35B-A3B shape (40 layers at interval 4 → 10 paged GQA layers, no index
 | Q4_0 | 16,384 | 16,384 | 2,048 | 2,048 | 36,864 | 5,760 |
 
 Every one of these satisfies the 2 MiB law both ways: the page fits one physical chunk and each component stride
-divides the chunk exactly (`vmm_2mib_aligned()`, `arch_adapter.hpp:333-346`). A 128-token Q4_0 page is 81,920 B and
+divides the chunk exactly (`vmm_2mib_aligned()`, `arch_adapter.hpp:334-347`). A 128-token Q4_0 page is 81,920 B and
 still aligns; a 66-token page is refused because it is not a multiple of the native granule.
 
 ## Refusals this lane added
@@ -241,7 +241,7 @@ still aligns; a 66-token page is refused because it is not a multiple of the nat
    message. Same path every other malformed flag value takes.
 2. **Unknown `HG_KV_FORMAT`** — `resolve_kv_format` called from `main()` before the model load (6554-6557), exit 2,
    same accepted list. There is no silent downgrade: nothing in serve re-assigns `E.kv_format`.
-3. **Adapter with no quantized arm** — the base 4-arg `kv_page_spec` (`arch_adapter.hpp:392-396`) refuses any format
+3. **Adapter with no quantized arm** — the base 4-arg `kv_page_spec` (`arch_adapter.hpp:393-397`) refuses any format
    but INT8 with a message that names the format and the adapter, and returns an **empty** spec so a caller that
    ignored `err` cannot mistake it for a carvable page. Serve exits 3 on it (`hydragen_serve.cpp:6709`).
 4. **Quantized page on a head width the kernels are not compiled at** — `head_dim != 256` refuses K8V4 and Q4_0
@@ -367,6 +367,21 @@ which is 6709 at this HEAD; they are part of this commit.
 | `hydragen_v2_core_test.cpp:4752` | `arch_adapter.hpp:228-236` | `arch_adapter.hpp:240-248` | same shift |
 | `hydragen_v2_core_test.cpp:4939` | `arch_adapter.hpp:265-269` | `arch_adapter.hpp:277-281` | same shift |
 | this report's own citations | the Lane 2 numbers | the numbers in the table above | re-measured against this HEAD, never shifted by arithmetic alone |
+
+### Stage 2.1 first compile — two fixes, and the shift they caused
+
+The Phase 1 freeze compiled for the first time in Stage 2.1, on both platforms, and it failed in one place only.
+MSVC 19.44 + CUDA 13.5 and GCC 15.2 + CUDA 13.1 failed identically at the same two lines and nowhere else in the tree.
+
+| Fix | Where | What and why |
+| --- | --- | --- |
+| the stub was hiding the base overload it grades | `hydragen_v2_core_test.cpp:4729` (`using IModelArchAdapter::kv_page_spec;`) | `M14StubAdapter`'s 3-arg override hides the base 4-arg `kv_page_spec`, so the two calls the pin makes at `:4963` and `:4970` had no candidate — MSVC `error C2660`, g++ `candidate expects 3 arguments, found 4`. A using-declaration restores the base overload; the stub's shipped 3-arg body is byte-identical |
+| a carvable page left a stale refusal in `err` | `arch_adapter.hpp:266` (`err.clear();` at the top of `kv_plane_layout`) | the pin at `hydragen_v2_core_test.cpp:4948` asks that `kv_cells` 520 stays carvable for INT8 **with an empty `err`**. The INT8 arm never writes `err`, so the refusal left by the two 4-bit refusals checked just before it was still sitting there and the pin failed. The function now clears its out-param on entry; the two production callers (`qwen4_exp_adapter.cpp:162`, `qwen35_moe_adapter.cpp:156`) read `err` only on the false path, so no shipped behaviour moves |
+
+One line added at `arch_adapter.hpp:266` moves every citation at or below it by +1: `277-281` → `278-282`,
+`301-347` → `302-348`, `333-346` → `334-347`, `392-396` → `393-397` (`hydragen_serve.cpp:256`, `:6707`,
+`hydragen_v2_core_test.cpp:4680`, `:4710`, `:4728`, `:4942`, `:4957`, and this report's prose). The rows above this
+section keep the numbers as they were measured at their own HEAD.
 
 ## Left for Phase 2
 

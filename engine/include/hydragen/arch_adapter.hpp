@@ -263,6 +263,7 @@ struct KvPlaneLayout {
 /// cannot address the row - the 4-bit postures need a 256-wide head (the instantiated kernel width, HD) and a
 /// `kv_cells` the 64- and 32-value scale groups divide exactly.
 inline bool kv_plane_layout(int64_t kv_cells, int64_t page_tokens, KvFormat fmt, KvPlaneLayout& out, std::string& err) {
+    err.clear();   // a carvable page must not leave a previous refusal in `err`
     if (kv_cells <= 0 || page_tokens <= 0) {
         err = "KvPageSpec: kv_cells and page_tokens must both be positive";
         return false;
