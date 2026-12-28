@@ -1,5 +1,6 @@
 // engine/src/hydragen/step_executor.cpp - see step_executor.hpp for the contract.
 #include "hydragen/step_executor.hpp"
+#include "hydragen/hg_env.hpp"   // v0.4.0 M13-B: HG_DECODE_STREAM_PRIO (default OFF)
 
 #include <algorithm>
 #include <cstring>
@@ -76,8 +77,22 @@ bool WideBatchExecutor::open(int n_layers, std::vector<LayerHook*> hooks, std::s
     for (auto* h : hooks) if (!h) { err = "WideBatchExecutor::open: null layer hook"; return false; }
     n_layers_ = n_layers;
     hooks_ = std::move(hooks);
-    if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) { err = "side stream"; return false; }
-    if (cudaStreamCreateWithFlags(&cap_, cudaStreamNonBlocking) != cudaSuccess) { err = "capture stream"; return false; }
+    // v0.4.0 M13-B HG_DECODE_STREAM_PRIO (default ON since Lane 2c; =0 is the opt-out): the lever is read ONCE
+    // here, never in `run()`.  With
+    // it on, both decode streams take the device's greatest stream priority and the captured graph replays on
+    // `cap_` (which `stream()` returns, so serve-ordered work and the graph stay on one stream).  Off, the
+    // short-circuit above issues no CUDA call at all and the two shipped creates below run unchanged.
+    int least_prio = 0, greatest_prio = 0;
+    decode_prio_ = hg_env_bool("HG_DECODE_STREAM_PRIO", true) &&
+                   (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess);
+    (void) least_prio;                       // M13-B: only the greatest tier is taken here; MSVC C4189
+    if (decode_prio_) {
+        if (cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, greatest_prio) != cudaSuccess) { err = "side stream"; return false; }
+        if (cudaStreamCreateWithPriority(&cap_, cudaStreamNonBlocking, greatest_prio) != cudaSuccess) { err = "capture stream"; return false; }
+    } else {
+        if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) { err = "side stream"; return false; }
+        if (cudaStreamCreateWithFlags(&cap_, cudaStreamNonBlocking) != cudaSuccess) { err = "capture stream"; return false; }
+    }
     if (cudaEventCreate(&ev_join_) != cudaSuccess || cudaEventCreate(&ev_fetch_) != cudaSuccess) { err = "events"; return false; }
     if (cudaEventCreate(&t0_) != cudaSuccess || cudaEventCreate(&t1_) != cudaSuccess) { err = "timing events"; return false; }
     open_ = true;
@@ -217,7 +232,13 @@ bool WideBatchExecutor::run(const StepBatch& batch, const StreamDeviceTable& tab
     out.rows = batch.T();
     out.cells = batch.cells();
     table_.assign_from(table);         // the graph reads the executor's table address; only its bytes change
-    if (!table_.upload()) { err = "device table upload failed"; return false; }
+    // M13-B: with the lever on the table rides `cap_`, the same stream the graph launches on below; off, the
+    // shipped default-stream upload is unchanged.
+    if (decode_prio_) {
+        if (!table_.upload(cap_)) { err = "device table upload failed"; return false; }
+    } else {
+        if (!table_.upload()) { err = "device table upload failed"; return false; }
+    }
 
     // A hook whose fetch runs the host expert pool cannot be captured; run the window eager with the same
     // event fork/join.  (The shipped engine's graph-bridging `doorbell_wait` is the spin node we forbid.)
@@ -248,9 +269,18 @@ bool WideBatchExecutor::run(const StepBatch& batch, const StreamDeviceTable& tab
         out.graph_hit = true;
     }
 
-    cudaEventRecord(t0_, 0);
-    if (cudaGraphLaunch(it->second.exec, 0) != cudaSuccess) { err = "graph launch"; return false; }
-    cudaEventRecord(t1_, 0);
+    // M13-B: with the lever on the captured graph replays on `cap_` - the greatest-priority non-blocking
+    // stream - which is the whole point of the item: the decode graph is no longer a default-priority
+    // tenant of legacy stream 0.  Off, the shipped three calls on stream 0 run unchanged.
+    if (decode_prio_) {
+        cudaEventRecord(t0_, cap_);
+        if (cudaGraphLaunch(it->second.exec, cap_) != cudaSuccess) { err = "graph launch"; return false; }
+        cudaEventRecord(t1_, cap_);
+    } else {
+        cudaEventRecord(t0_, 0);
+        if (cudaGraphLaunch(it->second.exec, 0) != cudaSuccess) { err = "graph launch"; return false; }
+        cudaEventRecord(t1_, 0);
+    }
     if (cudaEventSynchronize(t1_) != cudaSuccess) { err = "timing sync"; return false; }
     float ms = 0.0f;
     if (cudaEventElapsedTime(&ms, t0_, t1_) == cudaSuccess) out.ms_window = (double) ms;

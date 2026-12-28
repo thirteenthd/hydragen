@@ -434,6 +434,124 @@ int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto
     return std::max(cur, std::max<int64_t>(16, batch_slots));
 }
 
+/// v0.4.0 M13-B: the prefill wave's SM-reserve row cap.  A bulk wave that claims every SM of the device is a
+/// tenant that keeps a greatest-priority decode stream (HG_DECODE_STREAM_PRIO, M13-B) waiting for SMs it has
+/// already been promised.  Reserving `sm_reserve` of `sm_total` SMs for decode bounds the wave's rows to the
+/// fraction of the device it may actually use: `chunk_rows * (sm_total - sm_reserve) / sm_total`, rounded DOWN
+/// to a 256-row page multiple (the narrowest chunk the fit loop will take, see v2_bulk_open_headroom_action)
+/// and floored at that same 256 rows, so a wave never narrows itself into a fraction of a page block.
+/// `n_decoders <= 0` means nothing is decoding beside the wave, `sm_reserve <= 0` means nothing is reserved,
+/// and `sm_total <= sm_reserve` means the reserve covers the whole device: all three leave `chunk_rows`
+/// untouched, which is the shipped shape.  A chunk already narrower than one page block is out of the fit
+/// loop's contract and is likewise left untouched: a cap may not widen the wave it is capping.  Pure by law -
+/// no environment read, no CUDA call - so the unit suite grades the shipped predicate; `HG_PF_SM_RESERVE`
+/// (default 0) is the caller's to read.
+int64_t v2_pf_sm_reserve_cap_rows(int64_t chunk_rows, int sm_total, int sm_reserve, int n_decoders) {
+    const int64_t kPageRows = 256;                       // the fit loop's narrowest chunk, in rows
+    if (chunk_rows < kPageRows || n_decoders <= 0 || sm_reserve <= 0 || sm_total <= sm_reserve)
+        return chunk_rows;                               // out of contract or nothing reserved: untouched
+    int64_t rows = chunk_rows * (int64_t) (sm_total - sm_reserve) / (int64_t) sm_total;
+    rows = rows / kPageRows * kPageRows;                 // round DOWN to a page multiple
+    if (rows < kPageRows) rows = kPageRows;              // the floor: never less than one page block
+    return rows;
+}
+
+// ------------------------------------------------------------------ v0.4.0 M13-A Lane 2: the QaSplit time share ----
+//
+// A bulk pass and a decode window are two tenants of one device, and the shipped loop lets the bulk tenant run a
+// whole 7168-row chunk before the decode tenant gets another tick.  The measurement that shaped this section is
+// the M13-A interleave board: a 12-stream flood with three long prompts in it kept its aggregate prompt rate but
+// lost decode smoothness, because one chunk is 4-8 window times long.  Slicing the chunk and handing the device
+// back between slices recovers the decode side, and the question the serve loop then has to answer every tick is
+// the one these three functions answer: HOW MUCH of the device's time the decode tenant is owed (QaSplit's
+// target share), whether THIS tick belongs to the decode tenant, and how many tokens one slice of the prefill
+// tenant may carry.  All three are pure - no environment read, no CUDA call - so the unit suite grades the
+// arithmetic the serve loop actually runs, exactly as v2_pf_sm_reserve_cap_rows does above.
+//
+// The knobs (HG_PREFILL_INTERLEAVE default OFF, HG_QASPLIT_SMIN default 0.25, HG_INTERLEAVE_CHUNK_TOKENS
+// default 1536) belong to the caller: an OFF lever never reaches these functions, and every untouched posture
+// inside them returns the shipped figure.
+
+/// The decode tenant's owed share of the device's time.  With `n_decoders` streams decoding beside
+/// `n_prefillers` bulk slots the fair share is the count ratio `n_dec / (n_dec + n_pre)`, and `s_min` is the
+/// floor the operator refuses to go under: the share is `max(s_min, ratio)`, clamped into [0.05, 0.95] so a
+/// degenerate count cannot starve either tenant.  `n_decoders <= 0` means nobody is decoding - the share is 0,
+/// which is the shipped posture (the loop never asks the question).  `n_prefillers <= 0` means nothing is
+/// prefiling: the whole device is the decode tenant's, which is likewise what the shipped loop does.
+double v2_qasplit_target_share(int n_decoders, int n_prefillers, double s_min) {
+    if (n_decoders <= 0) return 0.0;
+    if (n_prefillers <= 0) return 1.0;
+    const double dec = (double) n_decoders, pre = (double) n_prefillers;
+    const double ratio = dec / (dec + pre);
+    const double want = s_min > ratio ? s_min : ratio;
+    return want < 0.05 ? 0.05 : (want > 0.95 ? 0.95 : want);
+}
+
+/// Is THIS tick the decode tenant's?  The tenant's measured share is what its own work has been taking of the
+/// device's time - `ewma_decode_ms / (ewma_decode_ms + ewma_prefill_ms)` over the ticks so far - and it decodes
+/// whenever that measured share has fallen under what it is owed.  Nothing decoding answers false (no rows to
+/// run); nothing prefilling answers true (no chunk waiting).  `just_ran_bulk` answers true unconditionally: it
+/// is the alternation guard - a slot that just finished a slice has already had the device, so the next tick is
+/// the decode tenant's by law rather than by measurement, and no EWMA tuning can starve a decode stream behind a
+/// slice that keeps winning.  A pair of EWMA figures under 1e-3 ms is a division hazard, not a measurement: the
+/// denominator floor makes the ratio 0, which is under any target, so an unmeasured engine decodes first.
+bool v2_qasplit_should_decode(int n_decoders, int n_prefillers, double ewma_decode_ms, double ewma_prefill_ms,
+                              double s_min, bool just_ran_bulk) {
+    if (n_decoders <= 0) return false;
+    if (n_prefillers <= 0) return true;
+    if (just_ran_bulk) return true;
+    const double dec = ewma_decode_ms > 0.0 ? ewma_decode_ms : 0.0;
+    const double pre = ewma_prefill_ms > 0.0 ? ewma_prefill_ms : 0.0;
+    const double denom = dec + pre < 1e-3 ? 1e-3 : dec + pre;
+    return (dec / denom) < v2_qasplit_target_share(n_decoders, n_prefillers, s_min);
+}
+
+/// How many tokens one interleave slice of a bulk chunk carries.  `prefill_chunk` is the shipped chunk the wave
+/// already sized (page-multiple, bounded by the fit loop); `env_slice_tokens` is HG_INTERLEAVE_CHUNK_TOKENS.
+/// The slice is the requested width clamped into [256, prefill_chunk] - it may not be narrower than the
+/// narrowest chunk the pass will run, and a slice may not be wider than the chunk it is a slice of - and then
+/// rounded DOWN to a whole page block, because a slice boundary is a seal boundary and a seal only closes a
+/// whole page (`r.pos % E.geo.page_tokens == 0` is the bulk-eligibility predicate's own page law).  A width that
+/// rounds below one page block takes one page block, and if the shipped chunk is itself narrower than a page
+/// block the chunk is out of the slicing contract and stays untouched: the law slices a chunk, never widens or
+/// rebuilds one.  `n_decoders <= 0` is the OFF posture - nothing is decoding beside the pass, so the shipped
+/// chunk stands; a non-positive requested width means "do not slice" and likewise returns `prefill_chunk`.
+int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_tokens, int64_t page_tokens,
+                                   int n_decoders) {
+    if (n_decoders <= 0 || prefill_chunk <= 0 || page_tokens <= 0 || env_slice_tokens <= 0)
+        return prefill_chunk;                              // OFF posture, or nothing to slice
+    int64_t want = env_slice_tokens;
+    if (want < 256) want = 256;                            // the narrowest chunk the pass runs
+    if (want > prefill_chunk) want = prefill_chunk;        // a slice is not wider than its chunk
+    want = want / page_tokens * page_tokens;               // round DOWN to a whole page block
+    if (want < page_tokens) want = page_tokens;            // never a fraction of a page
+    if (want > prefill_chunk) return prefill_chunk;        // the chunk itself is under one page block
+    return want;
+}
+
+// v0.4.0 M13 Lane 2c: what width the boot should ASK that per-tick clamp for, resolved from the model's own
+// expert residency instead of from a constant.  The Phase 2 A/B settled why this cannot be one number: on a
+// host-streaming MoE - 4,032 of 24,576 routed expert slots resident here, 16.4% - one 1,536-token slice draws
+// 1,536 x top-8 = 12,288 expert selections per layer, which touches essentially every cold expert
+// (1 - (511/512)^12288 ~ 100%) and so pays the full PCIe cold-expert sweep once PER SLICE.  Measured on the
+// frozen binary: 24 bulk chunks at 7.61 MB of H2D per prefill token against 48-54 chunks at 14.46-16.30
+// MB/token, +114% PCIe amplification, and a slower prefill than the posture that never sliced.  A dense model
+// (no routed experts at all) and a MoE whose routed experts are essentially all in VRAM (>= 85% resident) pay
+// no such sweep; there the fine 1,536-token width is pure compute and buys the tightest decode windows.
+// So the law is residency-aware: an explicit operator width wins; else dense or >= 85% resident slices fine,
+// and a host-streaming MoE slices at the chunk boundary, which still opens a QaSplit decode window between
+// every prefill_chunk and amplifies PCIe by exactly nothing.  Pure CPU, no environment read - the serve boot
+// resolves it once and the [m13 qasplit_interleave] unit grades this same definition.
+int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set, int64_t prefill_chunk,
+                                           int64_t vram_expert_slots, int64_t total_routed_experts) {
+    if (env_set && env_slice_tokens > 0) return env_slice_tokens;   // an explicit HG_INTERLEAVE_CHUNK_TOKENS wins
+    const int64_t chunk = prefill_chunk > 0 ? prefill_chunk : 7168; // the shipped chunk, if none was configured
+    if (total_routed_experts <= 0) return 1536;                     // dense: there is no expert sweep to amplify
+    if (vram_expert_slots >= 0 && vram_expert_slots * 100 >= total_routed_experts * 85)
+        return 1536;                                                // >= 85% resident: sub-chunk slicing is free
+    return chunk;                                                   // host-streaming MoE: chunk-boundary slicing
+}
+
 /// v0.2.1 F5: stage one QSA layer's BasinKV host-spilled pages into an existing idle VRAM scratch region
 /// (0 extra cudaMalloc) and build a remapped granule page_table into a caller-owned PINNED host slice
 /// `pinned_pt_host[0..n_granules-1]` for genuinely non-blocking cudaMemcpyAsync.
@@ -1739,7 +1857,13 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             }
         }
         p.seen_blob.assign((size_t) g.n_layers * (size_t) NE, 0);
-        if (cudaStreamCreateWithFlags(&p.copy_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        if (stream_prio_) {
+            // M13-B: the ring's H2D stream is background DMA - the least priority tier, so a prefill wave's
+            // copies queue behind a greatest-priority decode window instead of ahead of it.
+            if (cudaStreamCreateWithPriority(&p.copy_stream, cudaStreamNonBlocking, stream_prio_least_) != cudaSuccess) ok = false;
+        } else {
+            if (cudaStreamCreateWithFlags(&p.copy_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        }
         const int32_t ones[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
         if (cudaMemcpy(p.keep_dev, ones, sizeof ones, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }

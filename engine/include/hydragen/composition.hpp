@@ -1317,6 +1317,15 @@ private:
     bool res_async_ = false;            ///< HG_RES_ASYNC (default ON)
     cudaStream_t res_copy_stream_ = nullptr;                    ///< (3): the epoch swap's H2D stream
     cudaEvent_t ev_res_start_ = nullptr, ev_res_done_ = nullptr; ///< disable-timing: last layer done / copies done
+    // v0.4.0 M13-B HG_DECODE_STREAM_PRIO (default ON since Lane 2c; =0 is the opt-out), resolved ONCE in open()
+    // like the §336 switches and
+    // never re-read per window.  With it on the shared-expert decode stream (`sh_stream_`) takes the device's
+    // greatest stream priority and the background DMA streams (`res_copy_stream_`, the bulk pass's
+    // `p.copy_stream`) take the least, so a prefill wave cannot out-rank a decode window.  Off, every create
+    // below is the shipped `cudaStreamCreateWithFlags` call.
+    bool stream_prio_ = false;
+    int stream_prio_greatest_ = 0;      ///< cudaDeviceGetStreamPriorityRange: greatest (highest priority)
+    int stream_prio_least_ = 0;         ///< ...: least (lowest priority)
     /// §336-C2 (1): the window rows the head actually answered, in slice order, plus how many.  `logits_row`
     /// maps a window row to its slice through this; while every row emits it is the identity (0..T-1).
     int emit_[kTeleMaxT] = {};   // window rows 0..kWindowMaxT, the same span kTeleMaxT prices

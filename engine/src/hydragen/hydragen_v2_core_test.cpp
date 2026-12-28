@@ -91,6 +91,15 @@ bool v2_stage_basin_layer_qsa(const BasinKvHostArena& basin, const PagedKvPool& 
 int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168)
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
+int64_t v2_pf_sm_reserve_cap_rows(int64_t chunk_rows, int sm_total, int sm_reserve, int n_decoders);  // v0.4.0 M13-B
+double v2_qasplit_target_share(int n_decoders, int n_prefillers, double s_min);                        // v0.4.0 M13-A
+bool v2_qasplit_should_decode(int n_decoders, int n_prefillers, double ewma_decode_ms, double ewma_prefill_ms,
+                              double s_min, bool just_ran_bulk);                                       // v0.4.0 M13-A
+int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_tokens, int64_t page_tokens,
+                                   int n_decoders);                                                   // v0.4.0 M13-A
+int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set, int64_t prefill_chunk,
+                                          int64_t vram_expert_slots,
+                                          int64_t total_routed_experts);                 // v0.4.0 M13 Lane 2c
 int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
 bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base,
                                int64_t& pre_last, bool& feed_dirty, std::vector<int32_t>& transcript);
@@ -2600,7 +2609,7 @@ static void test_basin_kv() {
         CHECK(b.copy_page_from_kv(kv, pages.data(), h, nullptr, err), "copy_page_from_kv: %s", err.c_str());
         for (int64_t q = 0; q < Q; ++q)
             for (int c = 0; c < kCompCount; ++c) {
-                const uint8_t* base = (const uint8_t*) b.dev_base((int) q, (KvComp) c);
+                const uint8_t* base = (const uint8_t*) b.host_base((int) q, (KvComp) c);
                 CHECK(base != nullptr, "layer %lld comp %d has a host view", (long long) q, c);
                 if (!base) continue;
                 const uint8_t* at = base + (int64_t) h * geo.comp_stride[c];
@@ -2624,7 +2633,7 @@ static void test_basin_kv() {
         {
             // Paint a sentinel over the layer-3 slot first, so "skipped" is proven rather than assumed: fresh
             // pinned memory is not guaranteed to be zero, and a zero read would prove nothing.
-            uint8_t* at = (uint8_t*) b.dev_base(3, kCompK) + (size_t) h2 * geo.comp_stride[kCompK];
+            uint8_t* at = (uint8_t*) b.host_base(3, kCompK) + (size_t) h2 * geo.comp_stride[kCompK];
             for (int64_t i = 0; i < geo.comp_stride[kCompK]; ++i) at[(size_t) i] = (uint8_t) 0xA5;
         }
         CHECK(b.copy_page_from_kv(kv, part.data(), h2, nullptr, err), "a partially mapped page copies: %s",
@@ -2634,7 +2643,7 @@ static void test_basin_kv() {
               "the census counts only what moved: pages %lld bytes %lld in_use %lld",
               (long long) c3.pages_spilled, (long long) c3.bytes_d2h, (long long) c3.in_use);
         {
-            const uint8_t* at = (const uint8_t*) b.dev_base(3, kCompK) + (size_t) h2 * geo.comp_stride[kCompK];
+            const uint8_t* at = (const uint8_t*) b.host_base(3, kCompK) + (size_t) h2 * geo.comp_stride[kCompK];
             bool kept = true;
             for (int64_t i = 0; i < geo.comp_stride[kCompK]; ++i)
                 if (at[(size_t) i] != (uint8_t) 0xA5) { kept = false; break; }
@@ -2753,7 +2762,7 @@ static void test_m9b_basin_dedup() {
             bool same = true;
             for (int64_t q = 0; q < Q && same; ++q)
                 for (int c = 0; c < kCompCount && same; ++c) {
-                    const uint8_t* at = (const uint8_t*) b.dev_base((int) q, (KvComp) c)
+                    const uint8_t* at = (const uint8_t*) b.host_base((int) q, (KvComp) c)
                                         + (size_t) h1 * geo.comp_stride[c];
                     for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
                         if (at[(size_t) i] != pat[(size_t) q][(size_t) c][(size_t) i]) { same = false; break; }
@@ -4721,6 +4730,372 @@ static void test_m12_layer_schedule() {
     CHECK(!nophys.validate(err) && !err.empty(), "0 physical layers rejected");
     OK("linear identity + looped 0..5,(6..17)x3,18..23 -> 48 visits/24 layers, pass-major table, "
        "invalid segments rejected");
+}
+
+// v0.4.0 M13-B + M13-C.  Half one is pure CPU: the prefill wave's SM-reserve row cap (v2_pf_sm_reserve_cap_rows,
+// defined in bulk_prefill.cpp and prototyped at the top of this TU like every other pure v2_* law).  Half two
+// needs the device: the BasinKV spill copied by the shipped synchronous call and by the M13-C async call plus an
+// explicit retire, the two host slots compared byte-for-byte and the census read after each.  (The GPU arm is
+// not compile-gated: this TU includes <cuda_runtime_api.h> unconditionally and its GPU arms - the [basinkv]
+// copy-law block above - carry no #ifdef, so there is no guard here to copy.)
+static void test_m13_streams_and_basin() {
+    std::printf("[m13 streams_and_basin]\n");
+    using hydragen::v2_pf_sm_reserve_cap_rows;
+    std::string err;
+
+    // (a) The untouched postures.  Every one of these is the shipped chunk, which is what HG_PF_SM_RESERVE=0
+    //     (the default) must leave behind: the helper is never called there, and if it is, it changes nothing.
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 0, 4) == 7168, "sm_reserve 0 leaves the chunk alone: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 0, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 32, 0) == 7168, "no decoder beside the wave: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 32, 0));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 32, -1) == 7168, "a negative decoder count: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 32, -1));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 132, 4) == 7168, "sm_reserve == sm_total: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 132, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 200, 4) == 7168, "sm_reserve > sm_total: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 200, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 0, 8, 4) == 7168, "sm_total 0 never divides: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 0, 8, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, -5, 4) == 7168, "a negative reserve: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, -5, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(0, 132, 32, 4) == 0, "a zero chunk stays zero: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(0, 132, 32, 4));
+
+    // (b) The proportional bound, rounded DOWN to a 256-row page multiple.  The expected integers are the
+    //     arithmetic written out, not a tolerance: 7168 x 100 / 132 = 5430 -> 21 page blocks x 256 = 5376.
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 132, 32, 4) == 5376, "7168 x 100/132 = 5430 -> 5376, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 132, 32, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(7168, 144, 48, 8) == 4608, "7168 x 96/144 = 4778 -> 4608, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(7168, 144, 48, 8));
+    CHECK(v2_pf_sm_reserve_cap_rows(4096, 128, 32, 2) == 3072, "an exact multiple stays exact: 4096 x 96/128 "
+          "= 3072, got %lld", (long long) v2_pf_sm_reserve_cap_rows(4096, 128, 32, 2));
+    CHECK(v2_pf_sm_reserve_cap_rows(1024, 132, 66, 4) == 512, "an exact half: 1024 x 66/132 = 512, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(1024, 132, 66, 4));
+
+    // (c) The 256-row floor, and the law that a cap may not widen the wave it caps.
+    CHECK(v2_pf_sm_reserve_cap_rows(256, 132, 131, 4) == 256, "256 x 1/132 = 1 -> the floor 256, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(256, 132, 131, 4));
+    CHECK(v2_pf_sm_reserve_cap_rows(512, 132, 100, 8) == 256, "512 x 32/132 = 124 -> the floor 256, got %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(512, 132, 100, 8));
+    CHECK(v2_pf_sm_reserve_cap_rows(128, 132, 32, 4) == 128, "a sub-page chunk is never widened: %lld",
+          (long long) v2_pf_sm_reserve_cap_rows(128, 132, 32, 4));
+
+    // (d) The two invariants the fit loop depends on, over the whole reserve range: the cap never exceeds the
+    //     chunk, every capped figure is a whole number of 256-row page blocks, and a bigger reserve never makes
+    //     the wave wider.
+    bool cap_ok = true;
+    int64_t prev = 7168;
+    for (int reserve = 1; reserve < 132; ++reserve) {
+        const int64_t capped = v2_pf_sm_reserve_cap_rows(7168, 132, reserve, 4);
+        if (capped > 7168 || capped < 256 || capped % 256 != 0 || capped > prev) cap_ok = false;
+        prev = capped;
+    }
+    CHECK(cap_ok, "every reserve 1..131 of 132 SMs yields a 256-row multiple in [256, 7168], non-increasing");
+    OK("v2_pf_sm_reserve_cap_rows: untouched postures, exact proportional bound, page rounding, the 256 floor, "
+       "no widening");
+
+    // (e) M13-C: the async spill copy against the shipped synchronous one.  Same page, same lane, two host
+    //     slots; the census must read exactly one page and exactly one logical page's bytes for each.
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "m13 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    const int64_t Q = geo.n_qsa_layers;
+    const int64_t bpp = geo.page_bytes * Q;
+    {
+        sync_check("[m13 streams_and_basin] before the copy arm");
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        VramPool pool;
+        CHECK(pool.open((int64_t) free_b - 640 * (1 << 20), 0, err), "m13 pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 65536, err), "m13 kv open: %s", err.c_str());
+        BasinKvHostArena b;
+        CHECK(b.open(geo, 2 * bpp, err), "m13 arena open: %s", err.c_str());
+        cudaStream_t st = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "m13 copy stream");
+
+        std::vector<PageId> pages((size_t) Q, kNoPage);
+        std::vector<std::vector<std::vector<uint8_t>>> pat(
+            (size_t) Q, std::vector<std::vector<uint8_t>>((size_t) kCompCount));
+        for (int64_t q = 0; q < Q; ++q) {
+            pages[(size_t) q] = kv.alloc_page((int) q);
+            CHECK(pages[(size_t) q] != kNoPage, "m13 alloc_page layer %lld", (long long) q);
+            for (int c = 0; c < kCompCount; ++c) {
+                pat[(size_t) q][(size_t) c].resize((size_t) geo.comp_stride[c]);
+                for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
+                    pat[(size_t) q][(size_t) c][(size_t) i] = (uint8_t) (q * 13 + c * 71 + i * 29 + 3);
+                CHECK(cudaMemcpy(kv.comp_addr(pages[(size_t) q], c), pat[(size_t) q][(size_t) c].data(),
+                                 (size_t) geo.comp_stride[c], cudaMemcpyHostToDevice) == cudaSuccess,
+                      "m13 fill layer %lld comp %d", (long long) q, c);
+            }
+        }
+
+        const long long h_sync = b.alloc(), h_async = b.alloc();
+        CHECK(h_sync >= 0 && h_async >= 0 && h_sync != h_async, "two host slots for the two arms");
+        const auto c0 = b.census();
+
+        // The shipped call: it retires before it returns true.
+        CHECK(b.copy_page_from_kv(kv, pages.data(), h_sync, (void*) st, err),
+              "copy_page_from_kv: %s", err.c_str());
+        const auto c1 = b.census();
+        CHECK(c1.pages_spilled == c0.pages_spilled + 1 && c1.bytes_d2h == c0.bytes_d2h + bpp,
+              "the shipped call counts one page: +%lld pages +%lld bytes (want +1 +%lld)",
+              (long long) (c1.pages_spilled - c0.pages_spilled), (long long) (c1.bytes_d2h - c0.bytes_d2h),
+              (long long) bpp);
+
+        // The M13-C call: queued, and the caller retires it.  The census is counted in the async body, once.
+        CHECK(b.copy_page_from_kv_async(kv, pages.data(), h_async, (void*) st, err),
+              "copy_page_from_kv_async: %s", err.c_str());
+        const auto c2 = b.census();
+        CHECK(c2.pages_spilled == c1.pages_spilled + 1 && c2.bytes_d2h == c1.bytes_d2h + bpp,
+              "the async call counts one page, not two: +%lld pages +%lld bytes (want +1 +%lld)",
+              (long long) (c2.pages_spilled - c1.pages_spilled), (long long) (c2.bytes_d2h - c1.bytes_d2h),
+              (long long) bpp);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess, "the caller's retire of the async copies");
+
+        // Byte-for-byte: the async slot against the shipped slot, and both against what was painted into VRAM
+        // (a match between two slots that both copied nothing would otherwise pass).
+        bool same = true, faithful = true;
+        for (int64_t q = 0; q < Q && same && faithful; ++q) {
+            for (int c = 0; c < kCompCount; ++c) {
+                if (!geo.comp_active(c)) continue;                  // an inactive component has no arena
+                // M13 Lane 2b (audit catch 3): the arena's HOST view, not cudaHostGetDevicePointer's GPU virtual
+                // address.  These bytes are read by the CPU here, which faults on WDDM / non-UVA.
+                const uint8_t* a = (const uint8_t*) b.host_base((int) q, (KvComp) c) + (int64_t) h_sync * geo.comp_stride[c];
+                const uint8_t* z = (const uint8_t*) b.host_base((int) q, (KvComp) c) + (int64_t) h_async * geo.comp_stride[c];
+                const uint8_t* p = pat[(size_t) q][(size_t) c].data();
+                for (int64_t i = 0; i < geo.comp_stride[c]; ++i) {
+                    if (a[(size_t) i] != z[(size_t) i]) { same = false; break; }
+                    if (a[(size_t) i] != p[(size_t) i]) { faithful = false; break; }
+                }
+            }
+        }
+        CHECK(same, "the async slot is byte-identical to the shipped slot (all %lld comps x %lld QSA layers)",
+              (long long) kCompCount, (long long) Q);
+        CHECK(faithful, "the shipped slot still matches what was painted into VRAM");
+        CHECK(kv.is_mapped(pages[0]), "neither copy releases the VRAM page: the caller does");
+        sync_check("[m13 streams_and_basin] after the copy arm");
+
+        CHECK(cudaStreamDestroy(st) == cudaSuccess, "m13 copy stream destroy");
+        b.release(h_sync);
+        b.release(h_async);
+        CHECK(b.close() == 0, "the arena closes with zero leaks");
+        for (PageId p : pages) if (p != kNoPage) kv.release_page(p);
+        CHECK(kv.close() == 0, "the kv pool closes with zero leaks");
+        pool.close();
+    }
+    OK("copy_page_from_kv_async: byte-identical to the shipped copy, +1 page and +bpp bytes each, no "
+       "double-count, the VRAM page stays mapped");
+}
+
+// v0.4.0 M13-A Lane 2: the QaSplit time-share law and the interleave slice width.  All three live in
+// bulk_prefill.cpp next to v2_pf_sm_reserve_cap_rows and are prototyped at the top of this TU, so every CHECK
+// below grades the arithmetic the serve loop's interleave gate actually runs rather than a copy of it.  Pure CPU
+// end to end - no device, no CUDA call, no environment read - which is what makes the arm runnable on a cardless
+// build while the serve side of the same law stays compile-pending.
+static void test_m13_qasplit_interleave() {
+    std::printf("[m13 qasplit_interleave]\n");
+    using hydragen::v2_qasplit_target_share;
+    using hydragen::v2_qasplit_should_decode;
+    using hydragen::v2_interleave_slice_tokens;
+    auto near_eq = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
+
+    // (a) The target share, untouched postures first.  Nothing decoding owes the decode tenant 0 - and that is
+    //     the shipped posture, because with the lever OFF the serve loop never asks the question at all.
+    CHECK(v2_qasplit_target_share(0, 4, 0.25) == 0.0, "no decoder: share %f (want 0)",
+          v2_qasplit_target_share(0, 4, 0.25));
+    CHECK(v2_qasplit_target_share(-3, 4, 0.25) == 0.0, "a negative decoder count: share %f (want 0)",
+          v2_qasplit_target_share(-3, 4, 0.25));
+    CHECK(v2_qasplit_target_share(4, 0, 0.25) == 1.0, "no prefiller beside the decoders: share %f (want 1)",
+          v2_qasplit_target_share(4, 0, 0.25));
+    CHECK(v2_qasplit_target_share(4, -1, 0.25) == 1.0, "a negative prefiller count: share %f (want 1)",
+          v2_qasplit_target_share(4, -1, 0.25));
+
+    // (b) The count ratio, the s_min floor, and the two clamps.  Each expected figure is the arithmetic written
+    //     out: 4/(4+4) = 0.5; 1/(1+7) = 0.125, which HG_QASPLIT_SMIN=0.25 lifts to 0.25 and a floor of 0 leaves
+    //     at 0.125; 1/(1+99) = 0.01 clamps up to 0.05; 99/(99+1) = 0.99 clamps down to 0.95.
+    CHECK(near_eq(v2_qasplit_target_share(4, 4, 0.25), 0.5), "4 dec / (4+4) = 0.5, got %f",
+          v2_qasplit_target_share(4, 4, 0.25));
+    CHECK(near_eq(v2_qasplit_target_share(1, 3, 0.0), 0.25), "1/(1+3) = 0.25, got %f",
+          v2_qasplit_target_share(1, 3, 0.0));
+    CHECK(near_eq(v2_qasplit_target_share(3, 1, 0.0), 0.75), "3/(3+1) = 0.75, got %f",
+          v2_qasplit_target_share(3, 1, 0.0));
+    CHECK(near_eq(v2_qasplit_target_share(1, 7, 0.0), 0.125), "1/(1+7) = 0.125 with no floor, got %f",
+          v2_qasplit_target_share(1, 7, 0.0));
+    CHECK(near_eq(v2_qasplit_target_share(1, 7, 0.25), 0.25), "the same 0.125 under s_min 0.25, got %f",
+          v2_qasplit_target_share(1, 7, 0.25));
+    CHECK(near_eq(v2_qasplit_target_share(4, 4, -0.5), 0.5), "a negative s_min cannot lower the ratio, got %f",
+          v2_qasplit_target_share(4, 4, -0.5));
+    CHECK(near_eq(v2_qasplit_target_share(1, 99, 0.0), 0.05), "0.01 clamps up to 0.05, got %f",
+          v2_qasplit_target_share(1, 99, 0.0));
+    CHECK(near_eq(v2_qasplit_target_share(99, 1, 0.0), 0.95), "0.99 clamps down to 0.95, got %f",
+          v2_qasplit_target_share(99, 1, 0.0));
+    CHECK(near_eq(v2_qasplit_target_share(1, 1, 0.99), 0.95), "an s_min over 0.95 is clamped, got %f",
+          v2_qasplit_target_share(1, 1, 0.99));
+    bool share_ok = true;
+    for (int dec = 1; dec <= 16; ++dec)
+        for (int pre = 1; pre <= 16; ++pre) {
+            const double sh = v2_qasplit_target_share(dec, pre, 0.25);
+            if (!(sh >= 0.05 && sh <= 0.95 && sh >= 0.25)) share_ok = false;   // floored and clamped, always
+        }
+    CHECK(share_ok, "every count 1..16 x 1..16 under s_min 0.25 yields a share in [0.05, 0.95] and >= 0.25");
+    OK("v2_qasplit_target_share: 0 with no decoder, 1 with no prefiller, the count ratio, the s_min floor, "
+       "the 0.05/0.95 clamps");
+
+    // (c) The tick decision, pinned on BOTH sides of the threshold.  1 decoder against 3 prefillers owes 0.25;
+    //     a measured 100 / (100 + 300) = 0.25 is NOT under 0.25, so the prefill tenant keeps the tick;
+    //     100 / (100 + 400) = 0.2 IS under it, so the decode tenant takes it; 100 / (100 + 200) = 0.333 is over
+    //     it, so it does not.
+    CHECK(!v2_qasplit_should_decode(1, 3, 100.0, 300.0, 0.25, false),
+          "a measured 0.25 against a 0.25 target must not decode");
+    CHECK(v2_qasplit_should_decode(1, 3, 100.0, 400.0, 0.25, false),
+          "a measured 0.2 against a 0.25 target must decode");
+    CHECK(!v2_qasplit_should_decode(1, 3, 100.0, 200.0, 0.25, false),
+          "a measured 0.333 against a 0.25 target must not decode");
+    // The lever itself, on both sides: the same 100/500 pair under s_min 0.25 decodes (0.167 < 0.25), under
+    // s_min 0 leaves the prefill tenant the tick (0.167 > 0.125).
+    CHECK(v2_qasplit_should_decode(1, 7, 100.0, 500.0, 0.25, false), "0.167 measured against a 0.25 target");
+    CHECK(!v2_qasplit_should_decode(1, 7, 100.0, 500.0, 0.0, false), "the same pair against a 0.125 target");
+    // The two degenerate postures, and the division hazard.
+    CHECK(!v2_qasplit_should_decode(0, 4, 100.0, 1.0, 0.25, false), "nobody decoding: no rows to run");
+    CHECK(v2_qasplit_should_decode(4, 0, 1.0, 100.0, 0.25, false), "nothing prefilling: the decoders have the device");
+    CHECK(v2_qasplit_should_decode(1, 3, 0.0, 0.0, 0.25, false), "an unmeasured engine decodes first");
+    CHECK(v2_qasplit_should_decode(1, 3, -5.0, -5.0, 0.25, false), "non-positive EWMA figures read as 0");
+    // The alternation guard: a slot that just handed the device to a bulk slice is owed the next tick no matter
+    // what the measurements say - here a decode tenant that has already had 1000 ms against the prefill's 1 ms.
+    CHECK(!v2_qasplit_should_decode(1, 3, 1000.0, 1.0, 0.25, false), "0.999 measured: the prefill tenant's tick");
+    CHECK(v2_qasplit_should_decode(1, 3, 1000.0, 1.0, 0.25, true), "just_ran_bulk forces the decode tick");
+    CHECK(!v2_qasplit_should_decode(0, 3, 1000.0, 1.0, 0.25, true), "and still cannot invent a decode row");
+    // The three monotonicities of the predicate over a grid: more decode time measured never makes the decode
+    // tenant MORE owed, more prefill time never makes it less owed, a higher floor never makes it less owed.
+    bool mono_ok = true;
+    for (int dec_ms = 0; dec_ms <= 2000; dec_ms += 50) {
+        for (int pre_ms = 1; pre_ms <= 2000; pre_ms += 50) {
+            const bool a = v2_qasplit_should_decode(2, 6, dec_ms, pre_ms, 0.25, false);
+            const bool b = v2_qasplit_should_decode(2, 6, dec_ms + 50, pre_ms, 0.25, false);
+            const bool c = v2_qasplit_should_decode(2, 6, dec_ms, pre_ms + 50, 0.25, false);
+            const bool d = v2_qasplit_should_decode(2, 6, dec_ms, pre_ms, 0.35, false);
+            if (!a && b) mono_ok = false;                 // decode time up: true -> false only
+            if (a && !c) mono_ok = false;                 // prefill time up: false -> true only
+            if (a && !d) mono_ok = false;                 // s_min up: false -> true only
+            if (!v2_qasplit_should_decode(2, 6, dec_ms, pre_ms, 0.25, true)) mono_ok = false;
+        }
+    }
+    CHECK(mono_ok, "monotone in all three inputs, and just_ran_bulk answers true everywhere a decode exists");
+    // The share the predicate compares against is the same figure v2_qasplit_target_share returns: the decision
+    // and the threshold are one law, not two arithmetic.  The replica below reproduces the helper's own
+    // denominator exactly, so a pair that lands ON the threshold (100 ms against 300 ms at 1 decoder / 3
+    // prefillers = 0.25 against a 0.25 target) is graded the same way in both places.
+    bool agree_ok = true;
+    for (int dec = 1; dec <= 8; ++dec)
+        for (int pre = 1; pre <= 8; ++pre)
+            for (int dec_ms = 0; dec_ms <= 800; dec_ms += 100)
+                for (int pre_ms = 0; pre_ms <= 800; pre_ms += 100) {
+                    const double want = v2_qasplit_target_share(dec, pre, 0.25);
+                    const double dd = (double) dec_ms, pp = (double) pre_ms;
+                    const double dn = (dd + pp) < 1e-3 ? 1e-3 : dd + pp;
+                    const bool got = v2_qasplit_should_decode(dec, pre, dec_ms, pre_ms, 0.25, false);
+                    if (got != ((dd / dn) < want)) agree_ok = false;
+                }
+    CHECK(agree_ok, "should_decode == (measured share < target_share) over 8x8 counts x 9x9 EWMA pairs");
+    OK("v2_qasplit_should_decode: both sides of the threshold, the s_min lever on both sides, the alternation "
+       "guard, monotone in all three inputs, one law with target_share");
+
+    // (d) The slice width.  7168 is the shipped chunk, 256 the page, 1536 the shipped HG_INTERLEAVE_CHUNK_TOKENS.
+    CHECK(v2_interleave_slice_tokens(7168, 1536, 256, 0) == 7168, "nothing decoding beside the pass keeps the "
+          "shipped chunk: %lld", (long long) v2_interleave_slice_tokens(7168, 1536, 256, 0));
+    CHECK(v2_interleave_slice_tokens(7168, 1536, 256, -2) == 7168, "a negative decoder count: %lld",
+          (long long) v2_interleave_slice_tokens(7168, 1536, 256, -2));
+    CHECK(v2_interleave_slice_tokens(7168, 0, 256, 4) == 7168, "a non-positive requested width means "
+          "\"do not slice\": %lld", (long long) v2_interleave_slice_tokens(7168, 0, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, -100, 256, 4) == 7168, "a negative requested width: %lld",
+          (long long) v2_interleave_slice_tokens(7168, -100, 256, 4));
+    CHECK(v2_interleave_slice_tokens(0, 1536, 256, 4) == 0, "a zero chunk stays zero: %lld",
+          (long long) v2_interleave_slice_tokens(0, 1536, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 1536, 0, 4) == 7168, "a zero page size never divides: %lld",
+          (long long) v2_interleave_slice_tokens(7168, 1536, 0, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 1536, 256, 4) == 1536, "the shipped lever width is already a page "
+          "multiple: %lld", (long long) v2_interleave_slice_tokens(7168, 1536, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 100, 256, 4) == 256, "100 clamps UP to the 256-row narrowest chunk: "
+          "%lld", (long long) v2_interleave_slice_tokens(7168, 100, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 999999, 256, 4) == 7168, "a width over the chunk clamps to the chunk: "
+          "%lld", (long long) v2_interleave_slice_tokens(7168, 999999, 256, 4));
+    CHECK(v2_interleave_slice_tokens(512, 1536, 256, 4) == 512, "a slice is never wider than the chunk it slices: "
+          "%lld", (long long) v2_interleave_slice_tokens(512, 1536, 256, 4));
+    // Rounded DOWN to a whole page block: 1500 / 256 = 5 blocks = 1280, and 1600 / 256 = 6 blocks = 1536 - both
+    // narrower than the ask, which is what keeps every slice boundary a whole-page seal boundary.
+    CHECK(v2_interleave_slice_tokens(7168, 1500, 256, 4) == 1280, "1500 -> 5 x 256 = 1280, got %lld",
+          (long long) v2_interleave_slice_tokens(7168, 1500, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 1600, 256, 4) == 1536, "1600 -> 6 x 256 = 1536, got %lld",
+          (long long) v2_interleave_slice_tokens(7168, 1600, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 3000, 1024, 4) == 2048, "3000 at a 1024 page -> 2 x 1024 = 2048, got %lld",
+          (long long) v2_interleave_slice_tokens(7168, 3000, 1024, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 256, 1024, 4) == 1024, "256 at a 1024 page rounds to 0 -> one whole "
+          "page block, got %lld", (long long) v2_interleave_slice_tokens(7168, 256, 1024, 4));
+    CHECK(v2_interleave_slice_tokens(512, 256, 1024, 4) == 512, "a chunk under one page block is out of the "
+          "slicing contract: %lld", (long long) v2_interleave_slice_tokens(512, 256, 1024, 4));
+    // The invariants the seal loop depends on, over the whole reachable width range at every page size the
+    // geometry can hand out: the slice is a whole number of pages, it is never wider than the chunk, it is never
+    // narrower than one page block, and asking for a wider slice never narrows it.
+    bool slice_ok = true;
+    for (int64_t page : {64, 128, 256, 512, 1024}) {
+        int64_t prev = 0;
+        for (int64_t want = 1; want <= 9000; ++want) {
+            const int64_t s = v2_interleave_slice_tokens(7168, want, page, 4);
+            if (s < page || s > 7168 || s % page != 0 || s < prev) slice_ok = false;
+            prev = s;
+        }
+    }
+    CHECK(slice_ok, "every width 1..9000 at pages 64/128/256/512/1024 yields a page multiple in "
+                    "[page, 7168], non-decreasing in the ask");
+    bool no_widen = true;
+    for (int64_t chunk : {256, 512, 1024, 2048, 4096, 7168})
+        for (int64_t want : {1, 64, 256, 1536, 7168, 999999})
+            if (v2_interleave_slice_tokens(chunk, want, 256, 4) > chunk) no_widen = false;
+    CHECK(no_widen, "no chunk 256..7168 is ever widened by a slice width");
+    OK("v2_interleave_slice_tokens: untouched postures, the 256-row floor, the chunk ceiling, page rounding DOWN, "
+       "the one-page-block floor, no widening");
+
+    // (e) v0.4.0 M13 Lane 2c: the boot-time WIDTH law, which is residency-aware.  The shipped default is no
+    // longer a constant.  An explicit operator width passes through untouched; a dense model (no routed
+    // experts at all) and a MoE with >= 85% of its routed experts VRAM-resident get the fine 1,536-token
+    // sub-chunk, where the slice costs pure compute; a host-streaming MoE gets the whole prefill chunk,
+    // because on that class a fine slice re-prices the cold-expert PCIe sweep once per slice.  The 4032/24576
+    // pin is the measured boot (16.4% resident, +114% H2D per prefill token when it sliced at 1536); 84/100
+    // and 85/100 are the two sides of the boundary.
+    CHECK(v2_resolve_interleave_slice_tokens(2048, true, 7168, 0, 24576) == 2048,
+          "an explicit HG_INTERLEAVE_CHUNK_TOKENS overrides the residency law");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 0, 0) == 1536,
+          "a dense model (no routed experts) resolves to the fine sub-chunk");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, -1, 0) == 1536,
+          "a dense model with an unknown slot count still resolves to the fine sub-chunk");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 85, 100) == 1536,
+          "85/100 resident is on the fine side of the law");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 10240, 10240) == 1536,
+          "a fully resident MoE resolves to the fine sub-chunk");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 84, 100) == 7168,
+          "84/100 resident crosses to chunk-boundary slicing");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 7168, 4032, 24576) == 7168,
+          "the measured host-streaming boot (16.4% resident) resolves to the whole chunk");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 0, 4032, 24576) == 7168,
+          "an unset prefill chunk falls back to the shipped 7168 before the residency law");
+    CHECK(v2_resolve_interleave_slice_tokens(0, false, 8192, 4032, 24576) == 8192,
+          "a configured 8192-token chunk slices at 8192 on a host-streaming MoE");
+    CHECK(v2_resolve_interleave_slice_tokens(1536, false, 7168, 4032, 24576) == 7168,
+          "the old 1536 constant is NOT an override: an unset or auto key still resolves by residency");
+    bool resolve_ok = true;
+    for (int64_t routed = 1; routed <= 400; ++routed) {
+        if (v2_resolve_interleave_slice_tokens(0, false, 7168, routed, routed) != 1536) resolve_ok = false;
+        if (v2_resolve_interleave_slice_tokens(0, false, 7168, 0, routed) != 7168) resolve_ok = false;
+        for (int64_t slots = 0; slots <= routed; ++slots) {
+            const int64_t want = slots * 100 >= routed * 85 ? 1536 : 7168;
+            if (v2_resolve_interleave_slice_tokens(0, false, 7168, slots, routed) != want) resolve_ok = false;
+        }
+    }
+    CHECK(resolve_ok, "the residency boundary is exactly slots*100 >= routed*85 across routed 1..400");
+    OK("v2_resolve_interleave_slice_tokens: explicit override, dense, >= 85% residency, host-streaming MoE, "
+       "the unset key is not an override, and the boundary is exact");
 }
 
 // v0.3.0 M10-A1: RuntimeGeometry + IModelArchAdapter plumbing (has_indexer == false, StreamStateSpec::total == 0)
@@ -12326,6 +12701,8 @@ int unit_tests() {
     test_v021_f4_f5();
     test_m10_arch_adapter();
     test_m12_layer_schedule();
+    test_m13_streams_and_basin();      // v0.4.0 M13: the SM-reserve row cap (pure CPU) + the async BasinKV copy
+    test_m13_qasplit_interleave();     // v0.4.0 M13 Lane 2: the QaSplit time share + the interleave slice width (pure CPU)
     test_m10_runtime_and_update_pages();
     test_m10_direct_gguf();
     test_m10_state_io_ssd_wear();
