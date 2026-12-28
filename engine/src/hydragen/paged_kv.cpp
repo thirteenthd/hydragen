@@ -107,6 +107,7 @@ KvPageGeometry KvPageGeometry::from_spec(const KvPageSpec& spec, std::string& er
     s.page_tokens = spec.page_tokens;
     s.n_qsa_layers = spec.n_kv_layers;
     s.has_indexer = spec.has_indexer;
+    s.kv_format = spec.kv_format;                         // M14 (§590): int8 / k8v4 / q4
     s.kv_codes_bytes = spec.kv_codes_bytes;
     s.kv_scale_bytes = spec.kv_scale_bytes;
     s.idx_key_bytes = spec.has_indexer ? spec.idx_key_bytes : 0;
@@ -120,10 +121,13 @@ KvPageGeometry KvPageGeometry::from_spec(const KvPageSpec& spec, std::string& er
         err = buf;
         return s;
     }
-    s.comp_stride[kCompK]   = spec.kv_codes_bytes / 2;
-    s.comp_stride[kCompV]   = spec.kv_codes_bytes / 2;
-    s.comp_stride[kCompKS]  = spec.kv_scale_bytes / 2;
-    s.comp_stride[kCompVS]  = spec.kv_scale_bytes / 2;
+    // M14 (§590): the four KV planes are taken from the spec, not assumed symmetric.  The INT8 posture answers the
+    // eff_* accessors with half of each total (the shipped law, paged_kv.cpp:123-126 unchanged for it); a 4-bit
+    // posture answers them with its own plane widths.
+    s.comp_stride[kCompK]   = spec.eff_k_codes();
+    s.comp_stride[kCompV]   = spec.eff_v_codes();
+    s.comp_stride[kCompKS]  = spec.eff_k_scale();
+    s.comp_stride[kCompVS]  = spec.eff_v_scale();
     s.comp_stride[kCompIdx] = spec.has_indexer ? spec.idx_key_bytes : 0;
     s.pages_per_chunk = 0;
     for (int c = 0; c < kCompCount; ++c) {
@@ -139,6 +143,10 @@ KvPageGeometry KvPageGeometry::from_spec(const KvPageSpec& spec, std::string& er
             return s;
         }
         s.comp_ppc[c] = (int64_t) (G / (uint64_t) s.comp_stride[c]);
+        // The group unit is the BINDING code plane - the one whose stride fills a chunk soonest.  With symmetric
+        // INT8 planes that is K and V at the same number (64 for the real geometry); with an asymmetric page (K8V4)
+        // it is K at 64 while V's half-size plane packs 128 slots per chunk, and V becomes a fractional component
+        // (PagedKvPool::is_whole_group_comp).
         if (c == kCompK || c == kCompV)
             s.pages_per_chunk = s.pages_per_chunk == 0 ? s.comp_ppc[c]
                                                        : std::min(s.pages_per_chunk, s.comp_ppc[c]);
@@ -147,15 +155,21 @@ KvPageGeometry KvPageGeometry::from_spec(const KvPageSpec& spec, std::string& er
 }
 
 std::string KvPageGeometry::describe() const {
-    char buf[384];
+    // M14 (§590): the format name and the four planes are spelled out.  Printed by the boot census and the unit's
+    // geometry arm; nothing parses this string, so the shape may grow - the numbers are the point.
+    char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "QSA pages: %lld tokens (native granule %lld), %lld B per page per layer (K/V codes %lld, "
-                  "scales %lld, pooled FP16 indexer rows %lld), %lld pages per 2 MiB chunk (K/V %lld, scales %lld, "
-                  "indexer %lld per component chunk), %lld QSA layers, %lld B per token across all layers",
+                  "QSA pages (%s): %lld tokens (native granule %lld), %lld B per page per layer (K codes %lld, "
+                  "V codes %lld, K scales %lld, V scales %lld, pooled FP16 indexer rows %lld), %lld pages per "
+                  "2 MiB chunk (K %lld, V %lld, K scales %lld, V scales %lld, indexer %lld per component chunk), "
+                  "%lld QSA layers, %lld B per token across all layers",
+                  kv_format_name(kv_format),
                   (long long) page_tokens, (long long) native_granule, (long long) page_bytes,
-                  (long long) kv_codes_bytes, (long long) kv_scale_bytes, (long long) idx_key_bytes,
-                  (long long) pages_per_chunk, (long long) comp_ppc[kCompK], (long long) comp_ppc[kCompKS],
-                  (long long) comp_ppc[kCompIdx], (long long) n_qsa_layers, (long long) bytes_per_token_all_layers());
+                  (long long) comp_stride[kCompK], (long long) comp_stride[kCompV],
+                  (long long) comp_stride[kCompKS], (long long) comp_stride[kCompVS], (long long) idx_key_bytes,
+                  (long long) pages_per_chunk, (long long) comp_ppc[kCompK], (long long) comp_ppc[kCompV],
+                  (long long) comp_ppc[kCompKS], (long long) comp_ppc[kCompVS], (long long) comp_ppc[kCompIdx],
+                  (long long) n_qsa_layers, (long long) bytes_per_token_all_layers());
     return buf;
 }
 
@@ -169,10 +183,23 @@ bool PagedKvPool::open(const KvPageGeometry& geo, VramPool& pool, int64_t max_pa
     pool_ = &pool;
     max_slots_per_layer_ = max_pages_per_layer;
     const uint64_t G = VramPool::granularity();
-    group_slots_ = geo_.comp_ppc[kCompK];                  // the backing unit: one 2 MiB codes chunk's slots
+    group_slots_ = geo_.pages_per_chunk;                 // the backing unit: the binding code plane's slots per chunk
     n_groups_ = (max_slots_per_layer_ + group_slots_ - 1) / group_slots_;
     for (int c = 0; c < kCompCount; ++c)
         n_frac_[c] = geo_.comp_active(c) ? (max_slots_per_layer_ + geo_.comp_ppc[c] - 1) / geo_.comp_ppc[c] : 0;
+    // M14 (§590): a fractional component is mapped one chunk per group (frac_ordinal), which is sound only while
+    // one chunk covers a whole group.  Every shipped stride satisfies it (a scale plane is 2 B per 32 or 64 values,
+    // an indexer row 2 B per cell, so both pack MORE slots per chunk than the code plane does); an asymmetric page
+    // must not be able to under-map silently, so a geometry that breaks the law is refused here.
+    for (int c = 0; c < kCompCount; ++c) {
+        if (!geo_.comp_active(c) || is_whole_group_comp(c)) continue;
+        if (geo_.comp_ppc[c] < group_slots_) {
+            err = "PagedKvPool::open: component " + std::to_string(c) + "'s chunk holds " +
+                  std::to_string(geo_.comp_ppc[c]) + " slots, fewer than one group (" + std::to_string(group_slots_) +
+                  ")";
+            return false;
+        }
+    }
     comp_ranges_.resize((size_t) geo_.n_qsa_layers * kCompCount);
     for (int64_t l = 0; l < geo_.n_qsa_layers; ++l) {
         for (int c = 0; c < kCompCount; ++c) {
@@ -191,11 +218,11 @@ bool PagedKvPool::open(const KvPageGeometry& geo, VramPool& pool, int64_t max_pa
     slot_gen_.assign((size_t) slots, 0);
     group_live_.assign((size_t) n_groups_ * geo_.n_qsa_layers, 0);
     group_mapped_.assign((size_t) n_groups_ * geo_.n_qsa_layers, 0);
-    // Fractional-chunk refcounts cover the scale and indexer components (K/V chunks are whole-group and tracked
-    // by group_mapped_).
+    // Fractional-chunk refcounts cover every component whose chunk is NOT one group (the scale and indexer planes,
+    // and in an asymmetric page the half-size V codes plane).  Whole-group components are tracked by group_mapped_.
     int64_t frac_per_layer = 0;
     for (int c = 0; c < kCompCount; ++c)
-        if (c != kCompK && c != kCompV && geo_.comp_active(c)) frac_per_layer += n_frac_[c];
+        if (geo_.comp_active(c) && !is_whole_group_comp(c)) frac_per_layer += n_frac_[c];
     frac_base_ = frac_per_layer;
     frac_refs_.assign((size_t) frac_per_layer * geo_.n_qsa_layers, 0);
     next_local_.assign((size_t) geo_.n_qsa_layers, 0);
@@ -222,11 +249,12 @@ int64_t PagedKvPool::close() {
     return leaked;
 }
 
-// The fractional (scale / indexer) chunk of component `comp` covering `group`'s slots, as a global frac ordinal.
+// The fractional chunk of component `comp` covering `group`'s slots, as a global frac ordinal.  The ordinal space
+// counts exactly the components open() treats as fractional (its frac_per_layer loop), in KvComp order.
 int64_t PagedKvPool::frac_ordinal(int64_t layer, int comp, int64_t group) const {
     int64_t comp_off = 0;
     for (int c = 0; c < comp; ++c)
-        if (c != kCompK && c != kCompV && geo_.comp_active(c)) comp_off += n_frac_[c];
+        if (geo_.comp_active(c) && !is_whole_group_comp(c)) comp_off += n_frac_[c];
     return layer * frac_base_ + comp_off + (group * group_slots_) / geo_.comp_ppc[comp];
 }
 
@@ -257,7 +285,7 @@ void PagedKvPool::unmap_frac(int64_t layer, int comp, int64_t group) {
 void PagedKvPool::unmap_group_components(int64_t layer, int64_t group) {
     for (int c = 0; c < kCompCount; ++c) {
         if (!geo_.comp_active(c)) continue;
-        if (c == kCompK || c == kCompV)
+        if (is_whole_group_comp(c))
             pool_->unmap(*comp_ranges_[(size_t) (layer * kCompCount + c)], group, Consumer::Kv);
         else
             unmap_frac(layer, c, group);
@@ -267,31 +295,45 @@ void PagedKvPool::unmap_group_components(int64_t layer, int64_t group) {
 bool PagedKvPool::ensure_group_backed(int64_t layer, int64_t group) {
     const int64_t ggroup = layer * n_groups_ + group;
     if (group_mapped_[ggroup]) return true;
-    // Map K and V whole chunks first; if either fails, nothing is left half-mapped.
-    for (int c = kCompK; c <= kCompV; ++c) {
+    // M14 (§590): the pass is DERIVED from the geometry instead of naming K and V.  Whole-group components - the K
+    // and V code planes of an INT8 page, the K plane alone of a K8V4 page - are mapped whole-chunk-first, exactly
+    // as before; every other component (the scale planes, the indexer plane, and a K8V4 page's half-size V plane)
+    // rides the fractional refcounts.  A refusal anywhere unwinds everything this group mapped, so a failed
+    // backing never leaves a physical chunk mapped that no group holds.
+    bool mapped[kCompCount] = {};
+    for (int c = 0; c < kCompCount; ++c) {
+        if (!is_whole_group_comp(c)) continue;
         auto& range = *comp_ranges_[(size_t) (layer * kCompCount + c)];
-        if (!pool_->map_range(range, group, group + 1, Consumer::Kv)) return false;
+        if (!pool_->map_range(range, group, group + 1, Consumer::Kv)) {
+            for (int d = 0; d < c; ++d)
+                if (mapped[d]) pool_->unmap(*comp_ranges_[(size_t) (layer * kCompCount + d)], group, Consumer::Kv);
+            return false;
+        }
+        mapped[c] = true;
         // A chunk the pool hands over may have held another consumer's bytes (an expert, evicted KV): zero it,
         // the same law as Strata's elastic pool (layer.cpp `pool_grow`).  The pool issues the write so it can
         // keep the unmap behind it.
         if (!pool_->zero_mapped(range, group, group + 1)) {
             pool_->unmap(range, group, Consumer::Kv);
-            if (c == kCompV) pool_->unmap(*comp_ranges_[(size_t) (layer * kCompCount + kCompK)], group, Consumer::Kv);
+            mapped[c] = false;
+            for (int d = 0; d < c; ++d)
+                if (mapped[d]) pool_->unmap(*comp_ranges_[(size_t) (layer * kCompCount + d)], group, Consumer::Kv);
             return false;
         }
     }
-    for (int c = kCompKS; c < kCompCount; ++c) {
-        if (!geo_.comp_active(c)) continue;
+    for (int c = 0; c < kCompCount; ++c) {
+        if (!geo_.comp_active(c) || is_whole_group_comp(c)) continue;
         if (!map_frac(layer, c, group)) {
-            for (int d = kCompK; d < c; ++d) {                     // unwind what this group just mapped
-                if (!geo_.comp_active(d)) continue;
-                if (d == kCompK || d == kCompV)
+            for (int d = 0; d < kCompCount; ++d) {                // unwind what this group just mapped
+                if (!mapped[d]) continue;
+                if (is_whole_group_comp(d))
                     pool_->unmap(*comp_ranges_[(size_t) (layer * kCompCount + d)], group, Consumer::Kv);
                 else
                     unmap_frac(layer, d, group);
             }
             return false;
         }
+        mapped[c] = true;
     }
     group_mapped_[ggroup] = 1;
     in_lru_.erase(ggroup);

@@ -139,6 +139,41 @@ KvPageSpec Qwen35MoeAdapter::kv_page_spec(const RuntimeGeometry& rg, int64_t pag
     return s;
 }
 
+// M14 (§590): the same page carrying the K8V4 / Q4_0 SPLIT PLANES, built the same way the qwen4exp arm does it -
+// call the shipped 3-arg body, keep its answers (a family with no indexer keeps idx_key_bytes 0 and no kCompIdx
+// component), re-cut the four KV planes.  A failure returns an EMPTY spec with `err` set.
+KvPageSpec Qwen35MoeAdapter::kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, KvFormat fmt,
+                                          std::string& err) const {
+    KvPageSpec s = kv_page_spec(rg, page_tokens, err);              // the shipped validation, and the INT8 page
+    if (!err.empty() || fmt == KvFormat::kInt8) return s;           // the INT8 request IS the shipped page
+    const int64_t kv_cells = rg.n_head_kv * rg.head_dim;            // paged_kv.cpp:43
+    if (rg.head_dim != 256) {   // the quantized attention kernels are HD = 256 instantiations (qsa_decode_attn.cu:23)
+        err = "KvPageSpec: the " + std::string(kv_format_name(fmt)) + " page needs head_dim 256, this model has " +
+              std::to_string(rg.head_dim);
+        return KvPageSpec{};
+    }
+    KvPlaneLayout pl;
+    if (!kv_plane_layout(kv_cells, s.page_tokens, fmt, pl, err)) return KvPageSpec{};
+    s.kv_format = fmt;
+    s.k_codes_bytes = pl.k_codes;                                   // the K plane's codes, one page one layer
+    s.v_codes_bytes = pl.v_codes;
+    s.k_scale_bytes = pl.k_scale;                                   // the K plane's FP16 scales
+    s.v_scale_bytes = pl.v_scale;
+    s.kv_codes_bytes = pl.k_codes + pl.v_codes;                     // the two totals, for the accounting line
+    s.kv_scale_bytes = pl.k_scale + pl.v_scale;
+    s.page_bytes = s.kv_codes_bytes + s.kv_scale_bytes + s.idx_key_bytes;
+    if (s.page_bytes > kVmmChunkBytes) {                            // the same 2 MiB law, on the quantized total
+        err = "KvPageSpec: a " + std::string(kv_format_name(fmt)) + " page (" + std::to_string(s.page_bytes) +
+              " B) exceeds the 2 MiB physical chunk";
+        return KvPageSpec{};
+    }
+    if (!s.vmm_2mib_aligned()) {
+        err = "KvPageSpec: a " + std::string(kv_format_name(fmt)) + " component stride does not divide the 2 MiB chunk";
+        return KvPageSpec{};
+    }
+    return s;
+}
+
 StreamStateSpec Qwen35MoeAdapter::stream_state_spec(const RuntimeGeometry& rg, bool gdn_bf16) const {
     StreamStateSpec b;
     b.n_gdn_layers = rg.n_gdn_layers;                             // 0 for a pure-attention MoE

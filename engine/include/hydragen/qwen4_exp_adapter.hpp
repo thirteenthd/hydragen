@@ -30,6 +30,8 @@ public:
     bool validate_kernel_support(const RuntimeGeometry& rg, std::string& err) const override;
 
     KvPageSpec kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, std::string& err) const override;
+    /// M14 (§590): the same page with the K8V4 / Q4_0 split planes; the INT8 posture answers the 3-arg body above.
+    KvPageSpec kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, KvFormat fmt, std::string& err) const override;
 
     StreamStateSpec stream_state_spec(const RuntimeGeometry& rg, bool gdn_bf16) const override;
 

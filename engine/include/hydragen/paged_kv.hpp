@@ -44,8 +44,9 @@ struct KvPageGeometry {
     int64_t page_tokens = 64;     ///< the dedup page, a whole multiple of the native granule
     int64_t n_qsa_layers = 12;
     bool has_indexer = true;      ///< M10-A: false for dense-GQA families (idx_key_bytes == 0, kCompIdx inactive)
-    int64_t kv_codes_bytes = 0;   ///< one page, one layer: INT8 K and V codes
-    int64_t kv_scale_bytes = 0;   ///< FP16 scales, one per 64 values
+    KvFormat kv_format = KvFormat::kInt8;   ///< M14 (§590): which code format the K and V planes hold
+    int64_t kv_codes_bytes = 0;   ///< one page, one layer: the K and V codes (INT8 today, split planes in M14)
+    int64_t kv_scale_bytes = 0;   ///< FP16 scales (one per 64 values in the INT8 posture, per 32 in the 4-bit ones)
     int64_t idx_key_bytes = 0;    ///< the co-paged pooled FP16 indexer rows for the same page (one per idx_block cells)
     int64_t page_bytes = 0;       ///< all three, one layer: the accounting unit a slot holds
     int64_t pages_per_chunk = 0;  ///< how many slots fit in one physical chunk (the binding component)
@@ -118,14 +119,21 @@ public:
     void* arena_base(int layer, KvComp comp) const;
 
 private:
-    /// The backing unit is a CODES group: `comp_ppc[kCompK]` slots (64 for the real geometry, exactly one
-    /// 2 MiB codes chunk per tensor).  Backing a group maps K and V whole chunks plus the fractional scale
-    /// and indexer chunks that cover its slots; those fractional chunks are refcounted across groups.
+    /// The backing unit is a CODES group: `pages_per_chunk` slots (`comp_ppc[kCompK]` for every posture shipped
+    /// so far - 64 for the real INT8 geometry, exactly one 2 MiB codes chunk per tensor).  Backing a group maps
+    /// whole-group chunks plus the fractional chunks that cover its slots; those fractional chunks are refcounted
+    /// across groups.  M14 (§590) makes the set of whole-group components DERIVED, not named: an asymmetric page
+    /// (K8V4) has a V plane half the size of its K plane, so 128 V slots - not 64 - fit one chunk, and V rides the
+    /// fractional refcounts while K is still mapped as one whole chunk per group.
     int64_t group_of(PageId id) const {
         return (id / max_slots_per_layer_) * n_groups_ + (id % max_slots_per_layer_) / group_slots_;
     }
     int64_t layer_of(PageId id) const { return id / max_slots_per_layer_; }
     int64_t local_of(PageId id) const { return id % max_slots_per_layer_; }
+    /// Whether one 2 MiB chunk of component `c` is exactly one group's slots: then the group IS that component's
+    /// backing unit (map/unmap by group ordinal); otherwise the component is packed several groups per chunk and
+    /// every map of it is refcounted.  True for K and V in the INT8 posture, for K only in K8V4.
+    bool is_whole_group_comp(int c) const { return geo_.comp_active(c) && geo_.comp_ppc[c] == group_slots_; }
     bool ensure_group_backed(int64_t layer, int64_t group);
     void touch_group(int64_t ggroup);
     /// The scale/indexer components pack several groups into one 2 MiB chunk, so their maps are refcounted.
@@ -150,10 +158,10 @@ private:
                                         ///  layer's pages across the whole arena and pay a chunk per page.
     int64_t free_cached_ = 0, leaks_ = 0;
     int64_t max_slots_per_layer_ = 0;
-    int64_t group_slots_ = 0;           ///< comp_ppc[kCompK]: slots per codes group
-    int64_t n_groups_ = 0;              ///< codes groups per layer
-    int64_t n_frac_[kCompCount] = {};   ///< chunk count per component (0 for K/V: whole-group chunks)
-    int64_t frac_base_ = 0;             ///< frac chunks per layer (scale + indexer components)
+    int64_t group_slots_ = 0;           ///< geo_.pages_per_chunk: slots per backing group (the binding code plane)
+    int64_t n_groups_ = 0;              ///< backing groups per layer
+    int64_t n_frac_[kCompCount] = {};   ///< chunk count per component (0 for an inactive one)
+    int64_t frac_base_ = 0;             ///< frac chunks per layer (the components that are not whole-group)
     bool open_ = false;
 };
 

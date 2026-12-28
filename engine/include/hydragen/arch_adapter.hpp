@@ -200,6 +200,89 @@ struct RuntimeGeometry {
     }
 };
 
+/// M14 (§590): how the K and V planes of one page hold their codes.  `kInt8` is the shipped posture - INT8 codes
+/// with one FP16 scale per 64 values on both sides, byte-for-byte the page the engine writes today.  `kK8V4` is
+/// the asymmetric posture: K stays INT8 (scale per 64), V becomes 4-bit nibbles with one FP16 scale per 32 values.
+/// `kQ4` is the symmetric posture: both sides nibbles, FP16 scale per 32 on both sides.
+///
+/// The 4-bit planes are SPLIT PLANES - the codes of every row in one contiguous array, the scales in another -
+/// NOT the packed `block_q4_0` of llama.cpp (`kv_q4.hpp:24-30`).  A `block_q4_0` is 18 B per 32 values, so one
+/// row is 256/32*18 = 144 B and one 64-token page is 64*2*144 = 18,432 B per layer; 2,097,152 % 18,432 = 16,384,
+/// so a packed page cannot tile the driver's 2 MiB physical chunk and the pool refuses it (paged_kv.cpp:134-140),
+/// besides breaking the 16-byte `uint4` alignment the kernels load with.  A power-of-two split-plane stride keeps
+/// `pages_per_chunk` a power of two, so the BasinKV host arena, `v2_stage_basin_layer_qsa` and `StateIOService`
+/// need no change at all: they spill `comp_stride` bytes per page verbatim, whatever those bytes are.
+enum class KvFormat : int { kInt8 = 0, kK8V4 = 1, kQ4 = 2 };
+
+inline const char* kv_format_name(KvFormat f) {
+    switch (f) {
+        case KvFormat::kK8V4: return "k8v4";
+        case KvFormat::kQ4: return "q4";
+        default: return "int8";
+    }
+}
+
+/// The `--kv`-style name -> format, case-insensitive: `int8`, `k8v8`, `q8_0`, `q8` select the shipped posture;
+/// `k8v4`, `hybrid` select the asymmetric one; `q4`, `q4_0`, `k4v4` select the symmetric one.  False (and an
+/// untouched `out`) for any other name, so a caller keeps its own refusal message for an unknown option.
+inline bool parse_kv_format(const std::string& name, KvFormat& out) {
+    std::string s;
+    s.reserve(name.size());
+    for (char c : name) s.push_back(c >= 'A' && c <= 'Z' ? (char) (c + ('a' - 'A')) : c);
+    if (s == "int8" || s == "k8v8" || s == "q8_0" || s == "q8") { out = KvFormat::kInt8; return true; }
+    if (s == "k8v4" || s == "hybrid") { out = KvFormat::kK8V4; return true; }
+    if (s == "q4" || s == "q4_0" || s == "k4v4") { out = KvFormat::kQ4; return true; }
+    return false;
+}
+
+/// The four component strides one quantized page needs (M14).  With `kv_cells = n_head_kv * head_dim` and a page
+/// of `P` tokens: `kInt8` carries P*kv_cells codes per side and P*(kv_cells/64)*2 scale bytes per side; `kK8V4`
+/// keeps K as it is and halves the V codes (P*kv_cells/2) with a scale per 32 values (P*(kv_cells/32)*2); `kQ4`
+/// halves both code planes and takes the per-32 scale on both.  Every stride is a power of two times a power of
+/// two for the shipped shapes (kv_cells is a multiple of 64), which is what keeps the 2 MiB chunk exact.
+struct KvPlaneLayout {
+    int64_t k_codes = 0;
+    int64_t v_codes = 0;
+    int64_t k_scale = 0;
+    int64_t v_scale = 0;
+};
+
+/// Fills `out` from the family's geometry and the requested format.  False with `err` when the format's quantizer
+/// cannot address the row - the 4-bit postures need a 256-wide head (the instantiated kernel width, HD) and a
+/// `kv_cells` the 64- and 32-value scale groups divide exactly.
+inline bool kv_plane_layout(int64_t kv_cells, int64_t page_tokens, KvFormat fmt, KvPlaneLayout& out, std::string& err) {
+    if (kv_cells <= 0 || page_tokens <= 0) {
+        err = "KvPageSpec: kv_cells and page_tokens must both be positive";
+        return false;
+    }
+    if (fmt == KvFormat::kInt8) {
+        out.k_codes = page_tokens * kv_cells;
+        out.v_codes = page_tokens * kv_cells;
+        out.k_scale = page_tokens * (kv_cells / 64) * 2;
+        out.v_scale = page_tokens * (kv_cells / 64) * 2;
+        return true;
+    }
+    if (kv_cells % 64 != 0) {
+        err = "KvPageSpec: the " + std::string(kv_format_name(fmt)) + " page needs kv_cells (n_head_kv * head_dim = " +
+              std::to_string(kv_cells) + ") to be a whole multiple of 64";
+        return false;
+    }
+    const int64_t q4_codes = page_tokens * (kv_cells / 2);      // two nibbles per byte
+    const int64_t scale32 = page_tokens * (kv_cells / 32) * 2;  // one FP16 per 32 values
+    if (fmt == KvFormat::kQ4) {
+        out.k_codes = q4_codes;
+        out.v_codes = q4_codes;
+        out.k_scale = scale32;
+        out.v_scale = scale32;
+    } else {   // kK8V4: the K plane stays the shipped INT8 plane
+        out.k_codes = page_tokens * kv_cells;
+        out.v_codes = q4_codes;
+        out.k_scale = page_tokens * (kv_cells / 64) * 2;
+        out.v_scale = scale32;
+    }
+    return true;
+}
+
 /// The declarative KV page (§456).  Byte-for-byte the arithmetic of KvPageGeometry::for_model
 /// (paged_kv.cpp:29-79) for a family that has an indexer; `has_indexer == false` drops the indexer term
 /// (idx_key_bytes == 0), which the reference (qwen4exp-only) cannot express.
@@ -208,28 +291,42 @@ struct KvPageSpec {
     int64_t page_tokens = 0;
     int64_t native_granule = 0;   ///< the page must be a whole multiple of this (paged_kv.cpp:31-39)
     bool has_indexer = false;
-    int64_t kv_codes_bytes = 0;   ///< INT8 K and V codes, one page one layer   (paged_kv.cpp:44)
-    int64_t kv_scale_bytes = 0;   ///< FP16 scales, one per 64 values           (paged_kv.cpp:45)
-    int64_t idx_key_bytes = 0;    ///< co-paged pooled FP16 indexer rows        (paged_kv.cpp:47)
-    int64_t page_bytes = 0;       ///< the three summed                       (paged_kv.cpp:48)
+    KvFormat kv_format = KvFormat::kInt8;   ///< M14 (§590): which code format the K and V planes hold
+    int64_t kv_codes_bytes = 0;   ///< K and V codes, one page one layer          (paged_kv.cpp:44)
+    int64_t kv_scale_bytes = 0;   ///< FP16 scales, one per 64 values             (paged_kv.cpp:45)
+    int64_t idx_key_bytes = 0;    ///< co-paged pooled FP16 indexer rows          (paged_kv.cpp:47)
+    int64_t page_bytes = 0;       ///< the three summed                           (paged_kv.cpp:48)
+    // M14 (§590): the four component strides when they are NOT the symmetric INT8 pair.  A zero keeps the shipped
+    // law (half the code total, half the scale total), so every spec built by a 3-arg kv_page_spec is unchanged.
+    int64_t k_codes_bytes = 0;    ///< the K plane's codes, one page one layer
+    int64_t v_codes_bytes = 0;    ///< the V plane's codes
+    int64_t k_scale_bytes = 0;    ///< the K plane's FP16 scales
+    int64_t v_scale_bytes = 0;    ///< the V plane's FP16 scales
 
     /// Bytes of KV+indexer one token costs across all paged layers (paged_kv.hpp:58).
     int64_t bytes_per_token_all_layers() const {
         return page_tokens > 0 ? n_kv_layers * page_bytes / page_tokens : 0;
     }
 
+    /// The four component strides: an explicit plane size wins, otherwise the shipped symmetric INT8 split of the
+    /// two totals, which is what every 3-arg `kv_page_spec` produces.
+    int64_t eff_k_codes() const { return k_codes_bytes > 0 ? k_codes_bytes : kv_codes_bytes / 2; }
+    int64_t eff_v_codes() const { return v_codes_bytes > 0 ? v_codes_bytes : kv_codes_bytes / 2; }
+    int64_t eff_k_scale() const { return k_scale_bytes > 0 ? k_scale_bytes : kv_scale_bytes / 2; }
+    int64_t eff_v_scale() const { return v_scale_bytes > 0 ? v_scale_bytes : kv_scale_bytes / 2; }
+
     /// The kernel stride law (paged_kv.cpp:57-77) as pure arithmetic against the 2 MiB chunk: the page fits one
-    /// chunk, and every component stride (K/V = kv_codes_bytes/2, scales = kv_scale_bytes/2, indexer =
-    /// idx_key_bytes) divides the chunk exactly, so a component arena carries no unaddressable slack.
+    /// chunk, and every component stride (the four KV planes and the indexer rows) divides the chunk exactly, so
+    /// a component arena carries no unaddressable slack.
     bool vmm_2mib_aligned() const {
         if (page_bytes <= 0 || page_bytes > kVmmChunkBytes) return false;
-        // paged_kv.cpp:57-77 per-component strides: K/V INT8 codes (kv_codes_bytes/2 each), FP16 scales
-        // (kv_scale_bytes/2 each), pooled indexer rows.  The shipped pool is qwen4exp-only so it always
-        // grades the indexer component; a family WITHOUT an indexer has no such component to address, so
-        // it is skipped here (the deviation is documented in report-m10-scaffold.md section 2.5).
-        const int64_t strides[3] = { kv_codes_bytes / 2, kv_scale_bytes / 2, idx_key_bytes };
-        for (int c = 0; c < 3; ++c) {
-            if (c == 2 && !has_indexer) continue;
+        // paged_kv.cpp:57-77 per-component strides, one entry per component of KvComp (paged_kv.hpp:39): the K
+        // codes, the V codes, the K scales, the V scales and the pooled indexer rows.  A family WITHOUT an
+        // indexer has no such component to address, so it is skipped here (the deviation is documented in
+        // report-m10-scaffold.md section 2.5).
+        const int64_t strides[5] = { eff_k_codes(), eff_v_codes(), eff_k_scale(), eff_v_scale(), idx_key_bytes };
+        for (int c = 0; c < 5; ++c) {
+            if (c == 4 && !has_indexer) continue;
             const int64_t s = strides[c];
             if (s <= 0 || kVmmChunkBytes % s != 0) return false;
         }
@@ -275,6 +372,16 @@ public:
     /// The KV page for `rg` at `page_tokens` (<= 0 selects the family default, 64); false with `err` when the
     /// page cannot be carved from the 2 MiB VMM chunks.
     virtual KvPageSpec kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, std::string& err) const = 0;
+
+    /// M14 (§590): the same page in a chosen code format.  NOT pure virtual: a family that has not opted in keeps
+    /// answering the format-neutral request, and any other format is refused here rather than handed back as a
+    /// page its kernels cannot read.  An adapter that supports the quantized postures overrides this and keeps
+    /// its 3-arg body - and therefore its shipped numbers - untouched.
+    virtual KvPageSpec kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, KvFormat fmt, std::string& err) const {
+        if (fmt == KvFormat::kInt8) return kv_page_spec(rg, page_tokens, err);
+        err = "KvPageSpec: the " + std::string(name()) + " adapter has no " + kv_format_name(fmt) + " page format";
+        return KvPageSpec{};
+    }
 
     /// The per-stream recurrent-state footprint for `rg` (never fails: a pure-attention MoE yields total 0).
     virtual StreamStateSpec stream_state_spec(const RuntimeGeometry& rg, bool gdn_bf16) const = 0;
