@@ -1,32 +1,52 @@
-# [Engine] v0.4.0 M14 Lane 2 — the quantized KV page reaches the runtime
+# [Engine] v0.4.0 M14 Lane 2b — the quantized KV page reaches the runtime, and the Phase 1 audit is applied
 
-Branch `feat/v040-m14-l2-runtime-and-tests`, worktree `v040-m14-l2`, base commit `7d875cf0` (M14 Lane 1: the
-`KvFormat` enum, the plane-layout law, the split pool fields, the split append writers and the split attention kernel
-instantiations). Lane 2 wires what Lane 1 landed into the three places that actually run a page — the serve boot, the
-composition hook's window path and the bulk prefill pass — fixes the inverse-Hadamard gap the K8V4 posture would have
-walked into, and adds the geometry pins plus a source-text contract suite.
+Branch `feat/v040-m14-l2b-audit-fixups`, worktree `v040-m14-l2b`, base commit `7d875cf0` (M14 Lane 1: the `KvFormat`
+enum, the plane-layout law, the split pool fields, the split append writers and the split attention kernel
+instantiations). Lane 2 — commit `82b61a23`, branch `feat/v040-m14-l2-runtime-and-tests` — wired what Lane 1 landed into
+the three places that actually run a page: the serve boot, the composition hook's window path and the bulk prefill
+pass; it fixed the inverse-Hadamard gap the K8V4 posture would have walked into, and added the geometry pins plus a
+source-text contract suite. **This branch is Lane 2b**: the two fixups the Phase 1 audit asked for, applied on top of
+that commit, with the contract suite and this report re-pinned to what the tree says. The audit and its two fixups are
+their own section below; every other section describes the lane as it stands at this HEAD.
 
-**This lane was not built and not run on hardware.** Phase 1 is source wiring plus the Python source-text suites.
-Everything below is either a line that is in the tree (with the line number it occupies now) or an arithmetic
+**This lane was not built and not run on hardware.** Phase 1 is source wiring plus the Python source-text suites, and
+Lane 2b changed nothing a GPU reads: it removed a start-up refusal and added a term to a host-side cache key.
+Everything below is either a line that is in the tree (with the line number it occupies at this HEAD) or an arithmetic
 statement read out of the tree's own formulas, which the contract suite pins but nothing on a GPU confirmed. Nothing
 here is a measurement.
 
 ## The fence, and what it cost
 
-Seven files, five of them pre-existing:
+Eight files, six of them pre-existing.  The first table is the **lane's whole diff** against the lane base
+`7d875cf0`, measured with `git diff --numstat 7d875cf0` at this HEAD; the second is what **this** commit adds on top of
+Lane 2's `82b61a23`, measured with `git diff --numstat 82b61a23..HEAD`.
 
 | File | Added | Removed | What changed |
 | --- | --- | --- | --- |
-| `engine/include/hydragen/composition.hpp` | 9 | 0 | one new `Config` field, `KvFormat kv_format` (line 174), plus its doc comment |
+| `engine/include/hydragen/arch_adapter.hpp` | 12 | 0 | Lane 2b only: the `kv_format_prefix_seed` helper (229-235) and its doc comment |
+| `engine/include/hydragen/composition.hpp` | 9 | 0 | one new `Config` field, `KvFormat kv_format` (174), plus its doc comment |
 | `engine/src/hydragen/composition.cpp` | 64 | 5 | posture binding, posture-mismatch refusal, split pool selection, split append dispatch, the inverse-Hadamard fix |
 | `engine/src/hydragen/bulk_prefill.cpp` | 45 | 6 | the same pool selection and split append on the bulk path, the same inverse-Hadamard fix |
-| `engine/src/hydragen/hydragen_serve.cpp` | 105 | 1 | `--kv` / `HG_KV_FORMAT` resolution, the boot echo, the drafter refusal, the 4-arg `kv_page_spec` call |
-| `engine/src/hydragen/hydragen_v2_core_test.cpp` | 311 | 0 | the `[m14 quantized_kv]` section (4675-4982) and its registration (13013) |
-| `engine/serve/test_v040_m14_quantized_kv.py` | 511 | 0 | new: 19 contract tests over the seven files above and the Lane 1 files they lean on |
-| `docs/reports/report-m14-quantized-kv.md` | this file | 0 | new: this report |
+| `engine/src/hydragen/hydragen_serve.cpp` | 94 | 2 | `--kv` / `HG_KV_FORMAT` resolution, the boot echo, the 4-arg `kv_page_spec` call, the `slot_prefix_seed` format term.  Lane 2's own commit measured 105/1: the difference is the 16-line drafter gate this lane deleted (an 8-line rationale and an 8-line guard), and the two adapter citations the fixups re-pinned |
+| `engine/src/hydragen/hydragen_v2_core_test.cpp` | 334 | 0 | the `[m14 quantized_kv]` section (4675-5006), its registration (13036), and Lane 2b's format-seed block (4984-5005) |
+| `engine/serve/test_v040_m14_quantized_kv.py` | 559 | 0 | new: 20 contract tests over the files above and the Lane 1 files they lean on |
+| `docs/reports/report-m14-quantized-kv.md` | 391 | 0 | new at Lane 2 as 276 lines; Lane 2b corrects it in place. The row is the one number in this file a file can quote without moving it: editing text inside a line already counted as added or removed leaves both counts as they are, and the figures here were re-measured after the last edit |
 
-The commit is the only commit on the branch; the pushed SHA is the branch tip and is carried in the lane's hand-off
-message (a commit cannot contain its own SHA).
+| File | Added | Removed | Lane 2b's fixup |
+| --- | --- | --- | --- |
+| `engine/include/hydragen/arch_adapter.hpp` | 12 | 0 | audit fixup 2: the format term of the prefix-cache root seed |
+| `engine/src/hydragen/hydragen_serve.cpp` | 7 | 19 | audit fixup 1 deletes the drafter gate (its 8-line rationale plus the guard); audit fixup 2 folds the format term into `slot_prefix_seed`; the two re-pinned adapter citations |
+| `engine/src/hydragen/hydragen_v2_core_test.cpp` | 28 | 5 | the format seed's unit pins, and five re-pinned adapter citations |
+| `engine/serve/test_v040_m14_quantized_kv.py` | 62 | 14 | the refusal pins become mirror pins, plus the seed pins |
+| `docs/reports/report-m14-quantized-kv.md` | 194 | 79 | this report, corrected in place: the audit section, the re-pinned citations, the re-measured disagreement table, the corrected refusal list |
+
+`82b61a23` is the branch's first commit and this lane adds exactly one more. `git ls-remote origin
+refs/heads/feat/v040-m14-l2b-audit-fixups` read `82b61a23fd2184875e8e2528d9e0de65253d79e5 refs/heads/feat/
+v040-m14-l2b-audit-fixups` before this commit was filed — the lane's own base is already the remote tip, so the push
+moves the branch by one commit and creates nothing new. The SHA of the new tip, the `git diff --numstat 82b61a23..HEAD`
+it produces and an empty `git status --porcelain` are read out in the lane's hand-off message, because no commit can
+contain its own SHA. `git status --porcelain` before the commit lists exactly the five paths of the second table and
+nothing untracked anywhere in the worktree.
 
 ## How the posture is chosen
 
@@ -34,23 +54,29 @@ The format is resolved once at start-up and then travels as data, never as a re-
 
 1. `Options::kv` (`hydragen_serve.cpp:224`) carries `--kv`; `--kv` is in `takes_value()` (269) and is handled in
    `parse_args` (318-324), where an unrecognised name is refused exactly like every other malformed flag value
-   (exit 2). `parse_kv_format_name` (243-248) wraps the adapter's own name table (`arch_adapter.hpp:228-236`:
+   (exit 2). `parse_kv_format_name` (243-248) wraps the adapter's own name table (`arch_adapter.hpp:240-248`:
    `int8`/`k8v8`/`q8_0`/`q8`, `k8v4`/`hybrid`, `q4`/`q4_0`/`k4v4`), so serve adds no second dialect.
 2. `resolve_kv_format` (258-266) applies the precedence `--kv` > `HG_KV_FORMAT` > the shipped INT8 page, and returns
    false with the accepted names listed for anything else.
-3. The env fallback is resolved in `main()` **before** the model load (`6546-6558`, ahead of `E.mc.open` at 6559), so a
-   format the boot cannot run costs no VRAM and leaves no half-open engine. A bad `HG_KV_FORMAT` exits 2. Nothing in
-   serve ever assigns `E.kv_format` a second time — there is no path that quietly ends up on INT8.
-4. The page is carved from the resolved format: `arch_adapter->kv_page_spec(E.rg, 64, E.kv_format, E.err)`
-   (`6720`), `kv_spec.n_kv_layers = n_qsa_visits` (6722), `KvPageGeometry::from_spec` (6723). With the default posture
-   this is the same page the shipped 3-arg call produced.
-5. The boot always prints the posture (`6728-6734`): requested name, resolved format, `page_tokens`, `page_bytes`,
-   `bytes_per_token`, `pages_per_chunk` and the four component per-chunk counts. A receipt that does not name its KV
-   format is not a receipt.
-6. `hc.kv_format = E.kv_format` (6871) hands the same value to the hook. `bind_stream`
+3. The env fallback is resolved in `main()` **before** the model load (6550-6562, ahead of `E.mc.open` at 6563), so a
+   format the boot cannot run costs no VRAM and leaves no half-open engine. A bad `HG_KV_FORMAT` exits 2 (`E.err`
+   printed at 6555, `return 2` at 6556). Nothing in serve ever assigns `E.kv_format` a second time — there is no path
+   that quietly ends up on INT8.
+4. The page is carved from the resolved format: `arch_adapter->kv_page_spec(E.rg, 64, E.kv_format, E.err)` (6708),
+   `kv_spec.n_kv_layers = n_qsa_visits` (6710), `KvPageGeometry::from_spec` (6711). With the default posture this is
+   the same page the shipped 3-arg call produced.
+5. The boot always prints the posture (the `fprintf` spans 6716-6722, `fflush` at 6723): requested name, resolved
+   format, `page_tokens`, `page_bytes`, `bytes_per_token`, `pages_per_chunk` and the four component per-chunk counts.
+   A receipt that does not name its KV format is not a receipt.
+6. `hc.kv_format = E.kv_format` (6859) hands the same value to the hook. `bind_stream`
    (`composition.cpp:1093-1098`) refuses a hook whose `cfg_.kv_format` disagrees with the pool it is being bound to
    (`free_stream(c)`, `return false`) — the pool geometry is the authority, and a mismatch is a wiring bug, not a
    preference.
+7. The prefix-cache root seed takes the format as a third term: `slot_prefix_seed` (1189-1194) is
+   `combine_prefix_seed(combine_prefix_seed(E.schedule_seed, lora_seed), kv_format_prefix_seed(E.kv_format))` behind a
+   `fseed == 0ull` short-circuit, so the shipped INT8 posture answers with exactly the seed it answered with before
+   this term existed. See the audit section for why the term is needed and why the short-circuit is what keeps the
+   default path byte-identical.
 
 `CompositionHook::Config::kv_format` (`composition.hpp:174`) is the only new field anywhere in this lane. No field was
 added to `strata::core::QsaState`: the posture is expressed with the flags that already exist, in `bind_stream`
@@ -78,7 +104,7 @@ The append dispatch is the same shape in both paths:
 | window (`composition.cpp:3764-3782`) | `kv_append_k8v4_split_step` 3770-3773 | `kv_append_q4_split_step` 3774-3777 | `kv_append_q8_step` 3779-3781, `&sx.host` |
 | bulk (`bulk_prefill.cpp:3304-3330`) | `kv_append_k8v4_split_steps` 3314-3318 | `kv_append_q4_split_steps` 3319-3323 | `kv_append_q8_steps` 3325-3328, `&sx.host` |
 
-Split appends pass **no host mirror**: `KvSplitHostPools` (`kv_q4.hpp:90-133`) stays the documented `nullptr` default,
+Split appends pass **no host mirror**: `KvSplitHostPools` (`kv_q4.hpp:86-96`) stays the documented `nullptr` default,
 because `bind_stream` binds `st.host` empty for these postures and KV streaming is refused for any `kv_mode != 0`
 (`composition.cpp:3763`, `bulk_prefill.cpp:2986`). The shipped INT8 arm keeps its `&sx.host` argument untouched.
 BasinKV (`composition.cpp:2825-2835`) needed no format arm at all: it spills the pool's four component planes verbatim
@@ -96,13 +122,18 @@ The lane keeps that by construction, and the contract suite pins each of these:
 - The 3-arg `kv_page_spec` bodies in both adapters are untouched, so an INT8 page is the same struct with the same
   numbers, and `KvPageGeometry::from_spec` answers the `eff_*` accessors with the shipped half-of-each-total law for it
   (`paged_kv.cpp:110`, 124-131).
+- The prefix-cache root seed is unchanged at the default posture: `kv_format_prefix_seed(kInt8)` is 0,
+  `slot_prefix_seed` short-circuits on that value (1191-1193) and returns `combine_prefix_seed(schedule_seed,
+  lora_seed)` untouched — the same 64-bit root every `Hash64PageKeys` chain and every `PrefixRadixIndex` started from.
 
 ## The inverse-Hadamard gap
 
 `kv_q4.hpp:81-84` states the contract: K8V4 leaves K unrotated INT8, quantizes **rotated** V, and "the caller only
 rotates the output back (`layer.cpp st.kv_rot || st.kv_hybrid`)". Both v2-core lanes rotated V for the hybrid posture
-(`composition.cpp:3692`, `bulk_prefill.cpp:3301`) but applied the inverse only under `kv_rot`
-(`composition.cpp:3699` region, `bulk_prefill.cpp:3298`). That is consistent for the packed K4V4 posture — where the
+(`composition.cpp:3691-3692`, `bulk_prefill.cpp:3301-3302`) but applied the inverse to the attention output only under
+`kv_rot`: Lane 2's diff removes `if (st0.kv_rot) sk::fwht256_inplace_cuda(attn_, …)` from `composition.cpp` and
+`if (sx0.kv_rot) sk::fwht256_inplace_cuda(p.attn, …)` from `bulk_prefill.cpp`, which is what those lines read before
+Lane 1's fix. That is consistent for the packed K4V4 posture — where the
 same flag also rotates Q — and wrong for any lane that sets `kv_hybrid` without `kv_rot`. Pre-M14 no shipped posture
 did that (this lane's `bind_stream` used to set `kv_int8` alone), so no shipped receipt carries the bug; the K8V4
 posture wired here would be the first to hit it.
@@ -130,11 +161,59 @@ therefore stays out of both terms, which is how it stayed byte-identical.
 (`qsa_prompt_attn.cu:2696-2703`, `STRATA_PA_SPLIT`) refuse an incomplete pool, so a `QsaAttnPools` with
 `kv_q4_split != 0` and any of `k_q`/`v_q`/`k_scale`/`v_scale` missing cannot reach a kernel.
 
+## The Phase 1 audit, and what the tree said back
+
+The audit of `82b61a23` asked for two fixups. Each was checked against the tree before it was applied, and one kickoff
+figure did not survive that check. Everything in this section is static analysis: it names lines in the tree, and no
+GPU was run to confirm any of it.
+
+**Fixup 1 — the drafter gate refused a combination that is not a conflict, so it is deleted.** What the three drafters
+Lane 2 named actually own:
+
+| Drafter | Its KV | Where in the tree |
+| --- | --- | --- |
+| `ngram` (the shipped default) | no GPU KV at all: the file names no `cudaMalloc`, no `k_pool`/`v_pool`, no `kv_append_*` | `ngram_suffix_adapter.cpp` — its whole interface is token transcripts (`taps()` at 16-27, `append_at` at 62, `on_window_context` at 167) |
+| `mtp` | a private 1-layer FP16 ring it allocated itself, and its own `QsaAttnPools` with only `k_pool`/`v_pool` set | `mtp_adapter.cpp:1623` and `:1627` (`cudaMalloc` of `st.k_pool`/`st.v_pool` at `kMtpKvCap * NKV * HD * 2` bytes), `:1911` (`kv_append_step` on `uint16_t*` pools), `:1946-1948` (the pools); `kv_q4_split` appears nowhere in the file |
+| `dflash2` | its own per-layer FP32 rings, one pair per **pack** layer, plus its own block-drafter KV blob | `dflash2_drafter.cpp:413-414` (`dev(&kring_[l], kRingPool * idx_.NKV * idx_.HD)` and the matching `vring_`), `:434-435` (the `cudaMemset`s), `record_kv` at `:580`, freed at `:289` |
+
+None of the three reads, writes or shares the target's `PagedKvPool`, so a nibble target page was never the draft
+layer's problem. Target-side speculative work — opening the window, running the per-layer body, accepting or rolling a
+draft back — runs through `CompositionHook`: `begin_window` (`composition.cpp:2837`), `execute_pre_body` (`:3320`) and
+`commit_speculative` (`:1594`), which is precisely the file Lane 2 wired for `kCompKS`/`kCompVS`. So the gate comes out
+rather than getting re-scoped: `--drafter ngram`, `mtp`, `dflash2` or `auto` now boots under `--kv k8v4` or `--kv q4`.
+INT8 remains every shipped drafting receipt, and no measurement of a quantized page under a drafter exists — the
+greedy-equivalence receipt is listed under "Left for Phase 2".
+
+**The kickoff's drafter-KV figure does not match the tree.** Its Phase 2 note names "the dflash2 drafter's 5-layer
+FP32 KV ring (5120 B/token) and FP32 hidden-state taps". There is no 5 in the tree: the ring pair is allocated once per
+`idx_.L`, the drafter pack's own `layers` key (`dflash2_drafter.cpp:95`), which the pack loader caps at 8 (`:152-153`),
+and each ring is `kRingPool * idx_.NKV * idx_.HD` floats — a fixed ring, not a per-token stride. The FP32 hidden-state
+taps are also not the drafter's: `tap_dev_` belongs to the target's `CompositionHook` (`composition.cpp:1491`, freed at
+`:917`, read at `:1522`). No drafter B/token figure is claimed by this lane.
+
+**Fixup 2 — the prefix-cache root seed gets a KV-format domain.** Two host-side seals key on geometry, and only one of
+them distinguishes formats:
+
+| Seal | What it digests | Format term? |
+| --- | --- | --- |
+| `StateIOService::geometry_hash` (`state_io_service.cpp:163-170`, folded into the service's `geo_hash_` at `:344-345`) | `page_tokens`, `n_qsa_layers`, `comp_stride[]`, `comp_ppc[]`, then `cfg_.schedule_seed` when it is non-zero | **indirect only**: a k8v4 or q4 page changes those four planes, so a checkpoint carved in one format hashes apart from one carved in another. The `Config` written next to it (`state_io_service.cpp:345-348`, `state_io_service.hpp:121-131`) carries `schedule_seed` and no format field |
+| `slot_prefix_seed` → the `Hash64PageKeys` root and the `PrefixRadixIndex` root (`hydragen_serve.cpp:1200`, 2614, 2993, 4335, 4627; `cs.prefix_seed` at 4711, 4909) | `combine_prefix_seed(E.schedule_seed, lora_seed)` and nothing else | **none**. `PrefixRadixIndex::seal_page` (`paged_kv.cpp:567`) keys a sealed page on `page_hash(parent, tokens, pool.geometry().page_tokens)` at `:570`, and `page_tokens` is 64 in all three postures, so the same token run yields the same radix key whatever format carved it; the `Config` next to the checkpoint (`state_io_service.cpp:345-348`, `state_io_service.hpp:121-131`) carries `schedule_seed` and no format field either |
+
+`kv_format_prefix_seed` (`arch_adapter.hpp:229-235`, placed next to the name table) answers `0x4d31345f4b385634`
+(`"M14_K8V4"`) for `kK8V4`, `0x4d31345f4b345634` (`"M14_K4V4"`) for `kQ4` and `0` for `kInt8`. `slot_prefix_seed`
+(`hydragen_serve.cpp:1189-1194`) folds it in as a third term behind a `fseed == 0ull` short-circuit, so the INT8
+posture returns the seed it returned before the term existed and only a quantized posture's root moves. The unit
+section grades the three values and their distinctness (`hydragen_v2_core_test.cpp:4990-5005`); the contract suite
+grades the fold, the short-circuit and the helper's placement (`test_prefix_cache_root_seed_is_domain_separated_by_kv_format`).
+Why 0 rather than a fourth constant for INT8: the byte-identity law says an INT8 boot's page keys must be the ones
+every shipped receipt already carries, and a "no term" value is the only way to add a domain without moving them.
+
 ## The byte ledger
 
-These are read out of the tree's formulas (`arch_adapter.hpp:289-334`, `qwen4_exp_adapter.cpp:105-181`,
-`qwen35_moe_adapter.cpp`, `kv_plane_layout` at `arch_adapter.hpp:241-281`) and pinned by the C++ section
-`[m14 quantized_kv]`. They are static analysis, not measurement — no page was carved, and no GPU was involved.
+These are read out of the tree's formulas (`arch_adapter.hpp:301-347` — `KvPageSpec`, its `eff_*` accessors and
+`vmm_2mib_aligned()`, `qwen4_exp_adapter.cpp:105-181`,
+`qwen35_moe_adapter.cpp`, `KvPlaneLayout` and `kv_plane_layout()` at `arch_adapter.hpp:255-296`) and pinned by the C++
+section `[m14 quantized_kv]`. They are static analysis, not measurement — no page was carved, and no GPU was involved.
 
 Qwen3.8-Flash-Next shape (12 paged layers, `kv_cells` 512, indexer rows co-paged at 4,096 B):
 
@@ -153,18 +232,18 @@ Qwen3.6-35B-A3B shape (40 layers at interval 4 → 10 paged GQA layers, no index
 | Q4_0 | 16,384 | 16,384 | 2,048 | 2,048 | 36,864 | 5,760 |
 
 Every one of these satisfies the 2 MiB law both ways: the page fits one physical chunk and each component stride
-divides the chunk exactly (`vmm_2mib_aligned()`, `arch_adapter.hpp:321-333`). A 128-token Q4_0 page is 81,920 B and
+divides the chunk exactly (`vmm_2mib_aligned()`, `arch_adapter.hpp:333-346`). A 128-token Q4_0 page is 81,920 B and
 still aligns; a 66-token page is refused because it is not a multiple of the native granule.
 
 ## Refusals this lane added
 
 1. **Unknown `--kv` name** — `parse_args` (`hydragen_serve.cpp:318-324`), exit 2, with the accepted names in the
    message. Same path every other malformed flag value takes.
-2. **Unknown `HG_KV_FORMAT`** — `resolve_kv_format` called from `main()` before the model load (6550-6553), exit 2,
+2. **Unknown `HG_KV_FORMAT`** — `resolve_kv_format` called from `main()` before the model load (6554-6557), exit 2,
    same accepted list. There is no silent downgrade: nothing in serve re-assigns `E.kv_format`.
-3. **Adapter with no quantized arm** — the base 4-arg `kv_page_spec` (`arch_adapter.hpp:380-384`) refuses any format
+3. **Adapter with no quantized arm** — the base 4-arg `kv_page_spec` (`arch_adapter.hpp:392-396`) refuses any format
    but INT8 with a message that names the format and the adapter, and returns an **empty** spec so a caller that
-   ignored `err` cannot mistake it for a carvable page. Serve exits 3 on it (6721).
+   ignored `err` cannot mistake it for a carvable page. Serve exits 3 on it (`hydragen_serve.cpp:6709`).
 4. **Quantized page on a head width the kernels are not compiled at** — `head_dim != 256` refuses K8V4 and Q4_0
    (`qwen4_exp_adapter.cpp:156-160`, `qwen35_moe_adapter.cpp:150-154`) while the INT8 door stays open (a `head_dim`
    128 INT8 page still carves at 37,888 B). `kv_plane_layout` also refuses `kv_cells` that the 64- and 32-value scale
@@ -172,15 +251,16 @@ still aligns; a 66-token page is refused because it is not a multiple of the nat
    `kv_cells` 0 and `page_tokens` 0.
 5. **Hook asking for a format the pool was not carved as** — `bind_stream` (`composition.cpp:1093-1098`) frees the
    stream and refuses the bind.
-6. **Split format together with speculative decode** — `hydragen_serve.cpp:6603-6610`, exit 3, before the drafter is
-   created (6611) and inside the same `draft_req` branch, so it also refuses `--drafter auto` on an MTP model (which
-   resolves to `ngram` at 6591) and any named drafter. The draft layer keeps its own dense FP16 K/V ring
-   (`mtp_adapter.cpp:1911 kv_append_step` on `uint16_t` pools) and its own `QsaAttnPools` with only `k_pool`/`v_pool`
-   set (`mtp_adapter.cpp:1946`), and never names a split posture. Nothing in Phase 1 measured a spec window whose
-   target pages are nibbles, so the gate is deliberately conservative: INT8 (every shipped drafting receipt) takes
-   none of these branches, and a split page with drafting must be refused rather than run unmeasured.
-7. **KV streaming with any of these postures** — the pre-existing `kv_mode != 0` refusals
+6. **KV streaming with any of these postures** — the pre-existing `kv_mode != 0` refusals
    (`composition.cpp:3763`, `bulk_prefill.cpp:2986`) now cover the split pages, which is why no host mirror is owed.
+
+Lane 2 also carried a seventh refusal here — a drafter under a quantized page, `return 3` before the drafter was
+created (at `82b61a23` that was `hydragen_serve.cpp:6595-6610`: its 8-line rationale at 6595-6602 and the guard at
+6603-6610, inside the same `draft_req` branch, so it refused `--drafter auto` on an MTP model too). It is **gone at
+this HEAD**, and the Phase 1 audit's finding is why: see "The Phase 1 audit" above. The drafter branch (6598) now names
+no format at all — `E.drafter = hydragen::DrafterRegistry::instance().create(draft_req)` is the first statement it runs
+(6599) — while the branch's own unknown-drafter refusal (`return 3` at 6610) and the `auto` arm's landing on zero-VRAM
+ngram (6595) are unchanged. No replacement comment was left in the branch.
 
 ## `QsaAttnPools` / `kv_append_*` consumers outside the fence
 
@@ -195,7 +275,7 @@ arm it already had, and none of it can reach a split page because none of it is 
 | `engine/src/core/mtp.cpp` | `kv_append_q8_steps` 1147, `kv_append_q8_step` 1155, `kv_append_step` 1158, pools 1210 | the core MTP path, not the v2-core hook |
 | `engine/src/core/verify.cpp` | 2008, 2016, 2020, 2029, 2037, 2040; pools 2068, 2125, 2145 | the verify/replay path, which re-derives its own INT8 pools |
 | `engine/src/prefill/prefill.cpp` | `pools_of()` 1699-1700, used 5205, 8727 | the legacy staged prefill, host-pool fed |
-| `engine/src/hydragen/mtp_adapter.cpp` | `kv_append_step` 1911, `QsaAttnPools` 1946 | the drafter's dense FP16 ring; the reason refusal 6 exists |
+| `engine/src/hydragen/mtp_adapter.cpp` | `kv_append_step` 1911, `QsaAttnPools` 1946 | the drafter's own dense FP16 ring, which is why it pairs with a quantized target page instead of colliding with one |
 | `engine/src/kernels/cuda/qsa.cu` | `kv_append_step` 643, its own call 771 | the packed writer's definition and its self-test call |
 | `engine/src/kernels/*_parity.cpp`, `engine/src/prefill/kv_host_dma_parity.cpp` | parity/bench harnesses | pinned to the postures they were written against |
 | `engine/sycl/**` mirrors, `engine/metal/src/engine/stubs*.cpp` | same names, mirrored or stubbed | other backends: Lane 2 is the CUDA/v2-core path |
@@ -204,43 +284,47 @@ arm it already had, and none of it can reach a split page because none of it is 
 
 ### Run and passing (Python source-text suites, Windows)
 
-Each command ran from the worktree root. The `Ran …` line is quoted without its seconds field, because that field is
+Each command ran from the worktree root, once after the two fixups and again with this report final. The `Ran …` line is quoted without its seconds field, because that field is
 the run's own wall clock and is not a stable number to hand to the next lane; the counts, the `OK` and the exit codes
 are what the runs printed.
 
 | Command | Printed result |
 | --- | --- |
-| `python engine/serve/test_v040_m14_quantized_kv.py` | `Ran 19 tests` / `OK`, exit 0 |
+| `python engine/serve/test_v040_m14_quantized_kv.py` | `Ran 20 tests` / `OK`, exit 0 |
 | `python engine/serve/test_v040_m13_interleave.py` | `Ran 13 tests` / `OK`, exit 0 |
 | `python engine/serve/test_m10_direct_gguf.py` | `Ran 4 tests` / `OK`, exit 0 |
 | `python engine/serve/test_m11_spec_adapter.py` | `Ran 3 tests` / `OK`, exit 0 |
 | `python engine/serve/test_m12_loop_lora.py` | `Ran 5 tests` / `OK`, exit 0 |
 
-44 tests, all OK. The M14 suite is the source-text contract for this lane: the name table lives in the adapter and
-serve adds no dialect; `--kv` is read in `parse_args` and a bad name exits there; the precedence is flag → env →
-shipped page and the resolution happens before the model load and the pool carve; the posture table maps onto the
-existing flags; the hook's format must match the pool's geometry; both lanes' pool arms key on the pool geometry with
-`kv_q4_split` 2/3 and leave `k_q4`/`v_q4` unset; the append dispatch names the split writers and keeps the shipped
+45 tests, all OK, every exit code 0. The M14 suite is the source-text contract for this lane: the name table lives in
+the adapter and serve adds no dialect; `--kv` is read in `parse_args` and a bad name exits there; the precedence is flag
+→ env → shipped page and the resolution happens before the model load and the pool carve; the posture table maps onto
+the existing flags; the hook's format must match the pool's geometry; both lanes' pool arms key on the pool geometry
+with `kv_q4_split` 2/3 and leave `k_q4`/`v_q4` unset; the append dispatch names the split writers and keeps the shipped
 `else`; BasinKV gained no format arm; `graph_shape()` gained no term; the inverse-Hadamard condition is
 `kv_rot || kv_hybrid` in both paths while Q rotation stays `kv_rot`-only; the geometry `from_spec` law and the
-adapters' refusals; and the lane's own hygiene law.
+adapters' refusals; that a drafter is **not** refused under a quantized page and keeps its own private KV; that the
+prefix-cache root seed carries the format term behind the `fseed == 0ull` short-circuit; and the lane's own hygiene law.
 
-The hygiene test is deliberately **diff-scoped**: it scans the lines this lane added (`git diff -U0 7d875cf0`) plus the
-two files the lane creates. It is not a whole-file scan, because the bodies of the five tracked files already name the
-certified stage hosts in text every shipped receipt carries (`composition.hpp`'s CPU-fleet comment at 79-92, the core
-test's pack paths), and Lane 2 neither owns nor rewrites that text. The forbidden tokens are spelled in pieces inside
-the suite so the suite does not contain the strings it grades. A scratch-dir cross-check of the same rule, over the
-534 added lines of the lane diff and the lane's two new files, printed `CJK_HITS=0` / `HOST_TOKEN_HITS=0` / `RC=0`.
-There is no repo hygiene script to run: `git ls-files tools/` yields only `build_changes.py`, `gate1_run.sh`,
-`logits_compare.py`, `package_release.py`, so none is counted.
+The hygiene test is deliberately **diff-scoped**: `_lane_added_lines()` walks `git diff --no-color -U0 7d875cf0` and
+grades only the lines with a `+` at the start. It is not a whole-file scan, because the bodies of the files the lane
+touches already name the certified stage hosts in text every shipped receipt carries (`composition.hpp`'s CPU-fleet
+comment at 79-92, the core test's pack paths), and neither Lane 2 nor Lane 2b owns or rewrites that text. The forbidden
+tokens are spelled in pieces inside the suite so the suite does not contain the strings it grades. Re-measured at this
+HEAD, the same walk grades **ADDED_LINES 1508** across the eight files the lane diff touches (this report and the M14
+suite among them) with `CJK_HITS 0`, `TOKEN_HITS 0` and exit 0; the removed side of the same diff - 13 lines, all of them
+Lane 2's own edits to `bulk_prefill.cpp`, `composition.cpp` and `hydragen_serve.cpp` - carries no hit either, and neither
+does the commit message this lane files under. The repo has no hygiene script to run: `git ls-files tools/` yields only
+`build_changes.py`, `gate1_run.sh`, `logits_compare.py`,
+`package_release.py`, so none is counted.
 
 ### Not run
 
 - No build, no CMake, no ctest, no CUDA run, no serve boot. Phase 1's rule.
-- `hydragen_v2_core_test.cpp`'s `[m14 quantized_kv]` section (4675-4982, registered at 13013) is source-complete but
-  **was not compiled or executed**: the ledger tables, the group law (group 64 for INT8 and K8V4, 128 for Q4_0, whole-
-  group K+V / K / K+V, zero components under the group threshold) and the refusals are pins the Phase 2 build will
-  actually run.
+- `hydragen_v2_core_test.cpp`'s `[m14 quantized_kv]` section (4675-5006, registered at 13036) is source-complete but
+  **was not compiled or executed**: the ledger tables, the group law (group 64 for INT8 and K8V4, 128 for Q4_0,
+  whole-group K+V / K / K+V, zero components under the group threshold), the refusals, and Lane 2b's format-seed block
+  (4984-5005, `OK(…)` at 5004) are pins the Phase 2 build will actually run.
 - No GPU receipt for any split posture: no append correctness check against an FP16 reference, no `qsa_decode_attn` /
   `qsa_prompt_attn` split-mode run, no graph capture of the split append, no tokens/second or VRAM measurement, no
   byte-identity diff of an INT8 boot against `7d875cf0`. Every claim about what a split page costs is static analysis
@@ -248,16 +332,41 @@ There is no repo hygiene script to run: `git ls-files tools/` yields only `build
 
 ## Where the kickoff's numbers disagreed with the tree
 
-| Kickoff said | The tree says |
+Every number in the right-hand column is measured **at this HEAD**. Two of them moved when Lane 2b was applied, because
+the lane's own insertions shift line numbers: `kv_format_prefix_seed` adds 12 lines to `arch_adapter.hpp` at 225-236, so
+every citation to an adapter line after 224 moved +12; `slot_prefix_seed` adds 4 net lines to `hydragen_serve.cpp` at
+1187-1193 and the gate deletion removes 16 at 6595-6610, so serve's citations moved +4 from 1194 down to the drafter
+branch and −12 below it. The in-tree comment citations Lane 2 pinned to the adapter — `hydragen_serve.cpp:256` and
+`:6707`, and `hydragen_v2_core_test.cpp:4680`, `:4710`, `:4752`, `:4939`, `:4954` — were re-pinned with them (380-384 → 392-396,
+321-334 → 333-346, 228-236 → 240-248, 265-269 → 277-281), and so was the Lane 2 text's "Serve exits 3 on it (6721)",
+which is 6709 at this HEAD; they are part of this commit.
+
+| Kickoff said | The tree says at this HEAD |
 | --- | --- |
 | 3.6-35B-A3B K8V4 is `8,320 B/token` | `8,160 B/token`: 52,224 B/page × 10 / 64. The kickoff's figure is 1,024 B/page too high, i.e. one V-scale plane counted twice. The unit section pins the tree's number, with that disagreement written into the comment at `hydragen_v2_core_test.cpp:4873-4877`. |
-| `kv_spec.n_kv_layers = n_qsa_visits` at serve 6724 | 6722 (the 4-arg `kv_page_spec` call is 6720, `from_spec` 6723) |
-| the boot echo at serve 6728-6729 | the `fprintf` spans 6728-6734 and the `fflush` is 6735 |
-| the resolve block at serve 6546-6555 | 6546-6558: the refusal is 6550-6553, the requested-name echo 6554-6557 |
-| the `graph_shape` KV loop at 1911-1915 | 1911-1916: the four flag mixes are 1912-1915 and the **pre-existing** `mix((uint64_t) st.kv_mode)` is 1916 |
-| the bulk batched append at 3303-3331 | 3304-3330 (the rotation that feeds it is 3298-3303, the `kv_append_q8_steps` else arm is 3325-3328); the bulk `attn_pools` lambda is 2736-2759 |
-| the unit section ending at 4985 | the section body ends at 4982 and the closing brace at 4983; 4985 is the next section's header (`[m12 layer_schedule]`) |
+| the dflash2 drafter's "5-layer FP32 KV ring (5120 B/token)" | no 5 and no per-token stride: the rings are allocated once per `idx_.L`, the pack's own `layers` key (`dflash2_drafter.cpp:95`, capped at 8 at `:152-153`), and each is `kRingPool * idx_.NKV * idx_.HD` floats (`:413-414`). The FP32 taps are the target hook's, not the drafter's (`composition.cpp:1491`). See the audit section. |
+| `kv_spec.n_kv_layers = n_qsa_visits` at serve 6724 | 6710 (the 4-arg `kv_page_spec` call is 6708, `from_spec` 6711). Lane 2 measured 6722 / 6720 / 6723 at its own HEAD. |
+| the boot echo at serve 6728-6729 | the `fprintf` spans 6716-6722 and the `fflush` is 6723. Lane 2 measured 6728-6734 and 6735. |
+| the resolve block at serve 6546-6555 | 6550-6562: the comment is 6550-6553, the refusal is 6554-6557 (`E.err` printed at 6555, `return 2` at 6556), the requested-name/env arm is 6558-6562, and `E.mc.open` follows at 6563. Lane 2 measured the same block at 6546-6558. |
+| the `graph_shape` KV loop at 1911-1915 | 1911-1916: the four flag mixes are 1912-1915 and the **pre-existing** `mix((uint64_t) st.kv_mode)` is 1916 (`composition.cpp`, which Lane 2b did not touch, so this one did not move) |
+| the bulk batched append at 3303-3331 | 3304-3330 (the rotation that feeds it is 3298-3303, the `kv_append_q8_steps` else arm is 3325-3328); the bulk `attn_pools` lambda is 2736-2759 (`bulk_prefill.cpp`, likewise untouched) |
+| the unit section ending at 4985 | the section runs 4675-5006 at this HEAD: block (f) ends at 4982, Lane 2b's block (g) is 4984-5005 and `test_m14_quantized_kv()` closes at 5006; 5008 is the next section's header (`[m12 layer_schedule]`). Lane 2 measured 4982 / 4983 / 4985 |
 | `basin_pools` verified "at 2825" | confirmed as stated (`composition.cpp:2825`), with the four plane binds at 2826-2835 |
+
+### Every pin this lane re-pinned
+
+| Pin | Was | Now | Why |
+| --- | --- | --- | --- |
+| suite: `KvFormat::kInt8` occurrences in serve | 3 | 2 | the gate's own `E.kv_format != KvFormat::kInt8` went with the gate (`hydragen_serve.cpp:264`, `:872` remain) |
+| suite: `kv_q4_split` occurrences in serve | 1 | 0 | the only one was inside the deleted gate's message |
+| suite: end of the C++ unit section | 4983 | 5006 | block (g) extends the section |
+| suite: drafter-refusal test and its pins | 1 test | 2 tests | the mirror contract replaces the refusal: `test_a_drafter_runs_with_a_quantized_page_instead_of_being_refused`, `test_prefix_cache_root_seed_is_domain_separated_by_kv_format` (19 tests → 20) |
+| `hydragen_serve.cpp:256`, `:6707` | `arch_adapter.hpp:380-384` | `arch_adapter.hpp:392-396` | the helper shifted the adapter by 12 lines |
+| `hydragen_v2_core_test.cpp:4680` | `arch_adapter.hpp:321-334` | `arch_adapter.hpp:333-346` | same shift |
+| `hydragen_v2_core_test.cpp:4710`, `:4954` | `arch_adapter.hpp:380-384` | `arch_adapter.hpp:392-396` | same shift |
+| `hydragen_v2_core_test.cpp:4752` | `arch_adapter.hpp:228-236` | `arch_adapter.hpp:240-248` | same shift |
+| `hydragen_v2_core_test.cpp:4939` | `arch_adapter.hpp:265-269` | `arch_adapter.hpp:277-281` | same shift |
+| this report's own citations | the Lane 2 numbers | the numbers in the table above | re-measured against this HEAD, never shifted by arithmetic alone |
 
 ## Left for Phase 2
 
@@ -265,12 +374,18 @@ There is no repo hygiene script to run: `git ls-files tools/` yields only `build
   kernels a split posture touches: `kv_q4.cu` (the split append instantiations), `qsa_decode_attn.cu` (split modes 4
   and 5), `qsa_prompt_attn.cu` (split modes 5 and 6), plus `kv_q8.cu` to prove the INT8 writers are untouched.
 - The byte-identity receipt: an INT8 serve boot at this HEAD against the same model at `7d875cf0` — same page bytes,
-  same graph keys, same outputs — which is the gate the "default path stays byte-identical" rule actually wants.
+  same graph keys, same outputs, and the same `Hash64PageKeys` / prefix-cache root seeds the boot produced before the
+  format term existed — which is the gate the "default path stays byte-identical" rule actually wants, and the receipt
+  the `fseed == 0ull` short-circuit is owed.
 - Split-posture append correctness against an FP16 reference at the certified geometries, then a same-day tokens/second
   and VRAM comparison against an INT8 run of this build for both certified shapes (Flash-Next and 3.6-35B-A3B) using
   the ledger above as the prediction.
-- The drafter + quantized-KV gate (refusal 6) is a Phase 1 safety decision, not a design conclusion: either the draft
-  layer gets the same split pools, or the refusal stays and the docs say speculative decode needs the INT8 page.
+- Greedy-equivalence certification of the combination the deleted gate refused: greedy (temperature 0, one stream, no
+  retries) completions from `--drafter none` versus `--drafter ngram` versus `--drafter hybrid` under `--kv k8v4` and
+  under `--kv q4`, at the certified geometries, with the accepted-token streams compared byte for byte. Lane 2b proved
+  from the tree that the drafters keep their own private KV and never read the target's page; only a run can prove the
+  draft-and-verify loop is still equivalent when the target's pages are codes. Until that receipt exists the shipped
+  drafting receipts remain INT8-only, and nothing here claims a quantized page under a drafter works.
 - The consumers listed above (`core/layer.cpp`, `core/mtp.cpp`, `core/verify.cpp`, `prefill/prefill.cpp`, the parity
   harnesses, the SYCL mirrors) each need their own decision about the split posture before it can become anything but
   the v2-core path's opt-in.

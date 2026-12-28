@@ -17,6 +17,9 @@ Source-text contracts over the quantized KV page runtime Lane 2 wired:
   * the byte-identity law: with the format left at int8 the serve call, the composition posture,
     the pool selection, the append dispatch and the graph-shape hash are what they were before
     this lane.
+  * the lane 2b audit fixups: a drafter is NOT refused under a quantized page (every drafter keeps its own
+    private KV, never the target's pool), and the prefix-cache root seed carries a KvFormat term that is 0 at
+    int8 so the shipped seed comes back unchanged.
   * the consumers outside the Lane 2 file fence, which must keep the pre-M14 posture.
 """
 
@@ -179,7 +182,9 @@ class TestM14QuantizedKvContracts(unittest.TestCase):
         self.assertEqual(self.serve.count("is not a KV page format"), 1)
         self.assertEqual(self.serve.count("KvFormat::kK8V4"), 0)
         self.assertEqual(self.serve.count("KvFormat::kQ4"), 0)
-        self.assertEqual(self.serve.count("KvFormat::kInt8"), 3)   # default in resolve, Engine, drafter gate
+        # Two, and only two: `resolve_kv_format`'s shipped default (264) and the Engine's own field initializer
+        # (872).  The third one Lane 2 counted was the drafter/quantized-KV gate Lane 2b deleted.
+        self.assertEqual(self.serve.count("KvFormat::kInt8"), 2)
 
     def test_kv_option_is_read_in_parse_args_and_a_bad_name_exits_there(self) -> None:
         self.assertEqual(self.serve.count("std::string kv;"), 1)
@@ -220,20 +225,62 @@ class TestM14QuantizedKvContracts(unittest.TestCase):
         self.assertNotIn("E.kv_format = KvFormat::kInt8", self.serve)
         self.assertEqual(self.serve.count("E.kv_format = "), 0)
 
-    def test_quantized_page_with_a_drafter_is_refused_at_start_up(self) -> None:
+    def test_a_drafter_runs_with_a_quantized_page_instead_of_being_refused(self) -> None:
+        # Lane 2b audit fixup 1: Lane 2's start-up gate that refused a drafter under a quantized page is GONE, and
+        # the pins here are the mirror of the ones it carried.  No drafter in this engine touches or shares the
+        # target's PagedKvPool - ngram has no KV buffer at all, dflash2 keeps its own block-drafter KV plus FP32
+        # hidden-state taps, mtp runs its own private 1-layer FP16 K/V ring - and target speculative verification
+        # and rollback go through CompositionHook, whose K8V4/K4V4 append and attention arms Lane 2 already wired.
         main = _extract_function(self.serve, "int main(int argc, char** argv)")
-        self.assertIn("if (E.kv_format != KvFormat::kInt8) {", main)
-        self.assertIn("speculative decode is not wired for a quantized KV", main)
-        self.assertIn("run the int8 page ", main)
-        self.assertIn("or --drafter none.", main)
-        # The gate sits inside the drafter branch, ahead of the registry: a quantized posture never
-        # creates a drafter at all (which is why `--drafter auto` on an MTP model is refused too).
-        self.assertLess(main.index("if (E.kv_format != KvFormat::kInt8) {"),
-                        main.index("hydragen::DrafterRegistry::instance().create(draft_req)"))
+        branch = _extract_function(main, 'if (!draft_req.empty() && draft_req != "none" && draft_req != "off") {')
+        # The branch is format-blind: it names no format, no comparison against the shipped default, no refusal.
+        self.assertNotIn("kv_format", branch)
+        self.assertNotIn("KvFormat::", branch)
+        self.assertNotIn("return 3;", branch[: branch.index("E.drafter = hydragen::DrafterRegistry::instance().create")])
+        self.assertNotIn("if (E.kv_format != KvFormat::kInt8) {", self.serve)
+        self.assertNotIn("speculative decode is not wired for a quantized KV", self.serve)
+        self.assertNotIn("run the int8 page ", self.serve)
+        # The branch still creates the drafter through the registry, as the first statement it runs (nothing runs
+        # between the branch opening and the registry call any more), and the unknown-drafter refusal it kept is
+        # still the branch's own `return 3`.
+        head = branch[branch.index("{") + 1:
+                      branch.index("E.drafter = hydragen::DrafterRegistry::instance().create(draft_req);")]
+        self.assertEqual(head.strip(), "", f"something runs before the registry call: {head!r}")
+        self.assertIn('E.drafter = hydragen::DrafterRegistry::instance().create(draft_req);', branch)
+        self.assertIn('std::fprintf(stderr, "ERR --drafter/--draft \'%s\': unknown drafter (registered: %s)\\n",', branch)
+        self.assertIn("return 3;", branch)
         self.assertIn('draft_req = "ngram";', main)
-        # The stated reason: the draft layer keeps its own dense FP16 ring and its own pools.
+        # The draft lane's own posture, which is why pairing it with a quantized TARGET page was never a conflict:
+        # a private dense FP16 ring, never a split posture.
         self.assertIn("kv_append_step", self.mtp_adapter)
         self.assertNotIn("kv_q4_split", self.mtp_adapter)
+
+    def test_prefix_cache_root_seed_is_domain_separated_by_kv_format(self) -> None:
+        # Lane 2b audit fixup 2: the prefix-cache root seed gains a KvFormat term, and gains it behind a
+        # `fseed == 0ull` short-circuit so the shipped INT8 seed is returned verbatim (byte-identity law: every
+        # Gate 1 [m12] pin, every Gate 2 hash and every existing --park cache is unchanged at the default posture).
+        seed = _extract_function(self.serve, "uint64_t slot_prefix_seed(")
+        self.assertIn("const uint64_t base = combine_prefix_seed(E.schedule_seed, lseed);", seed)
+        self.assertIn("const uint64_t fseed = kv_format_prefix_seed(E.kv_format);", seed)
+        self.assertIn("return fseed == 0ull ? base : combine_prefix_seed(base, fseed);", seed)
+        # The format term is derived from the schedule/LoRA seed, never instead of it, and the short-circuit is the
+        # last expression in the body.
+        self.assertLess(seed.index("combine_prefix_seed(E.schedule_seed"), seed.index("kv_format_prefix_seed"))
+        self.assertTrue(seed.rstrip().endswith("return fseed == 0ull ? base : combine_prefix_seed(base, fseed);\n}"),
+                        seed[-90:])
+        # The helper is the adapter's own, next to the name table, and its three values are pinned.
+        helper = _extract_function(self.adapter, "inline uint64_t kv_format_prefix_seed(")
+        self.assertIn('case KvFormat::kK8V4: return 0x4d31345f4b385634ull;', helper)
+        self.assertIn('case KvFormat::kQ4:   return 0x4d31345f4b345634ull;', helper)
+        self.assertIn('default:              return 0ull;', helper)
+        self.assertEqual(helper.count("return"), 3)
+        self.assertLess(_line_of(self.adapter, "inline const char* kv_format_name("),
+                        _line_of(self.adapter, "inline uint64_t kv_format_prefix_seed("))
+        # And the unit suite grades the same three values.
+        self.assertIn("kv_format_prefix_seed(KvFormat::kInt8) == 0ull", self.unit_section)
+        self.assertIn("s_k8v4 == 0x4d31345f4b385634ull", self.unit_section)
+        self.assertIn("s_q4 == 0x4d31345f4b345634ull", self.unit_section)
+        self.assertIn("s_k8v4 != 0ull && s_q4 != 0ull && s_k8v4 != s_q4", self.unit_section)
 
     def test_serve_builds_the_page_from_the_resolved_format_and_always_prints_it(self) -> None:
         # The one page query became the 4-arg form; the shipped 3-arg call no longer appears in the boot.
@@ -475,9 +522,10 @@ class TestM14QuantizedKvContracts(unittest.TestCase):
                 self.assertNotIn("kv_q4_split", src)
                 self.assertNotIn("kv_append_k8v4_split", src)
                 self.assertNotIn("kv_append_q4_split", src)
-        # serve names the field only inside the drafter refusal's explanation, and composition.hpp only
-        # in the Config doc comment: neither sets a split posture.
-        self.assertEqual(self.serve.count("kv_q4_split"), 1)
+        # Lane 2 counted one occurrence in serve - the deleted drafter refusal's explanation of the draft ring.
+        # Lane 2b removed that text, so serve names the split field nowhere at all; composition.hpp names it only
+        # in the Config doc comment.  Neither sets a split posture.
+        self.assertEqual(self.serve.count("kv_q4_split"), 0)
         self.assertEqual(self.composition_hpp.count("kv_q4_split"), 1)
 
     def test_the_lane_added_no_cjk_and_no_host_or_identity_tokens(self) -> None:
