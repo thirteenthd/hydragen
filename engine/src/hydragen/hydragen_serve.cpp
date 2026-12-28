@@ -108,6 +108,14 @@ int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto
 int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168) lives with the other bulk constants
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
+// v0.4.0 M13-A Lane 2: the QaSplit time share and the interleave slice width, defined in bulk_prefill.cpp beside
+// v2_pf_sm_reserve_cap_rows and graded by the [m13 qasplit_interleave] unit.  Same one-definition, several-callers
+// shape: run_bulk_prefill_slot's wave and the serve loop's tick both call them, the unit grades them.
+double v2_qasplit_target_share(int n_decoders, int n_prefillers, double s_min);
+bool v2_qasplit_should_decode(int n_decoders, int n_prefillers, double ewma_decode_ms, double ewma_prefill_ms,
+                              double s_min, bool just_ran_bulk);
+int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_tokens, int64_t page_tokens,
+                                   int n_decoders);
 }  // namespace hydragen
 
 namespace {
@@ -690,6 +698,17 @@ struct Slot {
     // server-side is ended, never held forever).
     bool co_hold = false, co_bcok = false, co_staged = false;
     double co_since = 0.0;
+    // v0.4.0 M13-A Lane 2: the interleave yield mark (HG_PREFILL_INTERLEAVE, default OFF).  The bulk pass sets it
+    // when an interleaved SLICE ended mid-prompt: the slot is admitted, it is mid-prompt, and it is back in the
+    // bulk queue for the next slice, but it held the device for that slice and its remaining prompt belongs to a
+    // bulk tick rather than to this window.  Every window-side guard below reads it the way co_hold reads a slot
+    // that owes no rows: without it a sliced prefiller counts as an active prefilling stream, pure_decode goes
+    // false at serve.cpp's draft accounting, and every SpecPilot / Hybrid draft window in the batch dies for the
+    // whole length of a sliced prompt - the drafting loss the QaSplit law exists to prevent (Catch 1 of the M13-A
+    // interleave board).  The mark describes ONE serve-loop pass: it is cleared at the top of each pass and by the
+    // r = Slot{} that ends or re-admits the slot.  With the lever off nothing ever sets it, so each guard below is
+    // one load and a not-taken branch and the shipped loops are the shipped loops.
+    bool bulk_yielded = false;
     // §353 M2-B BasinKV: this slot's spilled pages.  `basin_host` is parallel to `sealed` by LOGICAL page
     // (index i = the i-th 64-token page, one entry covering all 12 QSA layers of it): -1 means the page is in
     // VRAM as always, >= 0 names its BasinKV host slot.  `basin_spilled` counts the entries that are not -1,
@@ -736,6 +755,29 @@ static int64_t vision_bulk_need(const Slot& r) {
         end = std::max(end, r.vision_pos[k] + r.vision_recs[k].n_tokens);
     return end;
 }
+
+// v0.4.0 M13-C Lane 2: one deferred BasinKV spill batch waiting on its spill-stream completion event.
+// Every VRAM page stays live and pinned in the radix until ev_done completes, and keyed host slots are
+// published only after ev_done completes (PUBLISH-AFTER-COPY).  ev_src/ev_src0 ride with the batch so
+// they are recycled only once ev_done guarantees the spill stream has consumed them.
+struct PendingBasinSpill {
+    struct KeyedPub {
+        uint64_t key = 0;
+        long long h = -1;
+        uint64_t gen = 0;
+    };
+    struct VramRel {
+        PageId page = kNoPage;
+        int q = 0;
+        uint64_t key = 0;
+    };
+    cudaEvent_t ev_done = nullptr;
+    cudaEvent_t ev_src = nullptr;
+    cudaEvent_t ev_src0 = nullptr;
+    std::vector<KeyedPub> pubs;
+    std::vector<VramRel> rels;
+    int64_t moved = 0;
+};
 
 struct Engine {
     Options o;
@@ -901,6 +943,13 @@ struct Engine {
     int64_t basin_pool_kv_mib = 0;          // §380: whole-pool high-water at the same points (disclosure only)
     int64_t basin_pre_kv_mib = 0;           // the all-in-VRAM counterfactual at the same points (disclosure only)
     int64_t basin_copy_fail = 0;            // must stay 0; a spill that fails is disclosed, not hidden
+    // v0.4.0 M13-C Lane 2: event-gated deferred BasinKV spill reap (HG_BASINKV_ASYNC_SPILL, default OFF).
+    // Off, basin_spill_stream_ stays null, pending_basin_spills stays empty, and basin_spill executes the
+    // shipped synchronous copy/publish/release path untouched.
+    bool basin_async_spill = false;
+    cudaStream_t basin_spill_stream_ = nullptr;
+    std::vector<cudaEvent_t> basin_ev_free_;
+    std::deque<PendingBasinSpill> pending_basin_spills;
     // §336-A bug 2: the next request id to hand out at admission (0 is reserved for "no request").  Checkpoint
     // ownership keyed by this id instead of the slot id is what stops ck_trim from wiping a slot's fresh
     // checkpoint because an OLD conversation that happened to run on the same slot sat at the LRU front.
@@ -931,6 +980,22 @@ struct Engine {
     double last_live_census_ms = 0.0;
     bool live_census_dirty = false;
     int64_t live_census_emits = 0;
+    // v0.4.0 M13-A Lane 2: the QaSplit time-share state - the bulk tenant's and the decode tenant's claim on one
+    // device (HG_PREFILL_INTERLEAVE, default OFF; the two companion keys are read here and nowhere else).  With the
+    // lever unset or =0 il_on is false: the bulk branch of the serve loop takes its shipped shape, no slice
+    // arithmetic is ever computed, the two EWMA figures are never written, every counter below stays 0 and the
+    // close line below never prints - the shipped prefill-a-whole-chunk-then-decode posture is byte-identical.
+    // Read once at boot into these fields rather than per tick: the loop asks this question every window, and an
+    // getenv on the decode side of a 57 ms window is a host cost the lever exists to remove elsewhere.
+    bool il_on = false;                  // HG_PREFILL_INTERLEAVE
+    double il_smin = 0.25;               // HG_QASPLIT_SMIN: the decode tenant's floor share of device time
+    int64_t il_slice_tokens = 1536;      // HG_INTERLEAVE_CHUNK_TOKENS: the requested slice width, in rows
+    double il_ewma_dec_ms = 0.0;         // the decode tenant's measured window EWMA (0 = never measured)
+    double il_ewma_pre_ms = 0.0;         // the prefill tenant's measured bulk-tick wall EWMA
+    bool il_bulk_last = false;           // the alternation guard: a slice ended mid-prompt on the last bulk tick
+    int64_t il_slices = 0, il_slice_rows = 0;             // slices run, and the rows they read
+    int64_t il_decode_ticks = 0, il_bulk_ticks = 0;      // the two answers QaSplit gave
+    double il_slice_ms_sum = 0.0, il_decode_ms_sum = 0.0;
 };
 
 // v0.3.2 U5: throttled zero-sync live runtime census helpers (defined below prefix_touch_owner).
@@ -1134,10 +1199,72 @@ int64_t basin_active_kv_mib(Engine& E) {
     return (int64_t) ((double) pages * (double) E.geo.page_bytes / (1024.0 * 1024.0));
 }
 
+cudaEvent_t basin_take_event(Engine& E) {
+    if (!E.basin_ev_free_.empty()) {
+        cudaEvent_t ev = E.basin_ev_free_.back();
+        E.basin_ev_free_.pop_back();
+        return ev;
+    }
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    return ev;
+}
+
+void basin_recycle_event(Engine& E, cudaEvent_t ev) {
+    if (ev) E.basin_ev_free_.push_back(ev);
+}
+
+// v0.4.0 M13-C Lane 2: drain completed async BasinKV spill batches (all of them when wait=true).  With
+// HG_BASINKV_ASYNC_SPILL off pending_basin_spills is always empty and this returns immediately with zero CUDA
+// calls.  Reproduces the exact publish_key -> radix.release -> radix.prune -> evict_cached -> release_free
+// chain from the synchronous basin_spill path.
+int64_t reap_basin_spills(Engine& E, bool wait) {
+    if (E.pending_basin_spills.empty()) return 0;
+    int64_t total_moved = 0;
+    while (!E.pending_basin_spills.empty()) {
+        PendingBasinSpill& b = E.pending_basin_spills.front();
+        if (b.ev_done) {
+            if (wait) {
+                cudaEventSynchronize(b.ev_done);
+            } else {
+                const cudaError_t q = cudaEventQuery(b.ev_done);
+                if (q == cudaErrorNotReady) break;
+                if (q != cudaSuccess) cudaGetLastError();
+            }
+        }
+        // PUBLISH-AFTER-COPY: bind keys only after the D2H copies completed on the spill stream.
+        for (const auto& pub : b.pubs) E.basin.publish_key(pub.key, pub.h, pub.gen);
+        // The VRAM half goes back through the radix, never bare (§358(b) law).
+        for (const auto& rel : b.rels) E.radix.release(E.kv, rel.q, rel.key, rel.page);
+        if (b.moved > 0) {
+            E.radix.prune(E.kv);
+            E.kv.evict_cached(b.moved * E.n_qsa);
+            E.pool.release_free(b.moved * E.n_qsa * E.geo.page_bytes);
+            total_moved += b.moved;
+        }
+        basin_recycle_event(E, b.ev_done);
+        basin_recycle_event(E, b.ev_src);
+        basin_recycle_event(E, b.ev_src0);
+        E.pending_basin_spills.pop_front();
+    }
+    if (total_moved > 0) {
+        const int64_t post = basin_active_kv_mib(E);
+        if (post > E.basin_peak_vram_mib) E.basin_peak_vram_mib = post;
+        const int64_t pool = basin_kv_mib(E);
+        if (pool > E.basin_pool_kv_mib) E.basin_pool_kv_mib = pool;
+        E.live_census_dirty = true;
+    }
+    return total_moved;
+}
+
 // Spill this slot's oldest sealed pages.  Returns the number of logical pages moved; 0 means nothing moved and
 // the slot's tables are untouched.  A full arena is not an error: what already spilled stands, the rest stays
 // in VRAM, and the census says so.
 int64_t basin_spill(Engine& E, Slot& r) {
+    reap_basin_spills(E, false);
     if (!E.basin_on || !E.basin.on()) return 0;
     const int64_t pt = E.geo.page_tokens;
     const int64_t n_logical = (int64_t) r.sealed.size() / E.n_qsa;
@@ -1156,6 +1283,22 @@ int64_t basin_spill(Engine& E, Slot& r) {
     const int64_t hot = std::max<int64_t>(1, E.basin_hot_tokens / pt);
     const bool first = r.basin_spilled == 0;
     int64_t moved = 0;
+    bool async_mode = E.basin_async_spill && E.basin_spill_stream_ != nullptr;
+    const bool decode_prio = async_mode ? E.ex.decode_prio_active() : false;
+    PendingBasinSpill batch;
+    bool src_ordered = false;
+    if (async_mode) {
+        batch.ev_done = basin_take_event(E);
+        batch.ev_src = basin_take_event(E);
+        if (!decode_prio) batch.ev_src0 = basin_take_event(E);
+        if (!batch.ev_done || !batch.ev_src || (!decode_prio && !batch.ev_src0)) {
+            basin_recycle_event(E, batch.ev_done);
+            basin_recycle_event(E, batch.ev_src);
+            basin_recycle_event(E, batch.ev_src0);
+            batch.ev_done = batch.ev_src = batch.ev_src0 = nullptr;
+            async_mode = false;
+        }
+    }
     for (int64_t i = 0; i + hot < n_logical; ++i) {
         if (r.basin_host[(size_t) i] >= 0) continue;                       // already host-resident
         const PageId* pages = r.sealed.data() + (size_t) i * (size_t) E.n_qsa;
@@ -1193,15 +1336,35 @@ int64_t basin_spill(Engine& E, Slot& r) {
         }
         std::string cerr;
         if (!hit) {
-            if (!E.basin.copy_page_from_kv(E.kv, pages, h, (void*) E.ex.stream(), cerr)) {
-                E.basin.release(h);                       // unkeyed: straight back to the free list
-                ++E.basin_copy_fail;
-                std::fprintf(stderr, "v2 basinkv (§353): a page copy-out failed: %s\n", cerr.c_str());
-                break;
+            if (async_mode) {
+                if (!src_ordered) {
+                    // Source barrier: cover E.ex.stream() and stream 0 whenever decode graphs ride stream 0.
+                    cudaEventRecord(batch.ev_src, E.ex.stream());
+                    cudaStreamWaitEvent(E.basin_spill_stream_, batch.ev_src, 0);
+                    if (!decode_prio) {
+                        cudaEventRecord(batch.ev_src0, (cudaStream_t) 0);
+                        cudaStreamWaitEvent(E.basin_spill_stream_, batch.ev_src0, 0);
+                    }
+                    src_ordered = true;
+                }
+                if (!E.basin.copy_page_from_kv_async(E.kv, pages, h, (void*) E.basin_spill_stream_, cerr)) {
+                    E.basin.release(h);
+                    ++E.basin_copy_fail;
+                    std::fprintf(stderr, "v2 basinkv (m13-c): an async page copy-out failed: %s\n", cerr.c_str());
+                    break;
+                }
+                if (keyed) batch.pubs.push_back({r.keys[(size_t) i], h, gen});
+            } else {
+                if (!E.basin.copy_page_from_kv(E.kv, pages, h, (void*) E.ex.stream(), cerr)) {
+                    E.basin.release(h);                       // unkeyed: straight back to the free list
+                    ++E.basin_copy_fail;
+                    std::fprintf(stderr, "v2 basinkv (§353): a page copy-out failed: %s\n", cerr.c_str());
+                    break;
+                }
+                // PUBLISH-AFTER-COPY: the key binds only once the bytes are actually in the slot, so a failed
+                // copy can never hand a half-written page to the next stream that asks for this key.
+                if (keyed) E.basin.publish_key(r.keys[(size_t) i], h, gen);
             }
-            // PUBLISH-AFTER-COPY: the key binds only once the bytes are actually in the slot, so a failed
-            // copy can never hand a half-written page to the next stream that asks for this key.
-            if (keyed) E.basin.publish_key(r.keys[(size_t) i], h, gen);
         }
         r.basin_host[(size_t) i] = (int32_t) h;
         ++r.basin_spilled;
@@ -1211,12 +1374,38 @@ int64_t basin_spill(Engine& E, Slot& r) {
         for (int64_t q = 0; q < E.n_qsa; ++q) {
             const size_t ix = (size_t) i * (size_t) E.n_qsa + (size_t) q;
             if (r.sealed[ix] == kNoPage) continue;
-            E.radix.release(E.kv, (int) q, r.keys[(size_t) i], r.sealed[ix]);
+            if (async_mode) {
+                batch.rels.push_back({r.sealed[ix], (int) q, r.keys[(size_t) i]});
+            } else {
+                E.radix.release(E.kv, (int) q, r.keys[(size_t) i], r.sealed[ix]);
+            }
             r.sealed[ix] = kNoPage;                                        // push_tables reads the host slot
         }
     }
-    if (!moved) return 0;
+    if (!moved) {
+        if (async_mode && !src_ordered) {
+            basin_recycle_event(E, batch.ev_done);
+            basin_recycle_event(E, batch.ev_src);
+            basin_recycle_event(E, batch.ev_src0);
+        } else if (async_mode) {
+            cudaEventRecord(batch.ev_done, E.basin_spill_stream_);
+            E.pending_basin_spills.push_back(std::move(batch));
+        }
+        return 0;
+    }
     if (first) E.basin.note_stream_spilled();
+    if (async_mode) {
+        cudaEventRecord(batch.ev_done, E.basin_spill_stream_);
+        // Multi-stream ordering guard (mandatory): no compute stream may read a half-written host slot.
+        // (a) E.ex.stream(), (b) legacy stream 0 when decode_prio_active() is false, (c) ping-pong lane B.
+        cudaStreamWaitEvent(E.ex.stream(), batch.ev_done, 0);
+        if (!decode_prio) cudaStreamWaitEvent((cudaStream_t) 0, batch.ev_done, 0);
+        if (E.pp_stream_b_) cudaStreamWaitEvent(E.pp_stream_b_, batch.ev_done, 0);
+        batch.moved = moved;
+        E.pending_basin_spills.push_back(std::move(batch));
+        E.live_census_dirty = true;
+        return moved;
+    }
     E.radix.prune(E.kv);
     // Parked chunks buy the expert tier nothing (§334-B1b): unmap the refcount-0 KV groups the spill just
     // created and hand the chunks to the DRIVER, the same pair §336-B2's grow-back uses.
@@ -1360,6 +1549,7 @@ void ck_retire_block(Engine& E, char* blk, int64_t bytes, bool pinned) {
 // state_io_adopt and the close path.  Reaped blocks go through ck_retire_block, so the recycle list and its
 // census (state_free_blocks / state_blocks_freed) finally see the handed-off blocks (the 352 io-arm 0/0/0).
 void state_io_reap(Engine& E) {
+    reap_basin_spills(E, false);
     if (!E.state_io_on) return;
     std::vector<PageId> pages;
     std::vector<StateIOService::RetiredBlock> blocks;
@@ -1496,6 +1686,7 @@ void ck_drop(Engine& E, uint64_t key, bool spill) {
 
 // Staged KV-page pressure reclaim. Returns 1 if the stage reclaimed or shrank anything worth a retry, 0 otherwise.
 static int reclaim_kv_on_pressure(Engine& E, Slot* active_slot, int stage) {
+    const int64_t reaped_basin = reap_basin_spills(E, true);
     auto spill_prune_evict_release = [&]() -> int {
         const int64_t spilled = active_slot ? basin_spill(E, *active_slot) : 0;
         E.radix.prune(E.kv);
@@ -1509,7 +1700,7 @@ static int reclaim_kv_on_pressure(Engine& E, Slot* active_slot, int stage) {
         state_io_reap(E);
         const int64_t reaped = E.kv.slots_free_cached() - cached_before;
         const int nd = spill_prune_evict_release();
-        return (reaped > 0 || nd) ? 1 : 0;
+        return (reaped_basin > 0 || reaped > 0 || nd) ? 1 : 0;
     }
     if (stage == 2) {
         int did = 0;
@@ -3050,6 +3241,7 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     // above skipped their VRAM pages on purpose (the spill released them when it copied them out).  They go
     // back to the arena HERE, or the arena carries a stream's pages for the life of the process and the exit
     // census's leaks term says so.
+    if (r.basin_spilled > 0 && !E.pending_basin_spills.empty()) reap_basin_spills(E, true);
     for (int32_t h : r.basin_host) if (h >= 0) E.basin.release(h);
     r.basin_host.clear();
     r.basin_spilled = 0;
@@ -3675,7 +3867,7 @@ static bool build_chunk_vision(const Engine& E, const Slot& r, int64_t pos, int6
 // CompositionHook::bulk_prefill up to the deepest 64-token page boundary below prompt_tokens, sealing
 // pages AFTER each chunk writes them, saving the conversation checkpoint at that boundary, and leaving
 // the final 1..64 prompt tokens for run_window (so T/DONE/BADM/sampling stay in one code path).
-bool run_bulk_prefill_slot(Engine& E, Slot& r) {
+bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     // v0.3.5 Lane 2: a picture is staged by the bulk pass or it is not staged at all (see build_chunk_vision
     // above), and every `return true` below hands the rest of the prompt to the window path.  A fallback that
     // would leave a patch run in a window-fed cell is therefore refused HERE with one terminator line - the
@@ -3724,8 +3916,10 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         if (vision_window_refused(r.pos)) return false;
         return true;
     }
+    const bool il_slice = (slice_cap_tok > 0);
+    const int64_t eff_chunk = il_slice ? std::min<int64_t>(E.o.prefill_chunk, slice_cap_tok) : E.o.prefill_chunk;
     const int64_t need = std::max<int64_t>(0, boundary - r.pos);
-    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
+    int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
     // §349 M3-3: the PF_BORROW fit ladder the coalesce wave has run since §347 r6/r7, ported to the per-slot
     // path (the same shared predicate, so one arithmetic).  A wide open on a tier that cannot fund it steps
     // down 7168 -> 5120/4096/3584 instead of forcing the shipped release path - and the release path is the one
@@ -3807,7 +4001,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                 return false;
             }
-            const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+            const int64_t max_chunk = (std::min<int64_t>(eff_chunk, E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
         std::fprintf(stderr, "hydragen serve bulk: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
@@ -3827,20 +4021,36 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // is simply skipped and the drafter feeds from the window-path taps alone.
     CompositionHook::BulkTapCapture cap;
     bool cap_on = false;
+    bool want_cap = false;
+    int64_t cap_first = 0;
+    size_t cap_bytes = 0;
     if (E.draft_on && E.drafter && !E.drafter->taps().token_only() && (r.solo || E.specpilot) &&
         (r.pos < boundary || (r.pos == boundary && rem > 0 && vision_bulk_need(r) > r.pos))) {
-        const TapSpec ts = E.drafter->taps();
-        if (ts.ctx_window > 1 && ts.tap_row_floats > 0) {
-            const int64_t cap_win = r.solo ? (ts.ctx_window - 1) : std::min<int64_t>(ts.ctx_window - 1, 512);
-            const int64_t first = std::max<int64_t>(0, r.prompt_tokens - cap_win);
-            const size_t bytes = (size_t) (r.prompt_tokens - first) * (size_t) ts.tap_row_floats * sizeof(float);
-            if (bytes <= (size_t) 100 * 1024 * 1024 &&
-                cudaHostAlloc((void**) &cap.host, bytes, cudaHostAllocDefault) == cudaSuccess) {
-                cap.first_pos = first;
-                cap.n_rows = r.prompt_tokens - first;
-                cap_on = true;
-                r.df_host_taps = cap.host;
-                r.df_taps_first = first;
+        if (r.df_host_taps) {
+            // v0.4.0 M13-A Lane 2: reuse the pinned tap buffer an earlier slice of this turn allocated.
+            cap.host = (float*) r.df_host_taps;
+            cap.first_pos = r.df_taps_first;
+            cap.n_rows = r.prompt_tokens - r.df_taps_first;
+            cap_on = true;
+        } else {
+            const TapSpec ts = E.drafter->taps();
+            if (ts.ctx_window > 1 && ts.tap_row_floats > 0) {
+                const int64_t cap_win = r.solo ? (ts.ctx_window - 1) : std::min<int64_t>(ts.ctx_window - 1, 512);
+                const int64_t first = std::max<int64_t>(0, r.prompt_tokens - cap_win);
+                const size_t bytes = (size_t) (r.prompt_tokens - first) * (size_t) ts.tap_row_floats * sizeof(float);
+                if (bytes <= (size_t) 100 * 1024 * 1024) {
+                    cap_first = first;
+                    cap_bytes = bytes;
+                    want_cap = true;
+                    if (!il_slice &&
+                        cudaHostAlloc((void**) &cap.host, bytes, cudaHostAllocDefault) == cudaSuccess) {
+                        cap.first_pos = first;
+                        cap.n_rows = r.prompt_tokens - first;
+                        cap_on = true;
+                        r.df_host_taps = cap.host;
+                        r.df_taps_first = first;
+                    }
+                }
             }
         }
     }
@@ -3985,6 +4195,16 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // The pass does not stop at the boundary, so the prompt's last cells ride the chunk that was running
         // anyway and the routed-expert stream happens once.  With tail == 0 this is the dc5b2a0e call exactly
         // (snap_at -1, no block).
+        // v0.4.0 M13-A Lane 2: in multi-slice mode allocate the pinned tap buffer lazily once a slice actually
+        // reaches cap_first, so early slices pay zero host-pinned RAM and never allocate twice.
+        if (!cap_on && want_cap && pos + take + tail > cap_first &&
+            cudaHostAlloc((void**) &cap.host, cap_bytes, cudaHostAllocDefault) == cudaSuccess) {
+            cap.first_pos = cap_first;
+            cap.n_rows = r.prompt_tokens - cap_first;
+            cap_on = true;
+            r.df_host_taps = cap.host;
+            r.df_taps_first = cap_first;
+        }
         if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take + tail, pos, E.ex.stream(), E.err,
                                  0, nullptr, nullptr, (take > 0 && tail > 0) ? take : -1, snap,
                                  cap_on ? &cap : nullptr,
@@ -4058,18 +4278,30 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         else
             std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens, pp_dt);
         std::fflush(stdout);
+        // v0.4.0 M13-A Lane 2: in interleave mode a bulk tick executes at most one chunk slice, then returns
+        // to the serve loop so fresh commands drain and the decode tenant gets the next tick.
+        if (il_slice) break;
     }
-    if (r.pos == boundary && r.pos > pr_pos0 && !r.keys.empty()) {
+    const bool bulk_done = !(r.pos < boundary || (r.pos == boundary && rem > 0 && vision_bulk_need(r) > r.pos));
+    if (il_slice) {
+        ++E.il_slices;
+        E.il_slice_rows += (r.pos - pr_pos0);
+    }
+    if (bulk_done && r.pos == boundary && r.pos > pr_pos0 && !r.keys.empty()) {
         ck_save(E, r, "bulk-end");
     }
     // §343 M4-2: the capture covered [first_pos, r.pos) - everything the pass actually ran.  The rows the
     // window path still owes (the unabsorbed tail, if any) arrive through the window feed rule instead.
-    if (cap_on && r.pos > cap.first_pos) {
-        r.df_taps_rows = r.pos - cap.first_pos;
-        r.df_taps_ready = true;
-    } else if (cap_on && r.df_host_taps) {
-        cudaFreeHost(r.df_host_taps);
-        r.df_host_taps = nullptr;
+    // v0.4.0 M13-A Lane 2: mark the capture ready (or free an empty one) only when the final bulk slice
+    // finishes; intermediate slices retain r.df_host_taps for reuse, and end_slot frees it on cancel/error.
+    if (bulk_done) {
+        if (cap_on && r.pos > cap.first_pos) {
+            r.df_taps_rows = r.pos - cap.first_pos;
+            r.df_taps_ready = true;
+        } else if (cap_on && r.df_host_taps) {
+            cudaFreeHost(r.df_host_taps);
+            r.df_host_taps = nullptr;
+        }
     }
     if (pd) {
         r.pr_bulk = true;
@@ -4080,7 +4312,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // v0.3.5 Lane 2 (V2-5): the pass left this stream's rotary advance on the hook's stream context; the drafter
     // stages its rows with a copy of it that begin_turn / invalidate zeroed.  Sync it before the first draft round
     // feeds the prompt's taps (df_draft below), so the tap rows the bulk pass captured land at the mtmd positions.
-    sync_drafter_mrope(E, r);
+    if (bulk_done) sync_drafter_mrope(E, r);
     return true;
 }
 
@@ -4331,7 +4563,7 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
     return true;
 }
 
-bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
+bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_tok = 0) {
     const int64_t pt = E.geo.page_tokens;
     // v0.3.5 Lane 2 (V2-4): a coalesced pass never reads a segment's final partial page - coalesce_plan packs
     // each segment's rows up to its page boundary and the tail cells always ride the window path - so a
@@ -4390,7 +4622,9 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     if (announce) for (Slot* r : pend) if (!r->co_hold) { reader_slot = r; break; }
     // ---- one open for the wave.  The width is asked for the whole pending total; the 12 GB fit retry
     // inside bulk_open may grant less, and the packing below adapts to the granted width.
-    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, total_need));
+    const bool il_slice = (slice_cap_tok > 0);
+    const int64_t eff_chunk = il_slice ? std::min<int64_t>(E.o.prefill_chunk, slice_cap_tok) : E.o.prefill_chunk;
+    int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, total_need));
     ck_drain_res(E, "co-bulk-open");
     // §347 M3-1 round 6 (ruling msg_ab48fcdd24b9): pay for the wave's KV pages BEFORE bulk_open
     // borrows the tier's tail.  The shipped path pays at admission (§336-A); the coalesce wave is
@@ -4473,7 +4707,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             for (Slot* r : pend) r->co_staged = false;   // the shipped per-slot path picks them up next pass
             return true;   // non-fatal: staged slots wait for the stale guard, plain slots ride run_window
         }
-    const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+    const int64_t max_chunk = (std::min<int64_t>(eff_chunk, E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
         std::fprintf(stderr, "hydragen serve coalesce: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
@@ -4513,21 +4747,21 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             const double pr_l0 = pd ? now_ms() : 0.0;
             if (!co_chunk(E, one, c.take, reader_slot)) return false;
             if (pd) L->pr_chunks += now_ms() - pr_l0;
+            if (il_slice) break;   // one co_chunk slice per interleave bulk tick
         }
-        if (L->pos == lend && !L->keys.empty()) {
+        if (((il_slice && L->pos <= lend) || L->pos == lend) && !L->keys.empty()) {
             ck_save(E, *L, "co-dedup");   // the state at the shared boundary, filed under the deepest page key
             for (Slot* f : pend) {
                 if (f == L || f->lora_id != L->lora_id) continue;
+                const int64_t f_pos0 = f->pos;
                 if (f->pos == 0 && f->keys.empty() && f->cur.empty() && ck_adopt(E, *f) && push_tables(E, *f)) {
                     // v0.3.5 Lane 2 (V2-6): a follower whose adopt matched the leader's pages - digest cells included,
                     // so a picture that differs adopted the text in front of it and nothing more - starts behind that
                     // picture with nothing carrying its advance: pure VRAM adoption stages no state load, and
                     // begin_turn below (or the first draft round) would stage the follower's own rows at cell indices.
                     arm_vision_mrope(E, *f);
-                    if (f->pos >= pl.dedup_prefix) {
-                        ++E.co_adopted_full;
-                        E.co_dedup_tokens += f->pos;
-                    }
+                    if (f->pos >= pl.dedup_prefix) ++E.co_adopted_full;
+                    if (f->pos > f_pos0) E.co_dedup_tokens += f->pos - f_pos0;
                 }
             }
         }
@@ -4535,6 +4769,19 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     };
     for (int rounds = 0; plan.dedup_prefix > 0 && !plan.leader_prefix.empty(); ++rounds) {
         if (!run_phase1(plan)) return false;
+        if (il_slice) {
+            for (Slot* r : pend) {
+                const int64_t b = ((r->prompt_tokens - 1) / pt) * pt;
+                if ((r->co_hold || r->co_staged) && !r->co_bcok && r->pos == b && !r->keys.empty()) {
+                    r->co_bcok = true;
+                    std::printf("BCOK %d %lld\n", r->id, (long long) r->pos);
+                    std::fflush(stdout);
+                }
+                if (r->pos >= b) r->co_staged = false;
+            }
+            ++E.il_slices;
+            return true;
+        }
         if (rounds >= 64) {   // cannot happen: every round advances a pos by >= pt against a bounded prompt
             std::fprintf(stderr, "ERR coalesce: phase-1 rounds exceeded the bound\n");
             std::fflush(stderr);
@@ -4567,6 +4814,11 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             E.co_segs += (int64_t) chunk.size();
             for (int64_t t : c.take) E.co_rows += t;
         }
+        if (il_slice) {
+            ++E.il_slices;
+            for (int64_t t : c.take) E.il_slice_rows += t;
+            break;   // one co_chunk slice per interleave bulk tick
+        }
     }
     // ---- BCOK: a staged slot whose prompt is read to its page boundary holds a waiting prompt.
     for (Slot* r : pend) {
@@ -4577,7 +4829,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             std::fflush(stdout);
         }
         // This wave WAS this prompt's read; a later turn on the same slot rides the shipped path.
-        r->co_staged = false;
+        if (!il_slice || r->pos >= b) r->co_staged = false;
     }
     return true;
 }
@@ -4934,8 +5186,13 @@ int run_spec_window_multi(Engine& E) {
     std::vector<Slot*> act;
     // §347 M3-1: a co_hold slot owes no rows to any window until its BGEN adopts; it never rides a spec window.
     // §347 round 4: a deferred slot (finishing-peer guard) likewise owes no rows until the peers land.
+    // v0.4.0 M13-A Lane 2: a slot that just yielded an interleave slice owes no rows either - its next rows are the
+    // next bulk slice, and letting it into a drafted window would put a mid-prompt stream inside a plan built for
+    // pure decoding (the pure_decode bar below is what keeps that invariant shipped; this guard keeps it true while
+    // the lever is on).
     for (auto& r : E.slots)
-        if (r.active && !r.co_hold && !co_deferred(E, r) && r.pos < (int64_t) r.toks.size()) act.push_back(&r);
+        if (r.active && !r.co_hold && !r.bulk_yielded && !co_deferred(E, r) && r.pos < (int64_t) r.toks.size())
+            act.push_back(&r);
     const int C = (int) act.size();
     if (C < 2 || C > 4) return 0;
     if (!E.drafter || !E.spec_sched) return 0;
@@ -5434,6 +5691,7 @@ void pp_refresh_b(Engine& E) {
 }
 
 bool run_window(Engine& E) {
+    reap_basin_spills(E, false);
     // §v0.3.3 Stage A 3a-a (Architect ruling msg_735b365181ef): the SpecPilot / 2-lane ping-pong
     // concurrency-band split.  SpecPilot plans the band C = 1..sp_max_c; the ping-pong lane owns the
     // band above it.  sp_max_c is derived from the ping-pong threshold - pp_min_t - 1, capped at the
@@ -5450,11 +5708,16 @@ bool run_window(Engine& E) {
     // §343 M4-2: C1 engage / C4 safe fallback, before any row is built.  A pure single-slot decode window
     // drafts; every other window shape runs the standard path, and the first such window after a drafted
     // run drops the ring epoch once so the next C1 turn starts clean (M4-3 moves the multi-stream rings).
+    // v0.4.0 M13-A Lane 2 (Catch 1): the bulk_yielded term is what keeps this law alive under interleaving.  A
+    // slot sitting mid-prompt flips pure_decode false, and with it the C = 1 engage below, the C = 2..sp_max_c
+    // multi engage, and the drafter's ring state - so a 16k-token prompt sliced across a dozen ticks would cost
+    // every decoding stream its drafting for the whole prompt.  A yielded slot is mid-prompt BY THE TIME-SHARE
+    // LAW (its next cells belong to the next bulk slice), so it is not a stream this window is deciding for.
     if (E.draft_on) {
         int n_act = 0, only = -1;
         bool pure_decode = true;
         for (auto& r : E.slots)
-            if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size()) {
+            if (r.active && !r.co_hold && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) {
                 ++n_act; only = r.id;
                 if (r.pos < r.prompt_tokens) pure_decode = false;
             }
@@ -5574,11 +5837,16 @@ bool run_window(Engine& E) {
     std::vector<StepRow> srows;
     int n_feeding = 0;
     // §347 M3-1: a co_hold slot is mid-prompt but owes no rows to any window until its BGEN lands.
-    for (const auto& r : E.slots) if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size()) ++n_feeding;
+    // v0.4.0 M13-A Lane 2: a bulk_yielded slot is mid-prompt for the same reason - it is paused at a page boundary
+    // by the interleave law and its next cells are the next bulk slice's, not this window's.  Both terms are false
+    // on every shipped slot, so the counts are the shipped counts with the lever off.
+    for (const auto& r : E.slots)
+        if (r.active && !r.co_hold && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) ++n_feeding;
     // §331d: record the width of the window on every stream riding it, so a request's wave bucket is a fact about
     // the windows it actually shared rather than an assumption about which bench wave sent it.
     for (auto& r : E.slots)
-        if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size() && r.conc_max < (int64_t) n_feeding)
+        if (r.active && !r.co_hold && !r.bulk_yielded && r.pos < (int64_t) r.toks.size() &&
+            r.conc_max < (int64_t) n_feeding)
             r.conc_max = (int64_t) n_feeding;
     // UnifiedScheduler fairness: the row budget is the window's, not the first stream's.  A stream claims at
     // most floor(kWindowMaxT / feeding_streams) prompt cells, so four streams take four cells each and a lone
@@ -5594,7 +5862,7 @@ bool run_window(Engine& E) {
     int64_t n_prefill = 0, n_decode = 0;
     if (sched_prefill_share())
         for (const auto& r : E.slots) {
-            if (!r.active || r.co_hold) continue;
+            if (!r.active || r.co_hold || r.bulk_yielded) continue;   // a yielded slot owes no row: charge it for none
             if (r.pos < r.prompt_tokens) ++n_prefill;
             else if (r.pos < (int64_t) r.toks.size()) ++n_decode;
         }
@@ -5602,7 +5870,8 @@ bool run_window(Engine& E) {
         ? std::max<int64_t>(1, ((int64_t) strata::kernels::kWindowMaxT - n_decode) / std::max<int64_t>(1, n_prefill))
         : std::max<int64_t>(1, (int64_t) strata::kernels::kWindowMaxT / std::max(1, n_feeding));
     for (auto& r : E.slots) {
-        if (!r.active || r.co_hold || co_deferred(E, r) || r.pos >= (int64_t) r.toks.size()) continue;
+        if (!r.active || r.co_hold || r.bulk_yielded || co_deferred(E, r) || r.pos >= (int64_t) r.toks.size())
+            continue;
         const int64_t pos = r.pos;
         // A stream inside its prompt rides several rows of this window.  The composition's row law is 'each
         // row is that stream's next cell' and begin_window advances pos_next per row, so these rows are
@@ -5759,8 +6028,11 @@ bool run_window(Engine& E) {
             if (w.pos < E.slots[(size_t) w.stream_id].prompt_tokens) { all_decode = false; break; }
         if (all_decode) {
             int n_cls = 0;
+            // v0.4.0 M13-A Lane 2: the plan is priced by the streams this window actually ran rows for.  A slot
+            // that yielded an interleave slice is active but rode nothing, so counting it would tell the scheduler
+            // a wider band than the window had.  Off lever: the term is false on every slot.
             for (const auto& r : E.slots)
-                if (r.active && r.pos < (int64_t) r.toks.size()) ++n_cls;
+                if (r.active && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) ++n_cls;
             E.spec_sched->note_window(n_cls, (int) wrows.size(), st.ms_window);
             sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
         }
@@ -6399,6 +6671,26 @@ int main(int argc, char** argv) {
         // `false` exactly as before.
         if (!E.basin.open(E.geo, bhost_bytes, E.err, E.basin_dedup || basin_ckpt_on()))
             { std::fprintf(stderr, "ERR basinkv open: %s\n", E.err.c_str()); return 3; }
+        // v0.4.0 M13-C Lane 2: optional least-priority non-blocking stream for deferred BasinKV D2H spills.
+        // Default OFF; off, no stream or event is allocated and basin_spill stays synchronous.
+        E.basin_async_spill = hg_env_bool("HG_BASINKV_ASYNC_SPILL", false);
+        if (E.basin_on && E.basin_async_spill) {
+            int least_prio = 0, greatest_prio = 0;
+            if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess) {
+                (void) greatest_prio;
+                if (cudaStreamCreateWithPriority(&E.basin_spill_stream_, cudaStreamNonBlocking, least_prio) !=
+                    cudaSuccess) {
+                    cudaGetLastError();
+                    E.basin_spill_stream_ = nullptr;
+                    E.basin_async_spill = false;
+                    std::fprintf(stderr, "hydragen serve basinkv: async spill stream create failed; staying sync\n");
+                }
+            } else {
+                cudaGetLastError();
+                E.basin_async_spill = false;
+                std::fprintf(stderr, "hydragen serve basinkv: stream priority query failed; staying sync\n");
+            }
+        }
         std::fprintf(stderr, "hydragen serve basinkv arm: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
                              "host_slots=%lld slot_mib=%.3f mode=%s\n",
                      (int) E.basin_on, (long long) (bhost_bytes >> 20),
@@ -6653,6 +6945,11 @@ int main(int argc, char** argv) {
     // probe certified.
     E.pingpong = hg_pingpong_on();
     E.pp_min_t = (int) std::max<int64_t>(2, hg_pingpong_min_t());
+    // v0.4.0 M13-A Lane 2: QaSplit interleave levers (all default OFF / shipped defaults).  Read once at boot
+    // into Engine state so the main loop never queries the environment on the decode side of a window.
+    E.il_on = hg_env_bool("HG_PREFILL_INTERLEAVE", false);
+    E.il_smin = hg_env_f64("HG_QASPLIT_SMIN", 0.25);
+    E.il_slice_tokens = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 1536);
     if (E.pingpong) {
         CompositionHook::Config bc = hc;
         bc.shared_pool = E.hook.expert_pool();
@@ -6668,6 +6965,10 @@ int main(int argc, char** argv) {
         auto fail_pp = [&]() {
             if (E.state_io_on) { E.state_io.close(); E.state_io_on = false; }
             if (E.hook_b_open) { E.hook_b.close(); E.hook_b_open = false; }
+            reap_basin_spills(E, true);
+            for (cudaEvent_t ev : E.basin_ev_free_) cudaEventDestroy(ev);
+            E.basin_ev_free_.clear();
+            if (E.basin_spill_stream_) { cudaStreamDestroy(E.basin_spill_stream_); E.basin_spill_stream_ = nullptr; }
             E.ex.close(); E.hook.close();
             if (E.lora_on) { E.lora.close(); E.lora_on = false; }
             if (E.basin_on) { E.basin.close(); E.basin_on = false; }
@@ -6911,6 +7212,11 @@ int main(int argc, char** argv) {
     E.last_live_census_ms = last_beat;
 
     while (!g_stop_run) {
+        // v0.4.0 M13-A Lane 2: the interleave yield mark describes one pass (see Slot::bulk_yielded).  A slot that
+        // yielded its slice gets its next slice from the bulk branch of the next pass, and in between it is an
+        // ordinary active slot again - so the mark can never outlive the tick it describes, and a slot can never be
+        // silently skipped twice.  Off lever: nothing has ever set the flag, so this is a load per slot.
+        for (auto& r : E.slots) if (r.bulk_yielded) r.bulk_yielded = false;
         // Is anything decoding?  This decides whether the loop may idle at all.
         bool any = false;
         for (auto& r : E.slots) if (r.active) { any = true; break; }
@@ -6952,6 +7258,8 @@ int main(int argc, char** argv) {
             }
             continue;
         }
+        bool il_did_decode = false;
+        double il_win_t0 = 0.0;
         if (E.o.prefill_chunk > 256) {
             bool did_bulk = false;
             bool bulk_err = false;
@@ -6970,8 +7278,40 @@ int main(int argc, char** argv) {
                     if (r.co_hold || r.co_staged) any_co = true;
                 }
             }
-            const double f3_bulk_t0 = pend.empty() ? 0.0 : now_ms();
-            if (any_co || (co_defer_on() && pend.size() >= 2)) {
+            // v0.4.0 M13-A Lane 2: QaSplit interleave gate (HG_PREFILL_INTERLEAVE, default OFF).  When armed and
+            // at least one non-held active slot is already decoding, sort pending bulk slots ascending by remaining
+            // prompt tokens (SRPT, tie-break by slot id) and consult v2_qasplit_should_decode.  With E.il_on false
+            // nothing below runs and the shipped bulk branch executes verbatim.
+            int64_t il_slice_cap = 0;
+            bool il_yield_to_decode = false;
+            if (E.il_on && !pend.empty()) {
+                int n_active_decoders = 0;
+                for (const auto& s : E.slots)
+                    if (s.active && !s.co_hold && s.pos >= s.prompt_tokens && s.pos < (int64_t) s.toks.size())
+                        ++n_active_decoders;
+                if (n_active_decoders > 0) {
+                    std::sort(pend.begin(), pend.end(), [](const Slot* a, const Slot* b) {
+                        const int64_t ra = a->prompt_tokens - a->pos;
+                        const int64_t rb = b->prompt_tokens - b->pos;
+                        return ra != rb ? ra < rb : a->id < b->id;
+                    });
+                    if (v2_qasplit_should_decode(n_active_decoders, (int) pend.size(),
+                                                 E.il_ewma_dec_ms, E.il_ewma_pre_ms,
+                                                 E.il_smin, E.il_bulk_last)) {
+                        il_yield_to_decode = true;
+                        for (Slot* r : pend) r->bulk_yielded = true;
+                        ++E.il_decode_ticks;
+                        il_did_decode = true;
+                        il_win_t0 = now_ms();
+                    } else {
+                        il_slice_cap = v2_interleave_slice_tokens(
+                            E.o.prefill_chunk, E.il_slice_tokens, E.geo.page_tokens, n_active_decoders);
+                        ++E.il_bulk_ticks;
+                    }
+                }
+            }
+            const double f3_bulk_t0 = (pend.empty() || il_yield_to_decode) ? 0.0 : now_ms();
+            if (!il_yield_to_decode && (any_co || (co_defer_on() && pend.size() >= 2))) {
                 // §347 round 5 (A3, ledger 7499feaf): with the defer guard on, >= 2 slots released together
                 // ride ONE shared wave even when none is BCO-staged - the wave predicate no longer depends
                 // on server.py emitting BCO lines (bco_cmds becomes report-only for round 5).
@@ -6993,28 +7333,32 @@ int main(int argc, char** argv) {
                 if (!wave_pend.empty()) {
                     did_bulk = true;
                     if (prime_diag()) for (Slot* r : wave_pend) bulked.push_back(r->id);
-                    if (!run_coalesce_wave(E, wave_pend)) {
+                    if (!run_coalesce_wave(E, wave_pend, il_slice_cap)) {
                         for (Slot* r : wave_pend)
                             if (r->active) end_slot(E, *r, "error", !r->co_hold);
                         bulk_err = true;
                     }
                 }
-                for (Slot* r : solo_bulk_pend) {
-                    did_bulk = true;
-                    if (prime_diag()) bulked.push_back(r->id);
-                    if (!run_bulk_prefill_slot(E, *r)) {
-                        end_slot(E, *r, "error");
-                        bulk_err = true;
+                if (!(il_slice_cap > 0 && did_bulk)) {
+                    for (Slot* r : solo_bulk_pend) {
+                        did_bulk = true;
+                        if (prime_diag()) bulked.push_back(r->id);
+                        if (!run_bulk_prefill_slot(E, *r, il_slice_cap)) {
+                            end_slot(E, *r, "error");
+                            bulk_err = true;
+                        }
+                        if (il_slice_cap > 0) break;   // one slice per interleave bulk tick
                     }
                 }
-            } else {
+            } else if (!il_yield_to_decode) {
                 for (Slot* r : pend) {
                     did_bulk = true;
                     if (prime_diag()) bulked.push_back(r->id);
-                    if (!run_bulk_prefill_slot(E, *r)) {
+                    if (!run_bulk_prefill_slot(E, *r, il_slice_cap)) {
                         end_slot(E, *r, "error");
                         bulk_err = true;
                     }
+                    if (il_slice_cap > 0) break;   // one slice of the front SRPT slot per interleave bulk tick
                 }
             }
             if (did_bulk) {
@@ -7054,6 +7398,13 @@ int main(int argc, char** argv) {
                     for (auto& s_r : E.slots)
                         if (s_r.active && s_r.admission_done) s_r.bulk_pause_ms += f3_bulk_wall;
                 }
+                if (il_slice_cap > 0) {
+                    const double bw = f3_bulk_wall > 0.0 ? f3_bulk_wall : 0.0;
+                    E.il_ewma_pre_ms = E.il_ewma_pre_ms * 0.85 + bw;
+                    E.il_ewma_dec_ms *= 0.85;
+                    E.il_bulk_last = true;
+                    E.il_slice_ms_sum += bw;
+                }
                 E.live_census_dirty = true;
                 if (live_census_due(E)) emit_runtime_census(E);
             }
@@ -7061,7 +7412,7 @@ int main(int argc, char** argv) {
             // here - the shipped fall-through into run_window dripped prompt cells from the slots that were
             // NOT in this pass right after the wave, re-staggering the peers the defer guard exists to
             // align.  Gated on co_defer_on(): with coalesce off this is the shipped `if (bulk_err)`.
-            if (bulk_err || (did_bulk && co_defer_on())) continue;
+            if (bulk_err || (did_bulk && (co_defer_on() || il_slice_cap > 0))) continue;
         }
         // §336-A amendment: enter every decode window with >= 512 MiB card free, so iq_embed_rows and the
         // T=4 decode scratch can never OOM.  The guard waits for the device before it shrinks, and it is a
@@ -7075,6 +7426,13 @@ int main(int argc, char** argv) {
         if (!run_window(E)) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
             continue;
+        }
+        if (il_did_decode) {
+            const double dw = std::max(0.0, now_ms() - il_win_t0);
+            E.il_ewma_dec_ms = E.il_ewma_dec_ms * 0.85 + dw;
+            E.il_ewma_pre_ms *= 0.85;
+            E.il_bulk_last = false;
+            E.il_decode_ms_sum += dw;
         }
         E.live_census_dirty = true;
         if (live_census_due(E)) emit_runtime_census(E);
@@ -7095,6 +7453,7 @@ int main(int argc, char** argv) {
     // E.kv.close() (every SpillJob holds a PagedKvPool* and a temporary claim until it lands).
     E.state_io.close();
     state_io_reap(E);       // §358 (c): anything the drained worker retired after the close reap lands here
+    reap_basin_spills(E, true);   // v0.4.0 M13-C: retire pending async spills before basin/kv close
     // §353 M2-B BasinKV: every slot's host slots went back in end_slot; close() frees the pinned block and
     // reports whatever a stream was still holding (the census's leaks term, a gate clause that must read 0).
     E.basin.close();
@@ -7311,6 +7670,16 @@ int main(int argc, char** argv) {
                          (long long) E.ck_load_ms,
                          E.ck_load_n ? E.ck_load_ms / (double) E.ck_load_n : 0.0);
     }
+    if (E.il_on) {
+        std::fprintf(stderr, "hydragen serve interleave: on=1 smin=%.3f slice_tok=%lld "
+                             "decode_ticks=%lld bulk_ticks=%lld slices=%lld slice_rows=%lld "
+                             "ewma_dec_ms=%.2f ewma_pre_ms=%.2f slice_ms_sum=%.1f decode_ms_sum=%.1f\n",
+                     E.il_smin, (long long) E.il_slice_tokens,
+                     (long long) E.il_decode_ticks, (long long) E.il_bulk_ticks,
+                     (long long) E.il_slices, (long long) E.il_slice_rows,
+                     E.il_ewma_dec_ms, E.il_ewma_pre_ms, E.il_slice_ms_sum, E.il_decode_ms_sum);
+        std::fflush(stderr);
+    }
     const auto& bs = E.hook.bulk_stats();
     if (bs.chunks > 0) {
         std::fprintf(stderr, "hydragen serve bulk: chunks %lld rows %lld wall %.1f ms (%.1f tok/s) entries %lld ring %lld "
@@ -7342,6 +7711,9 @@ int main(int argc, char** argv) {
     if (E.pp_ev_join_b_)  cudaEventDestroy(E.pp_ev_join_b_);
     if (E.pp_ev_fetch_b_) cudaEventDestroy(E.pp_ev_fetch_b_);
     if (E.pp_ev_b_done_)  cudaEventDestroy(E.pp_ev_b_done_);
+    for (cudaEvent_t ev : E.basin_ev_free_) cudaEventDestroy(ev);
+    E.basin_ev_free_.clear();
+    if (E.basin_spill_stream_) { cudaStreamDestroy(E.basin_spill_stream_); E.basin_spill_stream_ = nullptr; }
     step("executor");   E.ex.close();
     step("hook");       E.hook.close();
     step("lora");       E.lora.close();
