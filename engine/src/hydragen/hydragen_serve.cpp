@@ -756,6 +756,29 @@ static int64_t vision_bulk_need(const Slot& r) {
     return end;
 }
 
+// v0.4.0 M13-C Lane 2: one deferred BasinKV spill batch waiting on its spill-stream completion event.
+// Every VRAM page stays live and pinned in the radix until ev_done completes, and keyed host slots are
+// published only after ev_done completes (PUBLISH-AFTER-COPY).  ev_src/ev_src0 ride with the batch so
+// they are recycled only once ev_done guarantees the spill stream has consumed them.
+struct PendingBasinSpill {
+    struct KeyedPub {
+        uint64_t key = 0;
+        long long h = -1;
+        uint64_t gen = 0;
+    };
+    struct VramRel {
+        PageId page = kNoPage;
+        int q = 0;
+        uint64_t key = 0;
+    };
+    cudaEvent_t ev_done = nullptr;
+    cudaEvent_t ev_src = nullptr;
+    cudaEvent_t ev_src0 = nullptr;
+    std::vector<KeyedPub> pubs;
+    std::vector<VramRel> rels;
+    int64_t moved = 0;
+};
+
 struct Engine {
     Options o;
     std::string err;
@@ -920,6 +943,13 @@ struct Engine {
     int64_t basin_pool_kv_mib = 0;          // §380: whole-pool high-water at the same points (disclosure only)
     int64_t basin_pre_kv_mib = 0;           // the all-in-VRAM counterfactual at the same points (disclosure only)
     int64_t basin_copy_fail = 0;            // must stay 0; a spill that fails is disclosed, not hidden
+    // v0.4.0 M13-C Lane 2: event-gated deferred BasinKV spill reap (HG_BASINKV_ASYNC_SPILL, default OFF).
+    // Off, basin_spill_stream_ stays null, pending_basin_spills stays empty, and basin_spill executes the
+    // shipped synchronous copy/publish/release path untouched.
+    bool basin_async_spill = false;
+    cudaStream_t basin_spill_stream_ = nullptr;
+    std::vector<cudaEvent_t> basin_ev_free_;
+    std::deque<PendingBasinSpill> pending_basin_spills;
     // §336-A bug 2: the next request id to hand out at admission (0 is reserved for "no request").  Checkpoint
     // ownership keyed by this id instead of the slot id is what stops ck_trim from wiping a slot's fresh
     // checkpoint because an OLD conversation that happened to run on the same slot sat at the LRU front.
@@ -1169,10 +1199,72 @@ int64_t basin_active_kv_mib(Engine& E) {
     return (int64_t) ((double) pages * (double) E.geo.page_bytes / (1024.0 * 1024.0));
 }
 
+cudaEvent_t basin_take_event(Engine& E) {
+    if (!E.basin_ev_free_.empty()) {
+        cudaEvent_t ev = E.basin_ev_free_.back();
+        E.basin_ev_free_.pop_back();
+        return ev;
+    }
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    return ev;
+}
+
+void basin_recycle_event(Engine& E, cudaEvent_t ev) {
+    if (ev) E.basin_ev_free_.push_back(ev);
+}
+
+// v0.4.0 M13-C Lane 2: drain completed async BasinKV spill batches (all of them when wait=true).  With
+// HG_BASINKV_ASYNC_SPILL off pending_basin_spills is always empty and this returns immediately with zero CUDA
+// calls.  Reproduces the exact publish_key -> radix.release -> radix.prune -> evict_cached -> release_free
+// chain from the synchronous basin_spill path.
+int64_t reap_basin_spills(Engine& E, bool wait) {
+    if (E.pending_basin_spills.empty()) return 0;
+    int64_t total_moved = 0;
+    while (!E.pending_basin_spills.empty()) {
+        PendingBasinSpill& b = E.pending_basin_spills.front();
+        if (b.ev_done) {
+            if (wait) {
+                cudaEventSynchronize(b.ev_done);
+            } else {
+                const cudaError_t q = cudaEventQuery(b.ev_done);
+                if (q == cudaErrorNotReady) break;
+                if (q != cudaSuccess) cudaGetLastError();
+            }
+        }
+        // PUBLISH-AFTER-COPY: bind keys only after the D2H copies completed on the spill stream.
+        for (const auto& pub : b.pubs) E.basin.publish_key(pub.key, pub.h, pub.gen);
+        // The VRAM half goes back through the radix, never bare (§358(b) law).
+        for (const auto& rel : b.rels) E.radix.release(E.kv, rel.q, rel.key, rel.page);
+        if (b.moved > 0) {
+            E.radix.prune(E.kv);
+            E.kv.evict_cached(b.moved * E.n_qsa);
+            E.pool.release_free(b.moved * E.n_qsa * E.geo.page_bytes);
+            total_moved += b.moved;
+        }
+        basin_recycle_event(E, b.ev_done);
+        basin_recycle_event(E, b.ev_src);
+        basin_recycle_event(E, b.ev_src0);
+        E.pending_basin_spills.pop_front();
+    }
+    if (total_moved > 0) {
+        const int64_t post = basin_active_kv_mib(E);
+        if (post > E.basin_peak_vram_mib) E.basin_peak_vram_mib = post;
+        const int64_t pool = basin_kv_mib(E);
+        if (pool > E.basin_pool_kv_mib) E.basin_pool_kv_mib = pool;
+        E.live_census_dirty = true;
+    }
+    return total_moved;
+}
+
 // Spill this slot's oldest sealed pages.  Returns the number of logical pages moved; 0 means nothing moved and
 // the slot's tables are untouched.  A full arena is not an error: what already spilled stands, the rest stays
 // in VRAM, and the census says so.
 int64_t basin_spill(Engine& E, Slot& r) {
+    reap_basin_spills(E, false);
     if (!E.basin_on || !E.basin.on()) return 0;
     const int64_t pt = E.geo.page_tokens;
     const int64_t n_logical = (int64_t) r.sealed.size() / E.n_qsa;
@@ -1191,6 +1283,22 @@ int64_t basin_spill(Engine& E, Slot& r) {
     const int64_t hot = std::max<int64_t>(1, E.basin_hot_tokens / pt);
     const bool first = r.basin_spilled == 0;
     int64_t moved = 0;
+    bool async_mode = E.basin_async_spill && E.basin_spill_stream_ != nullptr;
+    const bool decode_prio = async_mode ? E.ex.decode_prio_active() : false;
+    PendingBasinSpill batch;
+    bool src_ordered = false;
+    if (async_mode) {
+        batch.ev_done = basin_take_event(E);
+        batch.ev_src = basin_take_event(E);
+        if (!decode_prio) batch.ev_src0 = basin_take_event(E);
+        if (!batch.ev_done || !batch.ev_src || (!decode_prio && !batch.ev_src0)) {
+            basin_recycle_event(E, batch.ev_done);
+            basin_recycle_event(E, batch.ev_src);
+            basin_recycle_event(E, batch.ev_src0);
+            batch.ev_done = batch.ev_src = batch.ev_src0 = nullptr;
+            async_mode = false;
+        }
+    }
     for (int64_t i = 0; i + hot < n_logical; ++i) {
         if (r.basin_host[(size_t) i] >= 0) continue;                       // already host-resident
         const PageId* pages = r.sealed.data() + (size_t) i * (size_t) E.n_qsa;
@@ -1228,15 +1336,35 @@ int64_t basin_spill(Engine& E, Slot& r) {
         }
         std::string cerr;
         if (!hit) {
-            if (!E.basin.copy_page_from_kv(E.kv, pages, h, (void*) E.ex.stream(), cerr)) {
-                E.basin.release(h);                       // unkeyed: straight back to the free list
-                ++E.basin_copy_fail;
-                std::fprintf(stderr, "v2 basinkv (§353): a page copy-out failed: %s\n", cerr.c_str());
-                break;
+            if (async_mode) {
+                if (!src_ordered) {
+                    // Source barrier: cover E.ex.stream() and stream 0 whenever decode graphs ride stream 0.
+                    cudaEventRecord(batch.ev_src, E.ex.stream());
+                    cudaStreamWaitEvent(E.basin_spill_stream_, batch.ev_src, 0);
+                    if (!decode_prio) {
+                        cudaEventRecord(batch.ev_src0, (cudaStream_t) 0);
+                        cudaStreamWaitEvent(E.basin_spill_stream_, batch.ev_src0, 0);
+                    }
+                    src_ordered = true;
+                }
+                if (!E.basin.copy_page_from_kv_async(E.kv, pages, h, (void*) E.basin_spill_stream_, cerr)) {
+                    E.basin.release(h);
+                    ++E.basin_copy_fail;
+                    std::fprintf(stderr, "v2 basinkv (m13-c): an async page copy-out failed: %s\n", cerr.c_str());
+                    break;
+                }
+                if (keyed) batch.pubs.push_back({r.keys[(size_t) i], h, gen});
+            } else {
+                if (!E.basin.copy_page_from_kv(E.kv, pages, h, (void*) E.ex.stream(), cerr)) {
+                    E.basin.release(h);                       // unkeyed: straight back to the free list
+                    ++E.basin_copy_fail;
+                    std::fprintf(stderr, "v2 basinkv (§353): a page copy-out failed: %s\n", cerr.c_str());
+                    break;
+                }
+                // PUBLISH-AFTER-COPY: the key binds only once the bytes are actually in the slot, so a failed
+                // copy can never hand a half-written page to the next stream that asks for this key.
+                if (keyed) E.basin.publish_key(r.keys[(size_t) i], h, gen);
             }
-            // PUBLISH-AFTER-COPY: the key binds only once the bytes are actually in the slot, so a failed
-            // copy can never hand a half-written page to the next stream that asks for this key.
-            if (keyed) E.basin.publish_key(r.keys[(size_t) i], h, gen);
         }
         r.basin_host[(size_t) i] = (int32_t) h;
         ++r.basin_spilled;
@@ -1246,12 +1374,38 @@ int64_t basin_spill(Engine& E, Slot& r) {
         for (int64_t q = 0; q < E.n_qsa; ++q) {
             const size_t ix = (size_t) i * (size_t) E.n_qsa + (size_t) q;
             if (r.sealed[ix] == kNoPage) continue;
-            E.radix.release(E.kv, (int) q, r.keys[(size_t) i], r.sealed[ix]);
+            if (async_mode) {
+                batch.rels.push_back({r.sealed[ix], (int) q, r.keys[(size_t) i]});
+            } else {
+                E.radix.release(E.kv, (int) q, r.keys[(size_t) i], r.sealed[ix]);
+            }
             r.sealed[ix] = kNoPage;                                        // push_tables reads the host slot
         }
     }
-    if (!moved) return 0;
+    if (!moved) {
+        if (async_mode && !src_ordered) {
+            basin_recycle_event(E, batch.ev_done);
+            basin_recycle_event(E, batch.ev_src);
+            basin_recycle_event(E, batch.ev_src0);
+        } else if (async_mode) {
+            cudaEventRecord(batch.ev_done, E.basin_spill_stream_);
+            E.pending_basin_spills.push_back(std::move(batch));
+        }
+        return 0;
+    }
     if (first) E.basin.note_stream_spilled();
+    if (async_mode) {
+        cudaEventRecord(batch.ev_done, E.basin_spill_stream_);
+        // Multi-stream ordering guard (mandatory): no compute stream may read a half-written host slot.
+        // (a) E.ex.stream(), (b) legacy stream 0 when decode_prio_active() is false, (c) ping-pong lane B.
+        cudaStreamWaitEvent(E.ex.stream(), batch.ev_done, 0);
+        if (!decode_prio) cudaStreamWaitEvent((cudaStream_t) 0, batch.ev_done, 0);
+        if (E.pp_stream_b_) cudaStreamWaitEvent(E.pp_stream_b_, batch.ev_done, 0);
+        batch.moved = moved;
+        E.pending_basin_spills.push_back(std::move(batch));
+        E.live_census_dirty = true;
+        return moved;
+    }
     E.radix.prune(E.kv);
     // Parked chunks buy the expert tier nothing (§334-B1b): unmap the refcount-0 KV groups the spill just
     // created and hand the chunks to the DRIVER, the same pair §336-B2's grow-back uses.
@@ -1395,6 +1549,7 @@ void ck_retire_block(Engine& E, char* blk, int64_t bytes, bool pinned) {
 // state_io_adopt and the close path.  Reaped blocks go through ck_retire_block, so the recycle list and its
 // census (state_free_blocks / state_blocks_freed) finally see the handed-off blocks (the 352 io-arm 0/0/0).
 void state_io_reap(Engine& E) {
+    reap_basin_spills(E, false);
     if (!E.state_io_on) return;
     std::vector<PageId> pages;
     std::vector<StateIOService::RetiredBlock> blocks;
@@ -1531,6 +1686,7 @@ void ck_drop(Engine& E, uint64_t key, bool spill) {
 
 // Staged KV-page pressure reclaim. Returns 1 if the stage reclaimed or shrank anything worth a retry, 0 otherwise.
 static int reclaim_kv_on_pressure(Engine& E, Slot* active_slot, int stage) {
+    const int64_t reaped_basin = reap_basin_spills(E, true);
     auto spill_prune_evict_release = [&]() -> int {
         const int64_t spilled = active_slot ? basin_spill(E, *active_slot) : 0;
         E.radix.prune(E.kv);
@@ -1544,7 +1700,7 @@ static int reclaim_kv_on_pressure(Engine& E, Slot* active_slot, int stage) {
         state_io_reap(E);
         const int64_t reaped = E.kv.slots_free_cached() - cached_before;
         const int nd = spill_prune_evict_release();
-        return (reaped > 0 || nd) ? 1 : 0;
+        return (reaped_basin > 0 || reaped > 0 || nd) ? 1 : 0;
     }
     if (stage == 2) {
         int did = 0;
@@ -3085,6 +3241,7 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     // above skipped their VRAM pages on purpose (the spill released them when it copied them out).  They go
     // back to the arena HERE, or the arena carries a stream's pages for the life of the process and the exit
     // census's leaks term says so.
+    if (r.basin_spilled > 0 && !E.pending_basin_spills.empty()) reap_basin_spills(E, true);
     for (int32_t h : r.basin_host) if (h >= 0) E.basin.release(h);
     r.basin_host.clear();
     r.basin_spilled = 0;
@@ -5534,6 +5691,7 @@ void pp_refresh_b(Engine& E) {
 }
 
 bool run_window(Engine& E) {
+    reap_basin_spills(E, false);
     // §v0.3.3 Stage A 3a-a (Architect ruling msg_735b365181ef): the SpecPilot / 2-lane ping-pong
     // concurrency-band split.  SpecPilot plans the band C = 1..sp_max_c; the ping-pong lane owns the
     // band above it.  sp_max_c is derived from the ping-pong threshold - pp_min_t - 1, capped at the
@@ -6513,6 +6671,26 @@ int main(int argc, char** argv) {
         // `false` exactly as before.
         if (!E.basin.open(E.geo, bhost_bytes, E.err, E.basin_dedup || basin_ckpt_on()))
             { std::fprintf(stderr, "ERR basinkv open: %s\n", E.err.c_str()); return 3; }
+        // v0.4.0 M13-C Lane 2: optional least-priority non-blocking stream for deferred BasinKV D2H spills.
+        // Default OFF; off, no stream or event is allocated and basin_spill stays synchronous.
+        E.basin_async_spill = hg_env_bool("HG_BASINKV_ASYNC_SPILL", false);
+        if (E.basin_on && E.basin_async_spill) {
+            int least_prio = 0, greatest_prio = 0;
+            if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess) {
+                (void) greatest_prio;
+                if (cudaStreamCreateWithPriority(&E.basin_spill_stream_, cudaStreamNonBlocking, least_prio) !=
+                    cudaSuccess) {
+                    cudaGetLastError();
+                    E.basin_spill_stream_ = nullptr;
+                    E.basin_async_spill = false;
+                    std::fprintf(stderr, "hydragen serve basinkv: async spill stream create failed; staying sync\n");
+                }
+            } else {
+                cudaGetLastError();
+                E.basin_async_spill = false;
+                std::fprintf(stderr, "hydragen serve basinkv: stream priority query failed; staying sync\n");
+            }
+        }
         std::fprintf(stderr, "hydragen serve basinkv arm: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
                              "host_slots=%lld slot_mib=%.3f mode=%s\n",
                      (int) E.basin_on, (long long) (bhost_bytes >> 20),
@@ -6787,6 +6965,10 @@ int main(int argc, char** argv) {
         auto fail_pp = [&]() {
             if (E.state_io_on) { E.state_io.close(); E.state_io_on = false; }
             if (E.hook_b_open) { E.hook_b.close(); E.hook_b_open = false; }
+            reap_basin_spills(E, true);
+            for (cudaEvent_t ev : E.basin_ev_free_) cudaEventDestroy(ev);
+            E.basin_ev_free_.clear();
+            if (E.basin_spill_stream_) { cudaStreamDestroy(E.basin_spill_stream_); E.basin_spill_stream_ = nullptr; }
             E.ex.close(); E.hook.close();
             if (E.lora_on) { E.lora.close(); E.lora_on = false; }
             if (E.basin_on) { E.basin.close(); E.basin_on = false; }
@@ -7271,6 +7453,7 @@ int main(int argc, char** argv) {
     // E.kv.close() (every SpillJob holds a PagedKvPool* and a temporary claim until it lands).
     E.state_io.close();
     state_io_reap(E);       // §358 (c): anything the drained worker retired after the close reap lands here
+    reap_basin_spills(E, true);   // v0.4.0 M13-C: retire pending async spills before basin/kv close
     // §353 M2-B BasinKV: every slot's host slots went back in end_slot; close() frees the pinned block and
     // reports whatever a stream was still holding (the census's leaks term, a gate clause that must read 0).
     E.basin.close();
@@ -7528,6 +7711,9 @@ int main(int argc, char** argv) {
     if (E.pp_ev_join_b_)  cudaEventDestroy(E.pp_ev_join_b_);
     if (E.pp_ev_fetch_b_) cudaEventDestroy(E.pp_ev_fetch_b_);
     if (E.pp_ev_b_done_)  cudaEventDestroy(E.pp_ev_b_done_);
+    for (cudaEvent_t ev : E.basin_ev_free_) cudaEventDestroy(ev);
+    E.basin_ev_free_.clear();
+    if (E.basin_spill_stream_) { cudaStreamDestroy(E.basin_spill_stream_); E.basin_spill_stream_ = nullptr; }
     step("executor");   E.ex.close();
     step("hook");       E.hook.close();
     step("lora");       E.lora.close();
