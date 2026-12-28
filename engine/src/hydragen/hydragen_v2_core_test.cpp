@@ -92,6 +92,11 @@ int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
 int64_t v2_pf_sm_reserve_cap_rows(int64_t chunk_rows, int sm_total, int sm_reserve, int n_decoders);  // v0.4.0 M13-B
+double v2_qasplit_target_share(int n_decoders, int n_prefillers, double s_min);                        // v0.4.0 M13-A
+bool v2_qasplit_should_decode(int n_decoders, int n_prefillers, double ewma_decode_ms, double ewma_prefill_ms,
+                              double s_min, bool just_ran_bulk);                                       // v0.4.0 M13-A
+int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_tokens, int64_t page_tokens,
+                                   int n_decoders);                                                   // v0.4.0 M13-A
 int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
 bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base,
                                int64_t& pre_last, bool& feed_dirty, std::vector<int32_t>& transcript);
@@ -4877,6 +4882,175 @@ static void test_m13_streams_and_basin() {
     }
     OK("copy_page_from_kv_async: byte-identical to the shipped copy, +1 page and +bpp bytes each, no "
        "double-count, the VRAM page stays mapped");
+}
+
+// v0.4.0 M13-A Lane 2: the QaSplit time-share law and the interleave slice width.  All three live in
+// bulk_prefill.cpp next to v2_pf_sm_reserve_cap_rows and are prototyped at the top of this TU, so every CHECK
+// below grades the arithmetic the serve loop's interleave gate actually runs rather than a copy of it.  Pure CPU
+// end to end - no device, no CUDA call, no environment read - which is what makes the arm runnable on a cardless
+// build while the serve side of the same law stays compile-pending.
+static void test_m13_qasplit_interleave() {
+    std::printf("[m13 qasplit_interleave]\n");
+    using hydragen::v2_qasplit_target_share;
+    using hydragen::v2_qasplit_should_decode;
+    using hydragen::v2_interleave_slice_tokens;
+    auto near = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
+
+    // (a) The target share, untouched postures first.  Nothing decoding owes the decode tenant 0 - and that is
+    //     the shipped posture, because with the lever OFF the serve loop never asks the question at all.
+    CHECK(v2_qasplit_target_share(0, 4, 0.25) == 0.0, "no decoder: share %f (want 0)",
+          v2_qasplit_target_share(0, 4, 0.25));
+    CHECK(v2_qasplit_target_share(-3, 4, 0.25) == 0.0, "a negative decoder count: share %f (want 0)",
+          v2_qasplit_target_share(-3, 4, 0.25));
+    CHECK(v2_qasplit_target_share(4, 0, 0.25) == 1.0, "no prefiller beside the decoders: share %f (want 1)",
+          v2_qasplit_target_share(4, 0, 0.25));
+    CHECK(v2_qasplit_target_share(4, -1, 0.25) == 1.0, "a negative prefiller count: share %f (want 1)",
+          v2_qasplit_target_share(4, -1, 0.25));
+
+    // (b) The count ratio, the s_min floor, and the two clamps.  Each expected figure is the arithmetic written
+    //     out: 4/(4+4) = 0.5; 1/(1+7) = 0.125, which HG_QASPLIT_SMIN=0.25 lifts to 0.25 and a floor of 0 leaves
+    //     at 0.125; 1/(1+99) = 0.01 clamps up to 0.05; 99/(99+1) = 0.99 clamps down to 0.95.
+    CHECK(near(v2_qasplit_target_share(4, 4, 0.25), 0.5), "4 dec / (4+4) = 0.5, got %f",
+          v2_qasplit_target_share(4, 4, 0.25));
+    CHECK(near(v2_qasplit_target_share(1, 3, 0.0), 0.25), "1/(1+3) = 0.25, got %f",
+          v2_qasplit_target_share(1, 3, 0.0));
+    CHECK(near(v2_qasplit_target_share(3, 1, 0.0), 0.75), "3/(3+1) = 0.75, got %f",
+          v2_qasplit_target_share(3, 1, 0.0));
+    CHECK(near(v2_qasplit_target_share(1, 7, 0.0), 0.125), "1/(1+7) = 0.125 with no floor, got %f",
+          v2_qasplit_target_share(1, 7, 0.0));
+    CHECK(near(v2_qasplit_target_share(1, 7, 0.25), 0.25), "the same 0.125 under s_min 0.25, got %f",
+          v2_qasplit_target_share(1, 7, 0.25));
+    CHECK(near(v2_qasplit_target_share(4, 4, -0.5), 0.5), "a negative s_min cannot lower the ratio, got %f",
+          v2_qasplit_target_share(4, 4, -0.5));
+    CHECK(near(v2_qasplit_target_share(1, 99, 0.0), 0.05), "0.01 clamps up to 0.05, got %f",
+          v2_qasplit_target_share(1, 99, 0.0));
+    CHECK(near(v2_qasplit_target_share(99, 1, 0.0), 0.95), "0.99 clamps down to 0.95, got %f",
+          v2_qasplit_target_share(99, 1, 0.0));
+    CHECK(near(v2_qasplit_target_share(1, 1, 0.99), 0.95), "an s_min over 0.95 is clamped, got %f",
+          v2_qasplit_target_share(1, 1, 0.99));
+    bool share_ok = true;
+    for (int dec = 1; dec <= 16; ++dec)
+        for (int pre = 1; pre <= 16; ++pre) {
+            const double sh = v2_qasplit_target_share(dec, pre, 0.25);
+            if (!(sh >= 0.05 && sh <= 0.95 && sh >= 0.25)) share_ok = false;   // floored and clamped, always
+        }
+    CHECK(share_ok, "every count 1..16 x 1..16 under s_min 0.25 yields a share in [0.05, 0.95] and >= 0.25");
+    OK("v2_qasplit_target_share: 0 with no decoder, 1 with no prefiller, the count ratio, the s_min floor, "
+       "the 0.05/0.95 clamps");
+
+    // (c) The tick decision, pinned on BOTH sides of the threshold.  1 decoder against 3 prefillers owes 0.25;
+    //     a measured 100 / (100 + 300) = 0.25 is NOT under 0.25, so the prefill tenant keeps the tick;
+    //     100 / (100 + 400) = 0.2 IS under it, so the decode tenant takes it; 100 / (100 + 200) = 0.333 is over
+    //     it, so it does not.
+    CHECK(!v2_qasplit_should_decode(1, 3, 100.0, 300.0, 0.25, false),
+          "a measured 0.25 against a 0.25 target must not decode");
+    CHECK(v2_qasplit_should_decode(1, 3, 100.0, 400.0, 0.25, false),
+          "a measured 0.2 against a 0.25 target must decode");
+    CHECK(!v2_qasplit_should_decode(1, 3, 100.0, 200.0, 0.25, false),
+          "a measured 0.333 against a 0.25 target must not decode");
+    // The lever itself, on both sides: the same 100/500 pair under s_min 0.25 decodes (0.167 < 0.25), under
+    // s_min 0 leaves the prefill tenant the tick (0.167 > 0.125).
+    CHECK(v2_qasplit_should_decode(1, 7, 100.0, 500.0, 0.25, false), "0.167 measured against a 0.25 target");
+    CHECK(!v2_qasplit_should_decode(1, 7, 100.0, 500.0, 0.0, false), "the same pair against a 0.125 target");
+    // The two degenerate postures, and the division hazard.
+    CHECK(!v2_qasplit_should_decode(0, 4, 100.0, 1.0, 0.25, false), "nobody decoding: no rows to run");
+    CHECK(v2_qasplit_should_decode(4, 0, 1.0, 100.0, 0.25, false), "nothing prefilling: the decoders have the device");
+    CHECK(v2_qasplit_should_decode(1, 3, 0.0, 0.0, 0.25, false), "an unmeasured engine decodes first");
+    CHECK(v2_qasplit_should_decode(1, 3, -5.0, -5.0, 0.25, false), "non-positive EWMA figures read as 0");
+    // The alternation guard: a slot that just handed the device to a bulk slice is owed the next tick no matter
+    // what the measurements say - here a decode tenant that has already had 1000 ms against the prefill's 1 ms.
+    CHECK(!v2_qasplit_should_decode(1, 3, 1000.0, 1.0, 0.25, false), "0.999 measured: the prefill tenant's tick");
+    CHECK(v2_qasplit_should_decode(1, 3, 1000.0, 1.0, 0.25, true), "just_ran_bulk forces the decode tick");
+    CHECK(!v2_qasplit_should_decode(0, 3, 1000.0, 1.0, 0.25, true), "and still cannot invent a decode row");
+    // The three monotonicities of the predicate over a grid: more decode time measured never makes the decode
+    // tenant MORE owed, more prefill time never makes it less owed, a higher floor never makes it less owed.
+    bool mono_ok = true;
+    for (int dec_ms = 0; dec_ms <= 2000; dec_ms += 50) {
+        for (int pre_ms = 1; pre_ms <= 2000; pre_ms += 50) {
+            const bool a = v2_qasplit_should_decode(2, 6, dec_ms, pre_ms, 0.25, false);
+            const bool b = v2_qasplit_should_decode(2, 6, dec_ms + 50, pre_ms, 0.25, false);
+            const bool c = v2_qasplit_should_decode(2, 6, dec_ms, pre_ms + 50, 0.25, false);
+            const bool d = v2_qasplit_should_decode(2, 6, dec_ms, pre_ms, 0.35, false);
+            if (!a && b) mono_ok = false;                 // decode time up: true -> false only
+            if (a && !c) mono_ok = false;                 // prefill time up: false -> true only
+            if (a && !d) mono_ok = false;                 // s_min up: false -> true only
+            if (!v2_qasplit_should_decode(2, 6, dec_ms, pre_ms, 0.25, true)) mono_ok = false;
+        }
+    }
+    CHECK(mono_ok, "monotone in all three inputs, and just_ran_bulk answers true everywhere a decode exists");
+    // The share the predicate compares against is the same figure v2_qasplit_target_share returns: the decision
+    // and the threshold are one law, not two arithmetic.  The replica below reproduces the helper's own
+    // denominator exactly, so a pair that lands ON the threshold (100 ms against 300 ms at 1 decoder / 3
+    // prefillers = 0.25 against a 0.25 target) is graded the same way in both places.
+    bool agree_ok = true;
+    for (int dec = 1; dec <= 8; ++dec)
+        for (int pre = 1; pre <= 8; ++pre)
+            for (int dec_ms = 0; dec_ms <= 800; dec_ms += 100)
+                for (int pre_ms = 0; pre_ms <= 800; pre_ms += 100) {
+                    const double want = v2_qasplit_target_share(dec, pre, 0.25);
+                    const double dd = (double) dec_ms, pp = (double) pre_ms;
+                    const double dn = (dd + pp) < 1e-3 ? 1e-3 : dd + pp;
+                    const bool got = v2_qasplit_should_decode(dec, pre, dec_ms, pre_ms, 0.25, false);
+                    if (got != ((dd / dn) < want)) agree_ok = false;
+                }
+    CHECK(agree_ok, "should_decode == (measured share < target_share) over 8x8 counts x 9x9 EWMA pairs");
+    OK("v2_qasplit_should_decode: both sides of the threshold, the s_min lever on both sides, the alternation "
+       "guard, monotone in all three inputs, one law with target_share");
+
+    // (d) The slice width.  7168 is the shipped chunk, 256 the page, 1536 the shipped HG_INTERLEAVE_CHUNK_TOKENS.
+    CHECK(v2_interleave_slice_tokens(7168, 1536, 256, 0) == 7168, "nothing decoding beside the pass keeps the "
+          "shipped chunk: %lld", (long long) v2_interleave_slice_tokens(7168, 1536, 256, 0));
+    CHECK(v2_interleave_slice_tokens(7168, 1536, 256, -2) == 7168, "a negative decoder count: %lld",
+          (long long) v2_interleave_slice_tokens(7168, 1536, 256, -2));
+    CHECK(v2_interleave_slice_tokens(7168, 0, 256, 4) == 7168, "a non-positive requested width means "
+          "\"do not slice\": %lld", (long long) v2_interleave_slice_tokens(7168, 0, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, -100, 256, 4) == 7168, "a negative requested width: %lld",
+          (long long) v2_interleave_slice_tokens(7168, -100, 256, 4));
+    CHECK(v2_interleave_slice_tokens(0, 1536, 256, 4) == 0, "a zero chunk stays zero: %lld",
+          (long long) v2_interleave_slice_tokens(0, 1536, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 1536, 0, 4) == 7168, "a zero page size never divides: %lld",
+          (long long) v2_interleave_slice_tokens(7168, 1536, 0, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 1536, 256, 4) == 1536, "the shipped lever width is already a page "
+          "multiple: %lld", (long long) v2_interleave_slice_tokens(7168, 1536, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 100, 256, 4) == 256, "100 clamps UP to the 256-row narrowest chunk: "
+          "%lld", (long long) v2_interleave_slice_tokens(7168, 100, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 999999, 256, 4) == 7168, "a width over the chunk clamps to the chunk: "
+          "%lld", (long long) v2_interleave_slice_tokens(7168, 999999, 256, 4));
+    CHECK(v2_interleave_slice_tokens(512, 1536, 256, 4) == 512, "a slice is never wider than the chunk it slices: "
+          "%lld", (long long) v2_interleave_slice_tokens(512, 1536, 256, 4));
+    // Rounded DOWN to a whole page block: 1500 / 256 = 5 blocks = 1280, and 1600 / 256 = 6 blocks = 1536 - both
+    // narrower than the ask, which is what keeps every slice boundary a whole-page seal boundary.
+    CHECK(v2_interleave_slice_tokens(7168, 1500, 256, 4) == 1280, "1500 -> 5 x 256 = 1280, got %lld",
+          (long long) v2_interleave_slice_tokens(7168, 1500, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 1600, 256, 4) == 1536, "1600 -> 6 x 256 = 1536, got %lld",
+          (long long) v2_interleave_slice_tokens(7168, 1600, 256, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 3000, 1024, 4) == 2048, "3000 at a 1024 page -> 2 x 1024 = 2048, got %lld",
+          (long long) v2_interleave_slice_tokens(7168, 3000, 1024, 4));
+    CHECK(v2_interleave_slice_tokens(7168, 256, 1024, 4) == 1024, "256 at a 1024 page rounds to 0 -> one whole "
+          "page block, got %lld", (long long) v2_interleave_slice_tokens(7168, 256, 1024, 4));
+    CHECK(v2_interleave_slice_tokens(512, 256, 1024, 4) == 512, "a chunk under one page block is out of the "
+          "slicing contract: %lld", (long long) v2_interleave_slice_tokens(512, 256, 1024, 4));
+    // The invariants the seal loop depends on, over the whole reachable width range at every page size the
+    // geometry can hand out: the slice is a whole number of pages, it is never wider than the chunk, it is never
+    // narrower than one page block, and asking for a wider slice never narrows it.
+    bool slice_ok = true;
+    for (int64_t page : {64, 128, 256, 512, 1024}) {
+        int64_t prev = 0;
+        for (int64_t want = 1; want <= 9000; ++want) {
+            const int64_t s = v2_interleave_slice_tokens(7168, want, page, 4);
+            if (s < page || s > 7168 || s % page != 0 || s < prev) slice_ok = false;
+            prev = s;
+        }
+    }
+    CHECK(slice_ok, "every width 1..9000 at pages 64/128/256/512/1024 yields a page multiple in "
+                    "[page, 7168], non-decreasing in the ask");
+    bool no_widen = true;
+    for (int64_t chunk : {256, 512, 1024, 2048, 4096, 7168})
+        for (int64_t want : {1, 64, 256, 1536, 7168, 999999})
+            if (v2_interleave_slice_tokens(chunk, want, 256, 4) > chunk) no_widen = false;
+    CHECK(no_widen, "no chunk 256..7168 is ever widened by a slice width");
+    OK("v2_interleave_slice_tokens: untouched postures, the 256-row floor, the chunk ceiling, page rounding DOWN, "
+       "the one-page-block floor, no widening");
 }
 
 // v0.3.0 M10-A1: RuntimeGeometry + IModelArchAdapter plumbing (has_indexer == false, StreamStateSpec::total == 0)
@@ -12483,6 +12657,7 @@ int unit_tests() {
     test_m10_arch_adapter();
     test_m12_layer_schedule();
     test_m13_streams_and_basin();      // v0.4.0 M13: the SM-reserve row cap (pure CPU) + the async BasinKV copy
+    test_m13_qasplit_interleave();     // v0.4.0 M13 Lane 2: the QaSplit time share + the interleave slice width (pure CPU)
     test_m10_runtime_and_update_pages();
     test_m10_direct_gguf();
     test_m10_state_io_ssd_wear();

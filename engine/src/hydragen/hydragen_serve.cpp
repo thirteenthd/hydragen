@@ -108,6 +108,14 @@ int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto
 int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168) lives with the other bulk constants
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
+// v0.4.0 M13-A Lane 2: the QaSplit time share and the interleave slice width, defined in bulk_prefill.cpp beside
+// v2_pf_sm_reserve_cap_rows and graded by the [m13 qasplit_interleave] unit.  Same one-definition, several-callers
+// shape: run_bulk_prefill_slot's wave and the serve loop's tick both call them, the unit grades them.
+double v2_qasplit_target_share(int n_decoders, int n_prefillers, double s_min);
+bool v2_qasplit_should_decode(int n_decoders, int n_prefillers, double ewma_decode_ms, double ewma_prefill_ms,
+                              double s_min, bool just_ran_bulk);
+int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_tokens, int64_t page_tokens,
+                                   int n_decoders);
 }  // namespace hydragen
 
 namespace {
