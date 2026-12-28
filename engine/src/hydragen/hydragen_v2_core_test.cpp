@@ -4899,7 +4899,7 @@ static void test_m13_qasplit_interleave() {
     using hydragen::v2_qasplit_target_share;
     using hydragen::v2_qasplit_should_decode;
     using hydragen::v2_interleave_slice_tokens;
-    auto near = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
+    auto near_eq = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
 
     // (a) The target share, untouched postures first.  Nothing decoding owes the decode tenant 0 - and that is
     //     the shipped posture, because with the lever OFF the serve loop never asks the question at all.
@@ -4915,23 +4915,23 @@ static void test_m13_qasplit_interleave() {
     // (b) The count ratio, the s_min floor, and the two clamps.  Each expected figure is the arithmetic written
     //     out: 4/(4+4) = 0.5; 1/(1+7) = 0.125, which HG_QASPLIT_SMIN=0.25 lifts to 0.25 and a floor of 0 leaves
     //     at 0.125; 1/(1+99) = 0.01 clamps up to 0.05; 99/(99+1) = 0.99 clamps down to 0.95.
-    CHECK(near(v2_qasplit_target_share(4, 4, 0.25), 0.5), "4 dec / (4+4) = 0.5, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(4, 4, 0.25), 0.5), "4 dec / (4+4) = 0.5, got %f",
           v2_qasplit_target_share(4, 4, 0.25));
-    CHECK(near(v2_qasplit_target_share(1, 3, 0.0), 0.25), "1/(1+3) = 0.25, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(1, 3, 0.0), 0.25), "1/(1+3) = 0.25, got %f",
           v2_qasplit_target_share(1, 3, 0.0));
-    CHECK(near(v2_qasplit_target_share(3, 1, 0.0), 0.75), "3/(3+1) = 0.75, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(3, 1, 0.0), 0.75), "3/(3+1) = 0.75, got %f",
           v2_qasplit_target_share(3, 1, 0.0));
-    CHECK(near(v2_qasplit_target_share(1, 7, 0.0), 0.125), "1/(1+7) = 0.125 with no floor, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(1, 7, 0.0), 0.125), "1/(1+7) = 0.125 with no floor, got %f",
           v2_qasplit_target_share(1, 7, 0.0));
-    CHECK(near(v2_qasplit_target_share(1, 7, 0.25), 0.25), "the same 0.125 under s_min 0.25, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(1, 7, 0.25), 0.25), "the same 0.125 under s_min 0.25, got %f",
           v2_qasplit_target_share(1, 7, 0.25));
-    CHECK(near(v2_qasplit_target_share(4, 4, -0.5), 0.5), "a negative s_min cannot lower the ratio, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(4, 4, -0.5), 0.5), "a negative s_min cannot lower the ratio, got %f",
           v2_qasplit_target_share(4, 4, -0.5));
-    CHECK(near(v2_qasplit_target_share(1, 99, 0.0), 0.05), "0.01 clamps up to 0.05, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(1, 99, 0.0), 0.05), "0.01 clamps up to 0.05, got %f",
           v2_qasplit_target_share(1, 99, 0.0));
-    CHECK(near(v2_qasplit_target_share(99, 1, 0.0), 0.95), "0.99 clamps down to 0.95, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(99, 1, 0.0), 0.95), "0.99 clamps down to 0.95, got %f",
           v2_qasplit_target_share(99, 1, 0.0));
-    CHECK(near(v2_qasplit_target_share(1, 1, 0.99), 0.95), "an s_min over 0.95 is clamped, got %f",
+    CHECK(near_eq(v2_qasplit_target_share(1, 1, 0.99), 0.95), "an s_min over 0.95 is clamped, got %f",
           v2_qasplit_target_share(1, 1, 0.99));
     bool share_ok = true;
     for (int dec = 1; dec <= 16; ++dec)
