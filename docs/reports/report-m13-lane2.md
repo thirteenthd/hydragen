@@ -89,3 +89,30 @@ Delta vs coordinator baseline (`Ran 162 tests in 99.354s` / `OK`): `+9` tests fr
 - **Coalesced shared-prefix dedup across multiple slices:** `CompositionHook::coalesce_plan` gates `dedup_prefix` on `pos0 == 0` (off-limits header). In `run_coalesce_wave` under `il_slice`, if `plan.dedup_prefix > 0`, the leader runs its first slice, saves `co-dedup`, and matching followers adopt that prefix immediately so they advance in lockstep without re-reading it; remaining shared prefix beyond slice 1 runs as phase-2 `passes` on subsequent ticks.
 - **Error-slot picker in `run_window` (`run_spec_window_multi` failure path):** Left untouched (outside the five accounting loops specified for `bulk_yielded`); if `run_spec_window_multi` fails while a slot is yielded, that error-reporting fallback could still pick a yielded slot.
 - **No default flips:** `HG_PREFILL_INTERLEAVE`, `HG_QASPLIT_SMIN`, `HG_INTERLEAVE_CHUNK_TOKENS`, and `HG_BASINKV_ASYNC_SPILL` all remain default-OFF / shipped-default for Phase 1.
+
+## Lane 2b addendum — Architect Phase 1 audit fixups (off `f1251953`)
+
+The line-by-line audit of frozen Phase 1 (`f2b377ed..579994b7`) endorsed the architecture and raised three real
+catches plus one polish item. All four are landed here, in the same three source files the audit named.
+
+| Catch | Fix | Where |
+|---|---|---|
+| 1 (critical) — CPU `pack_layer_page` vs in-flight `HG_BASINKV_ASYNC_SPILL=1` D2H | `if (!E.pending_basin_spills.empty()) reap_basin_spills(E, true);` inside `ck_drop`'s `hyb_spill` else-branch, before `packed_bytes()` / `pack_layer_page` | `hydragen_serve.cpp` |
+| 2 (functional) — `HG_PF_SM_RESERVE` and `v2_pf_sm_reserve_cap_rows` never wired | prototype in the `namespace hydragen` block; `Engine::pf_sm_reserve` / `Engine::device_sms`; boot read of `HG_PF_SM_RESERVE` (default 0) with `cudaDevAttrMultiProcessorCount` queried **only** when the lever is set (query failure resets the lever and clears the error); new `count_decoding_slots()` helper; `eff_chunk` made non-const and capped at both wave entries | `hydragen_serve.cpp` |
+| 3 (portability) — CPU dereference of `b.dev_base` in the M13 byte compare | `b.host_base()` for both the sync and async slot pointers | `hydragen_v2_core_test.cpp` |
+| polish — spec-window error picker could blame a yielded slot | `if (!s.active \|\| s.co_hold \|\| s.bulk_yielded) continue;` | `hydragen_serve.cpp` |
+
+This closes the "Error-slot picker" leftover above.
+
+- Delta over the lane tip: 3 files, `+81 / -5` (`hydragen_serve.cpp +39/-3`, `hydragen_v2_core_test.cpp +4/-2`,
+  `test_v040_m13_interleave.py +38/-0`). Commits `79cce1a4`, `79260791`, `66692435`.
+- New contract arm `test_lane2b_audit_fixups_wired` pins the reap-before-pack ordering, the SM-reserve
+  read/prototype/two-call-site wiring with the attribute query behind the lever guard, the `host_base` compare,
+  and the picker skip.
+- Gate on the L2b tip: **172/172** Python tests OK (171 + the new arm), CJK diff scan `rc=1` (0 hits), CJK
+  commit-message scan `rc=1` (0 hits), forbidden-token hits `0`.
+- Still compile-PENDING on Windows: no C++/CUDA was built here. The first compile is M13 Phase 2 Stage 2.1 on the
+  Linux rig.
+- One finding deliberately **not** changed in this lane (out of fence, pre-v0.4.0 code): `hydragen_v2_core_test.cpp`
+  has four other CPU dereferences of `b.dev_base(...)` at lines 2609, 2633, 2643 and 2762 — the same WDDM/non-UVA
+  hazard in v0.3.x-era BasinKV arms. They pass under Linux UVA. Flagged for adjudication, not silently widened.

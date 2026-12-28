@@ -205,6 +205,44 @@ class TestM13Lane2Contracts(unittest.TestCase):
         self.assertIn("if (want > prefill_chunk) want = prefill_chunk;", slicer)
         self.assertIn("want = want / page_tokens * page_tokens;", slicer)
 
+    def test_lane2b_audit_fixups_wired(self) -> None:
+        # Catch 1: ck_drop must retire in-flight async spills before pack_layer_page's CPU memcpy reads the
+        # arena's pinned host RAM, or a >24K checkpoint can be filed half-written.
+        ck_drop = _extract_function(self.serve, "void ck_drop(Engine& E, uint64_t key, bool spill)")
+        self.assertIn("if (!E.pending_basin_spills.empty()) reap_basin_spills(E, true);", ck_drop)
+        self.assertLess(
+            ck_drop.index("reap_basin_spills(E, true);"),
+            ck_drop.index("E.basin.pack_layer_page("),
+        )
+
+        # Catch 2: HG_PF_SM_RESERVE is read with a 0 default, prototyped, and applied at BOTH prefill-wave
+        # entries.  Off must cost nothing: the SM-count attribute is queried only inside the lever guard.
+        self.assertIn('hg_env_i64("HG_PF_SM_RESERVE", 0)', self.serve)
+        self.assertIn("int64_t v2_pf_sm_reserve_cap_rows(", self.serve)
+        self.assertIn("int64_t v2_pf_sm_reserve_cap_rows(", self.bulk)
+        self.assertEqual(
+            self.serve.count(
+                "eff_chunk = v2_pf_sm_reserve_cap_rows(eff_chunk, E.device_sms, E.pf_sm_reserve,"
+                " count_decoding_slots(E));"
+            ),
+            2,
+        )
+        self.assertEqual(self.serve.count("if (E.pf_sm_reserve > 0 && E.device_sms > 0)"), 2)
+        self.assertLess(
+            self.serve.index('E.pf_sm_reserve = (int) hg_env_i64("HG_PF_SM_RESERVE", 0);'),
+            self.serve.index("cudaDeviceGetAttribute(&E.device_sms, cudaDevAttrMultiProcessorCount, 0)"),
+        )
+
+        # Catch 3: the unit's byte-for-byte compare reads the arena's HOST view, never the device pointer.
+        self.assertIn("b.host_base((int) q, (KvComp) c) + (int64_t) h_sync", self.core_test)
+        self.assertIn("b.host_base((int) q, (KvComp) c) + (int64_t) h_async", self.core_test)
+        self.assertNotIn("b.dev_base((int) q, (KvComp) c) + (int64_t) h_sync", self.core_test)
+        self.assertNotIn("b.dev_base((int) q, (KvComp) c) + (int64_t) h_async", self.core_test)
+
+        # Polish: a yielded prefill slot is never blamed for a multi-slot spec window failure.
+        run_win = _extract_function(self.serve, "bool run_window(Engine& E)")
+        self.assertIn("if (!s.active || s.co_hold || s.bulk_yielded) continue;", run_win)
+
     def test_no_unwanted_cjk_in_changed_sources(self) -> None:
         # Keep the scan self-contained for quick local checks.
         pat = re.compile(r"[\u3400-\u9fff]")

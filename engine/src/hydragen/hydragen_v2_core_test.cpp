@@ -4857,8 +4857,10 @@ static void test_m13_streams_and_basin() {
         for (int64_t q = 0; q < Q && same && faithful; ++q) {
             for (int c = 0; c < kCompCount; ++c) {
                 if (!geo.comp_active(c)) continue;                  // an inactive component has no arena
-                const uint8_t* a = (const uint8_t*) b.dev_base((int) q, (KvComp) c) + (int64_t) h_sync * geo.comp_stride[c];
-                const uint8_t* z = (const uint8_t*) b.dev_base((int) q, (KvComp) c) + (int64_t) h_async * geo.comp_stride[c];
+                // M13 Lane 2b (audit catch 3): the arena's HOST view, not cudaHostGetDevicePointer's GPU virtual
+                // address.  These bytes are read by the CPU here, which faults on WDDM / non-UVA.
+                const uint8_t* a = (const uint8_t*) b.host_base((int) q, (KvComp) c) + (int64_t) h_sync * geo.comp_stride[c];
+                const uint8_t* z = (const uint8_t*) b.host_base((int) q, (KvComp) c) + (int64_t) h_async * geo.comp_stride[c];
                 const uint8_t* p = pat[(size_t) q][(size_t) c].data();
                 for (int64_t i = 0; i < geo.comp_stride[c]; ++i) {
                     if (a[(size_t) i] != z[(size_t) i]) { same = false; break; }

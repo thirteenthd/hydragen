@@ -116,6 +116,8 @@ bool v2_qasplit_should_decode(int n_decoders, int n_prefillers, double ewma_deco
                               double s_min, bool just_ran_bulk);
 int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_tokens, int64_t page_tokens,
                                    int n_decoders);
+// v0.4.0 M13-B Lane 2b: the prefill wave's SM-reserve row cap, same one-definition shape as the laws above.
+int64_t v2_pf_sm_reserve_cap_rows(int64_t chunk_rows, int sm_total, int sm_reserve, int n_decoders);
 }  // namespace hydragen
 
 namespace {
@@ -990,6 +992,8 @@ struct Engine {
     bool il_on = false;                  // HG_PREFILL_INTERLEAVE
     double il_smin = 0.25;               // HG_QASPLIT_SMIN: the decode tenant's floor share of device time
     int64_t il_slice_tokens = 1536;      // HG_INTERLEAVE_CHUNK_TOKENS: the requested slice width, in rows
+    int pf_sm_reserve = 0;               // HG_PF_SM_RESERVE: SMs held back from a prefill wave (0 = off)
+    int device_sms = 0;                  // cudaDevAttrMultiProcessorCount, queried only when pf_sm_reserve > 0
     double il_ewma_dec_ms = 0.0;         // the decode tenant's measured window EWMA (0 = never measured)
     double il_ewma_pre_ms = 0.0;         // the prefill tenant's measured bulk-tick wall EWMA
     bool il_bulk_last = false;           // the alternation guard: a slice ended mid-prompt on the last bulk tick
@@ -1258,6 +1262,15 @@ int64_t reap_basin_spills(Engine& E, bool wait) {
         E.live_census_dirty = true;
     }
     return total_moved;
+}
+
+// M13-B Lane 2b: the decode tenants beside a prefill wave - the count v2_pf_sm_reserve_cap_rows needs.  A slot
+// that has finished its prompt and still has tokens to sample is decoding; a held slot is not competing.
+int count_decoding_slots(Engine& E) {
+    int n = 0;
+    for (const Slot& s : E.slots)
+        if (s.active && !s.co_hold && s.pos >= s.prompt_tokens && s.pos < (int64_t) s.toks.size()) ++n;
+    return n;
 }
 
 // Spill this slot's oldest sealed pages.  Returns the number of logical pages moved; 0 means nothing moved and
@@ -1634,6 +1647,11 @@ void ck_drop(Engine& E, uint64_t key, bool spill) {
                                  (unsigned long long) key, (long long) NL,
                                  it->second.pages.size(), j);
                 } else {
+                    // M13 Lane 2b (audit catch 1): pack_layer_page copies out of the arena's pinned host RAM with
+                    // CPU memcpy, which does not wait on basin_spill_stream_'s ev_done.  Retire every in-flight
+                    // async spill first: a >24K checkpoint saved after basin_spill and evicted to StateIO before
+                    // ev_done retires would otherwise file half-written D2H bytes into the parked page.
+                    if (!E.pending_basin_spills.empty()) reap_basin_spills(E, true);
                     const int64_t packed = E.state_io.packed_bytes();
                     std::vector<uint8_t*> hb((size_t) (NL * Q), nullptr);
                     bool packed_ok = packed > 0;
@@ -3917,7 +3935,11 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
         return true;
     }
     const bool il_slice = (slice_cap_tok > 0);
-    const int64_t eff_chunk = il_slice ? std::min<int64_t>(E.o.prefill_chunk, slice_cap_tok) : E.o.prefill_chunk;
+    int64_t eff_chunk = il_slice ? std::min<int64_t>(E.o.prefill_chunk, slice_cap_tok) : E.o.prefill_chunk;
+    // M13-B Lane 2b: HG_PF_SM_RESERVE caps this wave's rows so the decoding tenants keep their SMs.  It composes
+    // with HG_PREFILL_INTERLEAVE (the slice width is already in eff_chunk) and with the lever off this never runs.
+    if (E.pf_sm_reserve > 0 && E.device_sms > 0)
+        eff_chunk = v2_pf_sm_reserve_cap_rows(eff_chunk, E.device_sms, E.pf_sm_reserve, count_decoding_slots(E));
     const int64_t need = std::max<int64_t>(0, boundary - r.pos);
     int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
     // §349 M3-3: the PF_BORROW fit ladder the coalesce wave has run since §347 r6/r7, ported to the per-slot
@@ -4623,7 +4645,10 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_to
     // ---- one open for the wave.  The width is asked for the whole pending total; the 12 GB fit retry
     // inside bulk_open may grant less, and the packing below adapts to the granted width.
     const bool il_slice = (slice_cap_tok > 0);
-    const int64_t eff_chunk = il_slice ? std::min<int64_t>(E.o.prefill_chunk, slice_cap_tok) : E.o.prefill_chunk;
+    int64_t eff_chunk = il_slice ? std::min<int64_t>(E.o.prefill_chunk, slice_cap_tok) : E.o.prefill_chunk;
+    // M13-B Lane 2b: the same SM-reserve cap as the per-slot path - one arithmetic, both wave entries.
+    if (E.pf_sm_reserve > 0 && E.device_sms > 0)
+        eff_chunk = v2_pf_sm_reserve_cap_rows(eff_chunk, E.device_sms, E.pf_sm_reserve, count_decoding_slots(E));
     int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, total_need));
     ck_drain_res(E, "co-bulk-open");
     // §347 M3-1 round 6 (ruling msg_ab48fcdd24b9): pay for the wave's KV pages BEFORE bulk_open
@@ -5765,7 +5790,7 @@ bool run_window(Engine& E) {
                 if (ran < 0) {
                     Slot* err_slot = nullptr;
                     for (auto& s : E.slots) {
-                        if (!s.active || s.co_hold) continue;
+                        if (!s.active || s.co_hold || s.bulk_yielded) continue;
                         if (!err_slot) err_slot = &s;
                         if (s.solo || !s.admission_done) { err_slot = &s; break; }
                     }
@@ -6950,6 +6975,17 @@ int main(int argc, char** argv) {
     E.il_on = hg_env_bool("HG_PREFILL_INTERLEAVE", false);
     E.il_smin = hg_env_f64("HG_QASPLIT_SMIN", 0.25);
     E.il_slice_tokens = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 1536);
+    // M13-B Lane 2b: wire HG_PF_SM_RESERVE (default 0 = off).  Off costs nothing: the SM-count attribute is
+    // queried only when the lever is set, so the shipped posture issues zero extra CUDA calls.
+    E.pf_sm_reserve = (int) hg_env_i64("HG_PF_SM_RESERVE", 0);
+    if (E.pf_sm_reserve > 0) {
+        if (cudaDeviceGetAttribute(&E.device_sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess
+                || E.device_sms <= 0) {
+            cudaGetLastError();
+            std::fprintf(stderr, "HG_PF_SM_RESERVE: SM count unavailable, lever off\n");
+            E.pf_sm_reserve = 0;
+        }
+    }
     if (E.pingpong) {
         CompositionHook::Config bc = hc;
         bc.shared_pool = E.hook.expert_pool();
