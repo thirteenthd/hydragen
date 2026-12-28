@@ -317,8 +317,13 @@ MtpExpertsResidency mtp_residency_decide(MtpResidencyMode mode, int64_t total_vr
                                                                    : MtpExpertsResidency::Host;
 }
 
-bool mtp_geometry_from_runtime(const RuntimeGeometry& rg, MtpGeometry& out, std::string& err) {
-    if (rg.n_mtp_layers <= 0) {
+bool mtp_geometry_from_runtime(const RuntimeGeometry& rg, MtpGeometry& out, std::string& err,
+                               bool external_rt_pack) {
+    // v0.3.6 L3: the standalone Flash-Next rt-dir exemption.  A pack written by tools/mtp_rt.py carries
+    // its MTP layer outside the trunk GGUF (experts.bin + dense.bin + dense.txt), so the trunk's own
+    // GGUF legitimately reports n_mtp_layers == 0 - the shipped law refuses that ONLY for the direct
+    // GGUF backend (external_rt_pack == false).  Every guard below stays unconditional in both postures.
+    if (!external_rt_pack && rg.n_mtp_layers <= 0) {
         err = "mtp: the target reports no MTP layer (n_mtp_layers = " + std::to_string(rg.n_mtp_layers) + ")";
         return false;
     }
@@ -925,7 +930,12 @@ bool MtpAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
               " draft_vocab.bin is ignored)";
         return false;
     }
-    if (!mtp_geometry_from_runtime(*cfg.geometry, impl_->geo, err)) return false;
+    // v0.3.6 L3: the backend decision is hoisted ABOVE the geometry derivation.  A standalone Flash-Next
+    // rt-dir (--draft-model <rt-dir>) reads an MTP layer the trunk GGUF does not carry, and that trunk
+    // legitimately reports n_mtp_layers == 0; the rt-pack exemption rides on `flash_next` (the synthetic
+    // unit branch above stays the untouched 3-argument call).
+    const bool flash_next = !cfg.model_path.empty();
+    if (!mtp_geometry_from_runtime(*cfg.geometry, impl_->geo, err, flash_next)) return false;
     impl_->embed = (const strata::core::NativeEmbed*)cfg.native_embed;
     impl_->head = (const strata::core::NativeHead*)cfg.native_head;
     impl_->vocab = cfg.geometry->vocab_size;
@@ -951,7 +961,7 @@ bool MtpAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
     if (cfg.geometry->rope_freq_base > 0.0) impl_->rope.freq_base = cfg.geometry->rope_freq_base;
 
     // ---- the source: a standalone Flash-Next rt-dir, else the target's own GGUF shards.
-    const bool flash_next = !cfg.model_path.empty();
+    // v0.3.6 L3: `flash_next` itself is resolved above, ahead of the geometry derivation.
     impl_->flash_next = flash_next;
     if (!flash_next && cfg.target_shards.empty()) {
         err = "mtp: --draft-model <rt-dir> or the target's GGUF shards (DrafterOpenConfig::target_shards) "
