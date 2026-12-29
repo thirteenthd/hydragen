@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§566 → §542`)
+> Entries on this page: **25** (`§567 → §543`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-567 label=§567 -->
+<a id="entry-567"></a>
+## §567 — M9-C PHASE 3 LIVE A/B COMPLETE ON FROZEN 8f0face2: 100 PCT BIT-EXACT PARITY PASS, HONEST PERF NEGATIVE (-5.87 PCT C=1 / -1.96 PCT DFLASH2) -> BOARDED FOR CLOSEOUT RULING (origin/feat/m9c-cond-graph-v020-375 report P3 pushed, engine unchanged @ 4bbcdbee, 13 armed boots md5_before==md5_after==8f0face2bdef99591b2fc0173f808c78, rig clean LOCK_FREE)
+
+PARITY & SAFETY ALL 100 PCT PASS: (1) Armed G2 (HG_M9C_WHOLE_STEP_GRAPH=1) 8/8 EXACT vs 8c14097c/5994c3dc r1==r2 x4, every leg replays=124 repatches=3 repatch_failures=0 fallbacks=0 leaks=0 refused=0 spin=0 split=0; (2) Armed C=1 HG_RES_ASYNC=0 parity EXACT vs B0 anchors: undrafted e18581ee91a49fc5 (replays=380 all_hit=8399 miss=9841) AND DFlash2 fb4f50324cf07916 (keys=6 captures=6); (3) Canonical coexistence PASS: pp_windows=1752 graph_b_replays=84096, §385 BasinKV ever_spilled() whole-step destroy/re-capture proven live (captures=5 keys=1 replays=1646 repatch_failures=0 fallbacks=0), 12/12 18K-128K needles, 5/5 canary, 0 leaks all 3 pools; (4) Footprint: 0 MiB VRAM delta (free_mib=1490 vs B0 1490, tier_mib=6394). Windows RTX 3090 live smoke skipped (local :8080 held 16.9/24 GiB VRAM); W1-Rel --unit already verified 48L conditional IF/ELSE + dynamic memop on RTX 3090 WDDM. PERF KILL BARS HONEST NEGATIVE: C=1 undrafted B0 50.75 -> M9-C 47.77 tok/s (-5.87 pct vs +10 pct bar); C=1 DFlash2 B0 66.21 -> M9-C 64.91 tok/s (-1.96 pct vs +8 pct bar); PRIME 1,955.2 vs 1,953.5 (wash), C=1 dec 48.8 vs 49.2, C=4 fleet 57.7 vs 60.2 (itl 39.2 vs 39.2). EXACT PHYSICS ROOT CAUSE PROVEN BY HG_DECODE_TELE=1 (T=1 n=541): B0 host 18.88 ms vs gpu 18.19 ms leaves only 0.69 ms (3.6 pct) total non-GPU gap — B0's 10.56 ms pub_wait was CPU waiting on the RTX 3080 Ti's 18.19 ms of real bandwidth-bound GPU compute, NOT host-sync tax idling the GPU. M9-C cut pub_wait 10.56 -> 0.62 ms and CPU pool 4.06 -> 3.40 ms (-0.66 ms via 44.8 pct all-hit skip, 26,394/58,944 layers), but pool was already hidden behind GPU in B0, while single-stream shared_expert_multi serialization + 48x(plan+memop+cond) + 96 KiB res_dev H2D added +0.49 ms to gpu (18.19 -> 18.68 ms) and +0.79 ms to host (18.88 -> 19.67 ms). Amdahl ceiling on ms01 is 18.88/18.19 = +3.8 pct max (physically below +10 pct bar). RECOMMENDED DISPOSITION (M9-A precedent): do NOT flip default-ON, do NOT merge dead lever code to main; archive feat/m9c-cond-graph-v020-375 to exp/m9c-cond-graph, bank Closed Negative + 0.69 ms Amdahl finding in roadmap §2, prune lane/worktree, and cut v0.2.0 on main @ 9db1b16f. Holding for Architect ruling. Counter 416.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ worker held msg_0445e5e25ff0): A-P3 fix commit 16ce7518 landed (ck_bulk_end_pend
 
 ---
 
-<!-- entry:start id=entry-542 label=§542 -->
-<a id="entry-542"></a>
-## §542 — M9-A PHASE 2 LINE-BY-LINE REVIEW (all 1,203 engine diff lines, msg_1108b1f9968e)
-
-A-GI APPROVED option (a) no scope expansion - review verified 34ad7ee5 found the TRUE upstream producer inside authorized set: composition.cpp:3654 fetch() calls cudaEventElapsedTime on un-waited ev_hit_b_ -> cudaErrorInvalidValue across overlapped layers leaving code 1 pending in thread-local slot; hg_query_take wraps every tolerated probe across composition/bulk_prefill/hydragen_serve; v2k take_inherited PRINTS inherited errors to stderr (no masking), launch_ok still convicts real failures; follow-up producer hunt ONLY if 'v2k ... clearing an error this launch did not cause' appears in live arm logs. A-P2.3 APPROVED clean (f32_to_f16_bf16_bulk, reusable p.gdn_wab freed in bulk_free_buffers, stacked 2*HV gemm_bf16). A-P1 approved no-code-change DESIGN NOTE: bulk_prefill.cpp:506-519 raises pf_fused_min_rows_ inside bulk_open(max_rows) so min_rows=3072 engages only when whole pass max_rows<3072 (standalone <3K prompts); 8K/16K PRIME remainder still pf_fring; no pf_plan_buffers mid-pass rewrite now; live arms must measure BOTH 2K standalone AND 8K/16K PRIME + HG_M9A_PF_CHUNK_STRETCH=8192 (window-shape grading). A-P3 CRITICAL BUG CAUGHT BY REVIEW: silent multi-turn checkpoint corruption - ck_bulk_end_pending defers ck_save(E,r,'bulk-end') from :2694 (r.pos==boundary) to :4333 AFTER run_window executes cell boundary + Token-1 flush, so ck_save_body snapshots MUTATED state at pos_next=boundary+1 filed under the boundary key -> warm turns restore wrong state and re-feed the token; plus under shipped HG_STATE_IO=1 the :2694 save is ALREADY async (:1369-1375). REQUIRED: remove Slot::ck_bulk_end_pending entirely, keep ck_save at :2694; keep verified-clean parts (a) ckpt_free reuse (b) cached pinned df_host_taps (c) bulk_close_buffers_only + deferred tier_restore. MINOR: flush E.tier_restore_deferred in end_slot() when no active slots remain (cancel/short-next-prompt leak), 3 lines. PRE-AUTHORIZED SEQUENCE relayed msg_d2e4fd8bf637: fix commit (hydragen_serve.cpp only) -> rebuild serve T=16 + Windows W1-Rel check (core_test untouched, G1 not re-run) -> toggle-OFF G2 re-verify -> freeze -> live board (A-GI 200-verification + zero clearing-lines stderr; A-P1 2K-standalone + PRIME same-shape + stretch window-shape; A-P2.3 PRIME+8K same-shape; A-P3 C1/C4 TTFT + warm multi-turn adoption check + 0 leaks; combined winners -> C4 sustained + 128K + flood guards) -> HOLD at breakdown table. Counter 391.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

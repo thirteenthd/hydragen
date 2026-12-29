@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§516 → §492`)
+> Entries on this page: **25** (`§517 → §493`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-517 label=§517 -->
+<a id="entry-517"></a>
+## §517 — M7-C DISPATCH CRASH-LOOP ROOT-CAUSED
+
+host hermes config drift model.default -> upstage/solar-mini-4-5:free provider nous (not logged in) = admitted_turn_failed on every NEW worker session; coord fixed to local-server qwen3.8-flash-next-iq3_s @ 127.0.0.1:8080; retry-3 ctx_ccade40f999a / task_11f85e8428ce healthy
+
+TWO dispatches (ctx_b8289d202e98, ctx_1279f9236abf) died identically on first turn with assistant text 'Hermes is not logged into Nous Portal' -> admitted_turn_failed; worktree clean at 62252446 both times (zero work lost). ROOT CAUSE: model block in C:/Users/thirt/AppData/Local/hermes/config.yaml pointed at provider nous / model upstage/solar-mini-4-5:free / base_url inference-api.nousresearch.com - even the 20261218-163944 'good' backup carries it, so drift predates that save; existing sessions (coord included) keep spawn-time model and never noticed, only NEW worker sessions resolve model.default and crash. providers.local-server block was intact throughout. FIX (coord, disclosed): backup config.yaml.pre-driftfix-20261219, then hermes config set model.default=qwen3.8-flash-next-iq3_s, model.provider=local-server, model.base_url=http://127.0.0.1:8080/v1 (set of model.provider auto-cleared the nous base_url/api_mode route). RETRY-3 dispatched on same worktree m7c (feat/m7c-queue-v020-365 @ 62252446): ctx_ccade40f999a / task_11f85e8428ce - worker-read shows normal reasoning output, no portal error. LAW BANKED: before EVERY hermes worker-start, probe model.default/provider/base_url for drift (CONFIG DRIFT BITTEN 2026-12-11 recurrence, new failure signature = 'not logged into Nous Portal' + admitted_turn_failed on first turn); a fresh worker-start beats steering a session whose provider is dead. Counter 366.
+
+<!-- entry:end -->
 
 ---
 
@@ -299,17 +311,5 @@ Worker ctx_e65ac3ab1932: rebuilt sequential launcher (md5 7283427781d59a9de0505d
 
 ---
 
-<!-- entry:start id=entry-492 label=§492 -->
-<a id="entry-492"></a>
-## §492 — ASYNC LAUNCHER FAILURE CONTAINED
-
-g365_final.sh fire-and-forget scored clauses in 5 s against nonexistent logs + spawned FIVE concurrent g365_run.sh racers; coord killed all, fixed own boot-id dash error, sequential-rebuild dispatched
-
-Worker ctx_418d9837861f launched the final board detached; the launcher wrote ceremony+clause lines per arm in ~5 s (G3.1 NO-LINE/TTFT-NA false, G3.3 zeros vacuous, G3.4 refusals NA failed=1, G4 zeros vacuous, false DONE sentinel G365-FINAL FAILED=1 at 19:22:03) while five g365_run.sh instances (1145360/1145443/1145532/1146656/1147153) raced port 8181; G3.4 bench payload died [fatal] server unreachable. Coord killed the family (ALL-CLEAN, PORT-FREE verified; user-approved pgrep kill). COORD ERROR FIXED: §488 re-pin wrote boot-id.txt WITHOUT dashes (tr -d) while /proc value carries dashes -> every ceremony BOOTID-MISMATCH line was mine; file now verbatim /proc content. Re-dispatch spec: strictly sequential launcher (ceremony -> boot -> chat-probe 200 -> payload -> rc -> score-from-existing-files -> teardown -> next arm), wait $PID per arm, assert pgrep -c g365_run.sh == 1 after launch, no control legs, md5 disclosure for the rewritten launcher, fail-twice-then-stop rule. Verdict-bearing arms unchanged: G1, G2, needle fix-leg 12/12, waves 1+4. Architect boarded. Counter 341.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

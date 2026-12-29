@@ -1,9 +1,27 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§591 → §567`)
+> Entries on this page: **25** (`§592 → §568`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-592 label=§592 -->
+<a id="entry-592"></a>
+## §592 — HYDRAGEN v0.4.0 M16 INTRA-WINDOW DFLASH2/MTP -> NGRAM TAIL CHAINING, 0 B-VRAM CROSS-SLOT VERIFIED REPLY CORPUS RING, AND DYNAMIC 4-RING SPECPILOT, CERTIFIED ON DUAL-PLATFORM GPUS WITH 4/4 DEFAULT-ENV BIT-EXACT PARITY
+
+M16 landed as --no-ff merge of feat/v040-m16-specpilot-and-chaining onto main from 34ed412f: 11 files inside the campaign fence (2 new files: engine/serve/test_v040_m16_specpilot_chain.py and docs/reports/report-m16-specpilot-and-chaining.md). Frozen code tip 33b4f5af carries the exact C++ sources certified on both platforms (the trailing commit on the campaign branch is docs-only report re-pin). HYDRAGEN_VERSION stays 0.3.6 with no git tag cut, and hg_specpilot_on() remains default false for raw CLI/Gate 2 invariance.
+
+Five pre-flight bugs fixed in M16: (1) run_spec_window_multi on_commit_rollback now receives the dynamic ring from sp_claim_ring(E, r) instead of raw slot id r.id; (2) DrafterRingMapper::assign reports evicted_stream_out and freshly_assigned_out so sp_claim_ring clears stale df_started/tap state on evictions and fresh physical-ring claims, df_begin counts sp_ring_adopts on E.sp_multi and sets ring owner unconditionally under E.specpilot, E.sp_rings.configure falls back to (int) E.slots.size() when max_rings <= 0, and dcfg.draft_conf is forwarded; (3) Dflash2Adapter::invalidate_stream scans 0..kRings-1 matching owner_slot_id == stream_id in multi_mode(), and invalidate_all invalidates all rings in multi_mode(); (4) cooldown/miss-cooldown on_window_context feeds pass r.toks.data() + r.df_src_pos with length r.df_src_n and clear tap state, declined solo/multi windows reconcile on_commit_rollback cleanly, solo C=1 sp_zero_streak arms sp_cool=4 and gates Fix-B overlap without double-counting S2-MoE miss_gate, run_window feeds on_verified_tokens, and draft2: logs all 5 M16 counters; (5) SpecPilotScheduler tracks seen_solo_/seen_multi_ to re-project unvisited W[t] linearly from observed base_t with specpilot_dw_floor(w_base) = clamp(0.10 * w_base, 0.5, 5.0) while preserving 0.92/0.08 EWMA and bit-identical 8-arg/9-arg/3-arg legacy signatures at dW_floor=5.0, keeping all four modified headers 100% CUDA-header-free.
+
+M16-A (intra-window DFlash2/MTP -> ngram tail chaining) and M16-B (0 B-VRAM cross-slot verified reply corpus ring). HybridDrafterAdapter::maybe_chain_neural_tail walks cumulative neural draft probabilities against max(cfg.draft_conf, HG_HYBRID_CHAIN_CONF=0.35), queries read-only NgramSuffixAdapter::extend_tail (private transcript then verified corpus ring), passes original neural ids/probs through bit-identically on chain miss, and splits rollback credit and chain EWMA (0.75 prior, updated only when accepted >= neural_prefix_len) accurately. NgramSuffixAdapter maintains a host-only verified reply corpus ring (HG_NGRAM_CORPUS=1, HG_NGRAM_CORPUS_TOKENS=65536, 0 B VRAM) fed exclusively from on_commit_rollback and on_verified_tokens with -1 boundary sentinels preventing cross-stream seam matches.
+
+Phase 2b dual-platform certification at 33b4f5af. Windows x64 W1-Rel (T=16, 86-real, 24 GB GPU): hydragen_serve.exe (50,008,064 B, md5 f5b6eb6b7fb29c5fc5049c5327cd8ac4) and hydragen_v2_core_test.exe (51,106,816 B, md5 9ac303f479e655dc638b3defa2ff6919) passed --unit with 0 failures including [m11 spec_adapter] and [m16 chain_corpus_specpilot] (verifying tail chaining, 0 B corpus ring, -1 sentinel, dynamic 4-ring eviction, unvisited W[t] projection, and plan_solo vs plan_multi miss_scale_ immunity). Linux x64 Release (T=16, 86-real, 12 GB GPU): hydragen_serve (59,147,584 B, md5 48f77be7029401ea01d83eafcdc0763b) and hydragen_v2_core_test (60,820,160 B, md5 dc1d38af703375fe7540f4ec93deeab7) passed 2x HG_RES_ASYNC=0 --unit (0 failures, BYTE_IDENTICAL), --mtp-pool-latch, ctest -L cpu -j 8 (162 tests), Gate 1 (RC=0, 282 registered, exact {cuda_spill_guard, ple_parity}), and Gate 2 (8/8 PASS, exact §462 banks 8c14097c925655ef pinned / 5994c3dc0af604fc unpinned).
+
+Live Stage 2.2 C=1..4 GPU certification (12 GB GPU, Flash-Next IQ3_XXS + DFlash2 --spec 6 --draft-conf 0.25, learned profile, STRATA_ROUTE_PRIOR=0.0, HG_RES_ASYNC=0). Greedy equivalence (pinned 4032 slots, default HG_SPECPILOT_MISS_GATE=1): 4/4 arms (none, hybrid SP=0, hybrid SP=1 chain/corpus ON, hybrid SP=1 chain/corpus OFF) matched 128/128 bit-for-bit (sha256 4e58d3bed7619f6e). C=1 default HG_SPECPILOT=1: novel_prose reached 60.39 vs 53.45 tok/s (112.98% of none, sp_skips=180), and 3-wave code/JSON reached 62.29 / 67.42 / 58.70 vs 45.80 / 48.48 / 44.12 tok/s (+36.00% / +39.07% / +33.05%, mean_acc=3.90, hybrid_chain 3/3/3 = 100% accepted). C=2..3 high slots (5..15): cross-slot corpus ring delivered 65 hits / 317 tokens vs 0/0 (+8.12% sibling wave decode lift, 57.65 -> 62.33 tok/s, 0 leaks); Flash-Next C=2 hit +10.87% with MG=0 (+0.71% with MG=1) and C=3 hit -1.60% (MG=0) due to 16.4%-residency linear CPU-pool miss cost (8.97-10.28 ms/row), while 92.9%-resident Qwen3.6-35B-A3B exercised multi_ring_adopts=4/6 and corpus 14/70 & 12/55 at 163/200 tok/s with 0 leaks. C=4 (HG_PINGPONG=1): SP=1 72.76 vs SP=0 72.57 tok/s (+0.26%, 0% regression, pp_windows=494, multi_spec_win=0) with clean C=4 -> C=2 -> C=1 recovery (pp=123 -> multi=38 -> solo=33, 0 leaks). Offline Python suites (M16 7/7, M15 8/8, M14 20/20, M13 13/13) all pass on main. Next milestone is M17.
+
+<!-- entry:end -->
 
 ---
 
@@ -311,15 +329,5 @@ M9-C CLOSEOUT: feat/m9c-cond-graph-v020-375 tip 1d5fb11a pushed to origin/exp/m9
 
 ---
 
-<!-- entry:start id=entry-567 label=§567 -->
-<a id="entry-567"></a>
-## §567 — M9-C PHASE 3 LIVE A/B COMPLETE ON FROZEN 8f0face2: 100 PCT BIT-EXACT PARITY PASS, HONEST PERF NEGATIVE (-5.87 PCT C=1 / -1.96 PCT DFLASH2) -> BOARDED FOR CLOSEOUT RULING (origin/feat/m9c-cond-graph-v020-375 report P3 pushed, engine unchanged @ 4bbcdbee, 13 armed boots md5_before==md5_after==8f0face2bdef99591b2fc0173f808c78, rig clean LOCK_FREE)
-
-PARITY & SAFETY ALL 100 PCT PASS: (1) Armed G2 (HG_M9C_WHOLE_STEP_GRAPH=1) 8/8 EXACT vs 8c14097c/5994c3dc r1==r2 x4, every leg replays=124 repatches=3 repatch_failures=0 fallbacks=0 leaks=0 refused=0 spin=0 split=0; (2) Armed C=1 HG_RES_ASYNC=0 parity EXACT vs B0 anchors: undrafted e18581ee91a49fc5 (replays=380 all_hit=8399 miss=9841) AND DFlash2 fb4f50324cf07916 (keys=6 captures=6); (3) Canonical coexistence PASS: pp_windows=1752 graph_b_replays=84096, §385 BasinKV ever_spilled() whole-step destroy/re-capture proven live (captures=5 keys=1 replays=1646 repatch_failures=0 fallbacks=0), 12/12 18K-128K needles, 5/5 canary, 0 leaks all 3 pools; (4) Footprint: 0 MiB VRAM delta (free_mib=1490 vs B0 1490, tier_mib=6394). Windows RTX 3090 live smoke skipped (local :8080 held 16.9/24 GiB VRAM); W1-Rel --unit already verified 48L conditional IF/ELSE + dynamic memop on RTX 3090 WDDM. PERF KILL BARS HONEST NEGATIVE: C=1 undrafted B0 50.75 -> M9-C 47.77 tok/s (-5.87 pct vs +10 pct bar); C=1 DFlash2 B0 66.21 -> M9-C 64.91 tok/s (-1.96 pct vs +8 pct bar); PRIME 1,955.2 vs 1,953.5 (wash), C=1 dec 48.8 vs 49.2, C=4 fleet 57.7 vs 60.2 (itl 39.2 vs 39.2). EXACT PHYSICS ROOT CAUSE PROVEN BY HG_DECODE_TELE=1 (T=1 n=541): B0 host 18.88 ms vs gpu 18.19 ms leaves only 0.69 ms (3.6 pct) total non-GPU gap — B0's 10.56 ms pub_wait was CPU waiting on the RTX 3080 Ti's 18.19 ms of real bandwidth-bound GPU compute, NOT host-sync tax idling the GPU. M9-C cut pub_wait 10.56 -> 0.62 ms and CPU pool 4.06 -> 3.40 ms (-0.66 ms via 44.8 pct all-hit skip, 26,394/58,944 layers), but pool was already hidden behind GPU in B0, while single-stream shared_expert_multi serialization + 48x(plan+memop+cond) + 96 KiB res_dev H2D added +0.49 ms to gpu (18.19 -> 18.68 ms) and +0.79 ms to host (18.88 -> 19.67 ms). Amdahl ceiling on ms01 is 18.88/18.19 = +3.8 pct max (physically below +10 pct bar). RECOMMENDED DISPOSITION (M9-A precedent): do NOT flip default-ON, do NOT merge dead lever code to main; archive feat/m9c-cond-graph-v020-375 to exp/m9c-cond-graph, bank Closed Negative + 0.69 ms Amdahl finding in roadmap §2, prune lane/worktree, and cut v0.2.0 on main @ 9db1b16f. Holding for Architect ruling. Counter 416.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

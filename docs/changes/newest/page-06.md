@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§465 → §441`)
+> Entries on this page: **25** (`§466 → §442`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-466 label=§466 -->
+<a id="entry-466"></a>
+## §466 — §357-B ARCHITECT RULING msg_6c7ba77d6cfd
+
+OPTION (1) RELEASE-BLOCKING SURGICAL ENGINE FIX on feat/m6-v010-release-357, zero bar relaxation, v0.1.0 held until fix passes B1+B2+ALL 5 B3 arms; fix worker re-armed via follow-up of ctx_903f0cced379
+
+ROOT CAUSE (Architect source-verified, hydragen_v2_serve.cpp): all-ON posture shaves ~100 MiB off idle free VRAM, crossing the 384+chunk_kv_mib admission line by ~10 MiB, exposing two latent bugs: (1) run_bulk_prefill_slot (:2209-2217) lacks the pre-bulk_open ensure_vram_headroom((512<<20)+kv_need)+pp_refresh_b guard that run_bulk_prefill_coalesce (:2708-2722) has (ensure_vram_headroom is a no-op once bulk_open sets tier_borrowed_ :2690); (2) pressure-reclaim at :2308-2321 on v2_bulk_kv_chunk_trip calls ck_drop+ckpt.clear then re-queries cudaMemGetInfo WITHOUT state_io drain/reap and WITHOUT unmapping refcount-0 cached KV / returning parked chunks to the driver (vram_pool.hpp:84-88 parked chunks invisible to cudaMemGetInfo) - 394->394 MiB, checkpoints destroyed for nothing, 3/4 C4 streams refused.
+AUTHORIZED FIX SCOPE: engine/src/hydragen/hydragen_v2_serve.cpp ONLY, cross-platform MSVC /W4-clean zero warnings, zero kernel/prefill/core/serve.py edits. Fix 1: pre-bulk_open guard when vram_guard() && active_non_hold>=2 (solo C1 untouched): pool_free=ps.free_chunks*ps.chunk_bytes; kv_need=max(0,min(want_open,need+rem)*bytes_per_token_all_layers-pool_free); ensure_vram_headroom((512ll<<20)+kv_need,gerr)+pp_refresh_b(E) BEFORE v2_pf_borrow_want_open+bulk_open. Fix 2: two-stage reclaim on chunk trip: Stage 1 non-destructive (state_io_reap; radix.prune; kv.evict_cached(slots_free_cached); pool.release_free(free_chunks*chunk_bytes); re-query) keeps checkpoints; Stage 2 only if still tripping (drop all ckpt_lru+clear+++prefix_pressure; state_io.drain+reap if on; same unmap chain; re-query); ERR OVERLOADED + refused/refused_bulk only if STILL tripping after Stage 2 (flood 503 safety preserved).
+PRE-REGISTERED RE-VERIFICATION GATES (binding, banked pre-ARM): push fix commit on branch; rebuild serve+core_test, re-bank md5s (append), verify kernel/prefill lib md5s UNCHANGED vs census. B1 FAST: gate1 fast mode + hydragen_v2_core_unit PASS (slow_kernel already certified at fe0012dc with untouched kernels - proven by lib md5s). B2 HARD MERGE GATE: full 4-leg protocol, both banked 64-hex hashes byte-identical + deprecation name->count=1. B3 ALL 5 ARMS on new binary, §438 bars VERBATIM zero relaxation: board all-ON C4 (PRIME >= 1911.7, fleet >= 74.0, dec >= 78.0, canary 5/5, refused_bulk == 0), churn 6/6, needle 12/12, flood structured-503 0-OOM (proves Stage1/2 reclaim does not weaken flood protection), health/metrics/prometheus. TAG HOLD: on strict zero-fail, worker commits report-m6-release.md + pushes + HOLDS; Coordination then lands staged docs/v010-readme refresh + Windows MSVC rebuild check of the 1-file edit BEFORE creating v0.1.0 tag. Counter 316.
+
+<!-- entry:end -->
 
 ---
 
@@ -368,21 +382,5 @@ STATE AFTER CLOSE: feat/m6-v010-release-357 unmerged at 13cf4f4a (hydragen-v2 un
 
 ---
 
-<!-- entry:start id=entry-441 label=§441 -->
-<a id="entry-441"></a>
-## §441 — M6-Win (§358) FINAL PACKET at feat/m6-v010-release-357 tip 13cf4f4a (4 commits on 23bee451)
-
-W1 PASS per §440, W2 PARTIAL with two disclosures, W3 GREEN; coordination origin verification CLEAN; HOLD for Architect review; zero ms01 contact throughout
-
-COORDINATION VERIFICATION: 4 commits (df0318b3 _WIN32 shims -> 0df10fa2 /W4 warning-clean pass -> 319b3003 last three sites -> 13cf4f4a report); 13 files +400/-80 ALL in authorized scope (engine/CMakeLists.txt if(MSVC)-gated + engine/{include,src}/hydragen/* + report); forbidden grep 0.
-W1 (amended §440): clean rebuild 150/150 edges zero errors; hydragen_v2_core.lib + hydragen_v2_serve.exe + hydragen_v2_core_test.exe built in C:/DevOps/HydraGen/build-m6-win; zero-warning proof grep over hydragen/ TUs = 0 (errors 0; total warning C = 433 all out-of-scope); out-of-scope inventory verbatim in report §3 (46 unique sites: expert.hpp C4244/C4324, pool.hpp C4324, ngram C4244/C4458, fused_gr.cu/i8_expert.cuh/verify_kernels.cu/expert_source.cpp C4127, six .cu C4244, C4100 x2, ple.cu C4189, tq_avx2.cpp C4068 (unicode comment), iq_kernels.cu C4459, sampler.cu C4702 + C4211 nvcc-stub class 243 occ/162 lines); ZERO strata_engine dependency (no reference in build statements, lib not produced, dumpbin /dependents = cublas64_13/KERNEL32/ADVAPI32/MSVCP140D/VCRUNTIME*/ucrtbased only).
-W2 PARTIAL: (a) hydragen_v2_serve.exe has NO --help/--version (unknown flags -> o.ignored; 0.1.0 banner prints only after model open = after GPU load); verbatim './hydragen_v2_serve.exe --version' -> 'ERR --pack and --native are required' exit 2; adding the flag would change Linux-visible behavior (parity invariant) so DISCLOSED not patched - banner sub-gate unsatisfiable as written, Architect ruling owed. (b) core_test --unit SKIPPED: nvidia-smi memory.free 1188 MiB < 2 GiB gate (hermes backend holds ~23 GiB) - LOCAL-GPU SAFETY LAW honored, nothing evicted; hydragen_v2_core_unit ctest label registered for a later idle-backend run.
-W3 GREEN: every C++ edit _WIN32-guarded or warning-only identical values; CMake if(MSVC)-gated; Python 3.12.10 suites test_hg_env 6 OK, test_monitor 13 OK, test_prometheus 8 OK.
-DEVIATIONS BANKED: serve --help/--version absent (see W2a); unit smoke VRAM-gated; build type Debug (project default, same as M6-A3 harness); 278 ctest labels registered (pack arena-load + iq_parity not registered on this box); two latent printf argument bugs in core_test fixed under C4473 (test-only output text); vcvars64 benign vswhere line from bash-spawned cmd. Worker ctx_49bb6a99fad3 HOLD for Architect review; no merge, no tag; ms01 Phase B stays gated on hardware repair. Counter 291.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
