@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>   // M14 self-test arms: the step array uploaded for the launched append wrapper
 
 namespace strata::kernels {
 namespace {
@@ -478,6 +479,126 @@ void kv_append_k8v4_split(int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale, u
                                       32, 0, cs>>>(k_codes, v_codes, k_scale, v_scale, page_table, pos0, K, V,
                                                    (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, 1, h, st);
     check("kv_append_k8v4_split V batch launch");
+}
+
+// ---- M14 self-test device arms -------------------------------------------------------------------------------
+//
+// The runner [m14 kv_split_planes] (hydragen_v2_core_test.cpp) calls.  It takes the FP16-exact reference block the
+// TEST built, uploads it with the page table and the step array the test chose, launches ONE shipped append wrapper
+// over it, and copies back the planes that wrapper wrote.  Nothing here quantizes, dequantizes or compares: what is
+// graded is the launched kernel's own arithmetic, against the source the caller handed in, so the reference is the
+// block - not a host mirror of the quantizer.  The `host`/`stage` pools stay null: the arm grades the VRAM plane a
+// permuted page table routes to, which is the layout the posture ships.  Every device buffer gets 64 guard bytes
+// and is painted with 0x5A before the launch, so a row the writer never touched decodes to a wrong value instead of
+// to whatever the allocator returned.
+//
+// Output buffers are caller-owned and sized from the caller's own shape constants over
+// rows = n_blocks * n_head_kv * page_size: head_dim/2 code bytes + head_dim/32 fp16 scales for a nibble plane,
+// head_dim code bytes + head_dim/64 fp16 scales for an int8 plane, head_dim/QK4_0 * sizeof(block_q4_0) for a packed
+// one.  Returns 0, or the cudaError_t of the first failure as an int; every allocation is freed on every path.
+
+namespace {
+
+enum SelfTestArm {
+    kSelfTestK8V4 = 1,  // kv_append_k8v4_split_steps: the int8 K plane and the nibble V plane
+};
+
+/// The geometry the arms run on: the artifact's own KV heads and head_dim, the test's page size.  The step stride is
+/// kStepCount, the layout qsa.hpp defines; an append kernel reads only kStepPos, and the other three entries are
+/// uploaded as the zeros a step buffer holds before its first `qsa_step_write`.
+QsaShapes selftest_shapes(int64_t page_size) {
+    QsaShapes s = qsa_real_shapes();
+    s.page_size = page_size;
+    return s;
+}
+
+int selftest_run(int arm, const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                 const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale,
+                 uint16_t* v_scale, uint8_t* packed_k, uint8_t* packed_v) {
+    if (!page_table || !ksrc || !vsrc || n_blocks <= 0 || page_size <= 0 || n_steps <= 0)
+        return (int) cudaErrorInvalidValue;
+    const QsaShapes s = selftest_shapes(page_size);
+    if (s.head_dim != 256 || s.n_head_kv <= 0) return (int) cudaErrorInvalidValue;  // need_256's rule, without the exit
+    const int kv_heads = (int) s.n_head_kv, head_dim = (int) s.head_dim;
+    const int64_t rows = n_blocks * kv_heads * page_size;
+
+    // The plane buffers this arm writes (K codes, V codes, K scales, V scales, packed K, packed V) and their sizes.
+    void* const out_host[6] = {k_codes, v_codes, k_scale, v_scale, packed_k, packed_v};
+    size_t out_bytes[6] = {};
+    switch (arm) {
+        case kSelfTestK8V4:
+            out_bytes[0] = (size_t) (rows * head_dim);
+            out_bytes[1] = (size_t) (rows * (head_dim / 2));
+            out_bytes[2] = (size_t) (rows * (head_dim / KV_Q8_GROUP) * sizeof(uint16_t));
+            out_bytes[3] = (size_t) (rows * (head_dim / QK4_0) * sizeof(uint16_t));
+            break;
+        default:
+            return (int) cudaErrorInvalidValue;
+    }
+    for (int i = 0; i < 6; ++i)
+        if (out_bytes[i] && out_host[i] == nullptr) return (int) cudaErrorInvalidValue;
+
+    const int64_t n_src = n_steps * s.n_head_kv * head_dim;
+    float* d_src[2] = {nullptr, nullptr};
+    int32_t *d_table = nullptr, *d_step = nullptr;
+    void* d_out[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    cudaError_t err = cudaSuccess;
+    auto alloc = [&](void** pp, size_t bytes) {
+        if (err != cudaSuccess) return;
+        if (cudaMalloc(pp, bytes + 64) != cudaSuccess || *pp == nullptr) { err = cudaErrorMemoryAllocation; return; }
+        cudaMemset(*pp, 0x5A, bytes + 64);
+    };
+    alloc((void**) &d_src[0], (size_t) (n_src * sizeof(float)));
+    alloc((void**) &d_src[1], (size_t) (n_src * sizeof(float)));
+    alloc((void**) &d_table, (size_t) (n_blocks * sizeof(int32_t)));
+    alloc((void**) &d_step, (size_t) (n_steps * kStepCount * sizeof(int32_t)));
+    for (int i = 0; i < 6 && err == cudaSuccess; ++i)
+        if (out_bytes[i]) alloc(&d_out[i], out_bytes[i]);
+
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(d_src[0], ksrc, (size_t) (n_src * sizeof(float)), cudaMemcpyHostToDevice);
+        if (err == cudaSuccess) err = cudaMemcpy(d_src[1], vsrc, (size_t) (n_src * sizeof(float)), cudaMemcpyHostToDevice);
+    }
+    if (err == cudaSuccess) err = cudaMemcpy(d_table, page_table, (size_t) (n_blocks * sizeof(int32_t)), cudaMemcpyHostToDevice);
+    std::vector<int32_t> h_step;
+    if (err == cudaSuccess) {
+        h_step.assign((size_t) n_steps * kStepCount, 0);
+        for (int64_t i = 0; i < n_steps; ++i) h_step[(size_t) i * kStepCount + kStepPos] = (int32_t) i;  // step i writes cell i
+        err = cudaMemcpy(d_step, h_step.data(), (size_t) (n_steps * kStepCount * sizeof(int32_t)), cudaMemcpyHostToDevice);
+    }
+
+    if (err == cudaSuccess) {
+        switch (arm) {
+            case kSelfTestK8V4:
+                kv_append_k8v4_split_steps((int8_t*) d_out[0], (int8_t*) d_out[1], (uint16_t*) d_out[2],
+                                           (uint16_t*) d_out[3], d_table, d_step, kStepCount, (int) n_steps, d_src[0],
+                                           d_src[1], s, nullptr);
+                break;
+        }
+        err = cudaDeviceSynchronize();
+    }
+    for (int i = 0; i < 6 && err == cudaSuccess; ++i)
+        if (out_bytes[i]) err = cudaMemcpy(out_host[i], d_out[i], out_bytes[i], cudaMemcpyDeviceToHost);
+    for (int i = 0; i < 2; ++i) cudaFree(d_src[i]);
+    cudaFree(d_table);
+    cudaFree(d_step);
+    for (int i = 0; i < 6; ++i) cudaFree(d_out[i]);
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "kv_q4 self-test: %s\n", cudaGetErrorString(err));
+        return (int) err;
+    }
+    return 0;
+}
+
+}  // namespace
+
+/// The K8V4 arm: `k_codes`/`k_scale` are the int8 plane (head_dim codes + head_dim/64 fp16 scales per row),
+/// `v_codes`/`v_scale` the nibble plane (head_dim/2 + head_dim/32).  See the block comment above.
+int kv_split_selftest_k8v4(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                           const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes,
+                           uint16_t* k_scale, uint16_t* v_scale) {
+    return selftest_run(kSelfTestK8V4, page_table, n_blocks, page_size, n_steps, ksrc, vsrc, k_codes, v_codes,
+                        k_scale, v_scale, nullptr, nullptr);
 }
 
 }  // namespace strata::kernels

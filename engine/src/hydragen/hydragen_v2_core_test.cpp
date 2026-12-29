@@ -33,6 +33,7 @@
 #include "strata/core/family_layout.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/f16_bits.hpp"  // §590 M14: [m14 kv_split_planes] dequantizes the planes with the same bits the kernels stored
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 
@@ -106,6 +107,18 @@ bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& r
 bool mtp_unit_set_ring_state(int64_t stream_id, int64_t ring_last, int64_t ring_valid, int64_t pre_base,
                              int64_t pre_last, bool feed_dirty);
 }  // namespace hydragen
+
+// §590 M14: the split-plane self-test arms live in src/kernels/cuda/kv_q4.cu.  They are declared here, OUTSIDE the
+// anonymous namespace below, exactly as the §349 v2_* laws above are: kv_q4.hpp is shared with the shipped append
+// path and is outside this item's authorized set, and the arms take plain arrays, so [m14 kv_split_planes] grades
+// the launched writer without a CUDA-only type at the call site.
+namespace strata {
+namespace kernels {
+int kv_split_selftest_k8v4(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                           const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale,
+                           uint16_t* v_scale);
+}  // namespace kernels
+}  // namespace strata
 
 namespace {
 
@@ -5006,6 +5019,258 @@ static void test_m14_quantized_kv() {
               "no quantized format term may collide with the int8 term (0ull)");
         OK("format seeds: int8 0ull, k8v4 0x4d31345f4b385634, q4 0x4d31345f4b345634, all three distinct");
     }
+}
+
+// ---------------------------------------------------------------- §590 M14: [m14 kv_split_planes]
+//
+// The DEVICE half of the M14 split-plane postures: the append writers of src/kernels/cuda/kv_q4.cu graded cell by
+// cell against a deterministic FP16 reference block, with the error stated as a number DERIVED from the format
+// rather than as a tolerance fitted to the run.  [m14 quantized_kv] above is pure CPU and says so; this section is
+// not - it launches the shipped writers through the arms declared at the top of this TU.  It is gated accordingly:
+// the reference block, its tie-freeness and every bound are graded on the CPU on every run, and the device legs run
+// only under HG_M14_SPLIT_SELFTEST=1, i.e. on the card the numbers are being taken on.  Nothing here claims a
+// measurement the run below did not print.
+//
+// THE REFERENCE BLOCK, and why a strict inequality is legal on it.  Every value is `a * w`, built from integers:
+//   * one 64-value group per (step, kv head, 64-block of head_dim) carries exponent e = (group % 10) - 4 and unit
+//     w = 2^(e-9), CONSTANT across the group;
+//   * element j = 32*b + k of the group's two Q4_0 halves takes a = +1016 (= 8 * 127) at k == 0 - the half's ONE
+//     largest magnitude, and it is positive - and a = (-1)^k * (16k + 3 + 8 * (group % 3)) at k >= 1, so every other
+//     magnitude lies in [19, 515] and all of them are distinct inside the half;
+//   * the V block is the K block negated, so both signs of the group maximum are covered.
+// Consequences, all pinned below before any launch:
+//   * every value round-trips fp16 exactly (|a| <= 1016 needs 10 significand bits, w is a power of two), so the
+//     quantizers are handed exactly what a KV page can hold;
+//   * magnitudes are distinct inside every 32-value half and the maximum is unique, so `q4_group`'s tie rule (a tie
+//     in |x| resolves to the LARGER value, kv_q4.cu:72-83) and the parity host mirror's first-wins rule
+//     (kv_q4_parity.cpp:65-74) land on the same d.  The bound below is derived from the format, NOT from that host
+//     mirror, which is first-wins and therefore NOT byte-identical to the device on a block that has a tie;
+//   * the group maximum is 1016*w, so the INT8 scale is s = fp16(1016w / 127) = 8w and the Q4_0 scale is
+//     d = 1016w / -8 = -127w, both exact in fp16 (127 needs 7 bits): no stored-scale rounding term appears here;
+//   * |a| is never 4 (mod 8), so x/s = a/8 never sits on a `rint` midpoint;
+//   * no coefficient is below -889 = -7 * 1016 / 8, so nothing falls outside the grid the code range covers: (q - 8)
+//     * d with q in [0, 15] spans [-7 * max/8, +max] when the group maximum is positive (and its mirror when it is
+//     negative), which is what keeps the clamp of `q4_group` out of this block and the half-step bound exact.
+// THE BOUNDS, asserted per element as strict inequalities (report-m14-quantized-kv.md carries the same derivations
+// with their numbers):
+//   * int8 plane (K8V4's K, and the INT8 posture's K and V): code = rint(x / s) against the STORED scale
+//     s = fp16(max|x| / 127), |x| <= max => |x / s| <= 127 * (1 + 2^-11) < 127.5, so the clamp never engages and
+//     |err| <= s / 2, the half step.  Here |a| != 4 (mod 8) keeps every value at least s / 8 off a midpoint, so
+//     |err| <= 3s / 8 for THIS block - the measured maximum is what shows the gap.
+//   * nibble plane (Q4_0: K4V4's K and V, K8V4's V): code = trunc(x / d + 8.5), so |err| = |d| * |frac - 1/2| <
+//     |d| / 2 on a tie-free block.  x / d = -a / 127 is never a half-integer (127 is odd, so 2a - 127 * odd is a
+//     non-zero integer), and the closest it gets is 1 / 254 = 0.0039 - five orders of magnitude above the fp32
+//     rounding of x * (1 / d) at these magnitudes.  A block whose d is NOT exactly representable adds the stored
+//     scale's own error, at most 2^-11 * |d| = |d| / 256, giving the general bound 0.50390625 * |d|; this block
+//     pays none of it, and its plane scales are pinned to the exact bits below.
+
+static const int64_t kM14SplitBlocks = 8;                        // logical blocks the page table maps
+static const int64_t kM14SplitPageSize = 64;                     // cells per page: the split page the 2 MiB law prices
+static const int64_t kM14SplitSteps = kM14SplitBlocks * kM14SplitPageSize;  // step i writes cell i: every plane row is written
+
+/// The coefficient a of element j of the K block of (step, head).  The V block is its negation.
+static int m14_ref_coeff(int64_t step, int h, int j, int kv_heads, int head_dim) {
+    const int k = j % 32;
+    if (k == 0) return 1016;
+    const int64_t g64 = (step * kv_heads + h) * (head_dim / 64) + j / 64;
+    const int mag = 16 * k + 3 + 8 * (int) (g64 % 3);
+    return (k & 1) ? -mag : mag;
+}
+
+/// The unit w of element j's 64-value group: 2^(e-9), e = (group % 10) - 4.
+static float m14_ref_unit(int64_t step, int h, int j, int kv_heads, int head_dim) {
+    const int64_t g64 = (step * kv_heads + h) * (head_dim / 64) + j / 64;
+    return std::ldexp(1.0f, (int) (g64 % 10) - 13);
+}
+
+static void test_m14_kv_split_planes() {
+    std::printf("[m14 kv_split_planes]\n");
+    using strata::kernels::f16_from_f32;
+    using strata::kernels::f32_from_f16;
+    const strata::kernels::QsaShapes sh = strata::kernels::qsa_real_shapes();
+    const int kv_heads = (int) sh.n_head_kv, head_dim = (int) sh.head_dim;
+    CHECK(head_dim == 256 && kv_heads > 0, "the split postures need head_dim 256 from the compiled geometry (got %d / %d)",
+          head_dim, kv_heads);
+    if (head_dim != 256 || kv_heads <= 0) return;
+    const int64_t rows = kM14SplitBlocks * kv_heads * kM14SplitPageSize;
+    const int64_t n_cells = kM14SplitSteps * kv_heads * head_dim;
+
+    // (a) THE REFERENCE BLOCK: [step][kv head][head_dim], K as built and V negated.
+    std::vector<float> ksrc((size_t) n_cells), vsrc((size_t) n_cells);
+    for (int64_t st = 0; st < kM14SplitSteps; ++st) {
+        for (int h = 0; h < kv_heads; ++h) {
+            for (int j = 0; j < head_dim; ++j) {
+                const float w = m14_ref_unit(st, h, j, kv_heads, head_dim);
+                const float x = (float) m14_ref_coeff(st, h, j, kv_heads, head_dim) * w;
+                ksrc[(size_t) (st * kv_heads + h) * head_dim + j] = x;
+                vsrc[(size_t) (st * kv_heads + h) * head_dim + j] = -x;
+            }
+        }
+    }
+
+    // (b) The block's own law, pinned before anything touches the device.
+    int64_t bad_fp16 = 0, bad_mod8 = 0, bad_cap = 0, bad_tie = 0, bad_unit = 0, bad_scale_bits = 0;
+    for (int64_t st = 0; st < kM14SplitSteps; ++st) {
+        for (int h = 0; h < kv_heads; ++h) {
+            const float* kr = &ksrc[(size_t) (st * kv_heads + h) * head_dim];
+            const float* vr = &vsrc[(size_t) (st * kv_heads + h) * head_dim];
+            for (int j = 0; j < head_dim; ++j) {
+                const int a = m14_ref_coeff(st, h, j, kv_heads, head_dim);
+                const float w = m14_ref_unit(st, h, j, kv_heads, head_dim);
+                if (f32_from_f16(f16_from_f32(kr[j])) != kr[j] || f32_from_f16(f16_from_f32(vr[j])) != vr[j]) ++bad_fp16;
+                if (std::abs(a) % 8 == 4) ++bad_mod8;   // x / s = a / 8 would sit on a rint midpoint
+                if (a < -889) ++bad_cap;                // below (q - 8) * d's grid: the clamp would engage
+                if (m14_ref_unit(st, h, (j / 64) * 64, kv_heads, head_dim) != w) ++bad_unit;
+            }
+            for (int b = 0; b < head_dim / 32; ++b) {
+                int mags[32], maxmag = 0, nmax = 0, dup = 0;
+                for (int k = 0; k < 32; ++k) {
+                    mags[k] = std::abs(m14_ref_coeff(st, h, b * 32 + k, kv_heads, head_dim));
+                    if (mags[k] > maxmag) maxmag = mags[k];
+                }
+                for (int k = 0; k < 32; ++k) {
+                    if (mags[k] == maxmag) ++nmax;
+                    for (int i = 0; i < k; ++i)
+                        if (mags[i] == mags[k]) ++dup;
+                }
+                // one maximum, at +1016w in the K half and -1016w in the V half, no two equal magnitudes
+                if (nmax != 1 || maxmag != 1016 || dup != 0) ++bad_tie;
+                if (kr[b * 32] != 1016.0f * m14_ref_unit(st, h, b * 32, kv_heads, head_dim)) ++bad_tie;
+                if (vr[b * 32] != -1016.0f * m14_ref_unit(st, h, b * 32, kv_heads, head_dim)) ++bad_tie;
+                // the two scales the postures will store are exact fp16, so no stored-scale term appears
+                const float w = m14_ref_unit(st, h, b * 32, kv_heads, head_dim);
+                if (f32_from_f16(f16_from_f32(8.0f * w)) != 8.0f * w) ++bad_scale_bits;
+                if (f32_from_f16(f16_from_f32(-127.0f * w)) != -127.0f * w) ++bad_scale_bits;
+            }
+        }
+    }
+    CHECK(bad_fp16 == 0, "%lld reference values are not exact fp16", (long long) bad_fp16);
+    CHECK(bad_mod8 == 0, "%lld coefficients sit on an int8 rint midpoint (|a| == 4 mod 8)", (long long) bad_mod8);
+    CHECK(bad_cap == 0, "%lld coefficients fall outside the (q - 8) * d grid the Q4_0 codes cover", (long long) bad_cap);
+    CHECK(bad_tie == 0, "%lld Q4_0 halves are not tie-free by construction (unique +1016w maximum, distinct magnitudes)",
+          (long long) bad_tie);
+    CHECK(bad_unit == 0, "%lld values do not share their 64-value group's unit", (long long) bad_unit);
+    CHECK(bad_scale_bits == 0, "%lld expected scales (8w for int8, -127w for Q4_0) are not exact fp16",
+          (long long) bad_scale_bits);
+    OK("reference block: %lld FP16-exact values, %lld Q4_0 halves tie-free, int8 and Q4_0 scales exact, %lld cells per plane leg",
+       (long long) (2 * n_cells), (long long) (kM14SplitSteps * kv_heads * (head_dim / 32)), (long long) n_cells);
+
+    // (c) The device legs launch kernels on the shipped writers, so they are opt-in: an ordinary --unit run on
+    //     hardware the maintainers have not certified must not print numbers it cannot stand behind.  Set
+    //     HG_M14_SPLIT_SELFTEST=1 on the card the run is being taken on.
+    if (!hydragen::hg_env_bool("HG_M14_SPLIT_SELFTEST", false)) {
+        OK("device legs not run (HG_M14_SPLIT_SELFTEST=1 arms them on the card being measured)");
+        return;
+    }
+
+    // The page table is a PERMUTATION of the physical pages - the paging law is graded, not assumed: a table that
+    // mapped identity would pass even if a writer read the table entry as the row instead of the page.
+    std::vector<int32_t> table((size_t) kM14SplitBlocks);
+    for (int64_t b = 0; b < kM14SplitBlocks; ++b) table[b] = (int32_t) ((b * 3 + 5) % kM14SplitBlocks);
+    {
+        std::vector<int> seen((size_t) kM14SplitBlocks, 0);
+        int64_t bad = 0;
+        for (int32_t p : table)
+            if (p < 0 || p >= kM14SplitBlocks || ++seen[p] > 1) ++bad;
+        CHECK(bad == 0 && table[0] != 0, "the self-test page table must permute %lld pages (bad = %lld)",
+              (long long) kM14SplitBlocks, (long long) bad);
+    }
+
+    std::vector<int8_t> k_codes((size_t) (rows * head_dim), 0x5A);        // int8 plane: head_dim codes per row
+    std::vector<int8_t> v_codes((size_t) (rows * (head_dim / 2)), 0x5A);  // nibble plane: head_dim / 2 bytes per row
+    std::vector<uint16_t> k_scale((size_t) (rows * (head_dim / 64)), 0xFFFF);
+    std::vector<uint16_t> v_scale((size_t) (rows * (head_dim / 32)), 0xFFFF);
+
+    struct Leg {
+        double max_err = 0.0, mean_err = 0.0, worst_ratio = 0.0, min_bound = 0.0, max_bound = 0.0;
+        int64_t over = 0, bad_scale = 0, n = 0;
+    };
+    // Walks the cells the steps wrote (the step's position decides the block, the table decides the page, the page
+    // and the head decide the row - kv_q4.cu's own row law) and grades each plane cell against the source cell.
+    auto grade_int8 = [&](const char* name, const int8_t* codes, const uint16_t* scales, const std::vector<float>& src) {
+        Leg g;
+        const int groups = head_dim / 64;
+        for (int64_t pos = 0; pos < kM14SplitSteps; ++pos) {
+            const int page = table[pos / kM14SplitPageSize];
+            for (int h = 0; h < kv_heads; ++h) {
+                const int64_t row = ((int64_t) page * kv_heads + h) * kM14SplitPageSize + (pos % kM14SplitPageSize);
+                for (int j = 0; j < head_dim; ++j) {
+                    const uint16_t sb = scales[row * groups + j / 64];
+                    const float s = f32_from_f16(sb);
+                    if (sb != f16_from_f32(8.0f * m14_ref_unit(pos, h, j, kv_heads, head_dim))) ++g.bad_scale;
+                    const double dec = (double) codes[row * head_dim + j] * (double) s;
+                    const double err = std::fabs(dec - (double) src[(size_t) (pos * kv_heads + h) * head_dim + j]);
+                    const double bound = (double) s * 0.5;  // the half step of the stored scale
+                    if (!(err < bound)) ++g.over;
+                    if (err > g.max_err) g.max_err = err;
+                    if (bound > g.max_bound) g.max_bound = bound;
+                    if (g.min_bound == 0.0 || bound < g.min_bound) g.min_bound = bound;
+                    const double ratio = bound > 0.0 ? err / bound : 1.0;
+                    if (ratio > g.worst_ratio) g.worst_ratio = ratio;
+                    g.mean_err += err;
+                    ++g.n;
+                }
+            }
+        }
+        g.mean_err = g.n ? g.mean_err / (double) g.n : 0.0;
+        CHECK(g.bad_scale == 0, "%s: %lld plane scales are not fp16(amax / 127) = 8w of the group they cover",
+              name, (long long) g.bad_scale);
+        CHECK(g.over == 0, "%s: %lld cells exceed the derived bound (worst |err| = %.6g against a bound of %.6g)",
+              name, (long long) g.over, g.max_err, g.max_bound);
+        OK("%s: %lld cells, max |err| = %.6g, mean |err| = %.6g, worst |err| / (s / 2) = %.4f (bound range %.6g .. %.6g)",
+           name, (long long) g.n, g.max_err, g.mean_err, g.worst_ratio, g.min_bound, g.max_bound);
+        return g;
+    };
+    auto grade_q4 = [&](const char* name, const int8_t* codes, const uint16_t* scales, const std::vector<float>& src) {
+        Leg g;
+        const int groups = head_dim / 32;
+        for (int64_t pos = 0; pos < kM14SplitSteps; ++pos) {
+            const int page = table[pos / kM14SplitPageSize];
+            for (int h = 0; h < kv_heads; ++h) {
+                const int64_t row = ((int64_t) page * kv_heads + h) * kM14SplitPageSize + (pos % kM14SplitPageSize);
+                for (int j = 0; j < head_dim; ++j) {
+                    const int b = j / 32, r = j % 32;
+                    const uint16_t db = scales[row * groups + b];
+                    const float d = f32_from_f16(db);
+                    // the group's stored scale is its maximum over -8, and this block's maximum is element 32*b
+                    const float x0 = src[(size_t) (pos * kv_heads + h) * head_dim + b * 32];
+                    if (db != f16_from_f32(-x0 / 8.0f)) ++g.bad_scale;
+                    const uint8_t byte = (uint8_t) codes[row * (head_dim / 2) + b * 16 + (r % 16)];
+                    const int q = r < 16 ? (byte & 0x0F) : (byte >> 4);
+                    const double dec = (double) (q - 8) * (double) d;
+                    const double err = std::fabs(dec - (double) src[(size_t) (pos * kv_heads + h) * head_dim + j]);
+                    const double bound = std::fabs((double) d) * 0.5;  // the half step of the stored scale
+                    if (!(err < bound)) ++g.over;
+                    if (err > g.max_err) g.max_err = err;
+                    if (bound > g.max_bound) g.max_bound = bound;
+                    if (g.min_bound == 0.0 || bound < g.min_bound) g.min_bound = bound;
+                    const double ratio = bound > 0.0 ? err / bound : 1.0;
+                    if (ratio > g.worst_ratio) g.worst_ratio = ratio;
+                    g.mean_err += err;
+                    ++g.n;
+                }
+            }
+        }
+        g.mean_err = g.n ? g.mean_err / (double) g.n : 0.0;
+        CHECK(g.bad_scale == 0, "%s: %lld plane scales are not the group maximum over -8 (the tie-free block says +-127w)",
+              name, (long long) g.bad_scale);
+        CHECK(g.over == 0, "%s: %lld cells exceed the derived bound (worst |err| = %.6g against a bound of %.6g)",
+              name, (long long) g.over, g.max_err, g.max_bound);
+        OK("%s: %lld cells, max |err| = %.6g, mean |err| = %.6g, worst |err| / (|d| / 2) = %.4f (bound range %.6g .. %.6g)",
+           name, (long long) g.n, g.max_err, g.mean_err, g.worst_ratio, g.min_bound, g.max_bound);
+        return g;
+    };
+
+    // (d) K8V4: the int8 K plane and the nibble V plane, from kv_append_k8v4_split_steps.
+    const int rc = strata::kernels::kv_split_selftest_k8v4(table.data(), kM14SplitBlocks, kM14SplitPageSize,
+                                                            kM14SplitSteps, ksrc.data(), vsrc.data(), k_codes.data(),
+                                                            v_codes.data(), k_scale.data(), v_scale.data());
+    CHECK(rc == 0, "the k8v4 split self-test arm failed: cudaError %d", rc);
+    if (rc == 0) {
+        grade_int8("k8v4 K plane (int8, one scale per 64 values)", k_codes.data(), k_scale.data(), ksrc);
+        grade_q4("k8v4 V plane (nibble, one scale per 32 values)", v_codes.data(), v_scale.data(), vsrc);
+    }
+    sync_check("m14 kv_split_planes");
 }
 
 // ---------------------------------------------------------------- §364 M12: [m12 layer_schedule]
@@ -13037,6 +13302,7 @@ int unit_tests() {
     test_v021_f4_f5();
     test_m10_arch_adapter();
     test_m14_quantized_kv();          // v0.4.0 M14 Lane 2: the quantized KV page ledger, names and refusals (pure CPU)
+    test_m14_kv_split_planes();       // v0.4.0 M14 Stage 2.2: the split-plane append writers vs a tie-free FP16 block (device legs under HG_M14_SPLIT_SELFTEST=1)
     test_m12_layer_schedule();
     test_m13_streams_and_basin();      // v0.4.0 M13: the SM-reserve row cap (pure CPU) + the async BasinKV copy
     test_m13_qasplit_interleave();     // v0.4.0 M13 Lane 2: the QaSplit time share + the interleave slice width (pure CPU)
