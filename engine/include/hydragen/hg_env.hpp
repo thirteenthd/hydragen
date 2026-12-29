@@ -420,7 +420,7 @@ inline bool hg_coalesce_defer_auto() {
 
 inline int hg_pool_auto_tasks_min_rows() {
     const char* raw = hg_env("HG_POOL_AUTO_TASKS");
-    if (!raw || !*raw) return 32;
+    if (!raw || !*raw) return 0;
     const std::string v = hg_env_detail::to_lower_ascii(raw);
     if (v == "0" || v == "off" || v == "false" || v == "no") return 0;
     if (v == "auto" || v == "1" || v == "on" || v == "true" || v == "yes") return 32;

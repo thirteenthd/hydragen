@@ -16255,7 +16255,7 @@ static void test_m19a_runtime_autotuners() {
         setenv("HG_COALESCE_DEFER", "auto", 1);
         CHECK(hg_coalesce_defer_auto(), "M19a(a) coalesce_defer_auto=auto");
 
-        CHECK(hg_pool_auto_tasks_min_rows() == 32, "M19a(a) pool_auto_tasks unset -> 32");
+        CHECK(hg_pool_auto_tasks_min_rows() == 0, "M19a(a) pool_auto_tasks unset -> 0");
         setenv("HG_POOL_AUTO_TASKS", "auto", 1);
         CHECK(hg_pool_auto_tasks_min_rows() == 32, "M19a(a) pool_auto_tasks=auto -> 32");
         setenv("HG_POOL_AUTO_TASKS", "1", 1);
