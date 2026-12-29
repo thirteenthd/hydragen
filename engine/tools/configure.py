@@ -78,6 +78,14 @@ PARK_BUDGET_MAX_BYTES = 16 * GIB_BYTES
 PARK_BUDGET_DEFAULT_BYTES = 16 * GIB_BYTES  # 17179869184
 
 VALID_HOST_EXPERT_MODES = ("arena", "hybrid", "mmap")
+VALID_PROFILES: tuple[str, ...] = ("high-precision", "balanced", "high-speed")
+PROFILE_ALIASES: dict[str, str] = {
+    "high-precision": "high-precision",
+    "precision": "high-precision",
+    "balanced": "balanced",
+    "high-speed": "high-speed",
+    "speed": "high-speed",
+}
 # v0.3.4 C4.4: HG_ARENA_PIN_GIB is the HydraGen spelling of the Windows arena pin.
 ARENA_PIN_GIB_ENV_KEY = "HG_ARENA_PIN_GIB"
 LEGACY_ARENA_PIN_GIB_ENV_KEY = "STRATA_ARENA_PIN_GIB"
@@ -176,6 +184,58 @@ def resolve_preset_slug(model_id: str) -> str | None:
     if norm in PRESETS:
         return norm
     return PRESET_ALIASES.get(norm)
+
+
+def normalize_profile(name: str | None) -> str | None:
+    """Normalize a tuning profile name or alias to its canonical value."""
+    if name is None:
+        return None
+    norm = str(name).strip().lower()
+    if not norm:
+        return None
+    if norm in PROFILE_ALIASES:
+        return PROFILE_ALIASES[norm]
+    raise ValueError(f"unknown tuning profile: {name!r} (expected high-precision|balanced|high-speed)")
+
+
+def detect_lock_mem_ok(platform_name: str | None = None) -> bool:
+    """Return True when the OS lock-memory capability gate allows pinned MoE host memory."""
+    plat = _current_platform(platform_name)
+    if plat == "windows":
+        return bool(_doctor_windows_se_lock_memory())
+    if plat == "linux":
+        lim = _doctor_rlimit_memlock_bytes()
+        sd = _doctor_systemd_user_memlock_bytes()
+        if lim is None and sd is None:
+            return True
+        min_bytes = 8 * 1024 * MIB_BYTES
+
+        def _lim_ok(v: int | None) -> bool:
+            return v is None or v == DOCTOR_RLIMIT_UNLIMITED or v >= min_bytes
+
+        return _lim_ok(lim) and _lim_ok(sd)
+    return True
+
+
+def _resolve_profile_vram_mib(cfg: dict[str, Any], vram_mib: int | None) -> int:
+    """Resolve GPU VRAM in MiB for profile boundary selection."""
+    if vram_mib is not None and int(vram_mib) > 0:
+        return int(vram_mib)
+    gpu_idx = str(int(cfg.get("gpu", 0) or 0))
+    rows = _doctor_nvidia_rows()
+    if rows:
+        for row in rows:
+            if str(row.get("index", "")).strip() == gpu_idx:
+                raw_mem = row.get("memory_total_mib")
+                if raw_mem is not None:
+                    try:
+                        parsed = int(float(str(raw_mem).strip()))
+                        if parsed > 0:
+                            return parsed
+                    except (TypeError, ValueError):
+                        pass
+                break
+    return 24576 if "iq3_s" in str(cfg.get("model_name") or "").lower() else 12288
 
 
 def detect_ram_mib(override_mib: int | None = None) -> int:
@@ -868,6 +928,54 @@ def _arg_value(args: list[str], flag: str) -> str | None:
     return None
 
 
+def _set_flag_value(args: list[str], flag: str, value: str) -> list[str]:
+    """Set ``flag value`` in place, collapsing any duplicate occurrences of ``flag``."""
+    out: list[str] = []
+    replaced = False
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == flag:
+            if not replaced:
+                out.append(flag)
+                out.append(str(value))
+                replaced = True
+            if i + 1 < n and not args[i + 1].startswith("--"):
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out.extend([flag, str(value)])
+    return out
+
+
+def _remove_flag_if_value(
+    args: list[str],
+    flag: str,
+    target_val: str | None = None,
+) -> list[str]:
+    """Remove ``flag`` (and its value if present) when ``target_val`` is None or matches."""
+    out: list[str] = []
+    want = target_val.strip().lower() if target_val is not None else None
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == flag:
+            has_val = i + 1 < n and not args[i + 1].startswith("--")
+            val = args[i + 1].strip().lower() if has_val else ""
+            if want is None or (has_val and val == want):
+                i += 2 if has_val else 1
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _infer_model_dir(cfg: dict[str, Any], repo_dir: Path) -> Path:
     args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
     pack = _arg_value(args_list, "--pack")
@@ -978,6 +1086,11 @@ def apply_to_config_dict(
     ostree_booted: bool | None = None,
     os_release_text: str | None = None,
     ple_gguf_path: str | Path | None = None,
+    profile: str | None = None,
+    vram_mib: int | None = None,
+    display_active: bool = False,
+    cpu_threads: int | None = None,
+    lock_mem_ok: bool | None = None,
 ) -> dict[str, Any]:
     """Compute host-expert overrides for ``cfg`` and apply them to ``cfg['env']``.
 
@@ -993,6 +1106,7 @@ def apply_to_config_dict(
     configure.py never removes it.  ``distro_ids``, ``ostree_booted``, and ``os_release_text`` inject
     host markers in place of reading ``/run/ostree-booted`` and ``/etc/os-release``.
     """
+    canonical = normalize_profile(profile)
     if model_id is not None and model_id.strip():
         eff_model, eff_gguf = _apply_model_switch(
             cfg,
@@ -1044,7 +1158,7 @@ def apply_to_config_dict(
     env_map.update(decision["env"])
     if hand_set_arena and host_expert_mode is None and "HG_HOST_EXPERT_MODE" not in decision["env"]:
         env_map["HG_HOST_EXPERT_MODE"] = "arena"
-    if specpilot is not None:
+    if canonical is None and specpilot is not None:
         if specpilot:
             env_map[SPECPILOT_ENV_KEY] = "1"
         else:
@@ -1061,6 +1175,93 @@ def apply_to_config_dict(
         and PARK_PAGECACHE_ISOLATION_ENV_KEY not in env_map
     ):
         env_map[PARK_PAGECACHE_ISOLATION_ENV_KEY] = "1"
+
+    eff_vram = 0
+    eff_threads = 0
+    eff_lock_ok = False
+    plat = ""
+    if canonical is not None:
+        plat = _current_platform(platform_name)
+        eff_vram = _resolve_profile_vram_mib(cfg, vram_mib)
+        eff_threads = (
+            int(cpu_threads)
+            if (cpu_threads is not None and int(cpu_threads) > 0)
+            else (os.cpu_count() or 8)
+        )
+        eff_lock_ok = bool(lock_mem_ok) if lock_mem_ok is not None else detect_lock_mem_ok(plat)
+        resolved_ram = int(decision["ram_mib"])
+        tier = str(decision["tier"])
+        shard_bytes = int(decision["gguf_total_bytes"] or 0)
+        shard_mib = (shard_bytes // MIB_BYTES) if shard_bytes > 0 else (57344 if tier == "100b" else 22528)
+
+        cfg["tuning_profile"] = canonical
+        decision["tuning_profile"] = canonical
+        decision["vram_mib"] = eff_vram
+        decision["cpu_threads"] = eff_threads
+        decision["lock_mem_ok"] = eff_lock_ok
+
+        # B2: host expert DMA & pinning (capability-gated on eff_lock_ok).
+        if host_expert_mode is None:
+            if canonical == "high-precision":
+                if plat == "linux" and not eff_lock_ok:
+                    env_map["HG_HOST_EXPERT_MODE"] = "mmap"
+                    env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+            elif canonical == "balanced":
+                if plat == "windows" and resolved_ram >= 120000 and eff_lock_ok:
+                    env_map[ARENA_PIN_GIB_ENV_KEY] = "0"
+                    env_map.pop("HG_HOST_EXPERT_MODE", None)
+                    env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+                elif plat == "linux" and not eff_lock_ok:
+                    env_map["HG_HOST_EXPERT_MODE"] = "mmap"
+                    env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+            else:  # high-speed
+                if resolved_ram >= (shard_mib + 12288) and eff_lock_ok:
+                    if plat == "windows":
+                        env_map[ARENA_PIN_GIB_ENV_KEY] = "0"
+                        env_map.pop("HG_HOST_EXPERT_MODE", None)
+                        env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+                    else:
+                        env_map.pop("HG_HOST_EXPERT_MODE", None)
+                        env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+                        env_map.pop(ARENA_PIN_GIB_ENV_KEY, None)
+                else:
+                    if plat == "windows" and resolved_ram >= 120000 and eff_lock_ok:
+                        env_map[ARENA_PIN_GIB_ENV_KEY] = "0"
+                        env_map.pop("HG_HOST_EXPERT_MODE", None)
+                        env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+                    elif plat == "linux" and not eff_lock_ok:
+                        env_map["HG_HOST_EXPERT_MODE"] = "mmap"
+                        env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+
+        decision["env"] = {k: env_map[k] for k in MANAGED_ENV_KEYS if k in env_map}
+        decision["mode"] = env_map.get("HG_HOST_EXPERT_MODE")
+        pin_str = env_map.get("HG_HOST_EXPERT_PIN_MIB")
+        decision["pin_mib"] = int(pin_str) if pin_str is not None else None
+
+        # Runtime auto env keys.
+        if canonical == "high-precision":
+            for k in ("HG_QASPLIT_SMIN", "HG_COALESCE_DEFER", "HG_POOL_AUTO_TASKS"):
+                if str(env_map.get(k, "")).strip().lower() == "auto":
+                    env_map.pop(k, None)
+            if specpilot is None and str(env_map.get(SPECPILOT_ENV_KEY, "")).strip().lower() == "auto":
+                env_map.pop(SPECPILOT_ENV_KEY, None)
+        else:  # balanced or high-speed
+            env_map["HG_QASPLIT_SMIN"] = "auto"
+            env_map["HG_COALESCE_DEFER"] = "auto"
+            if eff_threads >= 24:
+                env_map["HG_POOL_AUTO_TASKS"] = "auto"
+            elif str(env_map.get("HG_POOL_AUTO_TASKS", "")).strip().lower() == "auto":
+                env_map.pop("HG_POOL_AUTO_TASKS", None)
+            if specpilot is None:
+                env_map.pop(SPECPILOT_ENV_KEY, None)
+
+        # Explicit --specpilot / --no-specpilot always wins over profile logic.
+        if specpilot is not None:
+            if specpilot:
+                env_map[SPECPILOT_ENV_KEY] = "1"
+            else:
+                env_map.pop(SPECPILOT_ENV_KEY, None)
+
     cfg["env"] = env_map
 
     args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
@@ -1082,6 +1283,49 @@ def apply_to_config_dict(
         if VISION_ARG_FLAG not in args_list:
             cfg["args"] = args_list + [VISION_ARG_FLAG]
     decision["vision"] = vision_block
+
+    if canonical is not None:
+        args_list = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
+        # B1: --kv and --gdn-state
+        if canonical == "high-precision":
+            kv_val = "int8"
+        elif canonical == "balanced":
+            kv_val = "k8v4" if eff_vram < 20000 else "int8"
+        else:
+            kv_val = "q4"
+        args_list = _set_flag_value(args_list, "--kv", kv_val)
+        args_list = _set_flag_value(args_list, "--gdn-state", "bf16")
+
+        # B3: --vram-reserve-mib
+        base_res = compute_vram_reserve_mib(eff_vram, display_active=display_active, platform_name=plat)
+        if canonical == "high-precision":
+            res_val = str(base_res)
+        elif canonical == "balanced":
+            res_val = "640" if (eff_vram < 20000 and not (plat == "windows" and display_active)) else str(base_res)
+        else:
+            res_val = "1024" if (plat == "windows" and display_active) else "512"
+        args_list = _set_flag_value(args_list, "--vram-reserve-mib", res_val)
+
+        # B3: drafter and runtime auto CLI flags
+        cur_drafter = _arg_value(args_list, "--drafter")
+        drafter_explicit_none = cur_drafter is not None and cur_drafter.strip().lower() == "none"
+        if canonical == "high-precision":
+            if cur_drafter is not None and not drafter_explicit_none:
+                args_list = _set_flag_value(args_list, "--draft-conf", "0.25")
+            for fl in ("--specpilot", "--pcie-frac", "--residency-epoch", "--residency-swaps", "--prefix-cache-tokens"):
+                args_list = _remove_flag_if_value(args_list, fl, "auto")
+        else:  # balanced or high-speed
+            if not drafter_explicit_none:
+                args_list = _set_flag_value(args_list, "--drafter", "hybrid")
+                args_list = _set_flag_value(args_list, "--draft-conf", "auto")
+                args_list = _set_flag_value(args_list, "--specpilot", "auto")
+            args_list = _set_flag_value(args_list, "--pcie-frac", "auto")
+            args_list = _set_flag_value(args_list, "--residency-epoch", "auto")
+            args_list = _set_flag_value(args_list, "--prefix-cache-tokens", "auto")
+            if canonical == "high-speed" and not drafter_explicit_none:
+                args_list = _set_flag_value(args_list, "--spec", "6")
+        cfg["args"] = args_list
+
     return decision
 
 
@@ -1104,6 +1348,11 @@ def update_config_file(
     ostree_booted: bool | None = None,
     os_release_text: str | None = None,
     ple_gguf_path: str | Path | None = None,
+    profile: str | None = None,
+    vram_mib: int | None = None,
+    display_active: bool = False,
+    cpu_threads: int | None = None,
+    lock_mem_ok: bool | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -1111,6 +1360,8 @@ def update_config_file(
     if not isinstance(cfg, dict):
         raise ValueError(f"{path} does not contain a JSON object")
 
+    canonical_profile = normalize_profile(profile)
+    before_cfg_json = json.dumps(cfg, sort_keys=True) if canonical_profile is not None else None
     before_model = cfg.get("model_name")
     before_args = list(cfg.get("args", [])) if isinstance(cfg.get("args"), list) else []
     before_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
@@ -1138,6 +1389,11 @@ def update_config_file(
         ostree_booted=ostree_booted,
         os_release_text=os_release_text,
         ple_gguf_path=ple_gguf_path,
+        profile=canonical_profile,
+        vram_mib=vram_mib,
+        display_active=display_active,
+        cpu_threads=cpu_threads,
+        lock_mem_ok=lock_mem_ok,
     )
     after = dict(decision["env"])
     if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
@@ -1147,11 +1403,14 @@ def update_config_file(
     decision["config_path"] = str(path)
     decision["model_name"] = cfg.get("model_name")
     decision["previous_env"] = before
-    decision["changed"] = (
-        before != after
-        or before_model != cfg.get("model_name")
-        or before_args != (cfg.get("args", []) if isinstance(cfg.get("args"), list) else [])
-    )
+    if before_cfg_json is not None:
+        decision["changed"] = json.dumps(cfg, sort_keys=True) != before_cfg_json
+    else:
+        decision["changed"] = (
+            before != after
+            or before_model != cfg.get("model_name")
+            or before_args != (cfg.get("args", []) if isinstance(cfg.get("args"), list) else [])
+        )
     decision["dry_run"] = dry_run
 
     if not dry_run:
@@ -2061,6 +2320,25 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Write HG_HOST_EXPERT_MODE this way instead of the RAM law (arena writes no override at all).",
     )
+    parser.add_argument(
+        "--profile",
+        type=lambda s: s.strip().lower(),
+        choices=("high-precision", "precision", "balanced", "high-speed", "speed"),
+        default=None,
+        help="Apply 3-level structural tuning profile (high-precision|balanced|high-speed).",
+    )
+    parser.add_argument(
+        "--cpu-threads",
+        type=int,
+        default=None,
+        help="Override detected CPU thread count (for testing / profile selection).",
+    )
+    parser.add_argument(
+        "--lock-mem-ok",
+        choices=("auto", "1", "0"),
+        default="auto",
+        help="Override OS lock-memory capability gate (auto|1|0).",
+    )
     parser.add_argument("--specpilot", dest="specpilot", action="store_true", default=None,
                         help="With --config, write HG_SPECPILOT=1 into the config's env map.")
     parser.add_argument("--no-specpilot", dest="specpilot", action="store_false",
@@ -2202,6 +2480,11 @@ def main(argv: list[str] | None = None) -> int:
                 mmproj=args.mmproj,
                 vision_mode=args.vision,
                 ple_gguf_path=args.ple_gguf,
+                profile=args.profile,
+                vram_mib=(args.vram_mib if args.vram_mib > 0 else None),
+                display_active=args.display_active,
+                cpu_threads=args.cpu_threads,
+                lock_mem_ok=(None if args.lock_mem_ok == "auto" else (args.lock_mem_ok == "1")),
             )
         except ValueError as exc:
             print(f"configure.py: {exc}", file=sys.stderr)
