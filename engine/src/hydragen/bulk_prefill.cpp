@@ -1084,6 +1084,9 @@ void CompositionHook::bulk_free_buffers() {
     if (p.lora_tmp) { cudaFree(p.lora_tmp); p.lora_tmp = nullptr; }
     if (p.lora_sh_tmp) { cudaFree(p.lora_sh_tmp); p.lora_sh_tmp = nullptr; }
     if (p.lora_moe_tmp) { cudaFree(p.lora_moe_tmp); p.lora_moe_tmp = nullptr; }
+    f(p.loop_R_anchor); f(p.loop_R_m0); f(p.loop_R_mprev); f(p.loop_dn); f(p.loop_tmp); f(p.loop_flag_dev);
+    p.loop_R_anchor = p.loop_R_m0 = p.loop_R_mprev = p.loop_dn = p.loop_tmp = p.loop_flag_dev = nullptr;
+    g(p.h_loop_flag); p.h_loop_flag = nullptr;
     // v0.3.5 V1.3 + Lane 1b (V1c): the chunk M-RoPE table is the pass's own pair of blocks - the device table and
     // the pinned host staging it is uploaded through.  Every launch that used the table named it as an argument, so
     // these frees drop the engine's last reference to it; there is no slot to unbind.
@@ -1434,6 +1437,9 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
         {"fp16 down product", kPfMoe}, {"fused int8 activations", kPfMoe},
         {"fused int8 swiglu image", kPfMoe}, {"fused group tables", kPfMoe},
         {"fused pair -> dm row map", kPfMoe}, {"fused dm row -> token map", kPfMoe},
+        // Loop adapter scratch (allocated only when loop_adapter_ is active; loop_dn aliases kPfQsa).
+        {"loop_R_anchor", kPfPersist}, {"loop_R_m0", kPfPersist}, {"loop_R_mprev", kPfPersist},
+        {"loop_tmp", kPfPersist}, {"loop_flag_dev", kPfPersist}, {"loop_dn", kPfQsa},
     };
     auto cls_of = [&](const char* what) -> uint8_t {
         for (const PfClsRow& row : kPfCls)
@@ -1465,6 +1471,17 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
     dev((void**) &p.inj, has_hc ? (size_t) PF * HC * 4 : 0, "inj");
     dev((void**) &p.inj2, has_hc ? (size_t) PF * HC * 4 : 0, "inj2");
     dev((void**) &p.rs, has_hc ? (size_t) PF * HC * 4 : 0, "rs");
+    if (loop_adapter_ && loop_adapter_->active()) {
+        const size_t l_r_bytes = (size_t) PF * hc_dim * 4;
+        const size_t l_rk = (size_t) std::max<int64_t>(1, std::max(loop_adapter_->meta().r_mix, loop_adapter_->meta().r_lora));
+        dev((void**) &p.loop_R_anchor, l_r_bytes, "loop_R_anchor");
+        dev((void**) &p.loop_R_m0, l_r_bytes, "loop_R_m0");
+        dev((void**) &p.loop_R_mprev, l_r_bytes, "loop_R_mprev");
+        dev((void**) &p.loop_dn, l_r_bytes, "loop_dn");
+        dev((void**) &p.loop_tmp, (size_t) PF * l_rk * 4, "loop_tmp");
+        dev((void**) &p.loop_flag_dev, (size_t) PF * 4, "loop_flag_dev");
+        pin((void**) &p.h_loop_flag, (size_t) PF * 4, "h_loop_flag");
+    }
     dev((void**) &p.lo, has_hc ? (size_t) PF * g.hc_lr * 4 : 0, "lo");
     dev((void**) &p.tok, (size_t) PF * 4, "tok");
     dev((void**) &p.step, (size_t) PF * sk::kStepCount * 4, "step");
@@ -1926,7 +1943,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                                    cudaStream_t s, std::string& err, int64_t logits_stride,
                                    void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
                                    void* cb_ctx, int64_t snap_at, void* snap_host, const BulkTapCapture* tap_cap,
-                                   const BulkVisionChunk* vision_chunk) {
+                                   const BulkVisionChunk* vision_chunk,
+                                   int loop_passes, bool seen_end_think_before) {
     if (snap_host != nullptr && (snap_at <= 0 || snap_at >= n)) {
         // A block with no interior boundary is a caller bug, and silently skipping the capture would hand
         // ck_save an uninitialised block.  Refuse loudly instead.
@@ -1957,6 +1975,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         sg.img_spans = vision_chunk->img_spans;
         sg.n_img_spans = vision_chunk->n_img_spans;
     }
+    sg.loop_passes = loop_passes;
+    sg.seen_end_think_before = seen_end_think_before;
     std::vector<PfSeg> segs(1, sg);
     return bulk_prefill_multi_range(segs, s, err, tap_cap);
 }
@@ -1995,6 +2015,8 @@ bool CompositionHook::bulk_prefill_multi(const std::vector<BulkSegment>& in, cud
             sg.img_spans = b.vision->img_spans;
             sg.n_img_spans = b.vision->n_img_spans;
         }
+        sg.loop_passes = b.loop_passes;
+        sg.seen_end_think_before = b.seen_end_think_before;
         segs.push_back(sg);
     }
     return bulk_prefill_multi_range(segs, s, err, tap_cap);
@@ -2435,6 +2457,38 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                             (size_t) n_visits_ * (size_t) n * sizeof(int32_t),
                             cudaMemcpyHostToDevice, s) != cudaSuccess) {
             err = "bulk: LoRA adapter-id upload failed"; return false;
+        }
+    }
+    const bool loop_on = (loop_adapter_ != nullptr && loop_adapter_->active());
+    bool pf_all_bypass = false;
+    if (loop_on) {
+        if (!has_hc || loop_adapter_->hc_dim() != g.hc_dim()) {
+            err = "bulk: loop adapter requires matching hyper-connection hc_dim";
+            return false;
+        }
+        if (!p.loop_R_anchor || !p.loop_R_m0 || !p.loop_R_mprev || !p.loop_dn ||
+            !p.loop_tmp || !p.loop_flag_dev || !p.h_loop_flag) {
+            err = "bulk: loop scratch was not planned";
+            return false;
+        }
+        const int32_t think_end_id = loop_adapter_->think_end_id();
+        pf_all_bypass = !segs.empty();
+        for (const PfSeg& sg : segs) {
+            if (sg.loop_passes == 1) {
+                for (int64_t r = 0; r < sg.n; ++r) p.h_loop_flag[(size_t) (sg.off + r)] = -1.0f;
+            } else {
+                pf_all_bypass = false;
+                bool sg_seen = sg.seen_end_think_before;
+                for (int64_t r = 0; r < sg.n; ++r) {
+                    if (think_end_id >= 0 && sg.tokens && sg.tokens[r] == think_end_id) sg_seen = true;
+                    p.h_loop_flag[(size_t) (sg.off + r)] = sg_seen ? 1.0f : 0.0f;
+                }
+            }
+        }
+        if (cudaMemcpyAsync(p.loop_flag_dev, p.h_loop_flag, (size_t) n * sizeof(float),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "bulk: loop flag upload failed";
+            return false;
         }
     }
     if (has_hc) {
@@ -2952,6 +3006,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     };
 
     for (int64_t layer = 0; layer < n_visits_; ++layer) {
+        const int loop_pass = (layer >= 0 && layer < (int64_t) visit_repeat_.size()) ? visit_repeat_[(size_t) layer] : 0;
+        if (loop_on && pf_all_bypass && loop_pass >= 1) continue;
         if (pf_dbg_) cudaEventRecord(p.te0, s);
         const int64_t phys = visit_phys_[(size_t) layer];
         const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
@@ -2998,8 +3054,6 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 if (!gdn_state_in(*sg.c, gdn_i, s)) { err = "bulk: gdn_state_in failed"; return false; }
             st_end(ST_GDN);
         }
-
-        const bool pending = layer > 0 && !(layer == 1 && ple_open);
 
         // ---- PLE (composition.cpp:856-906), the layer-1 block, at chunk width.  It comes BEFORE the
         // attention-side read (composition.cpp:910): the gr_write below flushes the previous layer's pending ffn
@@ -3097,6 +3151,42 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             st_end(ST_PLE);
             if (pf_dbg_) { tend(&t_ple, "ple"); cudaEventRecord(p.te0, s); }
         }
+
+        if (loop_on) {
+            const StrataLoopMeta& lm = loop_adapter_->meta();
+            const size_t r_bytes = (size_t) n * (size_t) g.hc_dim() * sizeof(float);
+            if (strata_loop_save_anchor_before(lm, (int) phys, loop_pass) && !pf_all_bypass) {
+                if (cudaMemcpyAsync(p.loop_R_anchor, p.R, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                    err = "bulk: loop save_anchor_before failed";
+                    return false;
+                }
+            }
+            if (strata_loop_run_workspace_entry(lm, (int) phys, loop_pass)) {
+                if (cudaMemcpyAsync(p.R, p.loop_R_anchor, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                    err = "bulk: loop workspace_entry copy failed";
+                    return false;
+                }
+            }
+            if (strata_loop_run_cross_pass_mixer(lm, (int) phys, loop_pass)) {
+                if (!loop_adapter_->apply_cross_pass_mixer((int) phys, p.R, p.loop_R_mprev, p.loop_dn, p.loop_tmp,
+                                                           (int) n, (void*) s, p.cublas)) {
+                    err = "bulk: loop cross_pass_mixer failed";
+                    return false;
+                }
+            }
+        }
+        bool prev_materialized = false;
+        if (loop_on && layer > 0) {
+            if (pf_all_bypass && (int) phys == loop_adapter_->meta().core_end) {
+                prev_materialized = true;
+            } else {
+                const int prev_phys = (int) visit_phys_[(size_t) layer - 1];
+                const int prev_pass = visit_repeat_[(size_t) layer - 1];
+                prev_materialized = strata_loop_materialize_after(loop_adapter_->meta(), loop_adapter_->num_passes(),
+                                                                  prev_phys, prev_pass, true, (int) phys, loop_pass);
+            }
+        }
+        const bool pending = layer > 0 && !(layer == 1 && ple_open) && !prev_materialized;
 
         // The attention-side hyper-connection read (composition.cpp:910), always run: `apply` is the layer
         // split's coverage flag, and v2 never splits a layer, so pending is (layer > 0) except at the PLE block.
@@ -3479,6 +3569,14 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
             st_end(ST_QSA);
             if (pf_dbg_) { tend(&t_q5, "q5"); cudaEventRecord(p.te0, s); }
+        }
+
+        if (loop_on && !pf_all_bypass && loop_adapter_->has_block_lora((int) phys, loop_pass)) {
+            if (!loop_adapter_->apply_block_lora((int) phys, loop_pass, /*is_mlp=*/false, p.mixed, p.bo,
+                                                 p.loop_flag_dev, p.loop_tmp, (int) n, (void*) s, p.cublas)) {
+                err = "bulk: loop attn block LoRA failed";
+                return false;
+            }
         }
 
         // ---- the FFN-side read, the router, the shared expert, the grouped routed experts ---------------
@@ -4099,6 +4197,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 return false;
             }
         }
+        if (loop_on && !pf_all_bypass && loop_adapter_->has_block_lora((int) phys, loop_pass)) {
+            if (!loop_adapter_->apply_block_lora((int) phys, loop_pass, /*is_mlp=*/true, p.mixed, p.bo,
+                                                 p.loop_flag_dev, p.loop_tmp, (int) n, (void*) s, p.cublas)) {
+                err = "bulk: loop mlp block LoRA failed";
+                return false;
+            }
+        }
         if (pf_dbg_) pf_ck("combine");
         nan_scan(layer, "parts", p.parts, (size_t) n * K * N);
         nan_scan(layer, "ffn out", p.bo, (size_t) n * N);
@@ -4109,7 +4214,16 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             // <= 64-row tiles into one 64*N*4 B scratch, then straight to pinned host.  Inactive callers
             // (tap_cap == null, the shipped default) run zero extra kernels and allocate zero bytes here.
             // §347 M3-1: the capture window is absolute positions, so it is intersected per segment.
-            const int slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
+            int slot = -1;
+            if (loop_on) {
+                if (strata_loop_is_tap_visit(loop_adapter_->meta(), loop_adapter_->num_passes(),
+                                             (int) phys, loop_pass, pf_all_bypass) &&
+                    phys < (int64_t) tap_slot_phys_.size()) {
+                    slot = tap_slot_phys_[(size_t) phys];
+                }
+            } else {
+                slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
+            }
             for (PfSeg& sg : segs) {
                 const int64_t lo = std::max<int64_t>(sg.pos0, tap_cap->first_pos);
                 const int64_t hi = std::min<int64_t>(sg.pos0 + sg.n, tap_cap->first_pos + tap_cap->n_rows);
@@ -4137,13 +4251,49 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 }
             }
         }
-        if (layer + 1 == n_visits_) {
+        bool mat_after = (layer + 1 == n_visits_);
+        if (loop_on) {
+            const bool has_next = (layer + 1 < n_visits_);
+            const int next_phys = has_next ? (int) visit_phys_[(size_t) layer + 1] : -1;
+            const int next_pass = has_next ? visit_repeat_[(size_t) layer + 1] : -1;
+            mat_after = mat_after || strata_loop_materialize_after(loop_adapter_->meta(), loop_adapter_->num_passes(),
+                                                                   (int) phys, loop_pass, has_next, next_phys, next_pass);
+        }
+        if (mat_after) {
             if (has_hc) {
                 sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
                 if (pf_dbg_) pf_ck("gr_write");
             } else {
                 sk::add_inplace(p.R, p.bo, n * N, (void*) s);
                 if (pf_dbg_) pf_ck("res_add");
+            }
+        }
+        if (loop_on && !pf_all_bypass) {
+            const StrataLoopMeta& lm = loop_adapter_->meta();
+            const size_t r_bytes = (size_t) n * (size_t) g.hc_dim() * sizeof(float);
+            if (strata_loop_save_anchor_after(lm, (int) phys, loop_pass)) {
+                if (cudaMemcpyAsync(p.loop_R_anchor, p.R, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                    err = "bulk: loop save_anchor_after failed";
+                    return false;
+                }
+            }
+            if (strata_loop_save_mprev_after(lm, (int) phys, loop_pass)) {
+                if (loop_pass == 0) {
+                    if (cudaMemcpyAsync(p.loop_R_m0, p.R, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                        err = "bulk: loop save R_m0 failed";
+                        return false;
+                    }
+                }
+                if (cudaMemcpyAsync(p.loop_R_mprev, p.R, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                    err = "bulk: loop save R_mprev failed";
+                    return false;
+                }
+                if (loop_pass == loop_adapter_->num_passes() - 1) {
+                    if (!loop_adapter_->restore_bypass_rows(p.R, p.loop_R_m0, p.loop_flag_dev, (int) n, (void*) s)) {
+                        err = "bulk: loop restore_bypass_rows failed";
+                        return false;
+                    }
+                }
             }
         }
         st_end(ST_COMB);
