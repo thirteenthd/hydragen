@@ -1,5 +1,6 @@
 // engine/src/hydragen/ngram_suffix_adapter.cpp - Zero-VRAM model-agnostic NgramSuffixAdapter (M11-B).
 #include "hydragen/ngram_suffix_adapter.hpp"
+#include "hydragen/hg_env.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +34,13 @@ bool NgramSuffixAdapter::open(const DrafterOpenConfig& cfg, std::string&) {
     // passes at open).  With SpecPilot off the adapter keeps reporting 1.0f exactly as shipped.
     calib_on_ = cfg.multi_mode_support;
     accept_ewma_ = kAcceptancePrior;
+    corpus_on_ = hg_ngram_corpus_on();
+    corpus_cap_ = (size_t) std::max<long long>(256, hg_ngram_corpus_cap());
+    corpus_tokens_.clear();
+    corpus_last_stream_ = -1;
+    corpus_last_end_pos_ = -1;
+    corpus_hits_ = 0;
+    corpus_tokens_proposed_ = 0;
     open_ = true;
     return true;
 }
@@ -81,6 +89,45 @@ void NgramSuffixAdapter::append_at(StreamTranscript& st, const int32_t* toks, in
         ctx_rows_ += count;
     }
     trim_history(st);
+}
+
+void NgramSuffixAdapter::append_corpus_verified(int64_t stream_id, const int32_t* toks,
+                                                int64_t count, int64_t pos0) {
+    if (!corpus_on_ || !toks || count <= 0) return;
+    if (stream_id == corpus_last_stream_ && corpus_last_end_pos_ >= 0) {
+        if (pos0 < corpus_last_end_pos_) {
+            const int64_t skip = corpus_last_end_pos_ - pos0;
+            if (skip >= count) return;
+            toks += skip;
+            count -= skip;
+            pos0 += skip;
+        }
+        if (pos0 != corpus_last_end_pos_) {
+            if (!corpus_tokens_.empty() && corpus_tokens_.back() != -1) {
+                corpus_tokens_.push_back(-1);
+            }
+        }
+    } else {
+        if (!corpus_tokens_.empty() && corpus_tokens_.back() != -1) {
+            corpus_tokens_.push_back(-1);
+        }
+    }
+    for (int64_t i = 0; i < count; ++i) {
+        if (toks[i] >= 0) corpus_tokens_.push_back(toks[i]);
+    }
+    corpus_last_stream_ = stream_id;
+    corpus_last_end_pos_ = pos0 + count;
+    if (corpus_tokens_.size() > corpus_cap_) {
+        const size_t drop = std::min(corpus_tokens_.size(),
+                                     std::max<size_t>(corpus_tokens_.size() - corpus_cap_, corpus_cap_ / 4));
+        corpus_tokens_.erase(corpus_tokens_.begin(), corpus_tokens_.begin() + (std::ptrdiff_t) drop);
+    }
+}
+
+void NgramSuffixAdapter::on_verified_tokens(int64_t stream_id, const int32_t* tokens,
+                                            int64_t n_tokens, int64_t pos0) {
+    if (!tokens || n_tokens <= 0) return;
+    append_corpus_verified(stream_id, tokens, n_tokens, pos0);
 }
 
 bool NgramSuffixAdapter::begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int) {
@@ -222,10 +269,10 @@ bool NgramSuffixAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput&
         ? std::min<int64_t>(in.max_draft, (int64_t) max_draft_)
         : (int64_t) max_draft_;
     const size_t len = st.tokens.size();
+    bool matched = false;
     if (k_lim > 0 && len >= (size_t) (n_min_ + 1)) {
         const int max_n = std::min<int>(n_max_, (int) (len - 1));
         const int32_t* data = st.tokens.data();
-        bool matched = false;
         for (int n = max_n; n >= n_min_ && !matched; --n) {
             const int32_t* needle = data + (len - (size_t) n);
             const int32_t last_tok = needle[n - 1];
@@ -257,6 +304,45 @@ bool NgramSuffixAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput&
             }
         }
     }
+    // M16 Priority 2: secondary lookup in the cross-slot verified reply corpus ring.
+    if (!matched && k_lim > 0 && corpus_on_ && !corpus_tokens_.empty()) {
+        const int min_cn = std::max(n_min_, 3);
+        if (len >= (size_t) min_cn) {
+            const int max_cn = std::min<int>(n_max_, (int) len);
+            const int32_t* data = st.tokens.data();
+            const size_t clen = corpus_tokens_.size();
+            const int32_t* cdata = corpus_tokens_.data();
+            for (int n = max_cn; n >= min_cn && !matched; --n) {
+                if (clen <= (size_t) n) continue;
+                const int32_t* needle = data + (len - (size_t) n);
+                bool valid_needle = true;
+                for (int k = 0; k < n; ++k) {
+                    if (needle[k] < 0) { valid_needle = false; break; }
+                }
+                if (!valid_needle) continue;
+                const int32_t last_tok = needle[n - 1];
+                for (size_t start = clen - (size_t) n; start-- > 0; ) {
+                    if (cdata[start + (size_t) n - 1] != last_tok) continue;
+                    if (n > 1 && std::memcmp(cdata + start, needle, (size_t) (n - 1) * sizeof(int32_t)) != 0) continue;
+                    const size_t cont_start = start + (size_t) n;
+                    if (cont_start >= clen || cdata[cont_start] < 0) continue;
+                    for (int64_t j = 0; j < k_lim; ++j) {
+                        const size_t src = cont_start + (size_t) j;
+                        if (src >= clen || cdata[src] < 0) break;
+                        st.staged_ids.push_back(cdata[src]);
+                        st.staged_probs.push_back(calib_on_ ? (float) accept_ewma_ : 1.0f);
+                    }
+                    if (!st.staged_ids.empty()) {
+                        st.last_match_len = (int64_t) n;
+                        ++corpus_hits_;
+                        corpus_tokens_proposed_ += (int64_t) st.staged_ids.size();
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     ++rounds_;
     const auto t1 = std::chrono::steady_clock::now();
     ms_draft_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -278,6 +364,102 @@ int64_t NgramSuffixAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, fl
     return count;
 }
 
+int64_t NgramSuffixAdapter::extend_tail(int64_t stream_id, const int32_t* neural_prefix, int64_t n_neural,
+                                        int64_t max_extra, int64_t min_match_len, int32_t* out_ids,
+                                        bool* from_corpus_out) {
+    if (from_corpus_out) *from_corpus_out = false;
+    if (!open_ || !neural_prefix || n_neural < 1 || max_extra < 1 || !out_ids) return 0;
+
+    const int v_cap = std::min<int>(32, n_max_);
+    if (v_cap < 1) return 0;
+    int32_t vbuf[32] = {};
+    int v_len = 0;
+
+    auto it = streams_.find(stream_id);
+    if (n_neural >= v_cap) {
+        std::memcpy(vbuf, neural_prefix + (n_neural - v_cap), (size_t) v_cap * sizeof(int32_t));
+        v_len = v_cap;
+    } else {
+        const int need_prev = v_cap - (int) n_neural;
+        if (it != streams_.end() && !it->second.tokens.empty()) {
+            const auto& st_toks = it->second.tokens;
+            const size_t take = std::min<size_t>(st_toks.size(), (size_t) need_prev);
+            std::memcpy(vbuf, st_toks.data() + (st_toks.size() - take), take * sizeof(int32_t));
+            v_len = (int) take;
+        }
+        std::memcpy(vbuf + v_len, neural_prefix, (size_t) n_neural * sizeof(int32_t));
+        v_len += (int) n_neural;
+    }
+
+    const int min_n = (int) std::max<int64_t>(2, min_match_len);
+    if (v_len < min_n) return 0;
+
+    // Priority 1: per-stream verified transcript (strictly read-only).
+    if (it != streams_.end()) {
+        const auto& st_toks = it->second.tokens;
+        const size_t len = st_toks.size();
+        if (len >= (size_t) min_n) {
+            const int32_t* data = st_toks.data();
+            const int max_n = std::min<int>(n_max_, v_len);
+            for (int n = max_n; n >= min_n; --n) {
+                if (len <= (size_t) n) continue;
+                const int32_t* needle = vbuf + (v_len - n);
+                const int32_t last_tok = needle[n - 1];
+                for (size_t start = len - (size_t) n; start-- > 0; ) {
+                    if (data[start + (size_t) n - 1] != last_tok) continue;
+                    if (n > 1 && std::memcmp(data + start, needle, (size_t) (n - 1) * sizeof(int32_t)) != 0) continue;
+                    const size_t cont_start = start + (size_t) n;
+                    int64_t got = 0;
+                    for (; got < max_extra && (cont_start + (size_t) got) < len; ++got) {
+                        out_ids[got] = data[cont_start + (size_t) got];
+                    }
+                    if (got >= 1) return got;
+                }
+            }
+        }
+    }
+
+    // Priority 2: cross-slot verified reply corpus ring (strictly read-only, never cross -1 sentinel).
+    if (corpus_on_ && !corpus_tokens_.empty()) {
+        const int min_cn = std::max(min_n, 3);
+        if (v_len >= min_cn) {
+            const size_t clen = corpus_tokens_.size();
+            const int32_t* cdata = corpus_tokens_.data();
+            const int max_cn = std::min<int>(n_max_, v_len);
+            for (int n = max_cn; n >= min_cn; --n) {
+                if (clen <= (size_t) n) continue;
+                const int32_t* needle = vbuf + (v_len - n);
+                bool valid_needle = true;
+                for (int k = 0; k < n; ++k) {
+                    if (needle[k] < 0) { valid_needle = false; break; }
+                }
+                if (!valid_needle) continue;
+                const int32_t last_tok = needle[n - 1];
+                for (size_t start = clen - (size_t) n; start-- > 0; ) {
+                    if (cdata[start + (size_t) n - 1] != last_tok) continue;
+                    if (n > 1 && std::memcmp(cdata + start, needle, (size_t) (n - 1) * sizeof(int32_t)) != 0) continue;
+                    const size_t cont_start = start + (size_t) n;
+                    if (cont_start >= clen || cdata[cont_start] < 0) continue;
+                    int64_t got = 0;
+                    for (; got < max_extra; ++got) {
+                        const size_t src = cont_start + (size_t) got;
+                        if (src >= clen || cdata[src] < 0) break;
+                        out_ids[got] = cdata[src];
+                    }
+                    if (got >= 1) {
+                        ++corpus_hits_;
+                        corpus_tokens_proposed_ += got;
+                        if (from_corpus_out) *from_corpus_out = true;
+                        return got;
+                    }
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
 void NgramSuffixAdapter::on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted,
                                             const int32_t* committed_tokens, int64_t n_committed,
                                             int64_t pos_first_emitted, int) {
@@ -287,6 +469,9 @@ void NgramSuffixAdapter::on_commit_rollback(int64_t stream_id, int64_t proposed,
     // nothing observes nothing (the hybrid's tier-2/3 bookkeeping commits pass proposed == 0).  Folded
     // in both postures; only the reported probability is gated on the SpecPilot posture.
     accept_ewma_ = acceptance_ewma_step(accept_ewma_, proposed, accepted);
+    if (committed_tokens && n_committed > 0) {
+        append_corpus_verified(stream_id, committed_tokens, n_committed, pos_first_emitted);
+    }
     auto it = streams_.find(stream_id);
     if (it == streams_.end()) return;
     it->second.staged_ids.clear();
@@ -312,6 +497,8 @@ SpecCensus NgramSuffixAdapter::census() const {
     c.ms_capture = 0.0;
     c.hidden_dim = 0;
     c.vocab_head_active = false;
+    c.ngram_corpus_hits = corpus_hits_;
+    c.ngram_corpus_tokens = corpus_tokens_proposed_;
     return c;
 }
 

@@ -63,6 +63,11 @@ struct SpecCensus {
     bool vocab_head_active = false;   ///< true when S1 pruned draft-vocab head is armed
     int64_t hybrid_ngram_rounds = 0;  ///< M11-C: hybrid rounds served by zero-cost n-gram tier
     int64_t hybrid_neural_rounds = 0; ///< M11-C: hybrid rounds served by secondary neural tier
+    int64_t hybrid_chain_rounds = 0;  ///< M16: hybrid rounds extended via lookup chaining
+    int64_t hybrid_chain_proposed = 0;///< M16: chained suffix draft tokens proposed
+    int64_t hybrid_chain_accepted = 0;///< M16: chained suffix draft tokens accepted
+    int64_t ngram_corpus_hits = 0;    ///< M16: secondary corpus ring hits
+    int64_t ngram_corpus_tokens = 0;  ///< M16: tokens proposed from corpus ring hits
 };
 
 /// §v0.3.3 Stage B 4b: the MTP residency facts the serve census and the Monitor report.  A virtual on
@@ -140,6 +145,7 @@ struct DrafterOpenConfig {
     // the target's OWN blk.<mtp>.* tensors; cfg.model_path names a standalone pack instead).  Empty
     // for every other drafter; the MTP adapter refuses when BOTH are empty.
     std::vector<std::string> target_shards;
+    float draft_conf = 0.0f;          ///< M16: optional draft confidence floor forwarded to adapters
 };
 
 /// Per-round inputs for IDrafterAdapter::draft_launch().
@@ -205,6 +211,11 @@ public:
         (void) stream_id; (void) dev_tap_rows; (void) token_ids; (void) n_tokens;
         (void) pos0; (void) err; (void) ring;
         return true;
+    }
+
+    /// M16: notification for verified emitted tokens (including non-speculative windows).
+    virtual void on_verified_tokens(int64_t stream_id, const int32_t* tokens, int64_t n_tokens, int64_t pos0) {
+        (void) stream_id; (void) tokens; (void) n_tokens; (void) pos0;
     }
 
     /// §v0.3.3 Stage A 3b (S2-MoE lossless miss gate): feed one finished window's expert-tier
@@ -310,22 +321,27 @@ inline void specpilot_note_window(double W[9], int T, double ms) {
     W[T] = 0.92 * W[T] + 0.08 * ms;
 }
 
+/// M16: dynamic marginal-row cost floor scaled to the observed base window latency.
+inline double specpilot_dw_floor(double w_base) {
+    return w_base <= 0.0 ? 5.0 : std::min(5.0, std::max(0.5, 0.10 * w_base));
+}
+
 /// Cooldown threshold S_req for growing a C-row step to C+1 rows.
-inline double specpilot_sreq(int C, const double W[9], double D_launch) {
+inline double specpilot_sreq(int C, const double W[9], double D_launch, double dW_floor = 5.0) {
     if (C < 1 || C > 7 || W[C] <= 0.0) return 0.0;
-    const double dW = std::max(5.0, W[C + 1] - W[C]);
+    const double dW = std::max(dW_floor, W[C + 1] - W[C]);
     return (double) C * (dW + (C > 1 ? D_launch : 0.0)) / W[C];
 }
 
 /// Greedy marginal-utility allocation over C streams (1..4), with the optional per-stream
-/// marginal-cost scale `dW_scale` (the S2-MoE lossless miss gate, v0.3.3 Stage A 3b): the growth
-/// test prices stream i's step at dW_eff = dW * dW_scale[i].  An all-1.0 scale reproduces the
-/// un-scaled plan BIT-IDENTICALLY (dW * 1.0 == dW exactly in IEEE-754, and the D_launch term is
-/// never scaled), which is the shipped posture - the unit suite grades that identity, not a claim.
+/// marginal-cost scale `dW_scale` (the S2-MoE lossless miss gate, v0.3.3 Stage A 3b) and
+/// marginal-row cost floor `dW_floor` (M16).  The growth test prices stream i's step at
+/// dW_eff = dW * dW_scale[i].  An all-1.0 scale with dW_floor == 5.0 reproduces the pre-3b
+/// plan BIT-IDENTICALLY.
 inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int avail[4],
                                         const int cap_in[4], const double W[9],
                                         int T_cap, double conf_floor, double D_launch,
-                                        const double dW_scale[4]) {
+                                        const double dW_scale[4], double dW_floor) {
     SpecPilotPlan pl;
     pl.C = C;
     int cap[4];
@@ -353,11 +369,8 @@ inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int a
         }
         if (best < 0) break;
         const double w0 = W[pl.T] > 0.0 ? W[pl.T] : 1.0;
-        const double dW = std::max(5.0, W[pl.T + 1] - W[pl.T]);
+        const double dW = std::max(dW_floor, W[pl.T + 1] - W[pl.T]);
         const bool first_draft = (pl.k[best] == 1);
-        // §v0.3.3 Stage A 3b: the miss gate inflates the marginal row cost of the stream this step
-        // grows (dW_eff = dW * dW_scale[best]); the D_launch term is never scaled, and an all-1.0
-        // scale leaves `add` bit-identical to the un-scaled law.
         const double add = dW * dW_scale[best] + (first_draft && C > 1 ? D_launch : 0.0);
         const double W_tot = w0 + (C > 1 ? (double) ndraft * D_launch : 0.0);
         if (!(bestS > pl.expected * add / W_tot && bestS >= conf_floor)) break;
@@ -374,6 +387,14 @@ inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int a
             pl.order[b - 1] = y; pl.order[b] = x;
         }
     return pl;
+}
+
+/// 9-arg overload (v0.3.3 Stage A 3b): delegates with dW_floor = 5.0 (pre-M16 bit-identical).
+inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int avail[4],
+                                        const int cap_in[4], const double W[9],
+                                        int T_cap, double conf_floor, double D_launch,
+                                        const double dW_scale[4]) {
+    return specpilot_allocate(C, p, avail, cap_in, W, T_cap, conf_floor, D_launch, dW_scale, 5.0);
 }
 
 /// Greedy marginal-utility allocation over C streams (1..4) - the un-scaled posture (the signature
@@ -517,6 +538,9 @@ public:
         return std::max<int64_t>(0, (int64_t) specpilot_kmax(c, max_t_) - 1);
     }
 
+    static constexpr double kSpecPilotSoloSlope = 0.18;
+    static constexpr double kSpecPilotMultiSlope = 0.22;
+
     int plan_solo(const float* probs, int nd, int row_cap) override {
         const int T_cap = std::min(max_t_, 8);
         if (row_cap < 2 || nd <= 0) return 0;
@@ -529,7 +553,8 @@ public:
         sp_cap[0] = std::max(1, std::min(T_cap, row_cap));
         const double conf_floor = draft_conf_ > 0.0f ? (double) draft_conf_ : 0.0;
         const SpecPilotPlan pl =
-            specpilot_allocate(1, sp_p, sp_avail, sp_cap, W_solo_, T_cap, conf_floor, D_solo_);
+            specpilot_allocate(1, sp_p, sp_avail, sp_cap, W_solo_, T_cap, conf_floor, D_solo_,
+                               miss_scale_, specpilot_dw_floor(W_solo_[1]));
         return std::max(0, pl.k[0] - 1);
     }
 
@@ -537,15 +562,17 @@ public:
                              const int cap_rows[4]) override {
         const int T_cap = std::min(max_t_, 8);
         const double conf_floor = draft_conf_ > 0.0f ? (double) draft_conf_ : 0.0;
-        // §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale.  The default is all
-        // 1.0 - bit-identical to the un-scaled plan - and serve rewrites the array every multi
-        // window only when the gate is armed (SpecPilot on AND HG_SPECPILOT_MISS_GATE not =0).
+        const double base = (C >= 1 && C <= 8 && W_multi_[C] > 0.0) ? (W_multi_[C] / (double) C) : W_multi_[1];
         return specpilot_allocate(C, p, avail_rows, cap_rows, W_multi_, T_cap, conf_floor, D_multi_,
-                                  miss_scale_);
+                                  miss_scale_, specpilot_dw_floor(base));
     }
 
     double sreq(int C) const override {
-        return specpilot_sreq(C, C <= 1 ? W_solo_ : W_multi_, C <= 1 ? D_solo_ : D_multi_);
+        if (C <= 1) {
+            return specpilot_sreq(C, W_solo_, D_solo_, specpilot_dw_floor(W_solo_[1]));
+        }
+        const double base = (C <= 8 && W_multi_[C] > 0.0) ? (W_multi_[C] / (double) C) : W_multi_[1];
+        return specpilot_sreq(C, W_multi_, D_multi_, specpilot_dw_floor(base));
     }
 
     /// §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale for plan_multi.  All-1.0
@@ -557,7 +584,31 @@ public:
     const double* miss_scale() const { return miss_scale_; }
 
     void note_window(int conc_class, int rows, double ms_window) override {
-        specpilot_note_window(conc_class <= 1 ? W_solo_ : W_multi_, rows, ms_window);
+        if (rows < 1 || rows > 8 || ms_window <= 0.0) return;
+        const bool solo = (conc_class <= 1);
+        double* W = solo ? W_solo_ : W_multi_;
+        bool* seen = solo ? seen_solo_ : seen_multi_;
+        const double slope = solo ? kSpecPilotSoloSlope : kSpecPilotMultiSlope;
+        if (!seen[rows]) {
+            seen[rows] = true;
+            W[rows] = 0.50 * W[rows] + 0.50 * ms_window;
+        } else {
+            specpilot_note_window(W, rows, ms_window);
+        }
+        int base_t = 0;
+        for (int t = 1; t <= 8; ++t) {
+            if (seen[t]) { base_t = t; break; }
+        }
+        if (base_t > 0) {
+            const double w_base = solo ? W[base_t] : (W[base_t] / (double) base_t);
+            const double fl = specpilot_dw_floor(w_base);
+            for (int t = base_t + 1; t <= 8; ++t) {
+                if (!seen[t]) {
+                    W[t] = W[base_t] * (1.0 + slope * (double) (t - base_t));
+                    W[t] = std::max(W[t], W[t - 1] + fl);
+                }
+            }
+        }
     }
 
     void note_draft_ms(bool multi, double dt_ms) override {
@@ -582,6 +633,8 @@ private:
     float draft_conf_ = 0.0f;
     double W_solo_[9]  = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
     double W_multi_[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
+    bool seen_solo_[9] = {};
+    bool seen_multi_[9] = {};
     double D_solo_ = 0.0;
     double D_multi_ = 0.0;
     // §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale (all-1.0 = the un-gated,
@@ -644,12 +697,15 @@ struct DrafterRingMapper {
     /// Hand `stream_id` a ring for `round` (a monotonic window counter) and return it.  Idempotent:
     /// re-asking for a stream that still holds its ring - within a round or a later one - returns the
     /// same ring and refreshes its recency.
-    int assign(int64_t stream_id, int64_t round) {
+    int assign(int64_t stream_id, int64_t round, int64_t* evicted_stream_out,
+               bool* freshly_assigned_out = nullptr) {
         const auto it = held_.find(stream_id);
         if (it != held_.end()) {
             const int ring = it->second;
             if (ring >= 0 && ring < n_rings_ && owner_[(size_t) ring] == stream_id) {
                 last_use_[(size_t) ring] = round;
+                if (evicted_stream_out) *evicted_stream_out = -1;
+                if (freshly_assigned_out) *freshly_assigned_out = false;
                 return ring;
             }
             held_.erase(it);   // defensive: a hold the owner vector no longer agrees with
@@ -664,7 +720,13 @@ struct DrafterRingMapper {
         owner_[(size_t) best] = stream_id;
         held_[stream_id] = best;
         last_use_[(size_t) best] = round;
+        if (evicted_stream_out) *evicted_stream_out = (prev >= 0 ? prev : -1);
+        if (freshly_assigned_out) *freshly_assigned_out = true;
         return best;
+    }
+
+    int assign(int64_t stream_id, int64_t round) {
+        return assign(stream_id, round, nullptr, nullptr);
     }
 
     /// Release a stream's hold; its ring becomes reusable and ages to the front of the LRU queue.
