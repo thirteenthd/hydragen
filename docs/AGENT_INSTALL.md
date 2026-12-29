@@ -1,5 +1,7 @@
 # HydraGen — Autonomous AI-Agent Installation & Verification Playbook
 
+**Target release:** `v0.4.0`.
+
 **Audience:** AI coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity, Hermes) installing,
 updating, or verifying HydraGen on a user's host, and the humans supervising them. This is a
 deterministic runbook: execute the steps in order, use exactly the commands shown, and report back with
@@ -165,26 +167,39 @@ Then execute:
 
 ```bash
 # Linux
-./install.sh --model <preset> --model-dir <dir> [--download-models] [--lan] [--install-service]
+./install.sh --model <preset> --model-dir <dir> [--download-models] [--lan] [--install-service] \
+  [--profile balanced] [--os-tuneup print|skip|auto]
 ```
 
 ```powershell
 # Windows (PowerShell) — install.ps1 has no service flag
-.\install.ps1 -Model <preset> -ModelDir <dir> [-DownloadModels] [-Lan]
+.\install.ps1 -Model <preset> -ModelDir <dir> [-DownloadModels] [-Lan] `
+  [-Profile balanced] [-OsTuneup print|skip|auto]
 ```
 
 `--lan` / `-Lan` binds `0.0.0.0` and sets `"allowed_hosts": ["*"]`; without it the server binds
 `127.0.0.1` only. `--install-service` (Linux) writes and enables the systemd user unit
 `hydragen.service`.
 
+**Optional non-interactive tuning flags (`v0.4.0`):**
+
+- `--profile balanced` / `-Profile balanced` (or `high-precision` / `high-speed`) applies the
+  unprivileged Track 1 engine structural profile to `hydragen.json` with capability gating.
+- `--os-tuneup print|skip|auto` / `-OsTuneup print|skip|auto` controls Track 2 privileged OS
+  remediation non-interactively:
+  - `print` (recommended for headless agents without elevation) emits exact manual admin commands
+    with zero elevation.
+  - `skip` skips privileged OS changes and keeps `hydragen.json` safely capability-gated.
+  - `auto` applies detected host remediations when elevation is available.
+
 **In-place update** of an existing checkout (newest `v*` release tag by default; builds before
 restarting any running service and never overwrites `hydragen.json`, `park-disk/`, or `models/`):
 
 ```bash
-# Linux:  [--tag vX.Y.Z | --main] [--no-restart] [--force-rebuild]
+# Linux:  [--tag vX.Y.Z | --main] [--no-restart] [--force-rebuild] [--profile balanced] [--os-tuneup print|skip|auto]
 ./update.sh
 
-# Windows (PowerShell):  [-Tag vX.Y.Z | -Main] [-NoRestart] [-ForceRebuild]
+# Windows (PowerShell):  [-Tag vX.Y.Z | -Main] [-NoRestart] [-ForceRebuild] [-Profile balanced] [-OsTuneup print|skip|auto]
 .\update.ps1
 ```
 
