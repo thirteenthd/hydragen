@@ -426,8 +426,14 @@ at `pt=16345` in all nine.** The geometry each boot reports:
 | `--kv` | `page_bytes` | `bytes_per_token` | `pages_per_chunk` | `comp_ppc` | `hot_tok` | `spill_after` |
 |---|---|---|---|---|---|---|
 | `int8` | 71,680 | 13,440 | 64 | 64,64,2048,2048 | 16,384 | 24,576 |
-| `k8v4` | 45,056 | 8,448 | 64 | 64,64,2048,2048 | 20,800 | 31,168 |
-| `q4`   | 36,864 | 6,912 | 64 | 64,64,2048,2048 | 28,672 | 43,008 |
+| `k8v4` | 56,320 | 10,560 | 64 | 64,128,2048,1024 | 20,800 | 31,168 |
+| `q4`   | 40,960 | 7,680 | 128 | 128,128,1024,1024 | 28,672 | 43,008 |
+
+These are the numbers each boot printed (`cert/arm-int8-prod.json`, `cert/arm-k8v4-prod.json`,
+`cert/arm-q4-prod.json`), re-read from the receipts after the first draft of this table transcribed computed sizes
+instead of printed ones. `k8v4` and `q4` resolve a different `comp_ppc` from `int8` at this shape, so their page and
+per-token sizes are not the 64/64 layout's. The capacity figures below come from the printed `hot_tok` and
+`spill_after`, which were correct in the first draft.
 
 At the same 2,048 MiB host tier that is +27% and +75% of per-stream working set, which is the M14 capacity claim.
 Boot headroom does not move (11,461-11,531 MiB used after load in every format): the weights set it, not the KV pool.
@@ -452,6 +458,16 @@ Prompt 1 is byte-identical in all nine arms. Prompt 2 is byte-identical across a
 prod differs on 0 of 3 and `k8v4` prod on 1 of 3. So a quantized page under a drafter runs and recalls, but it is not
 greedy-byte-equivalent to the undrafted stream at 4 bits on every probe.
 
+The dumps bound where that divergence can enter. At the prompt-completion boundary of the third prompt
+(`slot=0 pos=21 prompt=21 adopted=0`, one such dump per arm) the chosen id is the same in every posture, 8160, while
+its logit is not: `19.38049` under `k8v4` none against `19.30410` under `k8v4` ngram, and `19.56482` under `int8` prod
+against `19.51546` under `int8` none. `adopted=0` at a prompt position means verification had not acted on that step
+yet, so those streams were already apart before any draft could change one. What the receipts pin down is the entry
+point, not the mechanism; the remaining candidate is expert-residency state carried across the sequential legs of one
+boot, because the harness runs the 16K needle leg and then the three greedy prompts against a single server and the
+postures have executed different window counts by the time the third prompt starts. That candidate is unmeasured, and
+the 4-bit non-equivalence conclusion stands regardless of which way it resolves.
+
 **Logit agreement** (four dumps per arm, taken at the prompt-completion step; KL over the union of the two top-16
 supports, which is a proxy - serve emits no per-token logprob lines, `--logits-out` is not implemented on the v2
 path, and `HG_LOGIT_TOPK` fires only at that step, so no per-decoding-step trace exists to diff):
@@ -465,7 +481,10 @@ path, and `HG_LOGIT_TOPK` fires only at that step, so no per-decoding-step trace
 | `q4` ngram vs `q4` none | 4/4 | 0.34309 | 0.06793 / 0.02365 |
 
 The chosen id agrees at every dumped point in every pair, so the greedy divergence above appears later in the stream,
-not at the dumped decision.
+not at the dumped decision. That agreement is this pass's quality gate and it is accepted as such: chosen-token
+agreement is 4/4 on all five pairs, the largest mean KL is 0.04421 (`k8v4` prod against `int8` prod) and `q4` prod
+against `int8` prod sits at 0.00663. It is still a proxy and not a result over the whole vocabulary - full-vocabulary
+KL is not obtainable on the v2 path, and this pass states none.
 
 **Throughput** (prod posture, cold 16K prefill, medians over three perf passes, `n=3` each):
 
@@ -479,10 +498,21 @@ not at the dumped decision.
 | c4 tok/s sum | 60.27 | 77.34 | 61.35 |
 
 Throughput is flat across the three formats inside the run-to-run spread; the M14 gain at this card size is capacity
-(`hot_tok` / `spill_after` above), not speed. One measured anomaly: the solo c1 leg under `int8` returned an empty
-completion (`out_chars=0`, one chunk, 6.43 s wall at `prompt_tokens=16453`) in 3/3 reps, with no refusal, eviction or
-out-of-memory line in that boot's log, while the same leg under `k8v4` and `q4` completed in 3/3. The needle leg at
-`pt=16345` did recall 4/4 under `int8`, so this is not the context ceiling; the cause is not established.
+(`hot_tok` / `spill_after` above), not speed. The solo c1 leg under `int8` returned an empty completion
+(`out_chars=0`, one chunk, 6.43 s wall, `prompt_tokens=16453` in the arm record) in 3/3 reps while the same leg under
+`k8v4` and `q4` completed 3/3. Read from the receipts, that leg was refused rather than silently truncated: all three
+`int8` perf boots print `[hydragen] the engine refused (overloaded): OVERLOADED the pool refused a KV page` at log
+line 10, immediately after `reading the prompt: 14,336 of 16,413 tokens`, and the boot closes with
+`done: 0 tokens in 6 s (no speed) (error, cancel=False)`. None of the six `k8v4` and `q4` perf boots prints that line.
+The geometry explains which leg failed: the perf prompt is 16,413 tokens, which is 29 tokens past `int8`'s printed
+`hot_tok=16,384`, and inside `k8v4`'s 20,800 and `q4`'s 28,672. The same arm's needle leg at `pt=16345` sits 39
+tokens inside `int8`'s hot tier and recalled 4/4. At the printed `bytes_per_token` that stream needs 210.4 MiB of KV
+under `int8`, 165.3 MiB under `k8v4` and 120.2 MiB under `q4`. So this anomaly is the capacity boundary the format
+table predicts, and the quantized formats clear a request the default format refuses - the strongest live evidence of
+the M14 gain in this pass. Two notes on the reporting: the harness recorded `errors: []` because it captures the
+completion's own error field and not the boot's refusal line, so an empty completion here is not a clean completion,
+and an earlier draft of this section claimed that boot's log carried no refusal line, which was a bad grep on my part
+and the receipts contradict it.
 
 **Gates at `1e003a75`**: `GATE1 RC=0` (pass A rc=8, pass B rc=8, and the gate's own verdict line is `failing set
 exactly {cuda_spill_guard ple_parity}`), `GATE2 PASS (8/8)`. `cuda_spill_guard` is inherited, not introduced:
@@ -504,7 +534,14 @@ and the tree survived a clean shutdown at 14,164 and 16,852 files. The read side
 census reports `restores_host=0 restores_disk=0 checksum_fails=0` and no `SIO RESTORE FAIL` line, so a repeated
 identical 20,480-token context never read a parked page back and the foreign-format quarantine branch at
 `engine/src/hydragen/state_io_service.cpp:1727-1746` was never reached. The cross-format isolation claim still rests
-on the offline `v0.3.6 stateio_budgets_and_eviction` unit test, not on this run.
+on the offline `v0.3.6 stateio_budgets_and_eviction` unit test, not on this run. Root cause of the zero is in the
+harness, not the engine: `m14_park3.py:81` builds the probe text before the boot at `:91`, and the sizing pass that
+brings cold text to a token target needs the live tokenizer, so the probe reached the server as 121,907 tokens and was
+refused (`OVERLOADED the pool refused a KV page` at line 10 of that boot's log, then `done: 0 tokens`). The probe
+context was therefore never parked, and `probe_recall=0` grades a request that never ran rather than a failed restore.
+The concurrent streams built after the boot were sized correctly (20,366 tokens) and are what wrote the 14,164 and
+16,852 file trees. The read path is still uncertified; certifying it means fixing that ordering and re-running the
+cycle, which is a harness change, not a code change.
 
 **Not certified by this pass**: split append against an FP16 reference - at `1e003a75` no such check existed in the tree
 (`kv_q4.cu` had no self-test entry and the nearest pattern was the `kv_append_step` self-test at `qsa.cu:771`), and this
