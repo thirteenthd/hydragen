@@ -18,8 +18,12 @@ tokenizer).  -Gguf PATH overrides a preset for any other model.
 .\install.ps1 -Model qwen4-35b-a3b-ud-q4_k_xl -ModelDir D:\Models -Lan
 .\install.ps1 -Model IQ3_S -DownloadModels -ModelDir D:\Models
 .\install.ps1 -Gguf D:\Models\qwen4-35b-a3b\UD-Q4_K_XL\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+.\install.ps1 -Profile balanced -OsTuneup print
 .\install.ps1 -DryRun
 #>
+# Optional two-track tuning parameters:
+#   -Profile LEVEL   Structural profile: high-precision|precision|balanced|high-speed|speed
+#   -OsTuneup MODE   OS kernel tuning mode: auto|print|skip
 param(
   [string]$Model = "",
   [string]$ModelDir = "",
@@ -49,12 +53,29 @@ param(
   [string]$PrebuiltUrl = "",
   [switch]$DryRun,
   [switch]$Tuneup,
-  [switch]$NoTuneup
+  [switch]$NoTuneup,
+  [string]$Profile = "",
+  [string]$OsTuneup = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoDir = $PSScriptRoot
 Set-Location $RepoDir
+
+if ($Profile) {
+  $Profile = $Profile.ToLowerInvariant()
+  if ($Profile -notin @("high-precision", "precision", "balanced", "high-speed", "speed")) {
+    [Console]::Error.WriteLine("install.ps1: -Profile requires high-precision|precision|balanced|high-speed|speed")
+    exit 2
+  }
+}
+if ($OsTuneup) {
+  $OsTuneup = $OsTuneup.ToLowerInvariant()
+  if ($OsTuneup -notin @("auto", "print", "skip")) {
+    [Console]::Error.WriteLine("install.ps1: -OsTuneup requires auto|print|skip")
+    exit 2
+  }
+}
 
 if ($Lan) { $HostAddr = "0.0.0.0" }
 if (-not $ModelDir) { $ModelDir = Join-Path $RepoDir "models" }
@@ -92,6 +113,7 @@ if ($Reconfigure) {
   if ($Gpu -ne "") { $rcArgs += @("--gpu", $Gpu) }
   if ($Mmproj) { $rcArgs += @("--mmproj", $Mmproj) }
   if ($Vision) { $rcArgs += @("--vision", $Vision) }
+  if ($Profile -and (-not $DryRun)) { $rcArgs += @("--profile", $Profile) }
   if ($DryRun) { $rcArgs += "--dry-run" }
   Write-Host "install.ps1: Reconfiguring $ConfigPath (no rebuild) ..."
   & $CfgPyRc @rcArgs
@@ -911,6 +933,20 @@ if ((Test-Path $ConfigPath) -and (-not $OverwriteConfig)) {
   Write-Host "install.ps1: Wrote config -> $ConfigPath"
 }
 
+if ($Profile -and (Test-Path $ConfigPath) -and (Test-Path $VenvPy) -and (Test-Path (Join-Path $RepoDir "engine\tools\configure.py"))) {
+  Write-Host "install.ps1: Applying structural profile '$Profile' to $ConfigPath ..."
+  $prevEapProf = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & $VenvPy (Join-Path $RepoDir "engine\tools\configure.py") --config $ConfigPath --profile $Profile
+    if ($LASTEXITCODE -ne 0) {
+      Write-Warning "install.ps1: configure.py --profile exited with code $LASTEXITCODE"
+    }
+  } finally {
+    $ErrorActionPreference = $prevEapProf
+  }
+}
+
 # ------------------------------------------------------------------ optional model download
 if ($DownloadModels) {
   $hf = Resolve-HfTool
@@ -974,17 +1010,22 @@ if ((Test-Path $VenvPy) -and (Test-Path (Join-Path $RepoDir "engine\tools\config
   }
   if ($warnCount -gt 0) {
     $tuneupScript = Join-Path $RepoDir "tuneup.ps1"
+    [string[]]$tuneupExtra = @()
+    if ($Profile) { $tuneupExtra += @("-Profile", $Profile) }
+    if ($OsTuneup) { $tuneupExtra += @("-OsTuneup", $OsTuneup) }
     if ($NoTuneup) {
       Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
     } elseif ($Tuneup) {
-      if (Test-Path $tuneupScript) { & $tuneupScript -Config $ConfigPath -Yes }
+      if (Test-Path $tuneupScript) { & $tuneupScript -Config $ConfigPath -Yes @tuneupExtra }
     } elseif (([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) -or ($env:HYDRAGEN_ASSUME_TTY -eq "1")) {
       $reply = Read-Host "Untuned host settings detected. Run .\tuneup.ps1 now for optimal MoE performance? [Y/n]"
       if ((-not $reply) -or ($reply.Trim() -match '^(y|yes)$')) {
-        if (Test-Path $tuneupScript) { & $tuneupScript -Config $ConfigPath -Yes }
+        if (Test-Path $tuneupScript) { & $tuneupScript -Config $ConfigPath @tuneupExtra }
       } else {
         Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
       }
+    } elseif (($OsTuneup -eq "print") -and (Test-Path $tuneupScript)) {
+      & $tuneupScript -Config $ConfigPath -OsOnly -OsTuneup print
     } else {
       Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
     }

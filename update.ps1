@@ -14,8 +14,12 @@ logs\, or models\.
 .\update.ps1 -Tag v0.3.6
 .\update.ps1 -Main -ForceRebuild
 .\update.ps1 -Reconfigure
+.\update.ps1 -Profile balanced -OsTuneup print
 .\update.ps1 -DryRun
 #>
+# Optional two-track tuning parameters:
+#   -Profile LEVEL   Structural profile: high-precision|precision|balanced|high-speed|speed
+#   -OsTuneup MODE   OS kernel tuning mode: auto|print|skip
 param(
   [switch]$Main,
   [string]$Tag = "",
@@ -36,12 +40,29 @@ param(
   [switch]$DryRun,
   [switch]$SkipFetch,
   [switch]$Tuneup,
-  [switch]$NoTuneup
+  [switch]$NoTuneup,
+  [string]$Profile = "",
+  [string]$OsTuneup = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoDir = $PSScriptRoot
 Set-Location $RepoDir
+
+if ($Profile) {
+  $Profile = $Profile.ToLowerInvariant()
+  if ($Profile -notin @("high-precision", "precision", "balanced", "high-speed", "speed")) {
+    [Console]::Error.WriteLine("update.ps1: -Profile requires high-precision|precision|balanced|high-speed|speed")
+    exit 2
+  }
+}
+if ($OsTuneup) {
+  $OsTuneup = $OsTuneup.ToLowerInvariant()
+  if ($OsTuneup -notin @("auto", "print", "skip")) {
+    [Console]::Error.WriteLine("update.ps1: -OsTuneup requires auto|print|skip")
+    exit 2
+  }
+}
 
 if (-not $ConfigPath) { $ConfigPath = Join-Path $RepoDir "hydragen.json" }
 if (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path $RepoDir $ConfigPath }
@@ -93,17 +114,22 @@ function Invoke-TuneupOfferIfNeeded {
   }
   if ($warnCount -gt 0) {
     $tuneupScript = Join-Path $RepoDir "tuneup.ps1"
+    [string[]]$tuneupExtra = @()
+    if ($Profile) { $tuneupExtra += @("-Profile", $Profile) }
+    if ($OsTuneup) { $tuneupExtra += @("-OsTuneup", $OsTuneup) }
     if ($NoTuneup) {
       Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
     } elseif ($Tuneup) {
-      if (Test-Path $tuneupScript) { & $tuneupScript -Config $CfgPath -Yes }
+      if (Test-Path $tuneupScript) { & $tuneupScript -Config $CfgPath -Yes @tuneupExtra }
     } elseif (([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) -or ($env:HYDRAGEN_ASSUME_TTY -eq "1")) {
       $reply = Read-Host "Untuned host settings detected. Run .\tuneup.ps1 now for optimal MoE performance? [Y/n]"
       if ((-not $reply) -or ($reply.Trim() -match '^(y|yes)$')) {
-        if (Test-Path $tuneupScript) { & $tuneupScript -Config $CfgPath -Yes }
+        if (Test-Path $tuneupScript) { & $tuneupScript -Config $CfgPath @tuneupExtra }
       } else {
         Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
       }
+    } elseif (($OsTuneup -eq "print") -and (Test-Path $tuneupScript)) {
+      & $tuneupScript -Config $CfgPath -OsOnly -OsTuneup print
     } else {
       Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
     }
@@ -140,6 +166,7 @@ if ($Reconfigure) {
   if ($Gpu -ne "") { $cfgArgs += @("--gpu", $Gpu) }
   if ($Mmproj) { $cfgArgs += @("--mmproj", $Mmproj) }
   if ($Vision) { $cfgArgs += @("--vision", $Vision) }
+  if ($Profile -and (-not $DryRun)) { $cfgArgs += @("--profile", $Profile) }
   if ($DryRun) { $cfgArgs += "--dry-run" }
   Write-Host "update.ps1: Reconfiguring $ConfigPath (no rebuild) ..."
   & $CfgPy @cfgArgs
@@ -560,6 +587,20 @@ if (-not (Update-PrebuiltRelease)) {
   if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: CMake build failed" }
   if (-not (Test-Path $BinPath)) { Write-Error "update.ps1: build completed but $BinPath is missing" }
   Build-StrataVision
+}
+
+if ($Profile -and (Test-Path $ConfigPath) -and (Test-Path $VenvPy) -and (Test-Path (Join-Path $RepoDir "engine\tools\configure.py"))) {
+  Write-Host "update.ps1: Applying structural profile '$Profile' to $ConfigPath ..."
+  $prevEapProf = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & $VenvPy (Join-Path $RepoDir "engine\tools\configure.py") --config $ConfigPath --profile $Profile
+    if ($LASTEXITCODE -ne 0) {
+      Write-Warning "update.ps1: configure.py --profile exited with code $LASTEXITCODE"
+    }
+  } finally {
+    $ErrorActionPreference = $prevEapProf
+  }
 }
 
 Write-Host "update.ps1: Update complete at $TargetRef ($ShortSha) -> $BinPath"
