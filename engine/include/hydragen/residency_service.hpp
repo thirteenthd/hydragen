@@ -124,6 +124,14 @@ public:
         float adapt_decay = 0.97f;   ///< usage *= this after every window (the comparator's --adapt-decay)
         float adapt_floor = 2.0f;    ///< a non-resident pair must reach this usage to be a candidate at all
         float adapt_gain = 1.5f;     ///< and must beat its victim by at least this (--adapt-min-gain)
+        // ---- v0.4.0 M17-1: two-timescale concurrency-aware reranking (adapt_law == 2) ----
+        float rerank_fast_half_life = 24.0f;
+        float rerank_slow_half_life = 384.0f;
+        float rerank_fast_weight = 0.70f;
+        float rerank_hyst_ratio = 1.15f;
+        float rerank_min_gain = 1.25f;
+        float rerank_cand_floor = 1.75f;
+        float rerank_bulk_slow_weight = 0.05f;
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.
@@ -173,6 +181,9 @@ public:
         int64_t async_commits = 0;
         int64_t async_deferred = 0;
         int64_t async_pending_swaps = 0;
+        // v0.4.0 M17-1: two-timescale rerank telemetry.
+        int64_t twoscale_decisions = 0;
+        int64_t last_active_c = 1;
     };
 
     ResidencyService() = default;
@@ -194,6 +205,25 @@ public:
     const Config& config() const { return cfg_; }
     const Stats& stats() const { return st_; }
 
+    /// v0.4.0 M17-1: concurrency-aware two-timescale controls & persisted expert-usage.bin helpers.
+    void set_active_concurrency(int c_active) {
+        active_concurrency_ = c_active > 1 ? c_active : 1;
+        st_.last_active_c = active_concurrency_;
+    }
+    int active_concurrency() const { return active_concurrency_; }
+    static uint64_t compute_usage_fingerprint(int64_t n_layers, int64_t n_expert,
+                                              int64_t n_embd, int64_t vocab_size);
+    static bool save_usage_file(const std::string& path, int64_t n_layers, int64_t n_expert,
+                                uint64_t fingerprint, uint64_t total_windows,
+                                const std::vector<float>& scores, std::string& err);
+    static bool load_usage_file(const std::string& path, int64_t expected_n_layers,
+                                int64_t expected_n_expert, uint64_t expected_fingerprint,
+                                std::vector<float>& scores_out, uint64_t* total_windows_out,
+                                std::string& err);
+    bool export_usage_scores(std::vector<float>& scores_out,
+                             uint64_t* total_windows_out = nullptr) const;
+    void seed_usage_scores(const std::vector<float>& scores, uint64_t prior_windows = 0);
+
     /// One layer-window's routed ids (`n` rows x topk).  Cheap: a u32 histogram the swap decision reads.
     void note(int layer, const int32_t* ids, int64_t n, Origin o = Origin::Bulk) {
         if (!cfg_.enabled || layer < 0) return;
@@ -213,9 +243,29 @@ public:
         // §331d: the exact law's statistic.  Float usage, +1.0f per routed entry, exactly as the comparator's
         // `drive.d.usage` (generate.cpp:14375-14379 reads the same shape).  Window traffic only, for the §328 A2
         // reason: a bulk pass runs with the tier released, so its mass is a corpus the tier is never asked about.
-        if (win && cfg_.adapt_law > 0) {
+        if (win && cfg_.adapt_law == 1) {
             const size_t ubase = (size_t) layer * (size_t) n_expert_;
             for (int64_t i = 0; i < n; ++i) usage_[ubase + (size_t) ids[i]] += 1.0f;
+        }
+        if (cfg_.adapt_law == 1 && !slow_ewma_.empty()) {
+            const size_t sbase = (size_t) layer * (size_t) n_expert_;
+            const float sw = (o == Origin::Window) ? 1.0f : cfg_.rerank_bulk_slow_weight;
+            for (int64_t i = 0; i < n; ++i) slow_ewma_[sbase + (size_t) ids[i]] += sw;
+        }
+        if (cfg_.adapt_law == 2) {
+            const size_t base = (size_t) layer * (size_t) n_expert_;
+            if (o == Origin::Window) {
+                for (int64_t i = 0; i < n; ++i) {
+                    const size_t idx = base + (size_t) ids[i];
+                    fast_ewma_[idx] += 1.0f;
+                    slow_ewma_[idx] += 1.0f;
+                }
+            } else {
+                const float bw = cfg_.rerank_bulk_slow_weight;
+                for (int64_t i = 0; i < n; ++i) {
+                    slow_ewma_[base + (size_t) ids[i]] += bw;
+                }
+            }
         }
     }
 
@@ -292,6 +342,9 @@ private:
     /// layer (the §316 spill law), so this pass needs no size-class index.
     bool plan_adapt_law(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
                         int64_t budget, std::vector<Swap>& plan);
+    /// v0.4.0 M17-1: two-timescale concurrency-aware eviction planner (adapt_law == 2).
+    bool plan_twoscale_law(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
+                           int64_t budget, bool transition_refill, std::vector<Swap>& plan);
     /// §331c: seed `prior_` once from the profile ranking (rank WITHIN each layer), never again.
     void seed_prior(const std::vector<std::pair<int32_t, int32_t>>& ranking);
     /// §331 integrity: re-read the device slots published at the PREVIOUS boundary and compare each against the
@@ -319,6 +372,11 @@ private:
     // nothing.  This is the comparator's `drive.d.usage`, and it is the whole difference: at cadence 32 the
     // §331c fixed-point score averages a turn, at cadence 1 this one tracks a token window.
     std::vector<float> usage_;
+    std::vector<float> fast_ewma_;
+    std::vector<float> slow_ewma_;
+    std::vector<uint32_t> twoscale_cnt_;
+    int active_concurrency_ = 1;
+    int64_t prior_windows_ = 0;
     int64_t windows_ = 0;
     bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
     int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this

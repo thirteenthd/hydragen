@@ -23,6 +23,8 @@
 // bulk_prefill.cpp's pf_env_i64) keep their exact rule by calling hg_env() and resolving locally.
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +52,13 @@ inline std::unordered_set<std::string>& warned_names() {
 inline bool warn_once(const std::string& legacy, [[maybe_unused]] const char* modern) {
     std::lock_guard<std::mutex> lk(warn_mtx());
     return warned_names().insert(legacy).second;
+}
+
+inline std::string to_lower_ascii(const char* s) {
+    std::string out;
+    if (!s) return out;
+    for (; *s; ++s) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*s))));
+    return out;
 }
 
 }  // namespace hg_env_detail
@@ -248,5 +257,39 @@ inline double hg_hybrid_chain_conf() { return hg_env_f64("HG_HYBRID_CHAIN_CONF",
 // Cross-slot verified reply corpus ring for zero-VRAM n-gram suffix lookup (default ON).
 inline bool hg_ngram_corpus_on() { return hg_env_bool("HG_NGRAM_CORPUS", true); }
 inline long long hg_ngram_corpus_cap() { return hg_env_i64("HG_NGRAM_CORPUS_TOKENS", 65536); }
+
+// ------------------------------------------------------------------ v0.4.0 M17-1 (async warmup & two-timescale rerank)
+inline bool hg_async_warmup_mode(bool has_ranking, bool is_hybrid_host_mode,
+                                 bool res_async_on, float route_prior) {
+    if (!has_ranking || is_hybrid_host_mode) return false;
+    const char* raw = hg_env("HG_ASYNC_WARMUP");
+    if (!raw || !*raw) return res_async_on && (route_prior == 0.0f);
+    const std::string v = hg_env_detail::to_lower_ascii(raw);
+    if (v == "auto") return res_async_on && (route_prior == 0.0f);
+    if (v == "1" || v == "true" || v == "on" || v == "yes") return true;
+    if (v == "0" || v == "false" || v == "off" || v == "no") return false;
+    return res_async_on && (route_prior == 0.0f);
+}
+
+inline int64_t hg_async_warmup_slice_slots() {
+    const long long v = hg_env_i64("HG_ASYNC_WARMUP_SLOTS", 128);
+    return static_cast<int64_t>(std::max<long long>(16, std::min<long long>(4096, v)));
+}
+
+inline int64_t hg_expert_rerank_law(bool has_offline_profile, bool res_async_on, float route_prior) {
+    (void) has_offline_profile;
+    (void) res_async_on;
+    (void) route_prior;
+    if (const char* raw_law = hg_env("HG_RES_ADAPT_LAW"); raw_law && *raw_law) {
+        return std::max<int64_t>(0, std::min<int64_t>(2, static_cast<int64_t>(std::atoll(raw_law))));
+    }
+    const char* rr = hg_env("HG_EXPERT_RERANK");
+    if (!rr || !*rr) return 1;
+    const std::string v = hg_env_detail::to_lower_ascii(rr);
+    if (v == "auto" || v == "1" || v == "true" || v == "on" || v == "yes" || v == "legacy") return 1;
+    if (v == "2" || v == "twoscale") return 2;
+    if (v == "0" || v == "false" || v == "off" || v == "no" || v == "static" || v == "none") return 0;
+    return 1;
+}
 
 }  // namespace hydragen

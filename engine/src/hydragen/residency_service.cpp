@@ -8,10 +8,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <utility>
 
@@ -20,6 +23,40 @@ namespace hydragen {
 namespace sc = strata::core;
 
 namespace {
+inline uint64_t fnv1a_update(uint64_t h, const void* data, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline void put_le32(uint8_t* out, uint32_t v) {
+    out[0] = (uint8_t) (v & 0xFFu);
+    out[1] = (uint8_t) ((v >> 8) & 0xFFu);
+    out[2] = (uint8_t) ((v >> 16) & 0xFFu);
+    out[3] = (uint8_t) ((v >> 24) & 0xFFu);
+}
+
+inline void put_le64(uint8_t* out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out[i] = (uint8_t) ((v >> (i * 8)) & 0xFFULL);
+}
+
+inline uint32_t get_le32(const uint8_t* in) {
+    return (uint32_t) in[0] | ((uint32_t) in[1] << 8) |
+           ((uint32_t) in[2] << 16) | ((uint32_t) in[3] << 24);
+}
+
+inline uint64_t get_le64(const uint8_t* in) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= ((uint64_t) in[i] << (i * 8));
+    return v;
+}
+
+constexpr size_t kUsageHeaderBytes = 48;
+constexpr uint32_t kUsageVersion = 1u;
+
 // §330 P0: host-phase clock for the epoch pass.  Cheap (two clock reads per phase) and only ever summed, so it
 // can sit inside the per-swap loop without moving the number it measures.
 inline int64_t ns_since(std::chrono::steady_clock::time_point t) {
@@ -188,8 +225,20 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     // §331d: the exact law's float usage, allocated only when the law is armed - the shipped path and the §331c
     // planners allocate nothing extra.  48 x 512 floats = 96 KiB.
     usage_.clear();
-    if (cfg_.enabled && cfg_.adapt_law > 0)
-        usage_.assign((size_t) n_layers_ * (size_t) n_expert_, 0.0f);
+    fast_ewma_.clear();
+    slow_ewma_.clear();
+    twoscale_cnt_.clear();
+    active_concurrency_ = 1;
+    prior_windows_ = 0;
+    const size_t total_pairs = (size_t) n_layers_ * (size_t) n_expert_;
+    if (cfg_.enabled && cfg_.adapt_law == 1)
+        usage_.assign(total_pairs, 0.0f);
+    if (cfg_.enabled && cfg_.adapt_law == 2)
+        fast_ewma_.assign(total_pairs, 0.0f);
+    if (cfg_.enabled && (cfg_.adapt_law == 1 || cfg_.adapt_law == 2)) {
+        slow_ewma_.assign(total_pairs, 0.0f);
+        twoscale_cnt_.assign(total_pairs, 0u);
+    }
     visit_weights_.clear();
     non_uniform_visits_ = false;
     total_visits_ = n_layers_;
@@ -260,6 +309,11 @@ void ResidencyService::close() {
     last_.clear();
     prior_.clear();
     usage_.clear();
+    fast_ewma_.clear();
+    slow_ewma_.clear();
+    twoscale_cnt_.clear();
+    active_concurrency_ = 1;
+    prior_windows_ = 0;
     visit_weights_.clear();
     non_uniform_visits_ = false;
     total_visits_ = 0;
@@ -301,9 +355,21 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     // two - in a fixed point where one routed entry is 1024.  The comparator decides every window and admits on
     // an ABSOLUTE difference: a candidate needs usage >= 2.0 and must beat its victim by 1.5.  Those three -
     // cadence, the absolute floor, and the absolute gain - are the variables here, plus the global gain sort.
-    if (cfg_.adapt_law > 0) {
+    if (cfg_.adapt_law == 1) {
         const float d = cfg_.adapt_decay;
         for (auto& v : usage_) v *= d;
+        if (!slow_ewma_.empty()) {
+            const float d_slow = std::exp(-0.69314718f / std::max(4.0f, cfg_.rerank_slow_half_life));
+            for (auto& v : slow_ewma_) v *= d_slow;
+        }
+    } else if (cfg_.adapt_law == 2) {
+        const float c_eff = (float) std::max(1, active_concurrency_);
+        const float hl_fast = std::max(1.0f, cfg_.rerank_fast_half_life) * c_eff;
+        const float hl_slow = std::max(4.0f, cfg_.rerank_slow_half_life) * std::sqrt(c_eff);
+        const float d_fast = std::exp(-0.69314718f / hl_fast);
+        const float d_slow = std::exp(-0.69314718f / hl_slow);
+        for (auto& v : fast_ewma_) v *= d_fast;
+        for (auto& v : slow_ewma_) v *= d_slow;
     }
     const bool transition_refill = force_epoch_;   // §331 refill: set by break_epoch(), i.e. prompt->decode
     // A cadence of 1 decides at every window end, which is what a transition refill wants.  §331d: the exact law
@@ -366,7 +432,23 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
                 fb_per_layer[(size_t) pr.first].push_back(pr.second);
     }
     auto t_dec = std::chrono::steady_clock::now();
-    if (cfg_.adapt_law > 0) {
+    if (cfg_.adapt_law == 2) {
+        if (cache.resident() < live_slots) {
+            const float w_fast = cfg_.rerank_fast_weight;
+            const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+            if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
+            for (size_t i = 0; i < total; ++i) {
+                const float s = w_fast * fast_ewma_[i] + (1.0f - w_fast) * slow_ewma_[i];
+                twoscale_cnt_[i] = (s > 0.0f)
+                    ? std::max<uint32_t>(1u, (uint32_t) std::min<double>(4.0e9, std::ceil((double) s * 1024.0)))
+                    : (count_w_[i] + count_b_[i]);
+            }
+            plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
+        }
+        const int64_t remaining = budget - (int64_t) plan.size();
+        if (remaining > 0) plan_twoscale_law(cache, res, remaining, transition_refill, plan);
+    }
+    else if (cfg_.adapt_law > 0) {
         // §331d/§331e: the exact comparator law (generate.cpp:14366-14392) for the EVICTION RANKING only - the
         // tier is still the one size-classed global pool, which is what makes a same-layer swap safe at these blob
         // sizes - and it takes no profile prior, no per-layer floor and no cursors: the traffic decides every
@@ -374,7 +456,16 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
         // the holes first, from the same census and the profile fallback that §331c used, then let the law spend
         // what the round budget leaves.  Order matters - a hole filled by the law's floor-2.0 candidate would
         // compete for the same budget as a hole filled by the profile's hottest pair.
-        plan_global(cache, res, cnt, fallback_ranking, budget, plan, /*seat_only=*/true);
+        if (cache.resident() < live_slots) {
+            if (!fallback_ranking || fallback_ranking->empty()) {
+                const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+                if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
+                for (size_t i = 0; i < total; ++i) twoscale_cnt_[i] = count_w_[i] + count_b_[i];
+                plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
+            } else {
+                plan_global(cache, res, cnt, fallback_ranking, budget, plan, /*seat_only=*/true);
+            }
+        }
         const int64_t left = budget - (int64_t) plan.size();
         if (left > 0) plan_adapt_law(cache, res, left, plan);
     }
@@ -886,6 +977,7 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
         ++total_by_room[room];
         if (!used[(size_t) s]) free_by_room[room].push_back(s);
     }
+    if (seat_only && free_by_room.empty()) return true;
     // A layer's own claim on the pool: how many slots in the WHOLE tier are sized for it (the smallest class
     // that fits its blob).  This replaces `hi - lo` from the per-layer pass, and it is the cap that keeps the
     // global form from repeating 331h-hit's starvation: a 1,305,600-byte layer could physically use every slot
@@ -1168,6 +1260,309 @@ bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_
     for (size_t i = 0; i < take; ++i)
         plan.push_back({pairs[i].layer, pairs[i].victim, pairs[i].incoming, pairs[i].slot});
     return true;
+}
+
+bool ResidencyService::plan_twoscale_law(sc::ExpertCache& cache, std::vector<int32_t>& res,
+                                         int64_t budget, bool transition_refill,
+                                         std::vector<Swap>& plan) {
+    if (budget <= 0 || fast_ewma_.empty() || slow_ewma_.empty()) return true;
+    const int64_t empties = cache.slots() - cache.resident();
+    if (empties > st_.law_empty_slots) st_.law_empty_slots = empties;
+
+    int64_t swap_cap = budget;
+    if (!transition_refill) {
+        const int64_t c_div = (active_concurrency_ <= 1) ? 6 : (4 * (int64_t) active_concurrency_);
+        const int64_t steady_cap = std::max<int64_t>(4, cfg_.max_swaps_per_epoch / c_div);
+        swap_cap = std::min(budget, steady_cap);
+    }
+
+    struct Pair { float gain; int32_t layer, victim, incoming, slot; };
+    std::vector<Pair> pairs;
+    std::vector<std::pair<float, int32_t>> cand, vict;
+    const float w_fast = cfg_.rerank_fast_weight;
+    const float w_slow = 1.0f - w_fast;
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        const float visit_w = non_uniform_visits_ ? (float) visit_weights_[(size_t) L] : 1.0f;
+        const size_t base = (size_t) L * (size_t) n_expert_;
+        const float* fe = fast_ewma_.data() + base;
+        const float* se = slow_ewma_.data() + base;
+        const int32_t* r = res.data() + base;
+        cand.clear();
+        vict.clear();
+        for (int32_t e = 0; e < n_expert_; ++e) {
+            const float s = visit_w * (w_fast * fe[e] + w_slow * se[e]);
+            if (r[e] == sc::kNotResident) {
+                if (s >= cfg_.rerank_cand_floor) cand.emplace_back(s, e);
+            } else {
+                vict.emplace_back(s, e);
+            }
+        }
+        if (cand.empty() || vict.empty()) continue;
+        std::sort(cand.begin(), cand.end(),
+                  [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                      if (a.first != b.first) return a.first > b.first;
+                      return a.second < b.second;
+                  });
+        const size_t nc = std::min(cand.size(), vict.size());
+        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                          [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                              if (a.first != b.first) return a.first < b.first;
+                              return a.second < b.second;
+                          });
+        for (size_t i = 0; i < nc; ++i) {
+            const float s_cand = cand[i].first;
+            const float s_vict = vict[i].first;
+            if (!(s_cand >= cfg_.rerank_hyst_ratio * s_vict &&
+                  (s_cand - s_vict) >= cfg_.rerank_min_gain)) {
+                break;
+            }
+            pairs.push_back({s_cand - s_vict, (int32_t) L, vict[i].second, cand[i].second,
+                             r[vict[i].second]});
+        }
+    }
+    const int64_t proposed = (int64_t) pairs.size();
+    st_.law_pairs += proposed;
+    std::sort(pairs.begin(), pairs.end(),
+              [](const Pair& a, const Pair& b) { return a.gain > b.gain; });
+    const int64_t take = std::min<int64_t>(proposed, std::max<int64_t>(0, swap_cap));
+    const int64_t dropped = std::max<int64_t>(0, proposed - swap_cap);
+    st_.law_capped += dropped;
+    ++st_.twoscale_decisions;
+    for (int64_t i = 0; i < take; ++i) {
+        plan.push_back({pairs[(size_t) i].layer, pairs[(size_t) i].victim,
+                        pairs[(size_t) i].incoming, pairs[(size_t) i].slot});
+    }
+    return true;
+}
+
+uint64_t ResidencyService::compute_usage_fingerprint(int64_t n_layers, int64_t n_expert,
+                                                     int64_t n_embd, int64_t vocab_size) {
+    uint64_t h = 14695981039346656037ULL;
+    static const char kTag[7] = {'H', 'G', 'U', 'S', '-', 'v', '1'};
+    h = fnv1a_update(h, kTag, sizeof(kTag));
+    uint8_t buf[8];
+    const int64_t vals[4] = {n_layers, n_expert, n_embd, vocab_size};
+    for (int64_t v : vals) {
+        put_le64(buf, (uint64_t) v);
+        h = fnv1a_update(h, buf, sizeof(buf));
+    }
+    return h;
+}
+
+bool ResidencyService::save_usage_file(const std::string& path, int64_t n_layers, int64_t n_expert,
+                                       uint64_t fingerprint, uint64_t total_windows,
+                                       const std::vector<float>& scores, std::string& err) {
+    if (path.empty()) {
+        err = "save_usage_file: empty path";
+        return false;
+    }
+    if (n_layers <= 0 || n_expert <= 0 || (int64_t) scores.size() != n_layers * n_expert) {
+        err = "save_usage_file: invalid dimensions or score count";
+        return false;
+    }
+    const size_t n_floats = (size_t) n_layers * (size_t) n_expert;
+    std::vector<float> payload(n_floats, 0.0f);
+    for (size_t i = 0; i < n_floats; ++i) {
+        const float v = scores[i];
+        payload[i] = (std::isfinite(v) && v >= 0.0f) ? v : 0.0f;
+    }
+    const size_t payload_bytes = n_floats * sizeof(float);
+    const uint64_t payload_fnv1a = fnv1a_update(14695981039346656037ULL, payload.data(), payload_bytes);
+
+    uint8_t hdr[kUsageHeaderBytes];
+    std::memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'H';
+    hdr[1] = 'G';
+    hdr[2] = 'U';
+    hdr[3] = 'S';
+    put_le32(hdr + 4, kUsageVersion);
+    put_le32(hdr + 8, (uint32_t) (int32_t) n_layers);
+    put_le32(hdr + 12, (uint32_t) (int32_t) n_expert);
+    put_le64(hdr + 16, fingerprint);
+    put_le64(hdr + 24, total_windows);
+    put_le64(hdr + 32, payload_fnv1a);
+    put_le64(hdr + 40, 0ULL);
+
+    const std::filesystem::path dst(path);
+    const std::filesystem::path tmp(path + ".tmp");
+    if (dst.has_parent_path() && !dst.parent_path().empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        if (ec) {
+            err = "save_usage_file: failed to create parent directory: " + ec.message();
+            return false;
+        }
+    }
+
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            err = "save_usage_file: cannot open temp file for write: " + tmp.string();
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(hdr), (std::streamsize) sizeof(hdr));
+        ofs.write(reinterpret_cast<const char*>(payload.data()), (std::streamsize) payload_bytes);
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            err = "save_usage_file: write failed for " + tmp.string();
+            return false;
+        }
+        ofs.close();
+    }
+
+    std::error_code ec;
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::error_code ec2;
+        std::filesystem::remove(dst, ec2);
+        ec.clear();
+        std::filesystem::rename(tmp, dst, ec);
+    }
+    if (ec) {
+        std::error_code ec3;
+        std::filesystem::remove(tmp, ec3);
+        err = "save_usage_file: rename failed: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool ResidencyService::load_usage_file(const std::string& path, int64_t expected_n_layers,
+                                       int64_t expected_n_expert, uint64_t expected_fingerprint,
+                                       std::vector<float>& scores_out, uint64_t* total_windows_out,
+                                       std::string& err) {
+    if (expected_n_layers <= 0 || expected_n_expert <= 0) {
+        err = "load_usage_file: invalid expected dimensions";
+        return false;
+    }
+    const std::filesystem::path src_path(path);
+    std::error_code ec;
+    if (!std::filesystem::exists(src_path, ec) || ec) {
+        err = "load_usage_file: file does not exist: " + path;
+        return false;
+    }
+    const uint64_t expected_floats = (uint64_t) expected_n_layers * (uint64_t) expected_n_expert;
+    const uint64_t expected_payload_bytes = expected_floats * 4ULL;
+    const uint64_t expected_size = (uint64_t) kUsageHeaderBytes + expected_payload_bytes;
+    const uint64_t actual_size = std::filesystem::file_size(src_path, ec);
+    if (ec || actual_size != expected_size) {
+        err = "load_usage_file: size mismatch (got " + std::to_string(actual_size) +
+              ", expected " + std::to_string(expected_size) + ")";
+        return false;
+    }
+
+    std::ifstream ifs(src_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        err = "load_usage_file: cannot open file: " + path;
+        return false;
+    }
+    uint8_t hdr[kUsageHeaderBytes];
+    ifs.read(reinterpret_cast<char*>(hdr), (std::streamsize) sizeof(hdr));
+    if (!ifs.good()) {
+        err = "load_usage_file: failed reading header";
+        return false;
+    }
+    if (hdr[0] != 'H' || hdr[1] != 'G' || hdr[2] != 'U' || hdr[3] != 'S') {
+        err = "load_usage_file: bad magic header";
+        return false;
+    }
+    const uint32_t version = get_le32(hdr + 4);
+    const int32_t n_layers = (int32_t) get_le32(hdr + 8);
+    const int32_t n_expert = (int32_t) get_le32(hdr + 12);
+    const uint64_t fingerprint = get_le64(hdr + 16);
+    const uint64_t total_windows = get_le64(hdr + 24);
+    const uint64_t payload_fnv1a = get_le64(hdr + 32);
+    if (version != kUsageVersion) {
+        err = "load_usage_file: unsupported version " + std::to_string(version);
+        return false;
+    }
+    if ((int64_t) n_layers != expected_n_layers || (int64_t) n_expert != expected_n_expert) {
+        err = "load_usage_file: dimension mismatch";
+        return false;
+    }
+    if (fingerprint != expected_fingerprint) {
+        err = "load_usage_file: model fingerprint mismatch";
+        return false;
+    }
+
+    std::vector<float> tmp_scores((size_t) expected_floats, 0.0f);
+    ifs.read(reinterpret_cast<char*>(tmp_scores.data()), (std::streamsize) expected_payload_bytes);
+    if (!ifs.good()) {
+        err = "load_usage_file: failed reading payload";
+        return false;
+    }
+    const uint64_t actual_fnv1a =
+        fnv1a_update(14695981039346656037ULL, tmp_scores.data(), (size_t) expected_payload_bytes);
+    if (actual_fnv1a != payload_fnv1a) {
+        err = "load_usage_file: payload checksum mismatch";
+        return false;
+    }
+    for (float v : tmp_scores) {
+        if (!std::isfinite(v) || v < 0.0f) {
+            err = "load_usage_file: payload contains non-finite or negative value";
+            return false;
+        }
+    }
+    scores_out.swap(tmp_scores);
+    if (total_windows_out != nullptr) *total_windows_out = total_windows;
+    return true;
+}
+
+bool ResidencyService::export_usage_scores(std::vector<float>& scores_out,
+                                           uint64_t* total_windows_out) const {
+    if (n_layers_ <= 0 || n_expert_ <= 0) return false;
+    const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+    scores_out.assign(total, 0.0f);
+    float max_s = 0.0f;
+    for (size_t i = 0; i < total; ++i) {
+        float v = 0.0f;
+        if (cfg_.adapt_law == 2 && i < slow_ewma_.size() && i < fast_ewma_.size()) {
+            v = slow_ewma_[i] + 0.25f * fast_ewma_[i];
+        } else if (cfg_.adapt_law == 1 && i < usage_.size()) {
+            v = (i < slow_ewma_.size() ? slow_ewma_[i] : 0.0f) + 0.25f * usage_[i];
+        } else if (i < count_w_.size() && i < count_b_.size()) {
+            v = (float) count_w_[i] + 0.25f * (float) count_b_[i];
+        }
+        if (!std::isfinite(v) || v < 0.0f) v = 0.0f;
+        scores_out[i] = v;
+        if (v > max_s) max_s = v;
+    }
+    if (max_s <= 0.0f) return false;
+    if (total_windows_out != nullptr) {
+        *total_windows_out = (uint64_t) (std::max<int64_t>(0, prior_windows_) + st_.windows_seen);
+    }
+    return true;
+}
+
+void ResidencyService::seed_usage_scores(const std::vector<float>& scores,
+                                         uint64_t prior_windows) {
+    if (n_layers_ <= 0 || n_expert_ <= 0) return;
+    if ((int64_t) scores.size() != n_layers_ * n_expert_) return;
+    prior_windows_ = (int64_t) prior_windows;
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        const size_t base = (size_t) L * (size_t) n_expert_;
+        float max_l = 0.0f;
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const float v = scores[base + (size_t) e];
+            if (std::isfinite(v) && v > max_l) max_l = v;
+        }
+        const float scale = (max_l > 8.0f) ? (8.0f / max_l) : 1.0f;
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t idx = base + (size_t) e;
+            const float raw = scores[idx];
+            const float norm_s = (std::isfinite(raw) && raw > 0.0f) ? (raw * scale) : 0.0f;
+            if (cfg_.adapt_law == 2 && idx < slow_ewma_.size() && idx < fast_ewma_.size()) {
+                slow_ewma_[idx] = norm_s;
+                fast_ewma_[idx] = 0.5f * norm_s;
+            } else if (cfg_.adapt_law == 1) {
+                if (idx < slow_ewma_.size()) slow_ewma_[idx] = norm_s;
+                if (idx < usage_.size()) usage_[idx] = 0.5f * norm_s;
+            }
+        }
+    }
 }
 
 /// §331c: the profile's standing claim on capacity, in the same 1024-per-sighting fixed point as `score_`.

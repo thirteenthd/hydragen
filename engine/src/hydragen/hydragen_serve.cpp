@@ -78,6 +78,7 @@
 #include <cstring>
 #include <csignal>
 #include <deque>
+#include <filesystem>
 #include <unordered_map>
 #include <mutex>
 #include <queue>
@@ -222,6 +223,7 @@ struct Options {
     // finally carries it.  EMPTY means "the operator named nothing", which resolve_kv_format() answers with the
     // shipped INT8 page - never with a guess at a quantized one.
     std::string kv;
+    std::string expert_usage_path;
     std::vector<std::string> ignored;
 };
 
@@ -278,7 +280,8 @@ bool takes_value(const std::string& f) {
         "--min-p", "--penalty-repeat", "--penalty-freq", "--penalty-presence",
         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-min-free-mib",
         "--expert-profile-save", "--adapt-every", "--adapt-decay", "--adapt-async", "--prefill-until",
-        "--kv-resident", "--pool-affinity", "--loop-schedule", "--layer-schedule", "--lora", "--visit-lora"};
+        "--kv-resident", "--pool-affinity", "--loop-schedule", "--layer-schedule", "--lora", "--visit-lora",
+        "--expert-usage"};
     for (const char* k : kv) if (f == k) return true;
     return false;
 }
@@ -293,6 +296,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--native" || a == "--gguf") { if (!take(a.c_str())) return false; o.native_gguf = v; i += 1; }
         else if (a == "--ple" || a == "--ple-gguf") { if (!take("--ple")) return false; o.ple_gguf = v; i += 1; }
         else if (a == "--expert-profile") { if (!take("--expert-profile")) return false; o.expert_profile = v; i += 1; }
+        else if (a == "--expert-usage") { if (!take("--expert-usage")) return false; o.expert_usage_path = v; i += 1; }
         else if (a == "--gdn-state") { if (!take("--gdn-state")) return false; o.gdn_state = v; i += 1; }
         else if (a == "--max-context") { if (!take("--max-context")) return false; o.max_context = atoll(v.c_str()); i += 1; }
         else if (a == "--batch") {
@@ -1062,6 +1066,16 @@ struct Engine {
     int64_t il_slices = 0, il_slice_rows = 0;             // slices run, and the rows they read
     int64_t il_decode_ticks = 0, il_bulk_ticks = 0;      // the two answers QaSplit gave
     double il_slice_ms_sum = 0.0, il_decode_ms_sum = 0.0;
+    // v0.4.0 M17-1 Lane 2: async warmup & expert-usage.bin lifecycle.
+    bool async_warmup_on = false;
+    bool async_warmup_logged_done = false;
+    int64_t async_warmup_slice = 128;
+    std::string expert_usage_path;
+    uint64_t usage_fingerprint = 0;
+    std::vector<float> boot_loaded_usage;
+    uint64_t boot_loaded_usage_windows = 0;
+    double last_usage_save_ms = 0.0;
+    int64_t last_usage_save_window = 0;
 };
 
 // v0.3.2 U5: throttled zero-sync live runtime census helpers (defined below prefix_touch_owner).
@@ -2424,6 +2438,72 @@ void emit_runtime_census(Engine& E, int64_t ck_entries, int64_t ck_pins, int64_t
     std::fflush(stderr);
 }
 
+void maybe_save_expert_usage(Engine& E, bool force) {
+    if (E.expert_usage_path.empty()) return;
+    if (!force) {
+        const double min_ms = (double) std::max<int64_t>(1000, hydragen::hg_env_i64("HG_EXPERT_USAGE_SAVE_MS", 60000));
+        if (E.windows < E.last_usage_save_window + 64 || (now_ms() - E.last_usage_save_ms) < min_ms)
+            return;
+    }
+    std::vector<float> scores;
+    uint64_t tot_win = 0;
+    if (E.hook.export_expert_usage(scores, &tot_win)) {
+        std::string uerr;
+        if (hydragen::ResidencyService::save_usage_file(
+                E.expert_usage_path, E.rg.n_layers, E.rg.n_expert, E.usage_fingerprint, tot_win, scores, uerr)) {
+            E.last_usage_save_ms = now_ms();
+            E.last_usage_save_window = E.windows;
+            if (force) {
+                std::fprintf(stderr, "hydragen serve expert-usage: saved %s (windows=%llu)\n",
+                             E.expert_usage_path.c_str(), (unsigned long long) tot_win);
+            }
+        } else {
+            std::fprintf(stderr, "hydragen serve expert-usage: save skipped %s (%s)\n",
+                         E.expert_usage_path.c_str(), uerr.c_str());
+        }
+    }
+}
+
+void pump_async_warmup_slice(Engine& E) {
+    if (!E.async_warmup_on || E.mc.warmup_complete() || E.mc.expert_slots_live() <= 0) {
+        if (E.async_warmup_on && E.mc.warmup_complete() && !E.async_warmup_logged_done) {
+            std::fprintf(stderr, "hydragen serve warmup: complete filled_slots=%lld resident=%lld/%lld elapsed_ms=%.1f\n",
+                         (long long) E.mc.warmup_filled_slots(),
+                         (long long) E.mc.experts().resident(),
+                         (long long) E.mc.expert_slots_live(),
+                         E.mc.warmup_ms());
+            E.async_warmup_logged_done = true;
+        }
+        return;
+    }
+    std::string derr;
+    if (!E.hook.drain_residency_async(derr)) {
+        std::fprintf(stderr, "hydragen serve warmup: async drain failed (%s)\n", derr.c_str());
+        E.async_warmup_on = false;
+        return;
+    }
+    std::vector<std::pair<int32_t, int32_t>> seated;
+    std::string werr;
+    if (!E.mc.warmup_expert_tier_slice(E.async_warmup_slice, &seated, werr)) {
+        std::fprintf(stderr, "hydragen serve warmup: slice failed (%s)\n", werr.c_str());
+        E.async_warmup_on = false;
+        return;
+    }
+    if (!seated.empty()) {
+        E.hook.refresh_residency();
+        pp_refresh_b(E);
+        E.live_census_dirty = true;
+    }
+    if (E.mc.warmup_complete() && !E.async_warmup_logged_done) {
+        std::fprintf(stderr, "hydragen serve warmup: complete filled_slots=%lld resident=%lld/%lld elapsed_ms=%.1f\n",
+                     (long long) E.mc.warmup_filled_slots(),
+                     (long long) E.mc.experts().resident(),
+                     (long long) E.mc.expert_slots_live(),
+                     E.mc.warmup_ms());
+        E.async_warmup_logged_done = true;
+    }
+}
+
 void emit_runtime_census(Engine& E) {
     int64_t convs = 0, ram_bytes = 0;
     ckpt_live_stats(E, convs, ram_bytes);
@@ -2431,6 +2511,7 @@ void emit_runtime_census(Engine& E) {
     E.last_live_census_ms = now_ms();
     E.live_census_dirty = false;
     ++E.live_census_emits;
+    maybe_save_expert_usage(E, false);
 }
 
 void maybe_emit_live_census(Engine& E, double min_interval_ms, bool force_first) {
@@ -5861,6 +5942,13 @@ void pp_refresh_b(Engine& E) {
 }
 
 bool run_window(Engine& E) {
+    {
+        int c_active = 0;
+        for (const auto& s : E.slots)
+            if (s.active && !s.co_hold) ++c_active;
+        if (c_active < 1) c_active = 1;
+        E.hook.set_active_concurrency(c_active);
+    }
     reap_basin_spills(E, false);
     // §v0.3.3 Stage A 3a-a (Architect ruling msg_735b365181ef): the SpecPilot / 2-lane ping-pong
     // concurrency-band split.  SpecPilot plans the band C = 1..sp_max_c; the ping-pong lane owns the
@@ -6816,6 +6904,18 @@ int main(int argc, char** argv) {
     // off open() allocates 0 B - no ring, no stream, no worker - and every entry point is inert, so the
     // pre-M6 shipped posture is byte-identical (Gate 2 pins 8c14097c / 5994c3dc against it).
     E.state_io_on = state_io_env_on();
+    if (!o.expert_usage_path.empty()) {
+        E.expert_usage_path = o.expert_usage_path;
+    } else {
+        const std::string env_up = hg_env_str("HG_EXPERT_USAGE_PATH", "");
+        if (!env_up.empty()) {
+            E.expert_usage_path = env_up;
+        } else if (E.state_io_on && !o.park_dir.empty()) {
+            E.expert_usage_path = (std::filesystem::path(o.park_dir) / "expert-usage.bin").string();
+        }
+    }
+    E.usage_fingerprint = hydragen::ResidencyService::compute_usage_fingerprint(
+        E.rg.n_layers, E.rg.n_expert, E.rg.n_embd, E.rg.vocab_size);
     {
         StateIOService::Config sc;
         sc.enabled = E.state_io_on;
@@ -7008,13 +7108,20 @@ int main(int argc, char** argv) {
     // this workload at 85.6/83.7/76.2 percent (C1 Turns 2-4) and 76.1 at C4 on 2,344 slots, against §331c's 63.55
     // on 3,792, and ruled it the law to adopt.  Arming it forces the decision cadence to 1 inside the service, and
     // it takes no profile prior: the traffic decides.  Default 0 = the shipped rule, byte-identical.
-    if (const char* e = hg_env("HG_RES_ADAPT_LAW")) {
-        hc.residency.adapt_law = atoll(e);
-        if (hc.residency.adapt_law > 0) {
-            if (const char* d = hg_env("HG_RES_ADAPT_DECAY")) hc.residency.adapt_decay = (float) atof(d);
-            if (const char* f = hg_env("HG_RES_ADAPT_FLOOR")) hc.residency.adapt_floor = (float) atof(f);
-            if (const char* g = hg_env("HG_RES_ADAPT_GAIN")) hc.residency.adapt_gain = (float) atof(g);
-        }
+    const float boot_route_prior = (float) hydragen::hg_env_f64("HG_ROUTE_PRIOR", 0.0);
+    const bool boot_res_async = hydragen::hg_env_bool("HG_RES_ASYNC", true);
+    hc.residency.adapt_law = (int) hydragen::hg_expert_rerank_law(
+        !o.expert_profile.empty(), boot_res_async, boot_route_prior);
+    if (hc.residency.adapt_law == 1) {
+        if (const char* d = hg_env("HG_RES_ADAPT_DECAY")) hc.residency.adapt_decay = (float) atof(d);
+        if (const char* f = hg_env("HG_RES_ADAPT_FLOOR")) hc.residency.adapt_floor = (float) atof(f);
+        if (const char* g = hg_env("HG_RES_ADAPT_GAIN")) hc.residency.adapt_gain = (float) atof(g);
+    } else if (hc.residency.adapt_law == 2) {
+        if (const char* v = hg_env("HG_EXPERT_RERANK_FAST_HL")) hc.residency.rerank_fast_half_life = (float) atof(v);
+        if (const char* v = hg_env("HG_EXPERT_RERANK_SLOW_HL")) hc.residency.rerank_slow_half_life = (float) atof(v);
+        if (const char* v = hg_env("HG_EXPERT_RERANK_HYST")) hc.residency.rerank_hyst_ratio = (float) atof(v);
+        if (const char* v = hg_env("HG_EXPERT_RERANK_GAIN")) hc.residency.rerank_min_gain = (float) atof(v);
+        if (const char* v = hg_env("HG_EXPERT_RERANK_FLOOR")) hc.residency.rerank_cand_floor = (float) atof(v);
     }
     // §329 bank ruling: the static tier rebalance and the SYNCHRONOUS PCIe expert share measured net-negative on
     // this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window 73.08 -> 88.88 ms, and 25 s of
@@ -7060,6 +7167,28 @@ int main(int argc, char** argv) {
     // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
     // not device-addressable, so asking costs nothing when the pin is missing.
     hc.pcie_frac = o.pcie_frac;
+    if (!E.expert_usage_path.empty()) {
+        std::error_code uec;
+        if (std::filesystem::exists(E.expert_usage_path, uec)) {
+            std::string uerr;
+            if (hydragen::ResidencyService::load_usage_file(
+                    E.expert_usage_path, E.rg.n_layers, E.rg.n_expert, E.usage_fingerprint,
+                    E.boot_loaded_usage, &E.boot_loaded_usage_windows, uerr)) {
+                bool seeded_rank = false;
+                if (o.expert_profile.empty() && o.hits)
+                    seeded_rank = E.mc.seed_ranking_from_usage(E.boot_loaded_usage, uerr);
+                std::fprintf(stderr, "hydragen serve expert-usage: loaded %s (windows=%llu, seeded_ranking=%d)\n",
+                             E.expert_usage_path.c_str(),
+                             (unsigned long long) E.boot_loaded_usage_windows,
+                             seeded_rank ? 1 : 0);
+            } else {
+                E.boot_loaded_usage.clear();
+                E.boot_loaded_usage_windows = 0;
+                std::fprintf(stderr, "hydragen serve expert-usage: skipped %s (%s)\n",
+                             E.expert_usage_path.c_str(), uerr.c_str());
+            }
+        }
+    }
     if (o.hits) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);
@@ -7068,8 +7197,22 @@ int main(int argc, char** argv) {
         if (!E.mc.open_expert_tier(budget, reserve, E.err, o.tier_rebalance, o.tier_min_slots,
                                    schedule_is_identity(*E.schedule) ? nullptr : &phys_visits))
             { std::fprintf(stderr, "ERR expert tier: %s\n", E.err.c_str()); return 3; }
-        if (!E.mc.fill_expert_tier(E.err))
-            { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
+        E.async_warmup_on = hydragen::hg_async_warmup_mode(
+            E.mc.has_expert_ranking(),
+            E.mc.host_expert_mode() == hydragen::ModelCore::HostExpertMode::kHybrid,
+            boot_res_async, boot_route_prior);
+        E.async_warmup_slice = hydragen::hg_async_warmup_slice_slots();
+        if (E.async_warmup_on) {
+            E.mc.begin_async_warmup();
+            E.async_warmup_logged_done = E.mc.warmup_complete();
+            std::fprintf(stderr, "hydragen serve warmup: async=1 target_slots=%lld slice_slots=%lld ranked_pairs=%zu\n",
+                         (long long) E.mc.expert_slots_live(), (long long) E.async_warmup_slice,
+                         E.mc.expert_ranking().size());
+        } else {
+            if (!E.mc.fill_expert_tier(E.err))
+                { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
+            E.async_warmup_logged_done = true;
+        }
         // §355 M2-C: the profile-ranked pinned-hot host complement, immediately after the fill -
         // pin_cache_complement defines the complement as the experts NO VRAM slot holds and refuses until
         // the tier is fully filled (expert_source.cpp:3583).  kArena and kMmap no-op and return true, so
@@ -7078,6 +7221,10 @@ int main(int argc, char** argv) {
             { std::fprintf(stderr, "ERR host expert pin: %s\n", E.err.c_str()); return 3; }
     }
     if (!E.hook.open(E.mc, E.kv, E.states, hc, E.err)) { std::fprintf(stderr, "ERR hook open: %s\n", E.err.c_str()); return 3; }
+    if (!E.boot_loaded_usage.empty()) {
+        E.hook.seed_expert_usage(E.boot_loaded_usage, E.boot_loaded_usage_windows);
+        std::vector<float>().swap(E.boot_loaded_usage);
+    }
     // §353 M2-B BasinKV: wire the host arenas into the hook.  With the switch off the arena is closed and this
     // passes null, which is the posture every shipped attention pool already carries (four null host fields,
     // the shipped kernel instantiation).
@@ -7469,7 +7616,9 @@ int main(int argc, char** argv) {
                 // idle: no active request.  Wait for work rather than spin.  With slots in flight this wait is
                 // a per-window 200 ms tax (measured: 240-250 ms/token at C4 against 57-82 ms windows), so the
                 // loop only sleeps when nothing is decoding.
-                src.cv.wait_for(g, std::chrono::milliseconds(200));
+                if (!(E.async_warmup_on && !E.mc.warmup_complete())) {
+                    src.cv.wait_for(g, std::chrono::milliseconds(200));
+                }
             }
             while (!src.q.empty()) { lines.push_back(src.q.front()); src.q.pop(); }
             if (src.eof && lines.empty() && !any) break;
@@ -7483,6 +7632,7 @@ int main(int argc, char** argv) {
                 end_slot(E, r, "co-stale", false);   // silent: no BGEN was ever answered on this slot
 
         if (!any) {
+            pump_async_warmup_slice(E);
             // v0.3.2 U5: settle any burst-deferred runtime census once the engine goes idle.
             if (E.live_census_dirty && live_census_due(E)) {
                 state_io_reap(E);
@@ -7665,6 +7815,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "v2 vram guard (§336-A): window shrink failed: %s\n", gerr.c_str());
             pp_refresh_b(E);   // §351 refresh point (c)
         }
+        if (!E.hook.tier_released()) pump_async_warmup_slice(E);
         if (!run_window(E)) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
             continue;
@@ -7693,6 +7844,7 @@ int main(int argc, char** argv) {
     // §352 M2-A: the drop-all above may have handed every last boundary to the off-lane tier;
     // drain the worker BEFORE the census prints (the counters must be final) and before
     // E.kv.close() (every SpillJob holds a PagedKvPool* and a temporary claim until it lands).
+    maybe_save_expert_usage(E, true);
     E.state_io.close();
     state_io_reap(E);       // §358 (c): anything the drained worker retired after the close reap lands here
     reap_basin_spills(E, true);   // v0.4.0 M13-C: retire pending async spills before basin/kv close
