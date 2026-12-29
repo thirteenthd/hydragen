@@ -14082,7 +14082,7 @@ static void test_m16_chain_corpus_specpilot() {
             DraftLaunchInput in{};
             in.dev_tap_row = (const void*) 0x1;
             in.n_new = 1;
-            in.pos0 = 2;
+            in.pos0 = 2;  // HybridDrafterAdapter passes pos0 + n_new == 3 == hist.size() to ngram.
             in.anchor_token = 40;
             in.max_draft = 5;
             CHECK(hy.draft_launch(2, in, err), "M16(a) mtp-chain launch: %s", err.c_str());
@@ -14135,7 +14135,7 @@ static void test_m16_chain_corpus_specpilot() {
             DraftLaunchInput in_miss{};
             in_miss.dev_tap_row = (const void*) 0x1;
             in_miss.n_new = 1;
-            in_miss.pos0 = 3;
+            in_miss.pos0 = 3;  // HybridDrafterAdapter passes pos0 + n_new == 4 == miss_hist.size().
             in_miss.anchor_token = 4;
             in_miss.max_draft = 5;
             CHECK(hy.draft_launch(4, in_miss, err), "M16(a) miss launch");
@@ -14155,7 +14155,7 @@ static void test_m16_chain_corpus_specpilot() {
             DraftLaunchInput in_hit{};
             in_hit.dev_tap_row = (const void*) 0x1;
             in_hit.n_new = 1;
-            in_hit.pos0 = 8;
+            in_hit.pos0 = 8;  // HybridDrafterAdapter passes pos0 + n_new == 9 == hit_hist.size().
             in_hit.anchor_token = 40;
             in_hit.max_draft = 5;
             CHECK(hy.draft_launch(3, in_hit, err), "M16(a) hit launch");
@@ -14170,7 +14170,7 @@ static void test_m16_chain_corpus_specpilot() {
             // Partial accept inside neural prefix: proposed=5, accepted=1 (< k_neural=2).
             // Chain EWMA must NOT be penalized.
             const int32_t comm1[2] = {40, 50};
-            hy.on_commit_rollback(3, 5, 1, comm1, 2, 9, 0);
+            hy.on_commit_rollback(3, 5, 1, comm1, 2, 10, 0);
             CHECK(hy.census().hybrid_chain_proposed == 3, "M16(a) partial1 chain_proposed=%lld (want 3)",
                   (long long) hy.census().hybrid_chain_proposed);
             CHECK(hy.census().hybrid_chain_accepted == 0, "M16(a) partial1 chain_accepted=%lld (want 0)",
@@ -14187,7 +14187,7 @@ static void test_m16_chain_corpus_specpilot() {
 
             // Accept reaching chained tail: proposed=5, accepted=4 -> neural(2,2), chain(3,2).
             const int32_t comm2[5] = {40, 50, 60, 70, 80};
-            hy.on_commit_rollback(3, 5, 4, comm2, 5, 9, 0);
+            hy.on_commit_rollback(3, 5, 4, comm2, 5, 10, 0);
             CHECK(hy.census().hybrid_chain_proposed == 6, "M16(a) tail chain_proposed=%lld (want 6)",
                   (long long) hy.census().hybrid_chain_proposed);
             CHECK(hy.census().hybrid_chain_accepted == 2, "M16(a) tail chain_accepted=%lld (want 2)",
@@ -14214,7 +14214,7 @@ static void test_m16_chain_corpus_specpilot() {
             DraftLaunchInput in_hit{};
             in_hit.dev_tap_row = (const void*) 0x1;
             in_hit.n_new = 1;
-            in_hit.pos0 = 8;
+            in_hit.pos0 = 8;  // HybridDrafterAdapter passes pos0 + n_new == 9 == hit_hist.size().
             in_hit.anchor_token = 40;
             in_hit.max_draft = 5;
             CHECK(hy.draft_launch(3, in_hit, err), "M16(a) opt-out launch");
@@ -14363,7 +14363,7 @@ static void test_m16_chain_corpus_specpilot() {
         df.set_ring_owner(2, 14);
         CHECK(df.ring_state(2).owner_slot_id == 14, "M16(c) ring_state(2).owner_slot_id=%d (want 14)",
               df.ring_state(2).owner_slot_id);
-        const int32_t ep0 = df.ring_state(2).epoch;
+        const auto ep0 = df.ring_state(2).epoch;
         df.invalidate_ring(2);
         CHECK(df.ring_state(2).epoch == ep0 + 1 && df.ring_state(2).have_ctx == 0,
               "M16(c) invalidate_ring(2) did not bump epoch / clear have_ctx");

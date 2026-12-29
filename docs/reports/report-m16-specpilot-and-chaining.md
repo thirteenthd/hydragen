@@ -16,9 +16,9 @@
 4. `engine/src/hydragen/ngram_suffix_adapter.cpp`
 5. `engine/include/hydragen/hybrid_drafter_adapter.hpp`
 6. `engine/src/hydragen/hybrid_drafter_adapter.cpp`
+7. `engine/src/hydragen/dflash2_adapter.cpp`
 
 ### Wave 1 - Lane 2 (Serve SpecPilot Integration & Dynamic 4-Ring Ownership)
-7. `engine/src/hydragen/dflash2_adapter.cpp`
 8. `engine/src/hydragen/hydragen_serve.cpp`
 
 ### Wave 2 - Lane 3 (Unit Tests, Offline Contract Suite, Phase 1 Report)
