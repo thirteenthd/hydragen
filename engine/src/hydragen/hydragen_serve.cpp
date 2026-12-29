@@ -72,6 +72,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -6131,7 +6132,7 @@ int run_spec_window_multi(Engine& E) {
                 }
             }
         }
-        win_acc += (k >= 1) ? n_keep : 1;
+        win_acc += (k >= 1) ? (n_keep - 1) : 0;
         r.pos = pos0 + n_keep;
         r.df_src_row = base; r.df_src_n = n_keep; r.df_src_pos = pos0;
         // Emit, in order, exactly the k=1 protocol.
@@ -6163,7 +6164,7 @@ int run_spec_window_multi(Engine& E) {
     if (E.sp_xover.enabled() && C > 0) {
         const double acc_per_stream = (double) win_acc / (double) C;
         E.sp_xover.note_specpilot_multi(C, acc_per_stream, st.ms_window);
-        const double w_multi_est = E.sp_sched ? E.sp_sched->W_multi()[std::min(C, 8)] : st.ms_window;
+        const double w_multi_est = E.sp_sched ? E.sp_sched->W_multi()[std::min<int>((int) wrows.size(), 8)] : st.ms_window;
         const int prev_min_t = E.pp_min_t;
         E.sp_xover.evaluate(C, w_multi_est);
         if (E.sp_xover.effective_min_t() != prev_min_t)
@@ -6635,7 +6636,8 @@ bool run_window(Engine& E) {
         if (E.sp_xover.enabled()) {
             const int pp_c = (int) wrows.size();
             E.sp_xover.note_pingpong_window(pp_c, st.ms_window);
-            const double w_multi_est = E.sp_sched ? E.sp_sched->W_multi()[std::min(pp_c, 8)] : st.ms_window;
+            const int t_est = std::min(8, std::max(pp_c, pp_c + (int) std::llround((double) pp_c * std::max(0.0, E.sp_xover.sp_multi_acc_ewma()))));
+            const double w_multi_est = E.sp_sched ? E.sp_sched->W_multi()[t_est] : st.ms_window;
             const int prev_min_t = E.pp_min_t;
             E.sp_xover.evaluate(pp_c, w_multi_est);
             if (E.sp_xover.effective_min_t() != prev_min_t)
@@ -6679,6 +6681,13 @@ bool run_window(Engine& E) {
                 if (r.active && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) ++n_cls;
             E.spec_sched->note_window(n_cls, (int) wrows.size(), st.ms_window);
             sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
+            if (!pp && E.sp_xover.enabled() && (int) wrows.size() >= 2) {
+                E.sp_xover.note_specpilot_multi((int) wrows.size(), 0.0, st.ms_window);
+                const int prev_min_t = E.pp_min_t;
+                E.sp_xover.evaluate((int) wrows.size(), st.ms_window);
+                if (E.sp_xover.effective_min_t() != prev_min_t)
+                    E.pp_min_t = E.sp_xover.effective_min_t();
+            }
         }
     }
     if (E.draft_on && E.drafter && !wrows.empty()) {
