@@ -3176,15 +3176,11 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
         }
         bool prev_materialized = false;
-        if (loop_on && layer > 0) {
-            if (pf_all_bypass && (int) phys == loop_adapter_->meta().core_end) {
-                prev_materialized = true;
-            } else {
-                const int prev_phys = (int) visit_phys_[(size_t) layer - 1];
-                const int prev_pass = visit_repeat_[(size_t) layer - 1];
-                prev_materialized = strata_loop_materialize_after(loop_adapter_->meta(), loop_adapter_->num_passes(),
-                                                                  prev_phys, prev_pass, true, (int) phys, loop_pass);
-            }
+        if (loop_on && !pf_all_bypass && layer > 0) {
+            const int prev_phys = (int) visit_phys_[(size_t) layer - 1];
+            const int prev_pass = visit_repeat_[(size_t) layer - 1];
+            prev_materialized = strata_loop_materialize_after(loop_adapter_->meta(), loop_adapter_->num_passes(),
+                                                              prev_phys, prev_pass, true, (int) phys, loop_pass);
         }
         const bool pending = layer > 0 && !(layer == 1 && ple_open) && !prev_materialized;
 
@@ -4252,7 +4248,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
         }
         bool mat_after = (layer + 1 == n_visits_);
-        if (loop_on) {
+        if (loop_on && !pf_all_bypass) {
             const bool has_next = (layer + 1 < n_visits_);
             const int next_phys = has_next ? (int) visit_phys_[(size_t) layer + 1] : -1;
             const int next_pass = has_next ? visit_repeat_[(size_t) layer + 1] : -1;

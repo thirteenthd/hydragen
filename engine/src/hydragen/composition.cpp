@@ -4755,15 +4755,11 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
         }
     }
     bool prev_materialized = false;
-    if (loop_on && layer > 0) {
-        if (win_all_bypass_ && (int) phys == loop_adapter_->meta().core_end) {
-            prev_materialized = true;
-        } else {
-            const int prev_phys = (int) visit_phys_[(size_t) layer - 1];
-            const int prev_pass = visit_repeat_[(size_t) layer - 1];
-            prev_materialized = strata_loop_materialize_after(loop_adapter_->meta(), loop_adapter_->num_passes(),
-                                                              prev_phys, prev_pass, true, (int) phys, loop_pass);
-        }
+    if (loop_on && !win_all_bypass_ && layer > 0) {
+        const int prev_phys = (int) visit_phys_[(size_t) layer - 1];
+        const int prev_pass = visit_repeat_[(size_t) layer - 1];
+        prev_materialized = strata_loop_materialize_after(loop_adapter_->meta(), loop_adapter_->num_passes(),
+                                                          prev_phys, prev_pass, true, (int) phys, loop_pass);
     }
     // verify.cpp:1590: the PLE block's gr_write already applied layer 0's FFN half into R, so layer 1's first
     // read must not fold it a second time (pending = l > 0 && !cvec().covers(l-1), and the flush covers it).
@@ -5705,7 +5701,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
     bool mat_after = (layer == (int) n_visits_ - 1);
-    if (loop_on) {
+    if (loop_on && !win_all_bypass_) {
         const bool has_next = (layer + 1 < (int) n_visits_);
         const int next_phys = has_next ? (int) visit_phys_[(size_t) layer + 1] : -1;
         const int next_pass = has_next ? visit_repeat_[(size_t) layer + 1] : -1;
