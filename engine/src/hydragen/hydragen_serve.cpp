@@ -7919,7 +7919,7 @@ int main(int argc, char** argv) {
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
     {
         const auto& hstats = E.hook.stats();   // M6-Win: renamed from 'hs' - it shadowed an outer local (MSVC C4456)
-        const long long look = (long long) (hstats.hit_entries + hstats.miss_entries);
+        const long long look = (long long) (hstats.hit_entries + hstats.miss_entries + hstats.pcie_entries);
         std::fprintf(stderr, "hydragen serve expert: hit %lld look %lld rate %.2f%% hit_layers %lld started %lld "
                              "overlapped %lld | pool %.1f ms over %lld calls (%.3f ms/call) gpu_hit %.1f ms | "
                              "residency epochs %lld swaps %lld copy %.1f MiB counts window %lld bulk %lld (rank %s) "

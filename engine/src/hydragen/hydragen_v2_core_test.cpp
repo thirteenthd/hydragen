@@ -15334,6 +15334,24 @@ static void test_m17b_pcie_and_tuneup() {
             CHECK(n2 > 0 && n2 < n1 && n2 == want_n2,
                   "M17b(b.5) C=2 taper mismatch: n1=%d n2=%d want=%d", (int) n1, (int) n2, (int) want_n2);
         }
+        // 6. Zero-latch wake-up: taper cur_frac down to 0.0 (pnum == 0), then feed
+        //    eligible cold-cache windows (update_ewma = true) and assert recovery.
+        {
+            double cur = 0.04, ewma = 0.30;
+            int32_t pnum = -1;
+            for (int i = 0; i < 10; ++i) {
+                pnum = CompositionHook::compute_auto_pcie_num(
+                    1, 1, false, false, 0.40, cur, ewma, 1.5, 10.0, true);
+            }
+            CHECK(std::fabs(cur) < 1e-9 && pnum == 0,
+                  "M17b(b.6) setup taper must reach cur=0.0 and pnum=0 (cur=%f pnum=%d)", cur, (int) pnum);
+            for (int i = 0; i < 25; ++i) {
+                pnum = CompositionHook::compute_auto_pcie_num(
+                    1, 1, false, false, 0.40, cur, ewma, 8.0, 10.0, true);
+            }
+            CHECK(cur > 0.0 && pnum > 0,
+                  "M17b(b.6) zero-latch wake-up failed: cur=%f pnum=%d", cur, (int) pnum);
+        }
     }
 
     // Part (c): Synthetic GPU CompositionHook test with pcie_auto = true.
