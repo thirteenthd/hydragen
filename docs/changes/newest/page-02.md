@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§569 → §545`)
+> Entries on this page: **25** (`§570 → §546`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-570 label=§570 -->
+<a id="entry-570"></a>
+## §570 — STAGE M9-D FULLY CLOSED (OPTION 1, Architect ruling msg_959fc75bb667) + v0.2.0 BENCHMARK RESUMED (bot:Tester msg_45271b61bfc5)
+
+ALL M9-D RAW-DECODE (--spec 0) LEVERS CLOSED AS HONEST NEGATIVES / WORKLOAD-DEPENDENT WASHES (main untouched at 9db1b16f, zero dead HG_M9D_* levers, zero G2 re-bank): (1) D1 HG_PCIE_FRAC Mode 2 (48/48 layers already device-addressable): wash/negative at RES_VERIFY=0 (RP=0 47.87->47.96/46.44 dec; RP=0.8 56.57->56.48 dec); (2) D2a --tier-rebalance 1 (-1.15 pct RP=0.8 / -3.0 pct RP=0), adapt_law=0 --residency-epoch 4 (-14.3 pct, 120.1 GiB thrash), and --residency-swaps sweep {384,64,32,16,0} on shipped RP=0 (sw-64 +0.97 pct 48.81 vs 48.34 under +3 pct bar; <=32 starves adaptation -1.70 to -20.54 pct; natural demand ~26.8 swaps/win confirms res_swaps=384 well-tuned); (3) D3 HG_M9D_WS_SM_WAIT (solo C=1 1-thread SM wait inside THEN only, concurrent sh_stream_, zero BatchMemOpNode/CgDriver, zero-CV inline main-thread poll): 100 pct bit-exact (a158c6e7==a158c6e7, 0 fallbacks/leaks) and completely erased M9-C's -5.87 pct WAIT_VALUE_32 penalty, landing at a clean wash vs shipped HG_DEC_GRAPH=1 (56.55 vs 56.57 dec / 16.78 vs 16.83 ms at RP=0.8; 47.00 vs 47.87 at RP=0); (4) D2b HG_M9D_BULK_REFILL_PROFILE (21d0dd48, residency_service.cpp:313): won +3.26 pct hit / +2.0 pct dec on synthetic repetitive 113K filler, passed W1-Rel + ms01 G1, but G2 hard-stopped on banked hash shift (8c14097c->8f9ecb9f, 5994c3dc->efd69d71, r1==r2 x4) and exposed that realistic 8K single-topic bx_up (RP=0) hit rate DROPPED 70.49->69.69 pct (-0.80 pct, +0.38 ms/win, +940 swaps) because count_b_ retains the prompt's own topic experts -> closed as workload-dependent wash; (5) D4 (DFlash2 S1/S2) stays parked per owner refinement (msg_487a07b80935); HG_ROUTE_PRIOR stays opt-in (default 0, +18.2 pct raw decode 47.87->56.56 tok/s, non-bit-exact router bias); (6) HARNESS LAW BANKED: legacy BASECFG HYDRAGEN_V2_RES_VERIFY=2 ran 2,314-2,350 synchronous D2H read-backs (~2.0 ms/tok stall); all perf & bench/agentic/ runs MUST assert HYDRAGEN_V2_RES_VERIFY and HG_RES_VERIFY unset (=0). ARCHIVE & PRUNE: full report + D3/D2b preserved at origin/exp/m9d-ws-sm-wait + C:/DevOps/HydraGen-archive/570-prune/m9d-lane-570.bundle; feat/m9d-d2b-bulk-refill deleted (origin+local) and m9d-d2b worktree removed; roadmap §2 updated. v0.2.0 RESUMED: bot:Tester re-launched (msg_45271b61bfc5) on already zero-fail-gated feat/v020-release-cut @ dd5560d7 (engine=0.2.0, ms01 md5 35381b887c1f6bc529dfbca0f0d84610, HYDRAGEN_V2_RES_VERIFY/HG_RES_VERIFY unset, reusing verified 4k/8k and running 16k-128k). Counter 419.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ frozen binary afb2e7254ed5126701498120a84f5fef @ 9bd88794 unchanged. AMENDED ACC
 
 ---
 
-<!-- entry:start id=entry-545 label=§545 -->
-<a id="entry-545"></a>
-## §545 — ITEM 1c LANDED+GATED, A-GI CLAUSE STILL FAILS ONE LINE - clause-satisfaction vs ITEM 1d ruling boarded msg_5a1332d51592 (worker held msg_94e5caed78a9,
-
-board stopped pre-perf, rig clean): ITEM 1c = bc4103ab consume at all six ExpertCache failure sites (fill_slot, fill_slot_blocking, fill_slot_queued, fill_slot_queued_parts, sync_queued, verify_slot; success paths untouched) + 2424c3ad/9bd88794 unit-clause corrections (worker self-disclosed: first clause asserted fill_slot rejects bogus cudaStream_t (void*)1 but cudaMemcpyAsync ACCEPTED it and enqueued; replacement injects HostToDevice copy with device-address source -> code 1 matching production; no failure injected into async siblings because any async fault could poison the context). Gates on ITEM 1c binary afb2e7254ed5126701498120a84f5fef @ 9bd88794: G1 PASS exact set RC=0 unit rep-diff 0; G2 8/8 banks r1==r2; W1-Rel BUILD OK exe md5 2f2c930b (LAW NOTED: Windows exe md5 moves across rebuilds of identical sources - W1-Rel is compile/link check not byte identity). A-GI frozen ITEM 1c: 8/8 200 gather_indexer_failed=0 stale=0 400 GONE; one clearing line per leg persists (serve-i1-hit1.log:355, serve-i2-hit0.log:355). NARROWING: two bulk_close failures per leg, clearing count tracks gather-after-failure not failure count; consume proven in isolation; model_core.cpp:346 returns before cudaDeviceSynchronize :353; all ExpertCache paths consume; a THIRD producer re-sets thread code between failure and next gather, unlocatable statically - ITEM 1d = hg_query_take instrumentation pass over post-failure path. COORD LEAN: amended satisfaction (purpose was anti-masking; wrapper prints never masks, gather never convicted, 8/8 200, stale=0, surviving line = breadcrumb on named follow-up path never hit by shipped posture - 'shrank expert tier' 2/leg A-GI vs 0/8 G2 legs), fold third-producer hunt into follow-up lane with forensics (2 refills OK pre-shrink 1175 slots/100 ms; every post-shrink bulk_close fails at first fill 2.3 ms tier-live-again 0; wave census finish error while client 200). If approved: freeze afb2e725 @ 9bd88794, relaunch from perf1. Counter 394.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

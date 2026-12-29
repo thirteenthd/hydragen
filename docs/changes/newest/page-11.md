@@ -1,9 +1,29 @@
 # HydraGen Change Log — Newest First (Page 11 of 12)
 
-> Entries on this page: **25** (`§379 → §355`)
+> Entries on this page: **25** (`§380 → §356`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-380 label=§380 -->
+<a id="entry-380"></a>
+## 380. §351 M5-A2: Gate 1 re-run + Gate 3 core + Gate 2 serve parity ALL PASS at tip d8b6e4f0; full harness md5 set banked; ARM GO issued for Gate 3 live smoke and the Gate 4 opt298 board (first acceptance spend)
+
+Chain at feat/m5a2-pingpong-serve-351 tip d8b6e4f047dca68016aaf2dc2ec32dc21eef378f (d0b52fdd -> 2879fc56 §379 fix -> 784a634e print-atomicity -> d8b6e4f0 fflush pair). Binaries: candidate serve e4903460168377e19e1ad83699ba93c4 (N4 BUILD1 assert hard-FAILs on drift from the 2879fc56 value - serve never changed across the two probe-only fixes), core_test 9c52d4629c8a843be975560ea791dbf9; comparator (b8ffec2b buildctl) serve 9b197dfac3a027991cd588cd7525847a + core_test b7298b8e5cece1070e936fb95f435702.
+
+Gate 1 full two-pass re-run PASS (DONE-M5A2-GATE1-RUN 0): partition 48+291=339, CTEST-CLAUSE PASS with failing set exactly {#142 ple_parity, #338 cuda_spill_guard} by registered number/name, UNIT/NM/ENGAGE PASS. The targeted byte-identity re-verdict was attempted first and its clause FAILED with 31 of 266 executables changed while libhydragen_v2_core.a was unchanged and serve relinked byte-identical: the build system relinks every test executable each build and those links are not byte-deterministic. Lesson banked: byte-identity clauses must bind on link inputs (static lib md5 + git blob), not test executables; the pre-registered fallback (full two-pass re-run) executed verbatim, no escalation.
+
+Print-atomicity saga closed: the census-line truncation was a stdout block-buffer boundary collision with the engine's unbuffered fprintf(stderr) storm print (bulk_prefill.cpp:371) landing between split write() calls - not a cross-thread cout race, not engine corruption. Evidence: the cut MOVED between runs (batch_memop_nod -> batch_memop in bf16) and differed between gdns when only the print mechanism changed. The single-fwrite fix (784a634e) was mechanically insufficient (glibc xsputn fills remaining buffer space, flushes mid-block, continues - one fwrite is still multiple write() calls); the fflush(stdout)-before-and-after pair (d8b6e4f0, 9 insertions, same census_line lambda, text/values byte-identical) makes the line one contiguous write. gate3core then fully green: GATE2 0 clause(s) not PASS (core_test parity 14/14 both gdns, 256/256 exact, max_abs_diff 0.000e+00, denominators 256/4) and GATE3 0 clause(s) not PASS, census lines intact verbatim in both gdns (batch_memop_nodes(0x0c) 0 other_nodes 0).
+
+Gate 2 SERVE PARITY PASS (DONE-M5A2-PARITY-LAUNCH 0 at 14:03:48Z, 8 legs, VERDICT PASS): pinned family m_ctl_pin == m_cand0_pin == m_cand1_pin sha256_T 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d byte-identical, matching the banked 8c14097c PASS; unset family all three 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae, matching the banked 5994c3dc PASS; n_T=128 nan=0 errored=[] on every leg, both GPU_TOPK postures. Serve-side pingpong census clause scored read-only (g351_parity_check.py CENSUS-VERDICT PASS rc=0): every candidate arm carries exactly one line, verbatim 'v2 serve pingpong: on=0 min_t=4 windows=0 capture_serial=0 rows_a=0 rows_b=0 hookb_vram_mib=0.0' with graph_b_* all zero - feature OFF allocates nothing and never fires; every ctl arm carries NO pingpong line (b8ffec2b has no such print, correct). THE §351 DESIGN LAW - shipped serve byte-identical with HYDRAGEN_V2_PINGPONG unset - is now measured, not intended.
+
+REPORT-ONLY disclosure (evidence, not a clause): the full-switch leg (SKIP_PROMPT_LOGITS=1 BULK_TAIL=1 RES_ASYNC=1) hashes ctl c9f9a30bb8b8a3aa vs cand 377eb67b929417d4, not byte-equal. Consistent with the banked RES_ASYNC=1 nondeterminism precedent (§349/§350, C4 spread 2.8 pct): the two legs differ exactly along the residency-async axes (expert hit 44410/72.28 pct/swaps 14485 vs 44220/71.97 pct/swaps 14641) while the candidate census shows on=0 windows=0 - the pingpong mechanism never executed on that leg. §377 pins only the pinned and unset families; no clause touched.
+
+Harness md5 set banked (rig-verified by Coordination against the worker disclosure, all 18 exact): g351_board.sh 5e4dd039bc2892411e61f0c616096d3e, g351_build1.sh 8374de2a0ab6afe7606ca8d166a0a517 (N4 serve-identity assert), g351_buildctl.sh 3c45b11bd30b8060d396bdbf1bca8757, g351_clauses.py b08b8058d6ce71165949722a3bd1dd9d (§378 Arm C amendment), g351_gate1.sh 4336325f8bfd95bfb84d49ead158def5, g351_gate1_rescore.sh f23d70949c9e70472a766f49ab908479, g351_gate1_run.sh 9ba1f0eb66fd7c6d3f65bb10bb8d3bbe, g351_gate1_targeted.sh 6b8068a501c23bf6365ac8c9fecf0f4b, g351_gate3_core.sh b2526ff9ec9b9f487476140e9f463786, g351_mkcfg.py a9a8a654c48471b796142c6074e14895, g351_parity.py 1bd71330904ee7f9466106d1fcedd9b4, g351_parity_check.py 9e6928b3cdd64751cf6aadc8a954da67, g351_parity_launch.sh c5ba1527311cbbe50e1c258a3fa834b1 (N6: sentinel prefix case-match - the exact-match bug would have hung a GREEN probe run to the 6 h launcher timeout; FAIL branch untouched), g351_prompts.py 5913aba8621f970c1a5f39f7fd793a6c, g351_quiesce.sh 5853082c1ed636815d5bec7bece7f145, g351_run.sh deba1a7df0244e914a6ae3faf0b03bab, g351_score.py b0dc9f38d195d9c29fd0e364e32cb6bb. ARM GO issued to the §351 worker for the Gate 3 live-serve smoke and the Gate 4 opt298 board (Arms A/B/D per §377, Arm C per §378), R1 quiesce gate before every engine launch, 260 W + 1650 MHz clamp untouched, boot-id breaker armed. This is the first acceptance-board spend of §351. counter 338.
+
+<!-- entry:end -->
 
 ---
 
@@ -407,19 +427,5 @@ Pre-arm state verified by coordination: boot id aad5bb3d unchanged, no lock, zer
 
 ---
 
-<!-- entry:start id=entry-355 label=§355 -->
-<a id="entry-355"></a>
-## 355. 349 Gate 3 re-run banked: ignore_eos fix proven; #606 repeat-guard FAIL; S3 named-change ruling (verbatim)
-
-GATE 3 RE-RUN (g349r2-p3-calib/q429, 22:15:37-22:22:55Z under R1, both arm gates clean, boot id unchanged, zero power-offs): the 353 ignore_eos fix is PROVEN - run-1 defect shape (503-of-512 with produced 505 finish cancel) gone from both arms; q429 fill_200 1.0 with 6/6 at exactly 512 (coordination counted done: 512 lines). ONE binding FAIL: gate3-calib fill_200 0.8333 - admitted request prompt 19474 HTTP 200 with 346/512, boot log names the shipped #606 repetition guard verbatim (repeated one token <|im_start|> 64 times in a row: ended as length, repeat_stop_tokens in strata-model.json, #606), then done: 346 tokens (length, cancel=False); engine tele produced 348 finish cancel (wrapper close). Not capacity (336-A lines identical to run 1, cleared path), not the 349 refusal path (all 42 refusals produced 0 finish error). Rarity: 1/6 calib, 0/6 q429, 0 in run-1 g349-p3 arms, 0 in 348 r6 arms - payload-conditional degeneration. Clause table 52 lines 1 failing; all capacity/structure clauses PASS both arms (0 OOM, starts 1, 0 leaks/400/NaN/IMA, 42 structured 503 Retry-After 1 overloaded, 24 429 admission_full, census refused_bulk 42 refused_sla 0 refused_vram 0, walls 117.2/126.6 s). Packet 5i at a3c1768f, bank-hash record fe75fca9.
-
-S3 RULING (Architect, msg card): Option (b) APPROVED - named-change clone scorer S3, zero-GPU rescore of banked g349r2-p3-* outputs, extending verbatim to Gate 4 g349-auto-flood; Option (c) repeat_stop_tokens=0 REJECTED (shipped #606 guard stays active in measuring arms); Option (a) not taken. VERBATIM S3 CLAUSE TEXT: (1) On closed-loop synthetic random-word flood arms (g349r2-p3-calib, g349r2-p3-q429, and Gate 4 g349-auto-flood), an HTTP 200 response with completion_tokens < max_tokens satisfies the fill_200 clause IF AND ONLY IF the arm's .log.boot carries a shipped #606 repetition-guard termination line (repeat_stop_tokens in strata-model.json, #606) matched 1-to-1 to that request's exact done: N tokens (length, cancel=False) line; every non-#606 HTTP 200 must still satisfy completion_tokens == max_tokens (100 pct exact). (2) Every capacity, integrity, OOM (0), restart (starts == 1), leak (0), HTTP 400 (0), 503/429 mapping, and refused_bulk/refused_vram census clause stays 100 pct strict and unmoved. Banked originals stay untouched with full md5 chain disclosed (S1/S2 clone precedent).
-
-EXECUTION ORDER: (1) 1-field m3c_flood.py edit APPROVED before Gate 4 - parse choices[0].finish_reason from non-streaming HTTP 200 responses, md5 disclosed; (2) zero-GPU S3 clone rescore of banked g349r2-p3-calib/q429; (3) on S3 FULL PASS close Gate 3 and proceed immediately to Gate 4 under R1 (g349-auto-scale, g349-auto-flood, g349-coal); (4) on Gate 4 FULL PASS execute pre-authorized --no-ff merge into hydragen-v2, prune branch local+origin, ff-sync ms01 ~/hydragen-sync180, close ledger carrying S3 #606 disclosure + R1 quiesce disclosure + server.py ignore_eos fix verbatim, release worker, report M3-3 scoreboard for M3 certification. Coordination bank-then-arm confirmation precedes the merge. counter 313.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)

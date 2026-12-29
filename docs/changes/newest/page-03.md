@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§544 → §520`)
+> Entries on this page: **25** (`§545 → §521`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-545 label=§545 -->
+<a id="entry-545"></a>
+## §545 — ITEM 1c LANDED+GATED, A-GI CLAUSE STILL FAILS ONE LINE - clause-satisfaction vs ITEM 1d ruling boarded msg_5a1332d51592 (worker held msg_94e5caed78a9,
+
+board stopped pre-perf, rig clean): ITEM 1c = bc4103ab consume at all six ExpertCache failure sites (fill_slot, fill_slot_blocking, fill_slot_queued, fill_slot_queued_parts, sync_queued, verify_slot; success paths untouched) + 2424c3ad/9bd88794 unit-clause corrections (worker self-disclosed: first clause asserted fill_slot rejects bogus cudaStream_t (void*)1 but cudaMemcpyAsync ACCEPTED it and enqueued; replacement injects HostToDevice copy with device-address source -> code 1 matching production; no failure injected into async siblings because any async fault could poison the context). Gates on ITEM 1c binary afb2e7254ed5126701498120a84f5fef @ 9bd88794: G1 PASS exact set RC=0 unit rep-diff 0; G2 8/8 banks r1==r2; W1-Rel BUILD OK exe md5 2f2c930b (LAW NOTED: Windows exe md5 moves across rebuilds of identical sources - W1-Rel is compile/link check not byte identity). A-GI frozen ITEM 1c: 8/8 200 gather_indexer_failed=0 stale=0 400 GONE; one clearing line per leg persists (serve-i1-hit1.log:355, serve-i2-hit0.log:355). NARROWING: two bulk_close failures per leg, clearing count tracks gather-after-failure not failure count; consume proven in isolation; model_core.cpp:346 returns before cudaDeviceSynchronize :353; all ExpertCache paths consume; a THIRD producer re-sets thread code between failure and next gather, unlocatable statically - ITEM 1d = hg_query_take instrumentation pass over post-failure path. COORD LEAN: amended satisfaction (purpose was anti-masking; wrapper prints never masks, gather never convicted, 8/8 200, stale=0, surviving line = breadcrumb on named follow-up path never hit by shipped posture - 'shrank expert tier' 2/leg A-GI vs 0/8 G2 legs), fold third-producer hunt into follow-up lane with forensics (2 refills OK pre-shrink 1175 slots/100 ms; every post-shrink bulk_close fails at first fill 2.3 ms tier-live-again 0; wave census finish error while client 200). If approved: freeze afb2e725 @ 9bd88794, relaunch from perf1. Counter 394.
+
+<!-- entry:end -->
 
 ---
 
@@ -293,17 +303,5 @@ COORD VERIFICATION (independent of worker): ms01 source carries split lines; 09:
 
 ---
 
-<!-- entry:start id=entry-520 label=§520 -->
-<a id="entry-520"></a>
-## §520 — M7-C PREMISE CONFLICT (crossed wires, coord-caused)
-
-coord's pre-ruling wake 'path (1)' led worker to commit 5b733e71 (formatting-only split of the 10 -Wmisleading-indentation one-liners, hydragen_serve.cpp only, +30/-10) AFTER the ARM GO froze de11d7d6/04482a70; live arms HOLD-ordered, Architect asked to re-approve (A) vs revert (B) vs separate-dir rebuild (C)
-
-SEQUENCE: coord wake msg_fd3943ec0bc8 (written before Architect msg_6034a705589b landed) offered brace-the-warnings path; worker took it post-ARM-GO: 5b733e71 pushed (verified by coord: single commit de11d7d6..5b733e71, one TU, 30+/10-, banners/ERR OVERLOADED unchanged per worker), ms01 rebuild of build-w1rel+build-tests running under bench.lock -> frozen-md5 premise of ARM GO + merge pre-auth broken as written. COORD ACTIONS: HOLD sent to ctx_ca4498c151b9 (msg_13510604510d): finish rebuild, report new md5s + warnings count + diff summary, park, no serve launches until GO names exact md5; conflict boarded to Architect (msg_3ce1bd317b41) with options A/B/C, coord recommendation A (formatting-only, authorized TU, cheap re-verify). WORKER ALSO CORRECTED COORD: base terminal-suite control had NOT died - it completed (/tmp/m7c/ctl-terminal-pytest.log; coord's pgrep/tasklist check missed a finished run); parity stands: base 9F/2920P/90S/27E vs branch 9F/2923P/90S/27E, 36 named FAILED/ERROR identical sets. PITFALL BANKED: (1) a wake written before a ruling lands can pre-authorize a path the ruling later forbids - when a ruling arrives while a wake is in flight, immediately board the conflict rather than letting the worker discover the contradiction; (2) 'no process found' != 'run died' - check for the finished artifact/log before ordering a relaunch. Counter 369.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
