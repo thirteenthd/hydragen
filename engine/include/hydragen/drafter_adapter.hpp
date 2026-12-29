@@ -271,6 +271,10 @@ public:
     }
     virtual int64_t reload_count() const { return 0; }
 
+    /// M19-1: runtime draft confidence floor tuning (no-op for adapters that ignore it).
+    virtual void set_draft_conf(float c) { (void) c; }
+    virtual float draft_conf() const { return 0.0f; }
+
     /// §v0.3.3 Stage B 4b: the MTP residency facts for the serve census / Monitor (see MtpCensusFacts).
     /// Virtual with a not-present default so every adapter that is not the MTP stays link-safe and its
     /// census surface unchanged; MtpAdapter overrides it, and HybridDrafterAdapter forwards to its
@@ -465,6 +469,10 @@ public:
 
     /// Feed finished round counts back into the scheduler.
     virtual void note_round_result(int64_t proposed, int64_t accepted, double round_ms) = 0;
+
+    /// M19-1: runtime minimum confidence floor tuning (no-op base default).
+    virtual void set_min_conf(float c) { (void) c; }
+    virtual float min_conf() const { return 0.0f; }
 };
 
 /// Static-K / confidence-truncated solo scheduler (default M4-3A / --draft posture when HG_SPECPILOT=0).
@@ -518,6 +526,8 @@ public:
     int64_t rounds() const { return rounds_; }
     int64_t proposed() const { return proposed_; }
     int64_t accepted() const { return accepted_; }
+    void set_min_conf(float c) override { draft_conf_ = std::clamp(c, 0.0f, 1.0f); }
+    float min_conf() const override { return draft_conf_; }
 
 private:
     int k_draft_max_ = 5;
@@ -632,6 +642,8 @@ public:
     const double* W_multi() const { return W_multi_; }
     double D_solo() const { return D_solo_; }
     double D_multi() const { return D_multi_; }
+    void set_min_conf(float c) override { draft_conf_ = std::clamp(c, 0.0f, 1.0f); }
+    float min_conf() const override { return draft_conf_; }
 
 private:
     int max_t_ = 8;
@@ -763,6 +775,71 @@ private:
     std::vector<int64_t> owner_;
     std::vector<int64_t> last_use_;
     std::unordered_map<int64_t, int> held_;
+};
+
+// ------------------------------------------------------------------ M19-1 adaptive controllers (pure CPU)
+
+/// Controller 1: dynamic SpecPilot <-> ping-pong crossover selector based on measured throughput rates.
+class SpecPilotCrossoverController {
+public:
+    static constexpr int kMaxTrackedC = 8;
+    void configure(bool enabled, int max_c, bool high_vram_85pct, int initial_min_t = 4);
+    bool enabled() const { return enabled_; }
+    int max_c() const { return max_c_; }
+    int effective_min_t() const { return cur_min_t_; }
+    int64_t flips() const { return flips_; }
+    double sp_multi_acc_ewma() const { return sp_samples_[2] > 0 ? sp_acc_ewma_[2] : 1.20; }
+    double pp_ms_per_row_ewma() const {
+        return (pp_samples_[2] > 0 && pp_rate_ewma_[2] > 0.0) ? (1.0 / pp_rate_ewma_[2]) : 0.0;
+    }
+    double sp_rate_ewma(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? sp_rate_ewma_[c] : 0.0; }
+    double pp_rate_ewma(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? pp_rate_ewma_[c] : 0.0; }
+    double sp_acc_ewma(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? sp_acc_ewma_[c] : 0.0; }
+    int flips_at(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? flips_at_c_[c] : 0; }
+    bool should_use_pingpong(int active_c) const;
+    void note_solo_w1(double w1_ms);
+    void note_specpilot_multi(int active_c, double accepted_per_stream, double w_multi_ms);
+    void note_pingpong_window(int active_c, double pp_window_ms);
+    bool evaluate(int active_c, double w_multi_est_ms);
+
+private:
+    bool enabled_ = false;
+    int max_c_ = 4;
+    bool high_vram_ = false;
+    int cur_min_t_ = 4;
+    int64_t flips_ = 0;
+    double w1_solo_ms_ = 0.0;
+    double sp_rate_ewma_[kMaxTrackedC + 1] = {};
+    double pp_rate_ewma_[kMaxTrackedC + 1] = {};
+    double sp_acc_ewma_[kMaxTrackedC + 1] = {};
+    int sp_samples_[kMaxTrackedC + 1] = {};
+    int pp_samples_[kMaxTrackedC + 1] = {};
+    int flips_at_c_[kMaxTrackedC + 1] = {};
+    bool use_pp_for_c_[kMaxTrackedC + 1] = {};
+    int dwell_windows_[kMaxTrackedC + 1] = {};
+};
+
+/// Controller 2: 8-bin unbiased conditional reliability curve for automatic draft confidence tuning.
+class DraftConfAutotuner {
+public:
+    static constexpr int kBins = 8;
+    void configure(bool enabled, float init_conf = 0.25f);
+    bool enabled() const { return enabled_; }
+    float current_conf() const { return cur_conf_; }
+    int64_t verify_windows() const { return verify_windows_; }
+    int64_t recalibrations() const { return recalibrations_; }
+    void note_verify(const float* probs, int kd, int n_accepted);
+    bool maybe_recalibrate(double w1_ms, double w2_ms);
+    float recalibrate_now(double w1_ms, double w2_ms);
+    double bin_rate(int b) const;
+
+private:
+    bool enabled_ = false;
+    float cur_conf_ = 0.25f;
+    int64_t verify_windows_ = 0;
+    int64_t recalibrations_ = 0;
+    double trials_[kBins] = {};
+    double hits_[kBins] = {};
 };
 
 }  // namespace hydragen

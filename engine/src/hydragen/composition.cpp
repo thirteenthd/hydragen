@@ -307,8 +307,11 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         return false;
     }
     res_svc_p_ = res_owner_ ? &res_svc_ : cfg_.shared_res_svc;
-    if (res_owner_)
-        res_svc_.open(cfg_.residency, model.geometry().n_layers, model.geometry().n_expert);
+    if (res_owner_) {
+        ResidencyService::Config res_cfg = cfg_.residency;
+        res_cfg.auto_cadence = cfg_.res_auto_cadence;
+        res_svc_.open(res_cfg, model.geometry().n_layers, model.geometry().n_expert);
+    }
     std::fprintf(stderr, "hydragen v2 composition: 367 residency - owner %d cadence %lld max_swaps %lld\n",
                  (int) res_owner_, (long long) (res_owner_ ? cfg_.residency.epoch_windows : 0),
                  (long long) (res_owner_ ? cfg_.residency.max_swaps_per_epoch : 0));
@@ -472,6 +475,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         const sk::cpu::CpuTopology topo = sk::cpu::detect_cpu_topology(true, cfg_.pool_affinity);
         const int nw = v2_resolve_pool_threads(cfg.pool_threads, topo.is_hybrid, cfg_.pool_affinity);
         pool_ = new sk::cpu::ExpertPool(nw, true, true, cfg_.pool_affinity);
+        pool_->set_auto_task_min_rows(hg_pool_auto_tasks_min_rows());
     } else {
         pool_ = cfg_.shared_pool;
     }
@@ -1136,6 +1140,8 @@ void CompositionHook::close() {
     pcie_staging_ = nullptr; pcie_staging_cap_ = 0;
     pcie_auto_active_ = false;
     ext_pcie_busy_ = false;
+    res_win_hit0_ = 0;
+    res_win_look0_ = 0;
     active_c_ = 1;
     pcie_frac_max_ = 0.0;
     pcie_cur_frac_ = 0.0;
@@ -3907,6 +3913,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     if (res_owner_ && res_async_ && res_svc_p_->async_pending() &&
         res_svc_p_->commit_async(model_->experts(), res_))
         res_dirty_ = true;   // §331f: the publish retargeted slots the router's mirror reads
+    res_win_hit0_ = st_.hit_entries;
+    res_win_look0_ = st_.hit_entries + st_.miss_entries + st_.pcie_entries;
     rows_ = rows;
     row_ctx_.clear();
     const sc::ModelGeometry& g = model_->geometry();
@@ -5666,6 +5674,11 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     // owner's epoch count advanced.  The stats below still read the shared service, so a borrowing lane's census
     // line reports the tier's real epoch and swap counts rather than a zero of its own.
     if (!res_.empty() && res_owner_) {
+        if (res_svc_p_ && res_svc_p_->enabled()) {
+            const int64_t win_hits = st_.hit_entries - res_win_hit0_;
+            const int64_t win_look = (st_.hit_entries + st_.miss_entries + st_.pcie_entries) - res_win_look0_;
+            res_svc_p_->note_window_hit_stats(win_hits, win_look, ext_pcie_busy_);
+        }
         const bool use_async = res_async_ && res_copy_stream_ && ev_res_start_ && ev_res_done_;
         const bool ok = use_async
             ? res_svc_p_->epoch_window_end_async(model_->experts(), model_->expert_source(), res_, (void*) s,
