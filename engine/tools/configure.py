@@ -928,6 +928,68 @@ def _arg_value(args: list[str], flag: str) -> str | None:
     return None
 
 
+LOOP_ADAPTER_FORMAT = "strata_dual_coda_loop_v1"
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+
+
+def inspect_loop_adapter_safetensors(path: str | Path) -> dict[str, Any]:
+    """Read and validate a Strata dual-coda loop adapter safetensors header."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"loop adapter file not found: {p}")
+    size = p.stat().st_size
+    if size < 8:
+        raise ValueError(f"loop adapter file too small ({size} bytes): {p}")
+    with p.open("rb") as fh:
+        raw_len = fh.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"loop adapter header length truncated: {p}")
+        (hdr_len,) = struct.unpack("<Q", raw_len)
+        if hdr_len == 0 or hdr_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + hdr_len > size:
+            raise ValueError(f"loop adapter header length invalid ({hdr_len} bytes): {p}")
+        raw_hdr = fh.read(hdr_len)
+    try:
+        header = json.loads(raw_hdr.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"loop adapter header is not valid UTF-8 JSON ({exc}): {p}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"loop adapter header must be a JSON object: {p}")
+    meta = header.get("__metadata__")
+    if not isinstance(meta, dict):
+        raise ValueError(f"loop adapter missing __metadata__: {p}")
+    fmt = meta.get("format")
+    if fmt != LOOP_ADAPTER_FORMAT:
+        raise ValueError(f"loop adapter format mismatch: expected {LOOP_ADAPTER_FORMAT!r}, got {fmt!r}")
+    tensor_count = sum(1 for k in header if k != "__metadata__")
+    if tensor_count <= 0:
+        raise ValueError(f"loop adapter contains no tensors: {p}")
+
+    def _parse_bool(val: Any) -> bool:
+        if isinstance(val, bool):
+            return val
+        return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+    def _parse_int(key: str, default: int = 0) -> int:
+        val = meta.get(key)
+        if val is None or val == "":
+            return default
+        try:
+            return int(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"loop adapter metadata {key!r} is not an integer: {val!r}") from exc
+
+    return {
+        "path": str(p),
+        "format": str(fmt),
+        "core_layers": meta.get("core_layers"),
+        "coda_layers": meta.get("coda_layers"),
+        "r_lora": _parse_int("r_lora", 0),
+        "r_mix": _parse_int("r_mix", 0),
+        "bypass_effort_off": _parse_bool(meta.get("bypass_effort_off")),
+        "tensor_count": tensor_count,
+    }
+
+
 def _set_flag_value(args: list[str], flag: str, value: str) -> list[str]:
     """Set ``flag value`` in place, collapsing any duplicate occurrences of ``flag``."""
     out: list[str] = []
@@ -1353,6 +1415,9 @@ def update_config_file(
     display_active: bool = False,
     cpu_threads: int | None = None,
     lock_mem_ok: bool | None = None,
+    loop_adapter: str | None = None,
+    loop_passes: int | None = None,
+    loop_coda: str | None = None,
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
@@ -1396,6 +1461,27 @@ def update_config_file(
         lock_mem_ok=lock_mem_ok,
     )
     after = dict(decision["env"])
+    # M19-L: apply dual-coda loop adapter CLI flags cleanly and idempotently.
+    if loop_adapter is not None or loop_passes is not None or loop_coda is not None:
+        cfg_args = list(cfg.get("args", [])) if isinstance(cfg.get("args"), list) else []
+        if loop_adapter is not None:
+            la_val = str(loop_adapter).strip()
+            if la_val.lower() in ("none", "off", ""):
+                cfg_args = _remove_flag_if_value(cfg_args, "--loop-adapter")
+            else:
+                inspect_loop_adapter_safetensors(la_val)
+                cfg_args = _set_flag_value(cfg_args, "--loop-adapter", la_val)
+        if loop_passes is not None:
+            if int(loop_passes) not in (2, 3):
+                raise ValueError(f"--loop-passes must be 2 or 3 (got {loop_passes})")
+            cfg_args = _set_flag_value(cfg_args, "--loop-passes", str(int(loop_passes)))
+        if loop_coda is not None:
+            lc_val = str(loop_coda).strip().lower()
+            if lc_val not in ("universal", "compact"):
+                raise ValueError(f"--loop-coda must be universal or compact (got {loop_coda!r})")
+            cfg_args = _set_flag_value(cfg_args, "--loop-coda", lc_val)
+        cfg["args"] = cfg_args
+        decision["args"] = cfg_args
     if specpilot is not None and SPECPILOT_ENV_KEY in cfg["env"]:
         after[SPECPILOT_ENV_KEY] = cfg["env"][SPECPILOT_ENV_KEY]
     if PARK_PAGECACHE_ISOLATION_ENV_KEY in cfg["env"]:
@@ -1421,6 +1507,13 @@ def update_config_file(
 def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[bool, str]:
     """Poll ``/health`` until ``loaded: true``, then run a 16-token chat completion smoke test."""
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    cfg_args = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
+    la_path = _arg_value(cfg_args, "--loop-adapter")
+    if la_path:
+        try:
+            inspect_loop_adapter_safetensors(la_path)
+        except ValueError as exc:
+            return False, f"verify failed: invalid --loop-adapter ({exc})"
     host = str(cfg.get("host") or "127.0.0.1")
     if host in ("0.0.0.0", "::", ""):
         host = "127.0.0.1"
@@ -2363,6 +2456,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-env", "--doctor", dest="check_env", action="store_true",
                         help="Run the C9 host-environment doctor: seven advisory probes, JSON report on stdout, exit 0 always.")
     parser.add_argument("--config", default=None, help="Path to hydragen.json to update in place or verify.")
+    parser.add_argument("--loop-adapter", default=None,
+                        help="Path to Strata dual-coda loop adapter .safetensors (or 'none' to clear).")
+    parser.add_argument("--loop-passes", type=int, choices=(2, 3), default=None,
+                        help="Number of recurrent loop passes for --loop-adapter (2 or 3).")
+    parser.add_argument("--loop-coda", choices=("universal", "compact"), default=None,
+                        help="Coda adapter mode for --loop-adapter (universal or compact).")
     parser.add_argument("--verify", action="store_true", help="Poll /health loaded=true and run 16-token chat smoke test.")
     parser.add_argument("--verify-timeout", type=float, default=60.0, help="Timeout in seconds for --verify (default: 60).")
     parser.add_argument("--dry-run", action="store_true", help="Compute changes without writing --config.")
@@ -2485,6 +2584,9 @@ def main(argv: list[str] | None = None) -> int:
                 display_active=args.display_active,
                 cpu_threads=args.cpu_threads,
                 lock_mem_ok=(None if args.lock_mem_ok == "auto" else (args.lock_mem_ok == "1")),
+                loop_adapter=args.loop_adapter,
+                loop_passes=args.loop_passes,
+                loop_coda=args.loop_coda,
             )
         except ValueError as exc:
             print(f"configure.py: {exc}", file=sys.stderr)
