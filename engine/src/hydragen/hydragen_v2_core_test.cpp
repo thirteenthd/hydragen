@@ -117,6 +117,9 @@ namespace kernels {
 int kv_split_selftest_k8v4(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
                            const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale,
                            uint16_t* v_scale);
+int kv_split_selftest_q8(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                         const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale,
+                         uint16_t* v_scale);
 }  // namespace kernels
 }  // namespace strata
 
@@ -5269,6 +5272,22 @@ static void test_m14_kv_split_planes() {
     if (rc == 0) {
         grade_int8("k8v4 K plane (int8, one scale per 64 values)", k_codes.data(), k_scale.data(), ksrc);
         grade_q4("k8v4 V plane (nibble, one scale per 32 values)", v_codes.data(), v_scale.data(), vsrc);
+    }
+
+    // (e) INT8: the same source through kv_append_q8_steps, whose K and V planes are BOTH int8.  Separate buffers,
+    //     so a plane the k8v4 arm already graded is still intact for the cross-layout clauses below.
+    std::vector<int8_t> i8_k_codes((size_t) (rows * head_dim), 0x5A);
+    std::vector<int8_t> i8_v_codes((size_t) (rows * head_dim), 0x5A);
+    std::vector<uint16_t> i8_k_scale((size_t) (rows * (head_dim / 64)), 0xFFFF);
+    std::vector<uint16_t> i8_v_scale((size_t) (rows * (head_dim / 64)), 0xFFFF);
+    const int rc_q8 = strata::kernels::kv_split_selftest_q8(table.data(), kM14SplitBlocks, kM14SplitPageSize,
+                                                             kM14SplitSteps, ksrc.data(), vsrc.data(),
+                                                             i8_k_codes.data(), i8_v_codes.data(), i8_k_scale.data(),
+                                                             i8_v_scale.data());
+    CHECK(rc_q8 == 0, "the int8 split self-test arm failed: cudaError %d", rc_q8);
+    if (rc_q8 == 0) {
+        grade_int8("int8 K plane (one scale per 64 values)", i8_k_codes.data(), i8_k_scale.data(), ksrc);
+        grade_int8("int8 V plane (one scale per 64 values)", i8_v_codes.data(), i8_v_scale.data(), vsrc);
     }
     sync_check("m14 kv_split_planes");
 }

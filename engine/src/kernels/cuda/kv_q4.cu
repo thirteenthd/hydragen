@@ -501,6 +501,7 @@ namespace {
 
 enum SelfTestArm {
     kSelfTestK8V4 = 1,  // kv_append_k8v4_split_steps: the int8 K plane and the nibble V plane
+    kSelfTestQ8 = 2,    // kv_append_q8_steps: the int8 K and V planes of an INT8 page
 };
 
 /// The geometry the arms run on: the artifact's own KV heads and head_dim, the test's page size.  The step stride is
@@ -531,6 +532,12 @@ int selftest_run(int arm, const int32_t* page_table, int64_t n_blocks, int64_t p
             out_bytes[1] = (size_t) (rows * (head_dim / 2));
             out_bytes[2] = (size_t) (rows * (head_dim / KV_Q8_GROUP) * sizeof(uint16_t));
             out_bytes[3] = (size_t) (rows * (head_dim / QK4_0) * sizeof(uint16_t));
+            break;
+        case kSelfTestQ8:
+            out_bytes[0] = (size_t) (rows * head_dim);
+            out_bytes[1] = (size_t) (rows * head_dim);
+            out_bytes[2] = (size_t) (rows * (head_dim / KV_Q8_GROUP) * sizeof(uint16_t));
+            out_bytes[3] = (size_t) (rows * (head_dim / KV_Q8_GROUP) * sizeof(uint16_t));
             break;
         default:
             return (int) cudaErrorInvalidValue;
@@ -574,6 +581,11 @@ int selftest_run(int arm, const int32_t* page_table, int64_t n_blocks, int64_t p
                                            (uint16_t*) d_out[3], d_table, d_step, kStepCount, (int) n_steps, d_src[0],
                                            d_src[1], s, nullptr);
                 break;
+            case kSelfTestQ8:
+                kv_append_q8_steps((int8_t*) d_out[0], (int8_t*) d_out[1], (uint16_t*) d_out[2],
+                                   (uint16_t*) d_out[3], d_table, d_step, kStepCount, d_src[0], d_src[1],
+                                   (int) (kv_heads * head_dim), (int) n_steps, s, nullptr, nullptr);
+                break;
         }
         err = cudaDeviceSynchronize();
     }
@@ -598,6 +610,15 @@ int kv_split_selftest_k8v4(const int32_t* page_table, int64_t n_blocks, int64_t 
                            const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes,
                            uint16_t* k_scale, uint16_t* v_scale) {
     return selftest_run(kSelfTestK8V4, page_table, n_blocks, page_size, n_steps, ksrc, vsrc, k_codes, v_codes,
+                        k_scale, v_scale, nullptr, nullptr);
+}
+
+/// The INT8 arm: both planes are int8 (head_dim codes + head_dim/64 fp16 scales per row), which is what
+/// kv_append_q8_steps writes for an INT8 page.
+int kv_split_selftest_q8(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                         const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes,
+                         uint16_t* k_scale, uint16_t* v_scale) {
+    return selftest_run(kSelfTestQ8, page_table, n_blocks, page_size, n_steps, ksrc, vsrc, k_codes, v_codes,
                         k_scale, v_scale, nullptr, nullptr);
 }
 
