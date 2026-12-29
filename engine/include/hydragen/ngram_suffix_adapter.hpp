@@ -40,6 +40,8 @@ public:
     bool on_window_context(int64_t stream_id, const void* dev_tap_rows, const int32_t* token_ids,
                            int64_t n_tokens, int64_t pos0, std::string& err, int ring = 0) override;
 
+    void on_verified_tokens(int64_t stream_id, const int32_t* tokens, int64_t n_tokens, int64_t pos0) override;
+
     void invalidate_stream(int64_t stream_id) override;
     void invalidate_all() override;
 
@@ -59,6 +61,11 @@ public:
     size_t active_stream_count() const { return streams_.size(); }
     int64_t stream_transcript_len(int64_t stream_id) const;
     int64_t last_match_len(int64_t stream_id) const;
+
+    /// M16: read-only intra-window tail extension over per-stream transcript and verified corpus ring.
+    int64_t extend_tail(int64_t stream_id, const int32_t* neural_prefix, int64_t n_neural,
+                        int64_t max_extra, int64_t min_match_len, int32_t* out_ids,
+                        bool* from_corpus_out = nullptr);
 
     /// v0.3.3 Stage A 3a-d: the empirical acceptance calibration.  `acceptance_calibrated()` names the
     /// posture the adapter was opened with (DrafterOpenConfig::multi_mode_support, the SpecPilot flag);
@@ -87,6 +94,7 @@ private:
     };
 
     void append_at(StreamTranscript& st, const int32_t* toks, int64_t count, int64_t pos0);
+    void append_corpus_verified(int64_t stream_id, const int32_t* toks, int64_t count, int64_t pos0);
     void trim_history(StreamTranscript& st);
 
     int n_min_ = 2;
@@ -115,6 +123,15 @@ private:
     // folded in both postures (pure bookkeeping); only the reported probability is gated.
     bool calib_on_ = false;
     double accept_ewma_ = kAcceptancePrior;
+
+    // M16: 0 B-VRAM cross-slot verified reply corpus ring (HG_NGRAM_CORPUS).
+    bool corpus_on_ = true;
+    size_t corpus_cap_ = 65536;
+    std::vector<int32_t> corpus_tokens_;
+    int64_t corpus_last_stream_ = -1;
+    int64_t corpus_last_end_pos_ = -1;
+    int64_t corpus_hits_ = 0;
+    int64_t corpus_tokens_proposed_ = 0;
 };
 
 /// Registers "ngram" with DrafterRegistry::instance().
