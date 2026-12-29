@@ -763,7 +763,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         }
     }
     if (model_->runtime_geometry().has_ple) {
-        const sk::PleTable* pt_chk = owns_ple_ ? &ple_table_ : cfg_.shared_ple;
+        const sk::PleTable* pt_chk = ple_table();
         if (pt_chk && pt_chk->is_open()) {
             if ((int64_t) pt_chk->head_dim() * sk::PLE_N_HEADS != g.n_embd) {
                 err = "CompositionHook: PLE table head_dim (" + std::to_string(pt_chk->head_dim()) + ") * " +
@@ -1365,8 +1365,8 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
 
     // PLE: the durable history lives in the state handle; the staging is per stream at fixed addresses.
     // The run's emb_dev/scratch point at the WINDOW buffers (rebound per row in begin_window).
-    if (ple_table_.is_open()) {
-        c.ple.table = &ple_table_;
+    if (ple_open()) {
+        c.ple.table = ple_table();
         const sc::WeightTable& wt = model_->weights();
         const sc::WeightRef* wk = wt.find("blk.1.ple_key.weight");
         const sc::WeightRef* wv = wt.find("blk.1.ple_value.weight");
@@ -1934,7 +1934,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     // ---- PLE: restore the history, then replay the kept advances ------------------------------------
     // ple_history_advance has no non-mutating form, so the pre-window hist was snapshotted at begin_window and
     // each row's normalized row was copied out of the window scratch before its advance ran.
-    if (ple_table_.is_open()) {
+    if (ple_open()) {
         if (n_keep < c.spec_k) {
             if (!ple_norm_snap_) { err = "commit_speculative: the normalized-row snapshot is not allocated"; return false; }
             if (cudaMemcpyAsync(c.ple.hist, c.ple_hist_snap, (size_t) sb.ple_bytes,
@@ -2111,7 +2111,7 @@ int CompositionHook::graph_shape(int t) const {
         for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xffull; h *= 1099511628211ull; }
     };
     mix(cfg_.gdn_bf16 ? 1ull : 0ull);
-    mix(ple_table_.is_open() ? 1ull : 0ull);
+    mix(ple_open() ? 1ull : 0ull);
     mix(route_prior_ > 0.0f ? 1ull : 0ull);
     mix((lora_ && lora_->active()) ? 1ull : 0ull);
     for (int r = 0; r < t; ++r) {
@@ -3975,7 +3975,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             // window as z_spec_ and never before: MT_ x NG_HC_DIM floats, 16 x 10240 x 4 = 655,360 B = 640 KiB
             // at MT_=16 (320 KiB at MT_=8).  With SPEC OFF neither buffer exists, so the shipped posture's
             // snap VRAM is still exactly 0.
-            if (ple_table_.is_open() && !ple_norm_snap_) {
+            if (ple_open() && !ple_norm_snap_) {
                 const int64_t nb = (int64_t) MT_ * g.hc_dim() * (int64_t) sizeof(float);
                 if (cudaMalloc((void**) &ple_norm_snap_, (size_t) nb) != cudaSuccess) {
                     ple_norm_snap_ = nullptr; ple_norm_snap_bytes_ = 0;
@@ -3985,7 +3985,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                 ple_norm_snap_bytes_ = nb;
             }
             const StreamStateBytes& sb = states_->bytes();
-            if (ple_table_.is_open() &&
+            if (ple_open() &&
                 cudaMemcpyAsync(c.ple_hist_snap, c.ple.hist, (size_t) sb.ple_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
                 err = "begin_window: the PLE history snapshot failed";
                 return false;
@@ -4050,7 +4050,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         // The PLE token window advances before the stage: prev = the two tokens behind this one.  The row is
         // staged into the window's ple_ buffer (the Verifier's ple_ + t*N), the gather being the shipped
         // ple_issue_token + ple_finish_token pair (layer.cpp, transcribed: ngram_rows + table issue/collect).
-        if (ple_table_.is_open()) {
+        if (ple_open()) {
             c.ple_prev_host[0] = (int32_t) c.ple_prev[0];
             c.ple_prev_host[1] = (int32_t) c.ple_prev[1];
             *c.ple_token_host = (int32_t) r.token;
@@ -4061,12 +4061,12 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             // the first (0 or -1), not prev1.  Materialize the int32 pair instead.
             const int32_t prev32[2] = { (int32_t) c.ple_prev[0], (int32_t) c.ple_prev[1] };
             sk::ngram_rows(&tok32, prev32, 1, ple_consts_, rows16);
-            if (!ple_table_.issue(rows16)) { err = "begin_window PLE: the table has no slot for the row"; return false; }
+            if (!ple_table()->issue(rows16)) { err = "begin_window PLE: the table has no slot for the row"; return false; }
             // §334-B2 BUG 2: the collect lands in this row's own pinned buffer.  c.ple_emb_host is one buffer per
             // stream, so with a multi-row window the next row's collect overwrote it while this row's upload was
             // still in flight on the window stream - the PLE row and therefore ple_hist for that row was garbage.
             float* ple_row_host = ple_emb_rows_ + (size_t) t * (size_t) g.n_embd;
-            if (!ple_table_.collect(ple_row_host, err)) { err = "begin_window PLE: the table collect failed"; return false; }
+            if (!ple_table()->collect(ple_row_host, err)) { err = "begin_window PLE: the table collect failed"; return false; }
             if (cudaMemcpyAsync(ple_win_ + t * g.n_embd, ple_row_host, (size_t) g.n_embd * 4,
                                 cudaMemcpyHostToDevice, s) != cudaSuccess) {
                 err = "begin_window PLE: the row upload failed"; return false;
@@ -4541,7 +4541,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
     // ---- PLE (verify.cpp:1490-1596): the layer-1 block.  `pending` is the layer-split's coverage question;
     // v2 never splits a layer, so pending = (layer > 0), and the layer-1 block's gr_write flushes layer 0's
     // pending ffn write before the PLE block reads R.
-    if (layer == 1 && ple_table_.is_open()) {
+    if (layer == 1 && ple_open()) {
         bool perr_ok = true;
         const sk::PleWeights& pw0 = sm().at(rows_[0].stream_id).ple.w;
         const bool multi_write = n > 1;   // dec_batch on, STRATA_NO_MULTI_GR off, ple_post off (STRATA_DF_PLE default)
@@ -4572,6 +4572,9 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
         for (int t = 0; t < n && perr_ok; ++t) {
             StreamCtx& c = sm().at(rows_[t].stream_id);
             sk::PleWeights pw = c.ple.w;
+            // wk->native_q8_1 is shared across ModelCore; redirect to hook-private xq_
+            // to avoid a concurrent sA || sB race during Ping-Pong Layer-1 PLE without extra cudaMalloc.
+            if (pw.key_native_q8_1 != nullptr) pw.key_native_q8_1 = xq_;
             if (batched) {
                 pw.pre_key = ple_key_win_ + (size_t) t * (size_t) (HC * N);
                 pw.pre_value = ple_val_win_ + (size_t) t * N;
@@ -4609,7 +4612,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
     }
     // verify.cpp:1590: the PLE block's gr_write already applied layer 0's FFN half into R, so layer 1's first
     // read must not fold it a second time (pending = l > 0 && !cvec().covers(l-1), and the flush covers it).
-    const bool pending = layer > 0 && !(layer == 1 && ple_table_.is_open());
+    const bool pending = layer > 0 && !(layer == 1 && ple_open());
     const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // always false here (qcnt_ off)
 
     if (!qsa) {
