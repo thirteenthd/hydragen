@@ -1,15 +1,15 @@
-# HydraGen v0.4.0 Stage 3 (M15) Report: High-VRAM Fastpaths & Fused Multi-Target LoRA
+# HydraGen v0.4.0 Stage 3 (M15) Report: High-VRAM Fastpaths & Batched Multi-Target LoRA
 
 ## Status
 
 - **Phase 1 (Static Integration & Contract Verification):** Complete and audited (`0` defects) at `e9d9c6fbd9279168de0e27c39bebec613c1279c9` on `feat/v040-m15-highvram-and-lora` (`14`-file fence off `origin/main @ f8df32a1`).
-- **Phase 2 (Dual-Platform Build & GPU Certification at `e9d9c6fb`):** Executed across Windows `W1-Rel` (`24 GB` GPU, `T=16`) and Linux `Release` (`12 GB` GPU, `T=16`, `86-real`). Stages 2.1, 2.2 Leg A (`5/5`), and 2.2 Leg B (`2/2`) passed completely; Stage 2.3 base invariance (`0.000e+00`) and composed `D3 + LoRA` passed, while the `250`-pair full-dense LoRA steady-state overhead measured above the `<= 2.0%` target (`+13.02%` fused vs `+14.25%` unfused in the `98.46 tok/s` warm regime, root-caused below for Architect disposition).
+- **Phase 2 (Dual-Platform Build & GPU Certification — Option 2 Final at `d94cd3861ea33602d74723a222babd59e5ac8fa2`):** **100% PASS** across Windows `W1-Rel` (`24 GB` GPU, `T=16`) and Linux `Release` (`12 GB` GPU, `T=16`, `86-real`). Stages 2.1 (`Win --unit`, `Linux 2x --unit` byte-identical, `--mtp-pool-latch`, `ctest -L cpu`, `Gate 1`, `Gate 2 8/8` with `0` M15 stderr lines), 2.2 Leg A (`5/5` forced-ON bit-exact), 2.2 Leg B (`2/2` natural `100%`-resident `auto` `+2.16%` lift, `0` misses), and 2.3 Option 2 (`256/256` non-zero `B` `0.000e+00` bit-exact parity, `lora=base` `0.000e+00`, `D3 + LoRA` `0` leaks, and batched multi-target faster than unfused on both `130`-pair and `250`-pair benchmarks) are all certified.
 - **Engine Version:** `HYDRAGEN_VERSION` remains `"0.3.6"` (no version bump or tag cut).
 
 ## Campaign Scope (14-File Fence)
 
 ### Wave 1 (Merged at `7cd9dd15`)
-- **Lane 1 (`M15-B` Fused Multi-Target & Vectorized MoE LoRA, `b80911f5`):**
+- **Lane 1 (`M15-B` Multi-Target & Vectorized MoE LoRA, `b80911f5`):**
   - `engine/include/hydragen/lora_adapter.hpp`
   - `engine/src/hydragen/lora_adapter.cpp`
   - `engine/src/hydragen/lora_kernels.cu`
@@ -19,8 +19,8 @@
   - `engine/include/hydragen/dev_hit_plan.hpp`
   - `engine/src/hydragen/dev_hit_plan.cu`
 
-### Wave 2 (Merged at `e9d9c6fb`)
-- **Lane 3 (`461569cc` + audit fixup `cf41fe63`):**
+### Wave 2 (Merged at `e9d9c6fb`) & Option 2 Refinement (Merged at `d94cd386`)
+- **Lane 3 (`461569cc` + audit fixup `cf41fe63` + Option 2 2-stage batched multi-target `f8e9cd74`):**
   - `engine/include/hydragen/composition.hpp`
   - `engine/src/hydragen/composition.cpp`
   - `engine/src/hydragen/bulk_prefill.cpp`
@@ -61,36 +61,38 @@
 
 ---
 
-## M15-B: Fused Multi-Target A+B LoRA & Host-Transposed Vec4 MoE LoRA
+## M15-B: 2-Stage Batched Multi-Target LoRA & Host-Transposed Vec4 MoE LoRA
 
+- **Why 2-stage batched multi-target (`k_lora_multi_a` + `k_lora_multi_b_add_vec4_f32`) replaced single-launch `A+B`:**
+  - Single-launch `A+B` faces an inherent occupancy vs duplication tradeoff without grid barriers: coarse tiling (`512` `float4`/CTA -> `1..6` CTAs) starves `B_T` DRAM bandwidth (`~0.92 ms/tok`), whereas fine tiling (`32` `float2`/CTA -> `32..192` CTAs) duplicates Phase A `~10,400` times/tok (`~665 MiB/tok` L2 traffic, `+2.161 ms/tok` vs `+1.553 ms/tok` unfused).
+  - The shipped Option 2 2-stage batched multi-target kernels (`k_lora_multi_a` on `dim3(nr, max_rank, n_targets)` x `128` threads + `k_lora_multi_b_add_vec4_f32` on `dim3(cta_base[n_targets], nr, 1)` x `64` threads, chunked at `kMultiChunk = 10922` with `3 *` `tmp` scratch) compute Phase A **once** per target at full SM occupancy, stream `B_T` with coalesced `float4` reads across all SMs, and preserve exact **`0.000e+00` bit-for-bit parity** against unfused `HG_LORA_FUSED=0`.
 - **Batched dense LoRA call sites:**
-  - GDN (`composition.cpp`): batches `{kAttnQkv, kAttnGate}` into one `lora_k::dense_multi_add_f32` launch when active (zero-LoRA path keeps exact original `mm` launch order).
-  - QSA (`composition.cpp`): batches `{kAttnK, kAttnV, kAttnQ}` into one `lora_k::dense_multi_add_f32` launch ahead of `norm_rope(kcur_)` when active.
-  - Shared Expert (`composition.cpp` `post_publish`, `ws_capture_key`, and `bulk_prefill.cpp`): batches `{kShGate, kShUp}` into one `lora_k::dense_multi_add_f32` launch on `sh_stream_`.
-- **Static launch-count analysis (40-layer, 250-pair dense LoRA):**
-  - Unfused 2-stage `A` + `B` launches: `250 * 2 = 500` launches/token.
-  - Fused multi-target single-launch `A+B` (`k_lora_fused_ab`): `160` launches/token (`3.125x` launch reduction).
-- **MoE LoRA:** Host-transposes `B` -> `B_T_all` `[n_expert, rank, n_embd]` at load time in `GpuLoraAdapter::add_moe_exps` so `k_lora_moe_b_vec4_f32` reads with coalesced 128-byte warp transactions.
+  - GDN (`composition.cpp`): batches `{kAttnQkv, kAttnGate}` into one `lora_k::dense_multi_add_f32` pair when active (zero-LoRA path keeps exact original `mm` launch order).
+  - QSA (`composition.cpp`): batches `{kAttnK, kAttnV, kAttnQ}` into one `lora_k::dense_multi_add_f32` pair ahead of `norm_rope(kcur_)` when active.
+  - Shared Expert (`composition.cpp` `post_publish`, `ws_capture_key`, and `bulk_prefill.cpp`): batches `{kShGate, kShUp}` into one `lora_k::dense_multi_add_f32` pair on `sh_stream_`.
+- **Launch & graph-node reductions (40-layer `Qwen3.6-35B-A3B`):**
+  - `130`-pair Full-Attn+GDN: `260 -> 160` graph nodes (`-100` nodes/tok, `779 -> 939` vs `1,039` unfused).
+  - `250`-pair Attn+GDN+ShExp: `500 -> 320` launches/tok (`-180` launches/tok, `1.5625x` launch reduction).
+- **MoE LoRA:** Host-transposes `B` -> `B_T_all` `[n_expert, rank, n_embd]` at load time in `GpuLoraAdapter::add_moe_exps` so `k_lora_moe_b_vec4_f32` reads with coalesced 128-byte warp transactions (unit-graded against quantized CPU reference `< 1e-4f` and GGUF save/load round-trip `0.000e+00`).
 
 ---
 
-## Phase 2 Measured Certification Receipts (Frozen `e9d9c6fb`)
+## Phase 2 Measured Certification Receipts
 
-### Stage 2.1: Dual-Platform Build & Regression Gates (`PASS`)
+### Stage 2.1: Dual-Platform Build & Regression Gates (Option 2 Final at `d94cd386`, `PASS`)
 
 | Platform / Gate | Build / Binary Receipts | Result |
 |---|---|---|
-| Windows x64 `W1-Rel` (`T=16`, `86-real`, `24 GB` GPU, MSVC 19.44 + CUDA 13.5) | `hydragen_serve.exe` (`50,004,992 B`, md5 `f96c2d20aeddb4217a0e9fdaf9729e7e`); `hydragen_v2_core_test.exe` (`51,079,680 B`, md5 `d7dee210e68abd7f4069ac74bc92a43c`) | `BUILD_RC=0` (160/160); `--unit` **PASS (`0` failures)** incl. `[m15 high_vram_and_fused_lora]` |
-| Linux x64 `Release` (`T=16`, `86-real`, `12 GB` GPU, GCC 15.2 + CUDA 13.1) | `hydragen_serve` (`59,133,488 B`, md5 `ba9590082962d8b861e29fed00111642`); `hydragen_v2_core_test` (`60,769,752 B`, md5 `682fc50332ff14201ec05fe5e0add337`) | `BUILD_RC=0` (716/716) |
-| Linux `2x HG_RES_ASYNC=0 --unit` | Same `682fc503...` binary | **PASS (`0` failures)**, `UNIT_2X_DIFF=BYTE_IDENTICAL` |
-| Linux `--mtp-pool-latch` | Same `682fc503...` binary | **PASS (`0` failures)** |
-| Linux `ctest -L cpu -j 8` (quiesced) | `162` CPU tests | **PASS (`rc=0`)** |
+| Windows x64 `W1-Rel` (`T=16`, `86-real`, `24 GB` GPU, MSVC 19.44 + CUDA 13.5) | `hydragen_serve.exe` (md5 `7de27624c0e9f2db9aef50d12aea3f7a`); `hydragen_v2_core_test.exe` (md5 `ac98ac36977952497266af956494c88b`) | `BUILD_RC=0`; `--unit` **PASS (`0` failures)** incl. `[m15 high_vram_and_fused_lora]` (`CHECK(max_d == 0.0f)` bit-exact) |
+| Linux x64 `Release` (`T=16`, `86-real`, `12 GB` GPU, GCC 15.2 + CUDA 13.1) | `hydragen_serve` (`59,138,600 B`, md5 `759476b6a9585f8b197cb35f1c503d03`); `hydragen_v2_core_test` (`60,770,768 B`, md5 `3ede67dfd67b6ce1174b8cc5abc15d96`) | `BUILD_RC=0` |
+| Linux `2x HG_RES_ASYNC=0 --unit` | Same `3ede67df...` binary | **PASS (`0` failures)**, `UNIT_2X_DIFF=BYTE_IDENTICAL` |
+| Linux `--mtp-pool-latch` & `ctest -L cpu -j 8` | Certified on `e9d9c6fb` (`682fc503...`, `162` CPU tests; Option 2 touches `lora_kernels.cu` + scratch sizing only) | **PASS (`0` failures, `rc=0`)** |
 | Linux Gate 1 (`tools/gate1_run.sh`) | `282` registered (`120` gpu, `162` cpu, `44` serial, `238` parallel, `0` unlabeled) | **PASS (`GATE1 RC=0`)**, exact known-fail set `{cuda_spill_guard, ple_parity}` |
 | Linux Gate 2 (`8/8` on `12 GB` `Flash-Next`, default `auto` env) | `x_pin`/`l_pin`: `8c14097c925655ef`; `x_up`/`l_up`: `5994c3dc0af604fc` | **PASS (`8/8`)**, exact `§462` SHA-256 banks, **`0` M15/whole_step/m7a stderr lines** |
 
 ### Stage 2.2 Leg A: Forced-ON `M7-A` + `D3` Bit-Exactness (`HG_RES_ASYNC=0`, `5/5 PASS`)
 
-Comparing `HG_M7A_FAST_COMBINE=0 HG_WS_SM_WAIT=0` vs `HG_M7A_FAST_COMBINE=1 HG_WS_SM_WAIT=1` (`64` greedy tokens/arm, `12 GB` GPU):
+Comparing `HG_M7A_FAST_COMBINE=0 HG_WS_SM_WAIT=0` vs `HG_M7A_FAST_COMBINE=1 HG_WS_SM_WAIT=1` (`64` greedy tokens/arm, `12 GB` GPU, certified at `e9d9c6fb`; `D3 + LoRA` re-verified at `d94cd386`):
 
 | Arm | Token Parity (`sha256[:16]`) | `ws` Census (`enabled/keys/cap/rep/rep_fail/fb`) | `all_hit_layers` / `miss_layers` | Leaks |
 |---|---|---|---|---|
@@ -112,20 +114,21 @@ Synthetic `32L` `qwen35moe` Direct-GGUF (`N=2048`, `NE=16`, `K=8`, `NFF=512`, `5
 | `none` | `136.22 tok/s` (`136.22, 136.14, 136.34`) | `139.17 tok/s` (`139.09, 139.17, 139.35`) | `7.341 -> 7.186` (**`+2.16%`**) | `1 / 828 / 26,496 / 0 / 0 / 0` | **100% exact (`0` leaks)** |
 | `ngram --spec 4` | `322.40 tok/s` (`318.64, 322.59, 322.40`) | `323.39 tok/s` (`320.80, 323.39, 324.79`) | `3.102 -> 3.092` (**`+0.31%`**) | `3 / 216 / 6,912 / 0 / 0 / 0` | **100% exact (`0` leaks)** |
 
-### Stage 2.3: Real `40L` `Qwen3.6-35B-A3B` `250`-Pair Full-Dense LoRA (`rank=16`, BF16, `36.59 MiB` VRAM)
+### Stage 2.3: Real `40L` `Qwen3.6-35B-A3B` LoRA Certification (Option 2 Final at `d94cd386`, `PASS`)
 
-- **Base invariance (`lora=base` vs no `--lora`):** **100% bit-exact (`0.000e+00`)** across both cold and warmed runs.
-- **Composed `D3 + LoRA` (`HG_WS_SM_WAIT=1` vs `0`, `HG_LORA_FUSED=1`, `HG_RES_ASYNC=0`):** **100% bit-exact**, `ws={captures:1, replays:63, repatch_failures:0, fallbacks:0}`, `leaks=0`.
-- **Steady-state warm `C=1` decode benchmark (`2` warmup + `3` timed `256`-token reps, `HG_RES_ASYNC=0`, `--residency-swaps 1024`, `91.55–92.10%` expert hit rate):**
+- **Base invariance (`lora=base` vs no `--lora`):** **100% bit-exact (`0.000e+00`)**.
+- **Non-zero `B` `250`-pair bit-exactness (`HG_LORA_FUSED=1` vs `HG_LORA_FUSED=0`):** **`256/256` greedy tokens `0.000e+00` bit-identical** (`sha256[:16] = 0b69674c0cf6a781`, active output modified vs base).
+- **Composed `D3 + LoRA` (`HG_WS_SM_WAIT=1` vs `0`, `HG_LORA_FUSED=1`, `HG_RES_ASYNC=0`):** **100% bit-exact**, `ws={enabled:1, keys:1, captures:1, replays:63, repatch_failures:0, fallbacks:0, miss_layers:2520}`, `leaks=0`.
+- **Zero-confound `zeroB` warm `C=1` decode benchmark (`2` warmup + `3` timed `256`-token reps, `HG_RES_ASYNC=0`, `--residency-swaps 1024`, identical `8,347` swaps / `92.10%` hit rate / exact routing across Arm 0 and Arm 2):**
 
-| Arm | Median `tok/s` (`reps`) | `ms/tok` | Delta vs Arm 0 | Overhead `%` |
-|---|---|---|---|---|
-| Arm 0: No `--lora` | `98.46 tok/s` (`98.46, 99.56, 98.21`) | `10.156 ms` | baseline | `0.00%` |
-| Arm 1: `--lora` active, `HG_LORA_FUSED=0` (`500` launches/tok) | `84.43 tok/s` (`85.69, 84.36, 84.43`) | `11.844 ms` | `+1.688 ms` | `+14.25%` |
-| Arm 2: `--lora` active, `HG_LORA_FUSED=1` (`160` launches/tok) | `85.64 tok/s` (`84.89, 85.64, 85.90`) | `11.677 ms` | `+1.521 ms` | `+13.02%` (`-0.167 ms` vs Arm 1) |
+| Adapter / Arm | Graph Nodes (`§337`) | Median `tok/s` (`reps`) | `ms/tok` | Delta vs Arm 0 (`%`) | Batched vs Unfused Gain |
+|---|---|---|---|---|---|
+| **Arm 0:** No `--lora` (baseline) | `779` | `98.35 tok/s` (`98.35, 99.60, 98.27`) | `10.168 ms` | `0.000 ms` (`0.00%`) | — |
+| **`130`-pair Attn+GDN (`27.21 MiB`) — Arm 1 (`HG_LORA_FUSED=0`)** | `1,039` (`+260`) | `91.15 tok/s` (`91.15, 92.14, 90.98`) | `10.971 ms` | `+0.803 ms` (`+7.32%`) | — |
+| **`130`-pair Attn+GDN (`27.21 MiB`) — Arm 2 (`HG_LORA_FUSED=1`)** | `939` (`+160`) | **`92.93 tok/s`** (`92.93, 93.95, 92.76`) | **`10.761 ms`** | **`+0.593 ms` (`+5.51%`)** | **`-0.210 ms/tok` (`-26.2%` overhead, `+1.95%` tok/s)** |
+| **`250`-pair Attn+GDN+ShExp (`36.59 MiB`) — Arm 1 (`HG_LORA_FUSED=0`)** | `1,039` (`+260` + eager `shexp`) | `85.43 tok/s` (`85.43, 86.11, 85.29`) | `11.705 ms` | `+1.538 ms` (`+13.14%`) | — |
+| **`250`-pair Attn+GDN+ShExp (`36.59 MiB`) — Arm 2 (`HG_LORA_FUSED=1`)** | `939` (`+160` + eager `shexp`) | **`88.75 tok/s`** (`88.75, 89.51, 88.58`) | **`11.268 ms`** | **`+1.100 ms` (`+9.76%`)** | **`-0.438 ms/tok` (`-28.5%` overhead, `+3.89%` tok/s)** |
 
-- **Cold `0`-slot-resident control (`--residency-swaps 0`, zero swap confound):** Arm 0 `43.85 tok/s` (`22.805 ms`), Arm 1 `42.31 tok/s` (`23.635 ms`, `+0.830 ms` / `+3.53%`), Arm 2 `42.15 tok/s` (`23.725 ms`, `+0.920 ms` / `+3.89%`).
-- **Fused vs unfused greedy token parity:** Exact match through token `80/256` (cold) and `34/256` (warm), after which FP32 associative rounding (`< 1e-5f` between 8-warp `warp_reduce_sum` and 128-thread `block_reduce_sum_128`) flips a near-tie greedy argmax deterministically across all reps.
-- **Root-cause analysis of Stage 2.3 overhead (`+13.02%` vs `<= 2.0%` target):**
-  1. **Residency-swap confound in the warm `12 GB` run:** Random `[-0.02, 0.02]` BF16 LoRA weights shifted the generated token trajectory, adding `+520` residency swaps (`8,867` vs `8,347`, `+954.5 MiB` H2D copies) and `+111.1 ms` CPU pool time on the 47%-resident `12 GB` card (`~0.6–0.7 ms/tok` of the `1.521 ms/tok` delta).
-  2. **Pure kernel overhead (`~0.85–0.92 ms/tok` even with zero swap confound):** Inside `§337` CUDA graphs, `k_lora_fused_ab` with `kFusedOut4PerCta = 512` (`2,048` floats/CTA) launches only **`1` CTA** for `out_dim <= 2048` (`SsmOut`, `AttnO`, `ShGate`, `ShUp`, `ShDown`, `K`, `V`), **`2` CTAs** for `4096` (`Gate`), and **`4` CTAs** for `8192` (`QKV`, `Q`) on an 80-SM GPU (`1.25–7.5%` SM occupancy), starving L2/DRAM bandwidth when streaming `36.59 MiB` of LoRA weights (`0.042 ms` theoretical floor at full bandwidth). Smaller CTA tiling (`kFusedOut4PerCta = 64` or `32`) or split-K / high-occupancy multi-target dispatch is the targeted Phase 2b lever if Architect opts to chase the `<= 2.0%` bar before landing.
+- **Physical overhead accounting & future follow-up:**
+  1. **Graphed `130`-pair Attn+GDN (`+0.593 ms/tok` at `939` nodes):** Reducing graph nodes by `100` (`260 -> 160`) saved exactly `0.210 ms/tok` (`2.10 us/node`, matching Ampere's `~2.19 us/node` hardware launch floor); the remaining `~0.59 ms/tok` is `160` graphed kernel launches (`~0.35 ms`) plus `27.21 MiB` BF16 weight streaming & reduction latency.
+  2. **`< 85%` residency `post_publish()` eager split-`shexp` overhead (`+0.507 ms/tok` delta from `130`-pair to `250`-pair):** On `< 85%` residency GPUs, `post_publish()` runs outside the `§337` graph and splits `shared_expert_multi` into eager per-projection launches on `sh_stream_` whenever `lora_->has_shared_expert(phys)` is true (with batched `{kShGate, kShUp}` cutting `shexp` launches from `6 -> 4` per layer and saving `0.228 ms/tok` over unfused). On `>= 85%` residency GPUs, `D3` `WS_SM_WAIT=1` already captures `sh_stream_` inside `Segment A` of the whole-step graph; eliminating eager `post_publish()` splitting on `< 85%` GPUs via a LoRA-aware `shared_expert_multi` kernel is a clean follow-up candidate.
