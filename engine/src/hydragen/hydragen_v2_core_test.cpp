@@ -14910,7 +14910,7 @@ static void test_m17a_warmup_and_rerank() {
                 CHECK(svc_b.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_b, nullptr, err),
                       "M17a(d1) svc_b warm failed: %s", err.c_str());
             }
-            for (int w = 0; w < 32; ++w) {
+            for (int w = 0; w < 384; ++w) {
                 CHECK(svc_a.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_a, nullptr, err),
                       "M17a(d1) svc_a decay failed: %s", err.c_str());
                 CHECK(svc_b.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_b, nullptr, err),

@@ -141,7 +141,7 @@ class TestM17AWarmupAndRerank(unittest.TestCase):
     def test_m17a_files_hygiene_scoped(self) -> None:
         cjk_re = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
         forbidden_tokens = tuple("".join(p) for p in (
-            ("ms", "0" + "1"), ("model", "server"), ("baz" + "zite"), ("chung", ".", "lan"),
+            ("ms", "0" + "1"), ("model", "server"), ("baz", "zite"), ("chung", ".", "lan"),
             ("thirteen", "th" + "d"), ("Users", "/", "thirt"), ("192", ".", "168", ".", "7", "."),
             ("/var", "/", "tmp"), ("/", "home", "/"), (":", "80" + "80"), ("C", ":", "\\"),
         ))
