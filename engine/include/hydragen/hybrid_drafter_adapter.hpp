@@ -100,6 +100,8 @@ public:
     bool on_window_context(int64_t stream_id, const void* dev_tap_rows, const int32_t* token_ids,
                            int64_t n_tokens, int64_t pos0, std::string& err, int ring = 0) override;
 
+    void on_verified_tokens(int64_t stream_id, const int32_t* tokens, int64_t n_tokens, int64_t pos0) override;
+
     void set_multi_mode(bool multi) override;
     void set_ring_owner(int ring, int64_t stream_id) override;
     void invalidate_stream(int64_t stream_id) override;
@@ -160,7 +162,13 @@ private:
         // §v0.3.3 Stage A 3b: the stream's expert-tier miss EWMA (cold prior = the un-gated posture).
         // Dies with the state at unbind_stream, the same law as the tier counters it mirrors.
         double miss_ewma = kMissEwmaPrior;
+        // M16: neural-tail lookup chaining attribution for the current round.
+        int64_t neural_prefix_len = 0;
+        int64_t chained_len = 0;
     };
+
+    int64_t maybe_chain_neural_tail(StreamState& st, int64_t stream_id, int32_t* ids, float* probs,
+                                    int64_t got_neural, int64_t out_cap);
 
     NgramSuffixAdapter ngram_;
     std::unique_ptr<IDrafterAdapter> neural_;
@@ -187,6 +195,16 @@ private:
     bool calib_on_ = false;
     double accept_ewma_t1_ = kAcceptancePrior;
     double accept_ewma_t2_ = kAcceptancePrior;
+
+    // M16: hybrid neural-tail lookup chaining state.
+    int64_t max_draft_ = 5;
+    bool chain_on_ = true;
+    int64_t chain_min_match_ = 3;
+    double chain_conf_ = 0.35;
+    int64_t chain_rounds_ = 0;
+    int64_t chain_proposed_ = 0;
+    int64_t chain_accepted_ = 0;
+    double accept_ewma_chain_ = 0.75;
 };
 
 /// Registers "hybrid" with DrafterRegistry::instance().

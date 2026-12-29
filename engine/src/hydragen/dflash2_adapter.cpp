@@ -327,20 +327,33 @@ void Dflash2Adapter::set_multi_mode(bool multi) {
 }
 
 void Dflash2Adapter::set_ring_owner(int ring, int64_t stream_id) {
-    if (open_) impl_->drafter.set_ring_owner(ring, (int) stream_id);
+    if (open_ && ring >= 0 && ring < Dflash2Drafter::kRings) {
+        impl_->drafter.set_ring_owner(ring, (int) stream_id);
+    }
 }
 
 void Dflash2Adapter::invalidate_stream(int64_t stream_id) {
     if (!open_) return;
-    if (impl_->drafter.multi_mode() && stream_id >= 0 && stream_id < Dflash2Drafter::kRings) {
-        impl_->drafter.invalidate_ring((int) stream_id);
+    if (impl_->drafter.multi_mode()) {
+        for (int r = 0; r < Dflash2Drafter::kRings; ++r) {
+            if (impl_->drafter.ring_state(r).owner_slot_id == (int) stream_id) {
+                impl_->drafter.invalidate_ring(r);
+            }
+        }
     } else {
         impl_->drafter.invalidate_ring(0);
     }
 }
 
 void Dflash2Adapter::invalidate_all() {
-    if (open_) impl_->drafter.invalidate_ring(0);
+    if (!open_) return;
+    if (impl_->drafter.multi_mode()) {
+        for (int r = 0; r < Dflash2Drafter::kRings; ++r) {
+            impl_->drafter.invalidate_ring(r);
+        }
+    } else {
+        impl_->drafter.invalidate_ring(0);
+    }
 }
 
 bool Dflash2Adapter::draft_launch(int64_t, const DraftLaunchInput& in, std::string& err) {

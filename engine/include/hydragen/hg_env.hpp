@@ -238,4 +238,15 @@ inline std::string hg_ws_sm_wait_mode() {
 // Fused LoRA path toggle. Default ON; HG_LORA_FUSED=0 selects the 2-stage LoRA path for A/B testing.
 inline bool hg_lora_fused_on() { return hg_env_bool("HG_LORA_FUSED", true); }
 
+// ------------------------------------------------------------------ v0.4.0 M16 (chaining & ngram corpus)
+// Hybrid neural-tail lookup chaining: extends confident neural draft prefixes with read-only n-gram
+// suffix continuations (default ON).
+inline bool hg_hybrid_lookup_chain_on() { return hg_env_bool("HG_HYBRID_LOOKUP_CHAIN", true); }
+inline long long hg_hybrid_chain_min_match() { return hg_env_i64("HG_HYBRID_CHAIN_MIN_MATCH", 3); }
+inline double hg_hybrid_chain_conf() { return hg_env_f64("HG_HYBRID_CHAIN_CONF", 0.35); }
+
+// Cross-slot verified reply corpus ring for zero-VRAM n-gram suffix lookup (default ON).
+inline bool hg_ngram_corpus_on() { return hg_env_bool("HG_NGRAM_CORPUS", true); }
+inline long long hg_ngram_corpus_cap() { return hg_env_i64("HG_NGRAM_CORPUS_TOKENS", 65536); }
+
 }  // namespace hydragen

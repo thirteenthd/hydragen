@@ -16,7 +16,13 @@ HybridDrafterAdapter::HybridDrafterAdapter(std::unique_ptr<IDrafterAdapter> neur
       skip_min_override_(skip_min_len) {}
 
 TapSpec HybridDrafterAdapter::taps() const {
-    if (neural_active_ && neural_) return neural_->taps();
+    if (neural_active_ && neural_) {
+        TapSpec ts = neural_->taps();
+        if (chain_on_ && ts.max_draft_tokens > 0) {
+            ts.max_draft_tokens = std::max(ts.max_draft_tokens, ngram_.taps().max_draft_tokens);
+        }
+        return ts;
+    }
     return ngram_.taps();
 }
 
@@ -34,6 +40,15 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
     calib_on_ = cfg.multi_mode_support;
     accept_ewma_t1_ = kAcceptancePrior;
     accept_ewma_t2_ = kAcceptancePrior;
+    max_draft_ = cfg.max_draft > 0 ? std::min<int64_t>(7, cfg.max_draft) : 5;
+    chain_on_ = hg_hybrid_lookup_chain_on();
+    chain_min_match_ = std::max<int64_t>(2, hg_hybrid_chain_min_match());
+    const double env_cc = hg_hybrid_chain_conf();
+    chain_conf_ = std::max<double>(cfg.draft_conf > 0.0f ? (double) cfg.draft_conf : 0.0, env_cc);
+    chain_rounds_ = 0;
+    chain_proposed_ = 0;
+    chain_accepted_ = 0;
+    accept_ewma_chain_ = 0.75;
 
     if (min_match_override_ > 0) {
         min_match_len_ = std::max<int64_t>(2, min_match_override_);
@@ -171,6 +186,14 @@ bool HybridDrafterAdapter::on_window_context(int64_t stream_id, const void* dev_
     return true;
 }
 
+void HybridDrafterAdapter::on_verified_tokens(int64_t stream_id, const int32_t* tokens,
+                                              int64_t n_tokens, int64_t pos0) {
+    ngram_.on_verified_tokens(stream_id, tokens, n_tokens, pos0);
+    if (neural_active_ && neural_) {
+        neural_->on_verified_tokens(stream_id, tokens, n_tokens, pos0);
+    }
+}
+
 void HybridDrafterAdapter::set_multi_mode(bool multi) {
     ngram_.set_multi_mode(multi);
     if (neural_active_ && neural_) neural_->set_multi_mode(multi);
@@ -188,6 +211,8 @@ void HybridDrafterAdapter::invalidate_stream(int64_t stream_id) {
         it->second.offer_tier = 0;
         it->second.ngram_ids.clear();
         it->second.ngram_probs.clear();
+        it->second.neural_prefix_len = 0;
+        it->second.chained_len = 0;
     }
     ngram_.invalidate_stream(stream_id);
     if (neural_active_ && neural_) neural_->invalidate_stream(stream_id);
@@ -199,6 +224,8 @@ void HybridDrafterAdapter::invalidate_all() {
         kv.second.offer_tier = 0;
         kv.second.ngram_ids.clear();
         kv.second.ngram_probs.clear();
+        kv.second.neural_prefix_len = 0;
+        kv.second.chained_len = 0;
     }
     ngram_.invalidate_all();
     if (neural_active_ && neural_) neural_->invalidate_all();
@@ -211,6 +238,8 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
     st.ngram_ids.clear();
     st.ngram_probs.clear();
     st.offer_tier = 0;
+    st.neural_prefix_len = 0;
+    st.chained_len = 0;
 
     if (!neural_active_ || !neural_) {
         if (!ngram_.draft_launch(stream_id, in, err)) return false;
@@ -292,6 +321,37 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
     return true;
 }
 
+int64_t HybridDrafterAdapter::maybe_chain_neural_tail(StreamState& st, int64_t stream_id,
+                                                      int32_t* ids, float* probs,
+                                                      int64_t got_neural, int64_t out_cap) {
+    const int64_t target_cap = std::min<int64_t>(std::min<int64_t>(out_cap, 8),
+                                                 max_draft_ > 0 ? max_draft_ : out_cap);
+    if (!chain_on_ || got_neural < 1 || target_cap <= 1) return std::min(got_neural, out_cap);
+    int64_t k_neural = 0;
+    double cum = 1.0;
+    const int64_t walk_lim = std::min(got_neural, target_cap);
+    for (int64_t j = 0; j < walk_lim; ++j) {
+        cum *= (probs ? (double) probs[j] : 1.0);
+        if (cum < chain_conf_) break;
+        ++k_neural;
+    }
+    if (k_neural < 1 || k_neural >= target_cap) return std::min(got_neural, out_cap);
+    int32_t ext_ids[8] = {};
+    const int64_t got_ext = ngram_.extend_tail(stream_id, ids, k_neural, target_cap - k_neural,
+                                               chain_min_match_, ext_ids);
+    if (got_ext < 1) return std::min(got_neural, out_cap);
+    for (int64_t m = 0; m < got_ext; ++m) {
+        ids[k_neural + m] = ext_ids[m];
+        if (probs != nullptr) {
+            probs[k_neural + m] = calib_on_ ? (float) accept_ewma_chain_ : 1.0f;
+        }
+    }
+    st.neural_prefix_len = k_neural;
+    st.chained_len = got_ext;
+    ++chain_rounds_;
+    return k_neural + got_ext;
+}
+
 int64_t HybridDrafterAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, float* out_probs,
                                            int64_t out_cap, std::string& err) {
     if (!open_) { err = "hybrid drafter: not open"; return -1; }
@@ -313,7 +373,7 @@ int64_t HybridDrafterAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, 
             ++ngram_rounds_;
             return count;
         }
-        const int64_t count = std::min<int64_t>(out_cap, got_neural);
+        const int64_t count = maybe_chain_neural_tail(st, stream_id, n_ids, n_probs, got_neural, out_cap);
         for (int64_t j = 0; j < count; ++j) {
             if (out_ids) out_ids[j] = n_ids[j];
             if (out_probs) out_probs[j] = n_probs[j];
@@ -333,7 +393,17 @@ int64_t HybridDrafterAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, 
         return count;
     }
     if (st.source == RoundSource::kNeural && neural_active_ && neural_) {
-        return neural_->draft_finish(stream_id, out_ids, out_probs, out_cap, err);
+        int32_t n_ids[8] = {};
+        float n_probs[8] = {};
+        const int64_t n_cap = std::min<int64_t>(out_cap, 8);
+        const int64_t got_neural = neural_->draft_finish(stream_id, n_ids, n_probs, n_cap, err);
+        if (got_neural < 0) return -1;
+        const int64_t count = maybe_chain_neural_tail(st, stream_id, n_ids, n_probs, got_neural, out_cap);
+        for (int64_t j = 0; j < count; ++j) {
+            if (out_ids) out_ids[j] = n_ids[j];
+            if (out_probs) out_probs[j] = n_probs[j];
+        }
+        return count;
     }
     return 0;
 }
@@ -346,11 +416,15 @@ void HybridDrafterAdapter::on_commit_rollback(int64_t stream_id, int64_t propose
     auto it = streams_.find(stream_id);
     const RoundSource src = (it != streams_.end()) ? it->second.source : RoundSource::kNone;
     const uint8_t offer_tier = (it != streams_.end()) ? it->second.offer_tier : 0;
+    const int64_t neural_prefix_len = (it != streams_.end()) ? it->second.neural_prefix_len : 0;
+    const int64_t chained_len = (it != streams_.end()) ? it->second.chained_len : 0;
     if (it != streams_.end()) {
         it->second.source = RoundSource::kNone;
         it->second.offer_tier = 0;
         it->second.ngram_ids.clear();
         it->second.ngram_probs.clear();
+        it->second.neural_prefix_len = 0;
+        it->second.chained_len = 0;
     }
     // v0.3.3 Stage A 3a-d: per-tier acceptance observation.  A round's n-gram drafts reached the
     // verifier only when the round ended on the n-gram source: Tier 1 keeps kNgram, Tier 2 keeps it
@@ -362,11 +436,29 @@ void HybridDrafterAdapter::on_commit_rollback(int64_t stream_id, int64_t propose
         else if (offer_tier == 2) accept_ewma_t2_ = acceptance_ewma_step(accept_ewma_t2_, proposed, accepted);
     }
 
-    if (src == RoundSource::kNeural && neural_active_ && neural_) {
-        neural_->on_commit_rollback(stream_id, proposed, accepted, committed_tokens, n_committed,
-                                    pos_first_emitted, ring);
-        ngram_.on_commit_rollback(stream_id, 0, 0, committed_tokens, n_committed,
-                                  pos_first_emitted, ring);
+    if ((src == RoundSource::kNeural || src == RoundSource::kConsensus) && neural_active_ && neural_) {
+        if (chained_len > 0 && neural_prefix_len > 0) {
+            const int64_t n_prop = std::min(proposed, neural_prefix_len);
+            const int64_t n_acc = std::min(accepted, n_prop);
+            const int64_t c_prop = std::max<int64_t>(0, proposed - neural_prefix_len);
+            const int64_t c_acc = (accepted > neural_prefix_len)
+                                      ? std::min(c_prop, accepted - neural_prefix_len)
+                                      : 0;
+            chain_proposed_ += c_prop;
+            chain_accepted_ += c_acc;
+            if (c_prop > 0 && accepted >= neural_prefix_len) {
+                accept_ewma_chain_ = acceptance_ewma_step(accept_ewma_chain_, c_prop, c_acc);
+            }
+            neural_->on_commit_rollback(stream_id, n_prop, n_acc, committed_tokens, n_committed,
+                                        pos_first_emitted, ring);
+            ngram_.on_commit_rollback(stream_id, 0, 0, committed_tokens, n_committed,
+                                      pos_first_emitted, ring);
+        } else {
+            neural_->on_commit_rollback(stream_id, proposed, accepted, committed_tokens, n_committed,
+                                        pos_first_emitted, ring);
+            ngram_.on_commit_rollback(stream_id, 0, 0, committed_tokens, n_committed,
+                                      pos_first_emitted, ring);
+        }
     } else {
         ngram_.on_commit_rollback(stream_id, proposed, accepted, committed_tokens, n_committed,
                                   pos_first_emitted, ring);
@@ -394,6 +486,11 @@ SpecCensus HybridDrafterAdapter::census() const {
         c.accepted = accepted_total_;
         c.hybrid_ngram_rounds = ngram_rounds_;
         c.hybrid_neural_rounds = 0;
+        c.hybrid_chain_rounds = chain_rounds_;
+        c.hybrid_chain_proposed = chain_proposed_;
+        c.hybrid_chain_accepted = chain_accepted_;
+        c.ngram_corpus_hits = gc.ngram_corpus_hits;
+        c.ngram_corpus_tokens = gc.ngram_corpus_tokens;
         return c;
     }
     const SpecCensus nc = neural_->census();
@@ -404,6 +501,11 @@ SpecCensus HybridDrafterAdapter::census() const {
     c.ms_draft = gc.ms_draft + nc.ms_draft;
     c.hybrid_ngram_rounds = ngram_rounds_;
     c.hybrid_neural_rounds = neural_rounds_;
+    c.hybrid_chain_rounds = chain_rounds_;
+    c.hybrid_chain_proposed = chain_proposed_;
+    c.hybrid_chain_accepted = chain_accepted_;
+    c.ngram_corpus_hits = gc.ngram_corpus_hits;
+    c.ngram_corpus_tokens = gc.ngram_corpus_tokens;
     return c;
 }
 
