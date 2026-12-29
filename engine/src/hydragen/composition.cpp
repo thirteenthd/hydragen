@@ -1063,7 +1063,7 @@ bool CompositionHook::set_lora_adapter(const ILoraAdapter* adapter, std::string&
     const int64_t rmax = std::max<int64_t>(1, adapter->max_rank());
     const int64_t id_elems = std::max<int64_t>(1, n_visits_) * (int64_t) MT_;
     const size_t id_bytes = (size_t) id_elems * sizeof(int32_t);
-    const size_t tmp_bytes = (size_t) MT_ * (size_t) rmax * sizeof(float);
+    const size_t tmp_bytes = 3 * (size_t) MT_ * (size_t) rmax * sizeof(float);
     const size_t moe_tmp_bytes = (size_t) MT_ * (size_t) std::max<int64_t>(1, topk_) * (size_t) rmax * sizeof(float);
     const size_t moe_out_bytes = (size_t) MT_ * (size_t) g.n_embd * sizeof(float);
     if (cudaHostAlloc((void**) &h_row_lora_, id_bytes, cudaHostAllocDefault) != cudaSuccess ||

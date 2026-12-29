@@ -13723,7 +13723,7 @@ static void test_m15_high_vram_and_fused_lora() {
                     cudaMalloc(&d_x, h_x.size() * sizeof(float));
                     cudaMalloc(&d_xf16, h_xf16.size() * sizeof(uint16_t));
                     cudaMalloc(&d_aid, h_aid.size() * sizeof(int32_t));
-                    cudaMalloc(&d_tmp, (size_t) T * r * sizeof(float));
+                    cudaMalloc(&d_tmp, (size_t) 3 * T * r * sizeof(float));
                     cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
                     cudaMemcpy(d_xf16, h_xf16.data(), h_xf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
                     cudaMemcpy(d_aid, h_aid.data(), h_aid.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -13764,7 +13764,7 @@ static void test_m15_high_vram_and_fused_lora() {
                                     max_d = std::max(max_d, std::fabs(vf - vr));
                                 }
                             }
-                            CHECK(max_d < 1e-4f, "f32 multi diff %.3e (bf16=%d r=%d T=%d M=%d)",
+                            CHECK(max_d == 0.0f, "f32 multi diff %.3e (bf16=%d r=%d T=%d M=%d)",
                                   max_d, (int) use_bf16, r, T, M);
                         }
                     }
@@ -13801,7 +13801,7 @@ static void test_m15_high_vram_and_fused_lora() {
                                 max_d = std::max(max_d, std::fabs(vf - vr));
                             }
                         }
-                        CHECK(max_d < 1e-4f, "f16in multi diff %.3e (bf16=%d r=%d T=%d)",
+                        CHECK(max_d == 0.0f, "f16in multi diff %.3e (bf16=%d r=%d T=%d)",
                               max_d, (int) use_bf16, r, T);
                     }
                     // Verify transposed/vectorized MoE LoRA: 0.000e+00 on base rows AND < 1e-4f vs CPU ref on active rows.
@@ -13923,7 +13923,7 @@ static void test_m15_high_vram_and_fused_lora() {
             float *d_mw = nullptr, *d_mp = nullptr, *d_mf = nullptr, *d_mtmp = nullptr;
             int32_t *d_aid = nullptr, *d_mids = nullptr;
             cudaMalloc(&d_x, h_x.size() * sizeof(float));
-            cudaMalloc(&d_tmp, (size_t) T * r * sizeof(float));
+            cudaMalloc(&d_tmp, (size_t) 3 * T * r * sizeof(float));
             cudaMalloc(&d_yp, (size_t) T * out_d * sizeof(float));
             cudaMalloc(&d_yf, (size_t) T * out_d * sizeof(float));
             cudaMalloc(&d_mw, h_mw.size() * sizeof(float));
