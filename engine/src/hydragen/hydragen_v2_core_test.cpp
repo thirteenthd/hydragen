@@ -16163,6 +16163,343 @@ static void test_m18_tap_recorder_and_trainer() {
     if (g_failures == f0) OK("M18: env helpers, HGTD v1 round-trip/recovery/eviction, quantizers/merge, and zero-recapture hot-reload verified");
 }
 
+static void test_m19a_runtime_autotuners() {
+    std::printf("[m19a runtime_autotuners]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    // Part (a): env resolution & backward-compatibility truth tables (hg_env.hpp).
+    {
+        ScopedEnv e_sp("HG_SPECPILOT", nullptr);
+        ScopedEnv e_pp("HG_PINGPONG_MIN_T", nullptr);
+        ScopedEnv e_dc("HG_DRAFT_CONF", nullptr);
+        ScopedEnv e_hc("HG_HYBRID_CHAIN_CONF", nullptr);
+        ScopedEnv e_rc("HG_RES_CADENCE", nullptr);
+        ScopedEnv e_re("HG_RES_EPOCH", nullptr);
+        ScopedEnv e_rs("HG_RES_SWAPS", nullptr);
+        ScopedEnv e_pt("HG_PREFIX_TOKENS", nullptr);
+        ScopedEnv e_sm("HG_QASPLIT_SMIN", nullptr);
+        ScopedEnv e_cd("HG_COALESCE_DEFER", nullptr);
+        ScopedEnv e_pa("HG_POOL_AUTO_TASKS", nullptr);
+
+        CHECK(!hg_specpilot_on(), "M19a(a) hg_specpilot_on default false");
+        CHECK(hg_pingpong_min_t() == 4, "M19a(a) hg_pingpong_min_t unset -> 4");
+        CHECK(!hg_specpilot_crossover_auto(false), "M19a(a) crossover_auto default false");
+        CHECK(hg_specpilot_crossover_auto(true), "M19a(a) crossover_auto cli_auto true");
+
+        setenv("HG_SPECPILOT", "auto", 1);
+        CHECK(hg_specpilot_on(), "M19a(a) hg_specpilot_on auto -> true");
+        CHECK(hg_specpilot_crossover_auto(false), "M19a(a) crossover_auto HG_SPECPILOT=auto");
+
+        setenv("HG_PINGPONG_MIN_T", "3", 1);
+        CHECK(hg_pingpong_min_t() == 3, "M19a(a) hg_pingpong_min_t explicit 3 -> 3");
+        CHECK(!hg_specpilot_crossover_auto(true),
+              "M19a(a) explicit HG_PINGPONG_MIN_T=3 overrides HG_SPECPILOT=auto and cli_auto");
+
+        setenv("HG_PINGPONG_MIN_T", "auto", 1);
+        unsetenv("HG_SPECPILOT");
+        CHECK(hg_pingpong_min_t() == 4, "M19a(a) hg_pingpong_min_t auto -> 4");
+        CHECK(hg_specpilot_crossover_auto(false), "M19a(a) crossover_auto HG_PINGPONG_MIN_T=auto");
+
+        CHECK(!hg_draft_conf_auto(false), "M19a(a) draft_conf_auto unset cli=false");
+        CHECK(hg_draft_conf_auto(true), "M19a(a) draft_conf_auto unset cli=true");
+        setenv("HG_DRAFT_CONF", "auto", 1);
+        CHECK(hg_draft_conf_auto(false), "M19a(a) draft_conf_auto=auto");
+        setenv("HG_DRAFT_CONF", "0.25", 1);
+        CHECK(!hg_draft_conf_auto(true), "M19a(a) draft_conf_auto explicit overrides cli");
+
+        CHECK(hg_hybrid_chain_conf_auto(), "M19a(a) hybrid_chain_conf_auto default true");
+        setenv("HG_HYBRID_CHAIN_CONF", "0.35", 1);
+        CHECK(!hg_hybrid_chain_conf_auto(), "M19a(a) hybrid_chain_conf_auto explicit false");
+        setenv("HG_HYBRID_CHAIN_CONF", "auto", 1);
+        CHECK(hg_hybrid_chain_conf_auto(), "M19a(a) hybrid_chain_conf_auto auto true");
+
+        CHECK(!hg_res_cadence_auto(false), "M19a(a) res_cadence_auto default false");
+        CHECK(hg_res_cadence_auto(true), "M19a(a) res_cadence_auto cli=true");
+        setenv("HG_RES_CADENCE", "0", 1);
+        CHECK(!hg_res_cadence_auto(true), "M19a(a) HG_RES_CADENCE=0 overrides cli=true");
+        unsetenv("HG_RES_CADENCE");
+        setenv("HG_RES_EPOCH", "auto", 1);
+        CHECK(hg_res_cadence_auto(false), "M19a(a) HG_RES_EPOCH=auto enables cadence");
+        unsetenv("HG_RES_EPOCH");
+        setenv("HG_RES_SWAPS", "auto", 1);
+        CHECK(hg_res_cadence_auto(false), "M19a(a) HG_RES_SWAPS=auto enables cadence");
+        unsetenv("HG_RES_SWAPS");
+
+        CHECK(!hg_prefix_tokens_auto(false), "M19a(a) prefix_tokens_auto default false");
+        CHECK(hg_prefix_tokens_auto(true), "M19a(a) prefix_tokens_auto cli=true");
+        setenv("HG_PREFIX_TOKENS", "auto", 1);
+        CHECK(hg_prefix_tokens_auto(false), "M19a(a) prefix_tokens_auto=auto");
+        setenv("HG_PREFIX_TOKENS", "32768", 1);
+        CHECK(!hg_prefix_tokens_auto(true), "M19a(a) prefix_tokens_auto explicit overrides cli");
+
+        CHECK(!hg_qasplit_smin_auto(), "M19a(a) qasplit_smin_auto default false");
+        setenv("HG_QASPLIT_SMIN", "auto", 1);
+        CHECK(hg_qasplit_smin_auto(), "M19a(a) qasplit_smin_auto=auto");
+
+        CHECK(!hg_coalesce_defer_auto(), "M19a(a) coalesce_defer_auto default false");
+        setenv("HG_COALESCE_DEFER", "auto", 1);
+        CHECK(hg_coalesce_defer_auto(), "M19a(a) coalesce_defer_auto=auto");
+
+        CHECK(hg_pool_auto_tasks_min_rows() == 128, "M19a(a) pool_auto_tasks unset -> 128");
+        setenv("HG_POOL_AUTO_TASKS", "0", 1);
+        CHECK(hg_pool_auto_tasks_min_rows() == 0, "M19a(a) pool_auto_tasks=0 -> 0");
+        setenv("HG_POOL_AUTO_TASKS", "off", 1);
+        CHECK(hg_pool_auto_tasks_min_rows() == 0, "M19a(a) pool_auto_tasks=off -> 0");
+        setenv("HG_POOL_AUTO_TASKS", "256", 1);
+        CHECK(hg_pool_auto_tasks_min_rows() == 256, "M19a(a) pool_auto_tasks=256 -> 256");
+        setenv("HG_POOL_AUTO_TASKS", "4", 1);
+        CHECK(hg_pool_auto_tasks_min_rows() == 16, "M19a(a) pool_auto_tasks=4 clamped to 16");
+    }
+
+    // Part (b): Controller 1 (SpecPilotCrossoverController).
+    {
+        hydragen::SpecPilotCrossoverController xover;
+        xover.configure(true, 4, false, 4);
+        CHECK(!xover.should_use_pingpong(1), "M19a(b) C=1 always SpecPilot");
+        CHECK(xover.should_use_pingpong(5), "M19a(b) C=5 always pingpong for 4-ring neural");
+        CHECK(!xover.should_use_pingpong(2), "M19a(b) C=2 starts SpecPilot");
+
+        xover.note_solo_w1(20.0);
+        CHECK(std::fabs(xover.pp_ms_per_row_ewma() - 12.4) < 1e-6,
+              "M19a(b) solo seed pp_ms_per_row_ewma=12.4 (got %.4f)", xover.pp_ms_per_row_ewma());
+
+        for (int w = 0; w < 15; ++w) {
+            xover.note_specpilot_multi(2, 0.1, 35.0);
+            const bool flipped = xover.evaluate(2, 35.0);
+            CHECK(!flipped, "M19a(b) dwell guard prevents flip at window %d", w + 1);
+        }
+        CHECK(xover.flips() == 0, "M19a(b) flips==0 before 16th window");
+
+        xover.note_specpilot_multi(2, 0.1, 35.0);
+        const bool flipped_pp = xover.evaluate(2, 35.0);
+        CHECK(flipped_pp, "M19a(b) flips to pingpong on 16th window");
+        CHECK(xover.should_use_pingpong(2), "M19a(b) C=2 now pingpong");
+        CHECK(xover.effective_min_t() == 2, "M19a(b) effective_min_t==2");
+        CHECK(xover.flips() == 1, "M19a(b) flips==1");
+
+        for (int w = 0; w < 15; ++w) {
+            xover.note_specpilot_multi(2, 2.5, 35.0);
+            CHECK(!xover.evaluate(2, 35.0), "M19a(b) dwell guard before return flip %d", w + 1);
+        }
+        xover.note_specpilot_multi(2, 2.5, 35.0);
+        const bool flipped_sp = xover.evaluate(2, 35.0);
+        CHECK(flipped_sp, "M19a(b) flips back to SpecPilot on high acceptance");
+        CHECK(!xover.should_use_pingpong(2), "M19a(b) C=2 back on SpecPilot");
+        CHECK(xover.flips() == 2, "M19a(b) flips==2");
+
+        // 6% hysteresis deadband: rate_pp == 1.03 * rate_sp must never flip.
+        hydragen::SpecPilotCrossoverController deadband;
+        deadband.configure(true, 4, false, 4);
+        deadband.note_solo_w1(20.0);
+        const double w_est = 2.0 * (1.0 + deadband.sp_multi_acc_ewma()) * deadband.pp_ms_per_row_ewma() * 1.03;
+        for (int w = 0; w < 20; ++w) {
+            CHECK(!deadband.evaluate(2, w_est), "M19a(b) 6%% deadband holds at window %d", w + 1);
+        }
+        CHECK(deadband.flips() == 0, "M19a(b) deadband flips==0");
+
+        // Token-only max_c=6 allows C=5..6 control while C=7 returns true.
+        hydragen::SpecPilotCrossoverController tok;
+        tok.configure(true, 6, false, 7);
+        CHECK(!tok.should_use_pingpong(5), "M19a(b) token-only C=5 controllable");
+        CHECK(!tok.should_use_pingpong(6), "M19a(b) token-only C=6 controllable");
+        CHECK(tok.should_use_pingpong(7), "M19a(b) token-only C=7 always pingpong");
+    }
+
+    // Part (c): Controller 2 (DraftConfAutotuner + HybridDrafterAdapter::set_draft_conf).
+    {
+        hydragen::DraftConfAutotuner tuner;
+        tuner.configure(true, 0.25f);
+        const double b7_prior = tuner.bin_rate(7);
+        const double b1_prior = tuner.bin_rate(1);
+        const float probs_cb[4] = {0.9f, 0.2f, 0.9f, 0.9f};
+        tuner.note_verify(probs_cb, 4, 1);
+        CHECK(tuner.bin_rate(7) > b7_prior,
+              "M19a(c) cascade-free: bin 7 must rise on j=0 hit (before=%.4f after=%.4f)",
+              b7_prior, tuner.bin_rate(7));
+        CHECK(tuner.bin_rate(1) < b1_prior,
+              "M19a(c) cascade-free: bin 1 must fall on j=1 miss (before=%.4f after=%.4f)",
+              b1_prior, tuner.bin_rate(1));
+
+        // Drive 32 verify windows: low bins (0..3) reject, high bins (5..7) accept.
+        hydragen::DraftConfAutotuner up;
+        up.configure(true, 0.25f);
+        const float low_seq[4][4] = {
+            {0.06f, 0.18f, 0.31f, 0.44f},
+            {0.18f, 0.31f, 0.44f, 0.06f},
+            {0.31f, 0.44f, 0.06f, 0.18f},
+            {0.44f, 0.06f, 0.18f, 0.31f},
+        };
+        const float hi_seq[3] = {0.68f, 0.81f, 0.93f};
+        for (int i = 0; i < 16; ++i) {
+            up.note_verify(low_seq[i % 4], 4, 0);
+            up.maybe_recalibrate(20.0, 28.0);
+            up.note_verify(hi_seq, 3, 3);
+            up.maybe_recalibrate(20.0, 28.0);
+        }
+        CHECK(up.verify_windows() == 32, "M19a(c) up verify_windows==32 (got %lld)",
+              (long long) up.verify_windows());
+        CHECK(up.recalibrations() == 2, "M19a(c) up recalibrations==2 (got %lld)",
+              (long long) up.recalibrations());
+        CHECK(up.current_conf() > 0.25f && up.current_conf() <= 0.60f,
+              "M19a(c) up current_conf moves upward in (0.25, 0.60] (got %.4f)",
+              (double) up.current_conf());
+
+        // Drive 48 verify windows: all bins (including bin 1) accept at ~90%, w1=20, w2=24 (p_req=0.20).
+        hydragen::DraftConfAutotuner dn;
+        dn.configure(true, 0.35f);
+        const float all_ok[4] = {0.18f, 0.31f, 0.55f, 0.80f};
+        for (int w = 0; w < 48; ++w) {
+            const int acc = ((w % 10) == 9) ? 0 : 4;
+            dn.note_verify(all_ok, 4, acc);
+            dn.maybe_recalibrate(20.0, 24.0);
+        }
+        CHECK(dn.recalibrations() == 3, "M19a(c) dn recalibrations==3 (got %lld)",
+              (long long) dn.recalibrations());
+        CHECK(dn.current_conf() >= 0.08f && dn.current_conf() < 0.25f,
+              "M19a(c) dn current_conf moves downward in [0.08, 0.25) (got %.4f)",
+              (double) dn.current_conf());
+
+        hydragen::StaticKSpecScheduler sk(5, 0.25f);
+        sk.set_min_conf(-0.5f);
+        CHECK(sk.min_conf() == 0.0f, "M19a(c) StaticK clamps low min_conf");
+        sk.set_min_conf(1.5f);
+        CHECK(sk.min_conf() == 1.0f, "M19a(c) StaticK clamps high min_conf");
+        sk.set_min_conf(0.33f);
+        CHECK(std::fabs(sk.min_conf() - 0.33f) < 1e-6f, "M19a(c) StaticK sets min_conf");
+
+        hydragen::SpecPilotScheduler sp(8, 0.25f);
+        sp.set_min_conf(-0.5f);
+        CHECK(sp.min_conf() == 0.0f, "M19a(c) SpecPilot clamps low min_conf");
+        sp.set_min_conf(1.5f);
+        CHECK(sp.min_conf() == 1.0f, "M19a(c) SpecPilot clamps high min_conf");
+        sp.set_min_conf(0.42f);
+        CHECK(std::fabs(sp.min_conf() - 0.42f) < 1e-6f, "M19a(c) SpecPilot sets min_conf");
+
+        hydragen::HybridDrafterAdapter hyb;
+        hyb.set_draft_conf(0.37f);
+        CHECK(std::fabs(hyb.draft_conf() - 0.37f) < 1e-6f, "M19a(c) HybridDrafterAdapter::set_draft_conf");
+    }
+
+    // Part (d): Controller 3 (ResidencyService phase-change cadence).
+    {
+        hydragen::ResidencyService svc;
+        hydragen::ResidencyService::Config cfg;
+        cfg.enabled = true;
+        cfg.auto_cadence = true;
+        cfg.epoch_windows = 32;
+        cfg.max_swaps_per_epoch = 384;
+        svc.open(cfg, 4, 16);
+
+        // Epoch 1 & 2: cold burst.
+        svc.note_window_hit_stats(600, 1000, false);
+        svc.update_auto_cadence_epoch();
+        svc.note_window_hit_stats(600, 1000, false);
+        svc.update_auto_cadence_epoch();
+        CHECK(svc.stats().effective_epoch_windows == 12, "M19a(d) epoch 2 burst windows==12");
+        CHECK(svc.stats().effective_max_swaps == 768, "M19a(d) epoch 2 burst swaps==768");
+        CHECK(svc.stats().cadence_bursts == 2, "M19a(d) epoch 2 cadence_bursts==2");
+
+        // Epoch 3: Normal; Epoch 4: Quiet.
+        svc.note_window_hit_stats(600, 1000, false);
+        svc.update_auto_cadence_epoch();
+        CHECK(svc.stats().effective_epoch_windows == 32, "M19a(d) epoch 3 normal windows==32");
+        CHECK(svc.stats().effective_max_swaps == 384, "M19a(d) epoch 3 normal swaps==384");
+
+        svc.note_window_hit_stats(600, 1000, false);
+        svc.update_auto_cadence_epoch();
+        CHECK(svc.stats().effective_epoch_windows == 64, "M19a(d) epoch 4 quiet windows==64");
+        CHECK(svc.stats().effective_max_swaps == 192, "M19a(d) epoch 4 quiet swaps==192");
+        CHECK(svc.stats().cadence_quiets >= 1, "M19a(d) epoch 4 cadence_quiets>=1");
+
+        // Epoch 5: phase shift drop triggers immediate Burst.
+        svc.note_window_hit_stats(400, 1000, false);
+        svc.update_auto_cadence_epoch();
+        CHECK(svc.stats().effective_epoch_windows == 12, "M19a(d) epoch 5 shift burst windows==12");
+        CHECK(svc.stats().effective_max_swaps == 768, "M19a(d) epoch 5 shift burst swaps==768");
+        CHECK(svc.stats().cadence_bursts == 3, "M19a(d) epoch 5 cadence_bursts==3");
+
+        // Epoch 6: external PCIe busy forces Quiet even with low hit rate.
+        const int64_t q_before = svc.stats().cadence_quiets;
+        svc.note_window_hit_stats(300, 1000, true);
+        svc.update_auto_cadence_epoch();
+        CHECK(svc.stats().effective_epoch_windows == 64, "M19a(d) epoch 6 ext_pcie_busy windows==64");
+        CHECK(svc.stats().effective_max_swaps == 192, "M19a(d) epoch 6 ext_pcie_busy swaps==192");
+        CHECK(svc.stats().cadence_quiets == q_before + 1, "M19a(d) epoch 6 cadence_quiets incremented");
+        CHECK(svc.stats().cadence_bursts == 3, "M19a(d) epoch 6 must NOT burst under ext_pcie_busy");
+    }
+
+    // Part (e): Controllers 4 & 5 (prefix tokens, qasplit smin, coalesce defer).
+    {
+        const int64_t kv_bpt = 1024;
+        const int64_t expand = v2_compute_auto_prefix_tokens(512LL * 1024 * 1024, kv_bpt, 2, 100, 100, 2048, 512);
+        CHECK(expand >= 65536 && expand <= 131072 && (expand % 64) == 0,
+              "M19a(e) prefix expand in [65536,131072] 64-aligned (got %lld)", (long long) expand);
+
+        const int64_t shrink_c = v2_compute_auto_prefix_tokens(40LL * 1024 * 1024, kv_bpt, 4, 100, 100, 2048, 512);
+        CHECK(shrink_c >= 16384 && shrink_c <= 49152 && (shrink_c % 64) == 0,
+              "M19a(e) prefix shrink(active_c=4) in [16384,49152] 64-aligned (got %lld)", (long long) shrink_c);
+
+        const int64_t shrink_tier = v2_compute_auto_prefix_tokens(40LL * 1024 * 1024, kv_bpt, 2, 80, 100, 2048, 512);
+        CHECK(shrink_tier >= 16384 && shrink_tier <= 49152 && (shrink_tier % 64) == 0,
+              "M19a(e) prefix shrink(live<alloc) in [16384,49152] 64-aligned (got %lld)", (long long) shrink_tier);
+
+        const int64_t shrink_vram = v2_compute_auto_prefix_tokens(40LL * 1024 * 1024, kv_bpt, 2, 100, 100, 600, 512);
+        CHECK(shrink_vram >= 16384 && shrink_vram <= 49152 && (shrink_vram % 64) == 0,
+              "M19a(e) prefix shrink(low vram) in [16384,49152] 64-aligned (got %lld)", (long long) shrink_vram);
+
+        const int64_t hold = v2_compute_auto_prefix_tokens(128LL * 1024 * 1024, kv_bpt, 3, 100, 100, 800, 512);
+        CHECK(hold == 65536, "M19a(e) prefix mid-band holds 65536 (got %lld)", (long long) hold);
+
+        CHECK(std::fabs(v2_compute_auto_qasplit_smin(10.0) - 0.12) < 1e-6, "M19a(e) smin(10)==0.12");
+        CHECK(std::fabs(v2_compute_auto_qasplit_smin(20.0) - 0.12) < 1e-6, "M19a(e) smin(20)==0.12");
+        CHECK(std::fabs(v2_compute_auto_qasplit_smin(30.0) - 0.285) < 1e-6, "M19a(e) smin(30)~=0.285");
+        CHECK(std::fabs(v2_compute_auto_qasplit_smin(40.0) - 0.45) < 1e-6, "M19a(e) smin(40)==0.45");
+        CHECK(std::fabs(v2_compute_auto_qasplit_smin(80.0) - 0.45) < 1e-6, "M19a(e) smin(80)==0.45");
+
+        CHECK(v2_compute_auto_coalesce_defer_ms(150.0) == 0, "M19a(e) defer(150)==0");
+        CHECK(v2_compute_auto_coalesce_defer_ms(120.0) == 4, "M19a(e) defer(120)==4");
+        const int64_t d75 = v2_compute_auto_coalesce_defer_ms(75.0);
+        CHECK(d75 >= 12 && d75 <= 13, "M19a(e) defer(75) in [12,13] (got %lld)", (long long) d75);
+        CHECK(v2_compute_auto_coalesce_defer_ms(30.0) == 25, "M19a(e) defer(30)==25");
+        CHECK(v2_compute_auto_coalesce_defer_ms(5.0) == 25, "M19a(e) defer(5)==25");
+    }
+
+    // Part (f): Controller 6 (ExpertPool auto task scaling).
+    {
+        strata::kernels::cpu::ExpertPool pool(4, false, true);
+        CHECK(pool.auto_task_min_rows() == 0, "M19a(f) default auto_task_min_rows==0");
+        CHECK(pool.compute_phase_tasks_for_test(64) == 15, "M19a(f) default phase_tasks(64)==15");
+
+        pool.set_auto_task_min_rows(128);
+        CHECK(pool.auto_task_min_rows() == 128, "M19a(f) auto_task_min_rows==128");
+        CHECK(pool.compute_phase_tasks_for_test(64) == 1, "M19a(f) scaled(64)==1");
+        CHECK(pool.compute_phase_tasks_for_test(128) == 1, "M19a(f) scaled(128)==1");
+        CHECK(pool.compute_phase_tasks_for_test(256) == 2, "M19a(f) scaled(256)==2");
+        CHECK(pool.compute_phase_tasks_for_test(1024) == 8, "M19a(f) scaled(1024)==8");
+        CHECK(pool.compute_phase_tasks_for_test(4096) == 15, "M19a(f) scaled(4096)==15 capped");
+
+        pool.set_auto_task_min_rows(0);
+        CHECK(pool.compute_phase_tasks_for_test(64) == 15, "M19a(f) restored(64)==15");
+    }
+
+    if (g_failures == f0) OK("M19a: all 6 zero-recapture runtime auto-tuners and env truth tables verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -16242,6 +16579,7 @@ int unit_tests() {
     test_m17a_warmup_and_rerank();             // v0.4.0 M17-1: env truth tables, expert-usage.bin IO, sliced warmup, two-timescale rerank
     test_m17b_pcie_and_tuneup();               // v0.4.0 M17-2: auto PCIe share precedence, closed-loop gating, synthetic GPU parity
     test_m18_tap_recorder_and_trainer();       // v0.4.0 M18: HGTD v1 recorder, quantizers/merge, zero-recapture reload_weights
+    test_m19a_runtime_autotuners();            // v0.4.0 M19-1: 6 closed-loop runtime auto-tuners & env truth tables
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
