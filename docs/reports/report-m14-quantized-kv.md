@@ -325,7 +325,8 @@ does the commit message this lane files under. The repo has no hygiene script to
   **was not compiled or executed**: the ledger tables, the group law (group 64 for INT8 and K8V4, 128 for Q4_0,
   whole-group K+V / K / K+V, zero components under the group threshold), the refusals, and Lane 2b's format-seed block
   (4984-5005, `OK(…)` at 5004) are pins the Phase 2 build will actually run.
-- No GPU receipt for any split posture: no append correctness check against an FP16 reference, no `qsa_decode_attn` /
+- No GPU receipt for any split posture: no append correctness check against an FP16 reference (none existed at Phase
+  1; one exists now and has not been run - see Stage 2.3), no `qsa_decode_attn` /
   `qsa_prompt_attn` split-mode run, no graph capture of the split append, no tokens/second or VRAM measurement, no
   byte-identity diff of an INT8 boot against `7d875cf0`. Every claim about what a split page costs is static analysis
   read from the tree's formulas.
@@ -392,7 +393,9 @@ section keep the numbers as they were measured at their own HEAD.
   same graph keys, same outputs, and the same `Hash64PageKeys` / prefix-cache root seeds the boot produced before the
   format term existed — which is the gate the "default path stays byte-identical" rule actually wants, and the receipt
   the `fseed == 0ull` short-circuit is owed.
-- Split-posture append correctness against an FP16 reference at the certified geometries, then a same-day tokens/second
+- Split-posture append correctness against an FP16 reference at the certified geometries. The harness for it now
+  exists (`[m14 kv_split_planes]`, Stage 2.3); what remains is the run on the 12 GB card under
+  `HG_M14_SPLIT_SELFTEST=1` and re-pinning this report with the numbers that run prints. Then a same-day tokens/second
   and VRAM comparison against an INT8 run of this build for both certified shapes (Flash-Next and 3.6-35B-A3B) using
   the ledger above as the prediction.
 - Greedy-equivalence certification of the combination the deleted gate refused: greedy (temperature 0, one stream, no
@@ -501,7 +504,183 @@ identical 20,480-token context never read a parked page back and the foreign-for
 `engine/src/hydragen/state_io_service.cpp:1727-1746` was never reached. The cross-format isolation claim still rests
 on the offline `v0.3.6 stateio_budgets_and_eviction` unit test, not on this run.
 
-**Not certified by this pass**: split append against an FP16 reference (no such check exists in the tree -
-`kv_q4.cu` has no self-test entry and the nearest pattern is the `kv_append_step` self-test at `qsa.cu:771`);
-full-vocabulary KL; the 35B shape; greedy byte-equivalence of a drafter over a 4-bit page (measured not equivalent on
-prompt 2 under both `k8v4` and `q4`).
+**Not certified by this pass**: split append against an FP16 reference (at `1e003a75` no such check existed in the
+tree - `kv_q4.cu` had no self-test entry and the nearest pattern was the `kv_append_step` self-test at `qsa.cu:771`;
+one now exists, armed and compile-verified, and no run has graded it - see Stage 2.3); full-vocabulary KL; the 35B
+shape; greedy byte-equivalence of a drafter over a 4-bit page (measured not equivalent on prompt 2 under both `k8v4`
+and `q4`).
+
+## Stage 2.3 - the split append graded against a tie-free FP16 block (armed and compiled, not yet run)
+
+This closes the one item the M14 report names against itself: the split-plane append writers had no correctness check
+against an FP16 reference, at Phase 1 (above, "Not run") or on the 12 GB card (Stage 2.2, "Not certified by this
+pass"). The check now exists. The code is three increments off `7138044e` and reaches `938b31dc`: 599 added lines and
+no deletions, 194 in `engine/src/kernels/cuda/kv_q4.cu` and 405 in `engine/src/hydragen/hydragen_v2_core_test.cpp`.
+**Nothing in this section is measured.** No kernel was launched to write it, so it contains no `max |err|`, no
+`mean |err|`, no tokens/second and no VRAM figure: every number below is either a constant of the format or a
+consequence of the block's own arithmetic, and the sentence "measured" is reserved for the run that has not happened.
+
+### The four self-test arms
+
+Each arm lives in the TU that owns the arithmetic, next to the writer it launches, and each launches exactly one
+shipped wrapper over a block the test built and uploaded.
+
+| Arm (`kv_q4.cu:503-508`) | Writer it launches | Exported entry | What the unit legs grade |
+| --- | --- | --- | --- |
+| `kSelfTestK8V4` | `kv_append_k8v4_split_steps` | `kv_split_selftest_k8v4` (`:631`) | the K8V4 int8 K plane and the K8V4 nibble V plane |
+| `kSelfTestQ8` | `kv_append_q8_steps` (`kv_q8.cu:193`) | `kv_split_selftest_q8` (`:640`) | an INT8 page's int8 K plane and int8 V plane |
+| `kSelfTestQ4Split` | `kv_append_q4_split_steps` | `kv_split_selftest_q4` (`:649`) | the K4V4 nibble K plane and nibble V plane |
+| `kSelfTestQ4Packed` | `kv_append_q4_steps` | `kv_split_selftest_q4_packed` (`:658`) | the same cells in the interleaved `block_q4_0` layout, against the split nibble planes |
+
+The runner (`kv_q4.cu:519`) uploads the caller's source block, page table and step array, launches the wrapper, copies
+the planes back into caller-owned buffers and frees the device memory, returning the `cudaError` code. It quantizes,
+dequantizes and compares nothing: what is graded is the launched kernel's arithmetic against the source the caller
+handed in, so the reference is the block and never a host mirror of the quantizer. The `host` and `stage` pools stay
+null, so what is graded is the VRAM plane a permuted page table routes to - the layout the posture ships. Every device
+buffer carries 64 guard bytes and is painted with a sentinel before the launch. The geometry is 8 logical blocks, page
+size 64, 512 steps (step `i` writes cell `i`, so every row of every plane of every block is written), `kv_heads` and
+`head_dim` from `qsa_real_shapes()`, and the table `table[b] = (b * 3 + 5) % 8`, checked in-test to be a permutation.
+
+The runner is `[m14 kv_split_planes]` in `hydragen_v2_core_test.cpp:5036-5413`, registered at `:13444` next to
+`test_m14_quantized_kv()`. The arms are declared in that TU at `:115-132` rather than in `kv_q4.hpp`, which is shared
+with the shipped append path. The two byte-identity legs at the end of the section read the interleaved layout through
+`kv_q4_block_bytes()` (`kv_q4.cu:668`) and `kv_q4_packed_row_bytes(head_dim)` (`:672`) - answers from the TU that
+writes the layout, so a layout change fails a pin instead of silently moving an offset.
+
+**Provenance**: the two K4V4 arms and the split-versus-interleaved comparison arrived in this worktree as uncommitted
+lines from a second session that was writing the same two files (its dispatch `ctx_c7ea810f2160` is abandoned while
+its terminal was still live). They were read as foreign input, adopted, compiled, corrected in three places - what
+`q4_store` actually strides by, a comment that claimed a gather launch it does not perform, and the rotation contract
+of the K4V4 leg - and committed together at `938b31dc`.
+
+### The reference block, and why it has no ties
+
+Every value is `a * w`, built from integers only (`hydragen_v2_core_test.cpp:5084-5096`). Per 64-value group `g64 =
+(step * kv_heads + h) * (head_dim / 64) + j / 64`: the unit is `w = 2^((g64 % 10) - 13)`, so `w` ranges over
+`2^-13 .. 2^-4` and is constant across the group. Per 32-value Q4_0 half, with `k = j % 32`: `a = +1016` (= `8 *
+127`) at `k == 0`, and `a = (-1)^k * (16k + 3 + 8 * (g64 % 3))` otherwise, so `19 <= |a| <= 515`. The V block is the
+K block negated. Six properties of that law are pinned on the CPU before any device buffer exists (`:5123-5166`):
+
+| Pin | What it buys |
+| --- | --- |
+| every value is exact in fp16 (`:5132`) | the source the kernel reads is the source the test wrote, bit for bit; no fp32-to-fp16 conversion sits between them |
+| every 32-value half has one maximum, at `+1016w` for K and `-1016w` for V, and no two equal magnitudes (`:5137-5151`) | `q4_group`'s tie rule can never be reached, so the writer and the CPU parity mirror are forced to the same `d` (see the tie-rule disclosure below) |
+| every `a` is 0 or 3 modulo 8, never 4 (`:5133`) | `x / s = a / 8` is never a `rint` midpoint, so the int8 rounding is never a tie |
+| `a >= -889` (`:5134`) | every value lies inside the code grid `(q - 8) * d` = `[-889w, +1016w]`, so the Q4_0 clamp never engages (it would start at `x / d > 7.5`) |
+| every value shares its 64-value group's unit (`:5135`) | the group maximum is `1016w` for the INT8 granule and each Q4_0 half holds its own `+1016w`, so both postures see the same maximum in their own granule |
+| `8w` and `-127w` are exact fp16 (`:5152-5155`) | the stored scales carry no rounding term in this block, which is what lets the legs assert the clean half-step bounds |
+
+### The bounds, derived from the format
+
+The bounds are asserted per element as strict inequalities and printed with the worst ratio, so the run reports how much
+margin a format actually has rather than whether a guessed tolerance happened to cover it. Each one is half a step of
+the scale the page stores, and it is the format's own encode path that makes that the right statement.
+
+**int8 plane** (an INT8 page's K and V planes, a K8V4 page's K plane): one fp16 scale per 64 values.
+`kv_append_q8_kernel` takes `amax` over the group, stores `sbits = fp16(amax / 127)`, and then quantizes against the
+stored value read back - `sf = f32_from_f16(sbits)`, `q = __float2int_rn(x / sf)`, clamped to +127 / -127
+(`kv_q8.cu:54-61`). Encoding and decoding share one step, so nothing is lost between them and the error is the rounding
+of `x / sf` to an integer, strictly less than half a step because `x / sf` is never a midpoint in this block:
+
+    |x - q * sf| < sf / 2     (asserted per element, hydragen_v2_core_test.cpp:5215-5216, in units of the stored scale)
+
+The block's group maximum is `1016w = 8 * 127 * w`, so `sf = 8w` exactly (pinned at `:5154`), `x / sf = a / 8`, and the
+maximum lands on the largest code the format has, `1016 / 8 = 127`, so the clamp never engages. Every `a` is 0 or 3
+modulo 8, so each element sits 0 or `3 / 8` of a step from a code and never on a `.5` midpoint.
+
+**nibble plane** (a K4V4 page's K and V planes, a K8V4 page's V plane): one fp16 scale per 32 values. `q4_group`
+computes `d = mval / -8` in fp32, picks the codes with `q = rz(x * (1 / d) + 8.5)` clamped to 0..15, and returns
+`f16(d)` (`kv_q4.cu:85-92`) - the codes are chosen against the unrounded `d` while the page stores the rounded one, so
+the general bound carries a second term: the rounding of `x / d`, plus the stored scale's own distance from `d`, at most
+`2^-11 * |d|`, paid at `|q - 8| <= 8` codes of its size:
+
+    |x - (q - 8) * d_stored|  <=  |d| / 2 + 8 * 2^-11 * |d|  =  0.50390625 * |d|
+
+This block's `d` is `-127w`, exact in fp16 (pinned at `:5155`), so the second term is zero and the leg asserts the
+clean half step:
+
+    |x - (q - 8) * d| < |d| / 2     (asserted per element, hydragen_v2_core_test.cpp:5254-5255)
+
+with the same midpoint argument as above: `x / d = -a / 127`, 127 is odd and every `|a|` is 3 modulo 8, so the closest
+any element comes to a rounding midpoint is `3 / 254` of a step - four orders of magnitude above the fp32 error of the
+`x * (1 / d)` product, which is at most `8 * 2^-24` - and `rz(t + 8.5)` is therefore the nearest integer to `t` at
+every element of this block.
+
+### What the block's arithmetic predicts (static analysis, not a measurement)
+
+These follow from the block law alone and are stated here so the 12 GB leg has something to be checked against. They
+are not receipts; the receipts are the numbers that leg prints.
+
+**int8 plane** (`sf = 8w`): every non-maximum coefficient is 3 modulo 8, so `a / 8` sits exactly `3 / 8` of a code step
+from a code, and the group maximum is a code itself (zero error). Predicted worst error `3sf / 8 = 3w`, which is 0.7500
+of the asserted `sf / 2`.
+
+**nibble plane** (`d = -127w`): the worst distance of `a / 127` to an integer over this block's coefficients is
+`62 / 127`, reached at `a = -443`. Predicted worst error `62 * |d| / 127 = 62w = 0.488189 * |d|`, which is 0.9764 of
+the asserted `|d| / 2` - 1.5w of headroom at the worst element - and 0.9688 of the general form `0.50390625 * |d|`.
+
+The nibble margin is thin by construction, not by accident: the scale is fixed by the half's maximum, `|d| = amax / 8`,
+so every other value lies within eight steps of the top of a 16-code grid, and a value whose ratio to that maximum
+carries a 127 denominator cannot avoid landing near the middle of a step somewhere. That is why the leg asserts
+`err < |d| / 2` per element and prints the ratio, instead of asserting an aggregate or a fitted epsilon.
+
+### What the section grades, in order
+
+Blocks (d) to (h) of `test_m14_kv_split_planes`, all on one source block, one page table and one step array:
+
+| Block | Legs |
+| --- | --- |
+| (d) `:5337-5345` | K8V4 K plane (int8) and K8V4 V plane (nibble) from `kv_append_k8v4_split_steps` |
+| (e) `:5347-5361` | INT8 K plane and INT8 V plane from `kv_append_q8_steps`, into separate buffers so the cross-layout clauses below still have an untouched K8V4 plane to read |
+| (f) `:5362-5380` | K4V4 K plane and V plane (both nibble) from `kv_append_q4_split_steps`. The shipped posture hands this writer ROTATED K and V (`kv_q4.hpp`'s rotation contract), so the leg grades the writer in the basis it is handed; H is orthonormal and its own inverse, so the per-element plane bound holds in the rotated basis and rotating the decoded planes back preserves the error norm |
+| (g) `:5382-5402` | the same cells through the non-split `kv_append_q4_steps`: the stored scales, the code bytes and the decoded values of the interleaved `block_q4_0` blocks must match the split nibble plane's, with the worst decode gap asserted to be exactly 0 |
+| (h) `:5404-5411` | the two byte-identity claims the split page's byte counts are priced on, measured on one block: a K8V4 page's K plane is an INT8 page's K plane, and a K8V4 page's V plane is a K4V4 page's V plane |
+
+Each graded leg prints cells graded, `max |err|`, `mean |err|`, the worst `|err| / bound`, and the bound's range across
+the groups it touched (`:5232`, `:5271`); the comparison legs print the cell count and the worst gap (`:5333`). The
+section closes with `sync_check("m14 kv_split_planes")` at `:5412`, and the arms' guard bytes are what turn a stride or
+row-offset mistake into a reported overrun instead of a wrong number.
+
+### The tie rule the block sidesteps
+
+Two quantizers in the tree resolve an `|x|` tie differently, and a reference block with ties would grade them as
+disagreeing:
+
+- `q4_group` (`kv_q4.cu:77-93`) resolves a tie to the **larger value**: `if (a > amax || (a == amax && v > mval))` at
+  `:83`. That is deliberate - a plain `a > amax` would leave lanes with opposite signs holding different maxima and one
+  32-value block with two scales.
+- the CPU parity mirror `quantize_block_q4_0_host` (`kv_q4_parity.cpp:65-74`) resolves a tie to whichever maximum it
+  reaches **first**: `if (amax < std::fabs(v))` at `:70` keeps the incumbent.
+
+The block is tie-free, so both rules land on the same `d` here. The legs do not compare against the mirror's answer at
+all: they compare the stored scale bits against the block's own expected bits (`8w` at `:5212`, the half's maximum over
+-8 at `:5249`), so a change to either tie rule cannot move this section either way.
+
+### How it is gated, and what it does not claim
+
+The device legs are opt-in behind `HG_M14_SPLIT_SELFTEST=1` (`hydragen_v2_core_test.cpp:5170-5176`, via
+`hydragen::hg_env_bool`): an ordinary `--unit` run grades the reference block, its tie-freeness and the bound
+derivations on the CPU, prints `device legs not run (HG_M14_SPLIT_SELFTEST=1 arms them on the card being measured)`
+and launches nothing. That keeps the `[m14 quantized_kv]` section's "Pure CPU / zero-GPU" header true of that section -
+`[m14 kv_split_planes]` is a GPU section and is deliberately not folded into that claim.
+
+Compile evidence only, on both files: `ninja -C build-m14l2b-win-rel strata_kernels hydragen_v2_core_test` rebuilt
+`kv_q4.cu` with nvcc and linked `hydragen_v2_core_test.exe` at each increment. The only warnings on `kv_q4.cu` are the
+8 `warning C4211` lines from `cudafe1.stub.c`, which the pristine `7138044e` version of the same file produces under
+the same flags, and none lands on an added line.
+
+### Claims this section retires, and what still is not run
+
+Two statements in this report were true when they were written and are now stale, and are amended in place rather than
+deleted: the Phase 1 "Not run" bullet (328-332, which said no append correctness check against an FP16 reference
+existed) and Stage 2.2's "Not certified by this pass" line (507-511), which said the same of the 12 GB pass. The
+"Left for Phase 2" bullet at 396-400 is likewise now a run and a re-pin, not a missing check. What is still not run,
+after this section:
+
+- the device legs themselves, and therefore every `max |err|` and `mean |err|` they print. They need the 12 GB card and
+  `HG_M14_SPLIT_SELFTEST=1`; when that leg runs it should print all six graded legs (three int8, three nibble), the two
+  cross-layout comparisons and the two byte-identity comparisons, and this report should be re-pinned with its numbers
+  in place of the predictions above.
+- the attention side: no `qsa_decode_attn` / `qsa_prompt_attn` split-mode run, no graph capture of the split append, no
+  full-vocabulary KL.
+- the INT8 byte-identity boot against `7d875cf0`, and the drafter greedy-equivalence receipts, both still open.
