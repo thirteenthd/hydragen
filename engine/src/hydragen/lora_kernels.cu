@@ -1,6 +1,7 @@
 // engine/src/hydragen/lora_kernels.cu - v0.3.0 M12-B pure CUDA kernels for multi-LoRA dense projections
 // and post-routing GPU MoE LoRA.  Zero cuBLAS, zero host sync, zero wait/spin nodes (100% CUDA-graph safe).
 #include "hydragen/lora_adapter.hpp"
+#include "hydragen/hg_env.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -61,16 +62,174 @@ __device__ __forceinline__ float block_reduce_sum_128(float v) {
     return out;
 }
 
-__device__ __forceinline__ float block_reduce_sum_256(float v) {
-    __shared__ float smem[8];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    v = warp_reduce_sum(v);
-    if (lane == 0) smem[warp] = v;
+constexpr int kMaxMultiTargets = 3;
+constexpr int kFusedOut4PerCta = 512;  // 256 threads * 2 float4s = 2048 floats/CTA
+
+struct FusedTargetPack {
+    float* y[kMaxMultiTargets];
+    int out4[kMaxMultiTargets];
+    int target_off[kMaxMultiTargets];
+    int cta_base[kMaxMultiTargets + 1];
+    int n_targets;
+};
+
+inline bool fused_ab_enabled() {
+    return hg_env_bool("HG_LORA_FUSED", true);
+}
+
+inline bool can_use_fused_ab(const void* x_ptr, int x_align_mask,
+                             const LoraDenseTarget* targets, int n_targets,
+                             int n_rows, int in_dim, int max_rank,
+                             bool allow_fused, FusedTargetPack& pack) {
+    if (!allow_fused || !fused_ab_enabled()) return false;
+    if (targets == nullptr || n_targets < 1 || n_targets > kMaxMultiTargets) return false;
+    if (n_rows < 1 || n_rows > 16) return false;
+    if (max_rank < 1 || max_rank > 64) return false;
+    if (in_dim < 4 || in_dim > 4096 || (in_dim & 3) != 0) return false;
+    if (x_ptr == nullptr || ((uintptr_t) x_ptr & (uintptr_t) x_align_mask) != 0u) return false;
+
+    pack.n_targets = n_targets;
+    pack.cta_base[0] = 0;
+    for (int m = 0; m < n_targets; ++m) {
+        const LoraDenseTarget& t = targets[m];
+        if (t.y == nullptr || t.out_dim < 4 || (t.out_dim & 3) != 0 || ((uintptr_t) t.y & 15u) != 0u) {
+            return false;
+        }
+        const int o4 = t.out_dim >> 2;
+        const int blocks = (o4 + kFusedOut4PerCta - 1) / kFusedOut4PerCta;
+        pack.y[m] = t.y;
+        pack.out4[m] = o4;
+        pack.target_off[m] = t.target_off;
+        pack.cta_base[m + 1] = pack.cta_base[m] + blocks;
+    }
+    return pack.cta_base[n_targets] > 0;
+}
+
+// Single-launch fused A+B kernel for 1..3 dense LoRA targets sharing the exact same input x[row, :].
+// Eliminates global `tmp` writes/reads completely and is 100% CUDA-graph node-parameter capturable.
+template <bool kF16In>
+__global__ void k_lora_fused_ab(const void* __restrict__ x,
+                                const LoraMatrixDesc* __restrict__ descs,
+                                const int32_t* __restrict__ row_lora,
+                                int n_rows, int in_dim,
+                                int stride_adapter_descs,
+                                FusedTargetPack pack) {
+    const int bx = (int) blockIdx.x;
+    const int row = (int) blockIdx.y;
+    if (row >= n_rows) return;
+    const int32_t aid = row_lora[row];
+    if (aid <= 0) return;
+
+    int m = 0;
+    while (m < pack.n_targets && bx >= pack.cta_base[m + 1]) {
+        ++m;
+    }
+    if (m >= pack.n_targets) return;
+    const int tile = bx - pack.cta_base[m];
+
+    const LoraMatrixDesc desc = descs[(int64_t) aid * stride_adapter_descs + pack.target_off[m]];
+    const int rank = desc.rank;
+    if (rank <= 0 || rank > 64 || desc.A == nullptr || desc.B == nullptr) return;
+
+    __shared__ __align__(16) float s_x[4096];
+    __shared__ float s_tmp[64];
+
+    const int in4 = in_dim >> 2;
+    float4* sx4 = reinterpret_cast<float4*>(s_x);
+    if (kF16In) {
+        const __half* xr = reinterpret_cast<const __half*>(x) + (int64_t) row * in_dim;
+        for (int i4 = (int) threadIdx.x; i4 < in4; i4 += 256) {
+            sx4[i4] = load_w16_vec4(xr, i4, 0);
+        }
+    } else {
+        const float4* xr4 = reinterpret_cast<const float4*>(
+            static_cast<const float*>(x) + (int64_t) row * in_dim);
+        for (int i4 = (int) threadIdx.x; i4 < in4; i4 += 256) {
+            sx4[i4] = xr4[i4];
+        }
+    }
     __syncthreads();
-    float out = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) out = warp_reduce_sum(out);
-    return out;
+
+    // Phase A: 8 warps in parallel reduce r = w, w+8, ... directly into s_tmp[r].
+    const int w = (int) threadIdx.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int is_bf16 = desc.is_bf16;
+    const bool a_aligned = (((uintptr_t) desc.A & 7u) == 0u);
+    if (a_aligned) {
+        for (int r = w; r < rank; r += 8) {
+            const int64_t a4_off = (int64_t) r * in4;
+            float sum = 0.0f;
+            for (int i4 = lane; i4 < in4; i4 += 32) {
+                const float4 xv = sx4[i4];
+                const float4 wv = load_w16_vec4(desc.A, a4_off + i4, is_bf16);
+                sum = fmaf(xv.x, wv.x, sum);
+                sum = fmaf(xv.y, wv.y, sum);
+                sum = fmaf(xv.z, wv.z, sum);
+                sum = fmaf(xv.w, wv.w, sum);
+            }
+            sum = warp_reduce_sum(sum);
+            if (lane == 0) s_tmp[r] = sum;
+        }
+    } else {
+        for (int r = w; r < rank; r += 8) {
+            const int64_t a_off = (int64_t) r * in_dim;
+            float sum = 0.0f;
+            for (int i = lane; i < in_dim; i += 32) {
+                sum = fmaf(s_x[i], load_w16(desc.A, a_off + i, is_bf16), sum);
+            }
+            sum = warp_reduce_sum(sum);
+            if (lane == 0) s_tmp[r] = sum;
+        }
+    }
+    __syncthreads();
+
+    // Phase B: coalesced B_T [rank, out_dim], 2 float4s per thread (512 float4s = 2048 floats/CTA).
+    const int out4 = pack.out4[m];
+    const int out_dim = out4 << 2;
+    float* y_row = pack.y[m] + (int64_t) row * out_dim;
+    const float sc = desc.scale;
+    const bool b_aligned = (((uintptr_t) desc.B & 7u) == 0u);
+    if (b_aligned) {
+        float4* y4 = reinterpret_cast<float4*>(y_row);
+        for (int iter = 0; iter < 2; ++iter) {
+            const int o4 = tile * kFusedOut4PerCta + (int) threadIdx.x + iter * 256;
+            if (o4 >= out4) continue;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int r = 0; r < rank; ++r) {
+                const float tv = s_tmp[r];
+                const float4 wv = load_w16_vec4(desc.B, (int64_t) r * out4 + o4, is_bf16);
+                a0 = fmaf(wv.x, tv, a0);
+                a1 = fmaf(wv.y, tv, a1);
+                a2 = fmaf(wv.z, tv, a2);
+                a3 = fmaf(wv.w, tv, a3);
+            }
+            float4 cur = y4[o4];
+            cur.x = fmaf(sc, a0, cur.x);
+            cur.y = fmaf(sc, a1, cur.y);
+            cur.z = fmaf(sc, a2, cur.z);
+            cur.w = fmaf(sc, a3, cur.w);
+            y4[o4] = cur;
+        }
+    } else {
+        for (int iter = 0; iter < 2; ++iter) {
+            const int o4 = tile * kFusedOut4PerCta + (int) threadIdx.x + iter * 256;
+            if (o4 >= out4) continue;
+            const int base_o = o4 << 2;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int r = 0; r < rank; ++r) {
+                const float tv = s_tmp[r];
+                const int64_t b_row = (int64_t) r * out_dim + base_o;
+                a0 = fmaf(load_w16(desc.B, b_row + 0, is_bf16), tv, a0);
+                a1 = fmaf(load_w16(desc.B, b_row + 1, is_bf16), tv, a1);
+                a2 = fmaf(load_w16(desc.B, b_row + 2, is_bf16), tv, a2);
+                a3 = fmaf(load_w16(desc.B, b_row + 3, is_bf16), tv, a3);
+            }
+            y_row[base_o + 0] = fmaf(sc, a0, y_row[base_o + 0]);
+            y_row[base_o + 1] = fmaf(sc, a1, y_row[base_o + 1]);
+            y_row[base_o + 2] = fmaf(sc, a2, y_row[base_o + 2]);
+            y_row[base_o + 3] = fmaf(sc, a3, y_row[base_o + 3]);
+        }
+    }
 }
 
 // Kernel 1 (F32 input): tmp[row * max_rank + r] = dot(x[row, :], A[aid][r, :])
@@ -282,18 +441,110 @@ __global__ void k_lora_moe_a_f32(const float* __restrict__ x,
         return;
     }
     const float* xr = x + (int64_t) row * N;
-    const int64_t a_off = ((int64_t) e * desc.rank + r) * N;
     float sum = 0.0f;
-    for (int i = (int) threadIdx.x; i < N; i += (int) blockDim.x) {
-        sum += xr[i] * load_w16(desc.A_all, a_off + i, desc.is_bf16);
+    if ((N & 3) == 0 && ((uintptr_t) xr & 15u) == 0u && ((uintptr_t) desc.A_all & 7u) == 0u) {
+        const int n4 = N >> 2;
+        const float4* xr4 = reinterpret_cast<const float4*>(xr);
+        const int64_t a4_off = ((int64_t) e * desc.rank + r) * n4;
+        for (int i4 = (int) threadIdx.x; i4 < n4; i4 += 128) {
+            const float4 xv = xr4[i4];
+            const float4 wv = load_w16_vec4(desc.A_all, a4_off + i4, desc.is_bf16);
+            sum = fmaf(xv.x, wv.x, sum);
+            sum = fmaf(xv.y, wv.y, sum);
+            sum = fmaf(xv.z, wv.z, sum);
+            sum = fmaf(xv.w, wv.w, sum);
+        }
+    } else {
+        const int64_t a_off = ((int64_t) e * desc.rank + r) * N;
+        for (int i = (int) threadIdx.x; i < N; i += 128) {
+            sum = fmaf(xr[i], load_w16(desc.A_all, a_off + i, desc.is_bf16), sum);
+        }
     }
-    sum = block_reduce_sum_256(sum);
+    sum = block_reduce_sum_128(sum);
     if (threadIdx.x == 0) {
         moe_tmp[(int64_t) idx * max_rank + r] = sum;
     }
 }
 
-// MoE Kernel 2: out[row, o] = (acc ? out[row, o] : 0) + sum_k w[row, k] * scale * dot(B_all[e, o, :], moe_tmp[row, k, :])
+// MoE Kernel 2 (vec4 coalesced fast path): B_all is stored transposed as B_T_all [n_expert, rank, N].
+__global__ void k_lora_moe_b_vec4_f32(const int32_t* __restrict__ ids,
+                                      const float* __restrict__ w,
+                                      float* __restrict__ out_buf,
+                                      const float* __restrict__ moe_tmp,
+                                      const LoraMoeDesc* __restrict__ descs,
+                                      const int32_t* __restrict__ row_lora,
+                                      int n_rows, int N, int K, int max_rank,
+                                      int stride_adapter_moe, int phys,
+                                      int accumulate) {
+    const int n4 = N >> 2;
+    const int o4 = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    const int row = (int) blockIdx.y;
+    if (row >= n_rows || o4 >= n4) return;
+    float4* out4 = reinterpret_cast<float4*>(out_buf + (int64_t) row * N);
+    const int32_t aid = row_lora[row];
+    if (aid <= 0) {
+        if (!accumulate) out4[o4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    const LoraMoeDesc desc = descs[(int64_t) aid * stride_adapter_moe + phys];
+    const int rank = desc.rank;
+    if (rank <= 0 || desc.B_all == nullptr) {
+        if (!accumulate) out4[o4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    const int is_bf16 = desc.is_bf16;
+    const bool b_aligned = (((uintptr_t) desc.B_all & 7u) == 0u);
+    for (int k = 0; k < K; ++k) {
+        const int idx = row * K + k;
+        const int32_t e = ids[idx];
+        if (e < 0 || e >= desc.n_expert) continue;
+        const float wk = w[idx];
+        const float* tr = moe_tmp + (int64_t) idx * max_rank;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        if (b_aligned) {
+            const int64_t e_base = (int64_t) e * rank;
+            for (int r = 0; r < rank; ++r) {
+                const float tv = tr[r];
+                const float4 wv = load_w16_vec4(desc.B_all, (e_base + r) * n4 + o4, is_bf16);
+                a0 = fmaf(wv.x, tv, a0);
+                a1 = fmaf(wv.y, tv, a1);
+                a2 = fmaf(wv.z, tv, a2);
+                a3 = fmaf(wv.w, tv, a3);
+            }
+        } else {
+            const int64_t e_base = (int64_t) e * rank;
+            const int base_o = o4 << 2;
+            for (int r = 0; r < rank; ++r) {
+                const float tv = tr[r];
+                const int64_t b_row = (e_base + r) * N + base_o;
+                a0 = fmaf(load_w16(desc.B_all, b_row + 0, is_bf16), tv, a0);
+                a1 = fmaf(load_w16(desc.B_all, b_row + 1, is_bf16), tv, a1);
+                a2 = fmaf(load_w16(desc.B_all, b_row + 2, is_bf16), tv, a2);
+                a3 = fmaf(load_w16(desc.B_all, b_row + 3, is_bf16), tv, a3);
+            }
+        }
+        t0 = fmaf(wk, a0, t0);
+        t1 = fmaf(wk, a1, t1);
+        t2 = fmaf(wk, a2, t2);
+        t3 = fmaf(wk, a3, t3);
+    }
+    const float sc = desc.scale;
+    if (accumulate) {
+        float4 cur = out4[o4];
+        cur.x = fmaf(sc, t0, cur.x);
+        cur.y = fmaf(sc, t1, cur.y);
+        cur.z = fmaf(sc, t2, cur.z);
+        cur.w = fmaf(sc, t3, cur.w);
+        out4[o4] = cur;
+    } else {
+        out4[o4] = make_float4(sc * t0, sc * t1, sc * t2, sc * t3);
+    }
+}
+
+// MoE Kernel 2 (scalar coalesced fallback for non-multiple-of-4 or unaligned N):
+// B_all is stored transposed as B_T_all [n_expert, rank, N].
 __global__ void k_lora_moe_b_f32(const int32_t* __restrict__ ids,
                                  const float* __restrict__ w,
                                  float* __restrict__ out_buf,
@@ -325,10 +576,10 @@ __global__ void k_lora_moe_b_f32(const int32_t* __restrict__ ids,
         if (e < 0 || e >= desc.n_expert) continue;
         const float wk = w[idx];
         const float* tr = moe_tmp + (int64_t) idx * max_rank;
-        const int64_t b_off = ((int64_t) e * N + o) * rank;
+        const int64_t e_base = (int64_t) e * rank;
         float acc = 0.0f;
         for (int r = 0; r < rank; ++r) {
-            acc += load_w16(desc.B_all, b_off + r, desc.is_bf16) * tr[r];
+            acc = fmaf(load_w16(desc.B_all, (e_base + r) * N + o, desc.is_bf16), tr[r], acc);
         }
         tot += wk * acc;
     }
@@ -378,9 +629,20 @@ __global__ void k_sigmoid_scale_rows_scalar(float* __restrict__ out, const float
 bool dense_add_f32(const float* x, float* y, float* tmp,
                    const LoraMatrixDesc* descs, const int32_t* row_lora,
                    int n_rows, int in_dim, int out_dim, int max_rank,
-                   int stride_adapter_descs, int target_off, void* stream) {
+                   int stride_adapter_descs, int target_off, void* stream,
+                   bool allow_fused) {
     if (n_rows <= 0 || max_rank <= 0 || in_dim <= 0 || out_dim <= 0) return true;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (allow_fused) {
+        const LoraDenseTarget tgt{y, out_dim, target_off};
+        FusedTargetPack pack{};
+        if (can_use_fused_ab(x, 15, &tgt, 1, n_rows, in_dim, max_rank, true, pack)) {
+            const dim3 grid((unsigned) pack.cta_base[1], (unsigned) n_rows, 1);
+            k_lora_fused_ab<false><<<grid, 256, 0, s>>>(
+                x, descs, row_lora, n_rows, in_dim, stride_adapter_descs, pack);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
     constexpr int kChunk = 32768;
     const bool b_vec4 = ((out_dim & 3) == 0 && ((uintptr_t) y & 15u) == 0);
     for (int r0 = 0; r0 < n_rows; r0 += kChunk) {
@@ -408,9 +670,20 @@ bool dense_add_f32(const float* x, float* y, float* tmp,
 bool dense_add_f16in(const uint16_t* x_f16, float* y, float* tmp,
                      const LoraMatrixDesc* descs, const int32_t* row_lora,
                      int n_rows, int in_dim, int out_dim, int max_rank,
-                     int stride_adapter_descs, int target_off, void* stream) {
+                     int stride_adapter_descs, int target_off, void* stream,
+                     bool allow_fused) {
     if (n_rows <= 0 || max_rank <= 0 || in_dim <= 0 || out_dim <= 0) return true;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (allow_fused) {
+        const LoraDenseTarget tgt{y, out_dim, target_off};
+        FusedTargetPack pack{};
+        if (can_use_fused_ab(x_f16, 7, &tgt, 1, n_rows, in_dim, max_rank, true, pack)) {
+            const dim3 grid((unsigned) pack.cta_base[1], (unsigned) n_rows, 1);
+            k_lora_fused_ab<true><<<grid, 256, 0, s>>>(
+                x_f16, descs, row_lora, n_rows, in_dim, stride_adapter_descs, pack);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
     constexpr int kChunk = 32768;
     const bool b_vec4 = ((out_dim & 3) == 0 && ((uintptr_t) y & 15u) == 0);
     for (int r0 = 0; r0 < n_rows; r0 += kChunk) {
@@ -435,6 +708,58 @@ bool dense_add_f16in(const uint16_t* x_f16, float* y, float* tmp,
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool dense_multi_add_f32(const float* x, float* tmp,
+                         const LoraMatrixDesc* descs, const int32_t* row_lora,
+                         int n_rows, int in_dim, int max_rank,
+                         int stride_adapter_descs,
+                         const LoraDenseTarget* targets, int n_targets,
+                         void* stream, bool allow_fused) {
+    if (n_rows <= 0 || n_targets <= 0 || max_rank <= 0 || in_dim <= 0) return true;
+    if (targets == nullptr) return false;
+    FusedTargetPack pack{};
+    if (can_use_fused_ab(x, 15, targets, n_targets, n_rows, in_dim, max_rank, allow_fused, pack)) {
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const dim3 grid((unsigned) pack.cta_base[pack.n_targets], (unsigned) n_rows, 1);
+        k_lora_fused_ab<false><<<grid, 256, 0, s>>>(
+            x, descs, row_lora, n_rows, in_dim, stride_adapter_descs, pack);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    for (int m = 0; m < n_targets; ++m) {
+        if (!dense_add_f32(x, targets[m].y, tmp, descs, row_lora, n_rows, in_dim,
+                           targets[m].out_dim, max_rank, stride_adapter_descs,
+                           targets[m].target_off, stream, false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool dense_multi_add_f16in(const uint16_t* x_f16, float* tmp,
+                           const LoraMatrixDesc* descs, const int32_t* row_lora,
+                           int n_rows, int in_dim, int max_rank,
+                           int stride_adapter_descs,
+                           const LoraDenseTarget* targets, int n_targets,
+                           void* stream, bool allow_fused) {
+    if (n_rows <= 0 || n_targets <= 0 || max_rank <= 0 || in_dim <= 0) return true;
+    if (targets == nullptr) return false;
+    FusedTargetPack pack{};
+    if (can_use_fused_ab(x_f16, 7, targets, n_targets, n_rows, in_dim, max_rank, allow_fused, pack)) {
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const dim3 grid((unsigned) pack.cta_base[pack.n_targets], (unsigned) n_rows, 1);
+        k_lora_fused_ab<true><<<grid, 256, 0, s>>>(
+            x_f16, descs, row_lora, n_rows, in_dim, stride_adapter_descs, pack);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    for (int m = 0; m < n_targets; ++m) {
+        if (!dense_add_f16in(x_f16, targets[m].y, tmp, descs, row_lora, n_rows, in_dim,
+                             targets[m].out_dim, max_rank, stride_adapter_descs,
+                             targets[m].target_off, stream, false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool moe_post_route_f32(const float* x, const int32_t* ids, const float* w,
                         float* out_buf, float* moe_tmp,
                         const LoraMoeDesc* descs, const int32_t* row_lora,
@@ -444,19 +769,30 @@ bool moe_post_route_f32(const float* x, const int32_t* ids, const float* w,
     if (n_rows <= 0 || max_rank <= 0 || N <= 0 || K <= 0) return true;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     constexpr int kChunk = 32768;
+    const bool b_vec4 = ((N & 3) == 0 && ((uintptr_t) out_buf & 15u) == 0u);
     for (int r0 = 0; r0 < n_rows; r0 += kChunk) {
         const int nr = (n_rows - r0 < kChunk) ? (n_rows - r0) : kChunk;
         const dim3 grid_a((unsigned) (nr * K), (unsigned) max_rank, 1);
-        k_lora_moe_a_f32<<<grid_a, 256, 0, s>>>(
+        k_lora_moe_a_f32<<<grid_a, 128, 0, s>>>(
             x + (int64_t) r0 * N, ids + (int64_t) r0 * K,
             moe_tmp + (int64_t) r0 * K * max_rank,
             descs, row_lora + r0, nr, N, K, max_rank, stride_adapter_moe, phys);
-        const dim3 grid_b((unsigned) ((N + 255) / 256), (unsigned) nr, 1);
-        k_lora_moe_b_f32<<<grid_b, 256, 0, s>>>(
-            ids + (int64_t) r0 * K, w + (int64_t) r0 * K,
-            out_buf + (int64_t) r0 * N, moe_tmp + (int64_t) r0 * K * max_rank,
-            descs, row_lora + r0, nr, N, K, max_rank, stride_adapter_moe, phys,
-            accumulate_into_out ? 1 : 0);
+        if (b_vec4) {
+            const int n4 = N >> 2;
+            const dim3 grid_b((unsigned) ((n4 + 63) / 64), (unsigned) nr, 1);
+            k_lora_moe_b_vec4_f32<<<grid_b, 64, 0, s>>>(
+                ids + (int64_t) r0 * K, w + (int64_t) r0 * K,
+                out_buf + (int64_t) r0 * N, moe_tmp + (int64_t) r0 * K * max_rank,
+                descs, row_lora + r0, nr, N, K, max_rank, stride_adapter_moe, phys,
+                accumulate_into_out ? 1 : 0);
+        } else {
+            const dim3 grid_b((unsigned) ((N + 255) / 256), (unsigned) nr, 1);
+            k_lora_moe_b_f32<<<grid_b, 256, 0, s>>>(
+                ids + (int64_t) r0 * K, w + (int64_t) r0 * K,
+                out_buf + (int64_t) r0 * N, moe_tmp + (int64_t) r0 * K * max_rank,
+                descs, row_lora + r0, nr, N, K, max_rank, stride_adapter_moe, phys,
+                accumulate_into_out ? 1 : 0);
+        }
     }
     return cudaGetLastError() == cudaSuccess;
 }

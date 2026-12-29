@@ -282,7 +282,19 @@ bool GpuLoraAdapter::add_moe_exps(int32_t adapter_id, int64_t phys, int64_t n_ex
     const size_t nB = (size_t) n_expert * (size_t) n_embd * (size_t) rank;
     std::vector<uint16_t> hA(nA), hB(nB);
     for (size_t i = 0; i < nA; ++i) hA[i] = store_bf16 ? f32_to_bf16_bits(A_f32[i]) : f32_to_f16_bits(A_f32[i]);
-    for (size_t i = 0; i < nB; ++i) hB[i] = store_bf16 ? f32_to_bf16_bits(B_f32[i]) : f32_to_f16_bits(B_f32[i]);
+    // M15-B: transpose each expert B [n_embd, rank] -> B_T [rank, n_embd] on host at load time so
+    // k_lora_moe_b_vec4_f32 reads B_T_all with coalesced 128-byte warp transactions.
+    for (int64_t e = 0; e < n_expert; ++e) {
+        const size_t e_src_base = (size_t) e * (size_t) n_embd * (size_t) rank;
+        const size_t e_dst_base = (size_t) e * (size_t) rank * (size_t) n_embd;
+        for (int32_t r = 0; r < rank; ++r) {
+            const size_t dst_row = e_dst_base + (size_t) r * (size_t) n_embd;
+            for (int64_t o = 0; o < n_embd; ++o) {
+                const float v = B_f32[e_src_base + (size_t) o * (size_t) rank + (size_t) r];
+                hB[dst_row + (size_t) o] = store_bf16 ? f32_to_bf16_bits(v) : f32_to_f16_bits(v);
+            }
+        }
+    }
 
     void* dA = nullptr;
     void* dB = nullptr;

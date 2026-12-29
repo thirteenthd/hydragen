@@ -51,7 +51,9 @@ struct LoraMatrixDesc {
 
 /// Device-resident descriptor for post-routing GPU MoE LoRA at one physical layer:
 ///   out[t] += sum_k w[t,k] * scale * ((x[t] @ A[e]^T) @ B[e]^T),  e = ids[t,k]
-/// A_all is [n_expert, rank, N] row-major, B_all is [n_expert, N, rank] row-major.
+/// A_all is [n_expert, rank, N] row-major, B_all is stored transposed as B_T_all [n_expert, rank, N]
+/// row-major (BF16 when is_bf16 != 0, else FP16) so k_lora_moe_b_vec4_f32 reads B_T_all with
+/// coalesced 128-byte warp transactions.
 struct LoraMoeDesc {
     const void* A_all = nullptr;
     const void* B_all = nullptr;
@@ -197,15 +199,43 @@ private:
 /// `stream` is a `cudaStream_t` passed as `void*` so this header stays CUDA-header-free.
 namespace lora_k {
 
+struct LoraDenseTarget {
+    float* y = nullptr;
+    int out_dim = 0;
+    int target_off = 0;
+};
+
 bool dense_add_f32(const float* x, float* y, float* tmp,
                    const LoraMatrixDesc* descs, const int32_t* row_lora,
                    int n_rows, int in_dim, int out_dim, int max_rank,
-                   int stride_adapter_descs, int target_off, void* stream);
+                   int stride_adapter_descs, int target_off, void* stream,
+                   bool allow_fused = true);
 
 bool dense_add_f16in(const uint16_t* x_f16, float* y, float* tmp,
                      const LoraMatrixDesc* descs, const int32_t* row_lora,
                      int n_rows, int in_dim, int out_dim, int max_rank,
-                     int stride_adapter_descs, int target_off, void* stream);
+                     int stride_adapter_descs, int target_off, void* stream,
+                     bool allow_fused = true);
+
+/// Apply 1..3 dense LoRA targets that share the EXACT same input `x` [n_rows, in_dim]
+/// (e.g. QSA/GQA {K, V, Q}, GDN {QKV, Gate}, or SharedExpert {ShGate, ShUp}).
+/// When `fused_ab` is enabled and eligible (`n_rows <= 16`, `max_rank <= 64`, `in_dim <= 4096`,
+/// `(in_dim & 3) == 0`, and every target has `(out_dim & 3) == 0` with 16B-aligned `y`), executes
+/// ALL `n_targets` in ONE single CUDA kernel launch with ZERO global `tmp` writes/reads.
+/// Otherwise falls back cleanly to per-target `dense_add_f32` / `dense_add_f16in` using `tmp`.
+bool dense_multi_add_f32(const float* x, float* tmp,
+                         const LoraMatrixDesc* descs, const int32_t* row_lora,
+                         int n_rows, int in_dim, int max_rank,
+                         int stride_adapter_descs,
+                         const LoraDenseTarget* targets, int n_targets,
+                         void* stream, bool allow_fused = true);
+
+bool dense_multi_add_f16in(const uint16_t* x_f16, float* tmp,
+                           const LoraMatrixDesc* descs, const int32_t* row_lora,
+                           int n_rows, int in_dim, int max_rank,
+                           int stride_adapter_descs,
+                           const LoraDenseTarget* targets, int n_targets,
+                           void* stream, bool allow_fused = true);
 
 bool moe_post_route_f32(const float* x, const int32_t* ids, const float* w,
                         float* out_buf, float* moe_tmp,
