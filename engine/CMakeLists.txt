@@ -606,6 +606,19 @@ strata_gpu_engine()
 include(cmake/hydragen_v2.cmake)
 hydragen_v2_engine()
 
+if(STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/hydragen_train_drafter.cpp")
+  add_executable(hydragen_train_drafter src/hydragen/hydragen_train_drafter.cpp)
+  target_include_directories(hydragen_train_drafter PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hydragen_train_drafter PRIVATE hydragen_v2_core strata_artifact ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+  strata_utf8_manifest(hydragen_train_drafter)
+  if(UNIX AND NOT APPLE)
+    set_target_properties(hydragen_train_drafter PROPERTIES
+      BUILD_RPATH "$ORIGIN;$ORIGIN/lib"
+      INSTALL_RPATH "$ORIGIN;$ORIGIN/lib")
+    target_link_options(hydragen_train_drafter PRIVATE -Wl,--enable-new-dtags)
+  endif()
+endif()
+
 strata_cpu_kernels()
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----

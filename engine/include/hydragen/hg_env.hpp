@@ -332,4 +332,33 @@ inline double hg_pcie_auto_max_frac() {
     return std::max(0.05, std::min(0.85, v));
 }
 
+// ------------------------------------------------------------------ v0.4.0 M18-A (tap flight recorder & watch mode)
+inline std::string hg_tap_capture_dir() { return hg_env_str("HG_TAP_CAPTURE", ""); }
+
+inline int64_t hg_tap_capture_budget_bytes() {
+    const int64_t mib = std::max<int64_t>(
+        8, std::min<int64_t>(64LL << 10, static_cast<int64_t>(hg_env_i64("HG_TAP_CAPTURE_BUDGET_MIB", 512))));
+    return mib << 20;
+}
+
+inline int64_t hg_tap_capture_shard_bytes() {
+    const int64_t mib = std::max<int64_t>(
+        1, std::min<int64_t>(1024, static_cast<int64_t>(hg_env_i64("HG_TAP_CAPTURE_SHARD_MIB", 32))));
+    return mib << 20;
+}
+
+inline int hg_tap_capture_stride(int active_c) {
+    const char* raw = hg_env("HG_TAP_CAPTURE_STRIDE");
+    if (raw && *raw) {
+        const std::string v = hg_env_detail::to_lower_ascii(raw);
+        if (v != "auto") {
+            const long long s = std::atoll(raw);
+            if (s >= 1) return static_cast<int>(std::min<long long>(s, 1024));
+        }
+    }
+    return (active_c <= 3) ? 1 : std::max(2, active_c / 2);
+}
+
+inline bool hg_watch_draft_model_on() { return hg_env_bool("HG_WATCH_DRAFT_MODEL", false); }
+
 }  // namespace hydragen
