@@ -167,3 +167,88 @@ Every warning entry carries `id`, `severity`, `summary`, and a non-empty `remedi
 also lists `clear` and `skipped` probe ids. All five conditions are graded offline by
 `engine/serve/test_v034_configure_env_doctor.py`, which injects the probe list and every host
 read, so the tests need no GPU, no root, and no `nvidia-smi`.
+
+---
+
+## 7. `v0.4.0` Structural Profiles & Two-Track Tuneup (`M19-2`)
+
+`tuneup.sh` (Linux) and `tuneup.ps1` (Windows) enforce a strict two-track separation between
+unprivileged engine tuning and privileged OS remediation:
+
+- **Track 1 — Unprivileged Engine Structural Profile (`[1/2/3/S]`):** Updates `hydragen.json`
+  via `engine/tools/configure.py --config <path> --profile <level>` with no root/UAC elevation.
+  Three canonical profiles are supported (with short aliases `precision` and `speed`):
+  - `high-precision`: conservative precision posture (e.g. `k8v8`/`int8` KV, exact defaults).
+  - `balanced`: recommended default balancing throughput, concurrency, and precision.
+  - `high-speed`: aggressive throughput posture using quantized KV (`k8v4`/`q4` where supported)
+    and auto-tuned scheduling/speculation.
+- **Track 2 — Privileged Host OS Tuning (`[A/M/S]`):** Runs `configure.py --check-env` (12 probes)
+  and emits a minimal, idempotent remediation plan for only the warnings detected on the current
+  host: **`[A]`** apply via `sudo`/UAC, **`[M]`** print manual admin commands with zero elevation,
+  or **`[S]`** skip.
+
+Key flags (Linux / PowerShell):
+
+| Linux Flag | PowerShell Flag | Purpose |
+|---|---|---|
+| `--profile high-precision\|balanced\|high-speed` | `-Profile high-precision\|balanced\|high-speed` | Apply a Track 1 structural profile to `hydragen.json`. |
+| `--engine-only` | `-EngineOnly` | Run Track 1 only; skip Track 2 OS check, prompt, and elevation. |
+| `--os-only` | `-OsOnly` | Run Track 2 OS tuning only; leave `hydragen.json` untouched. |
+| `--os-tuneup auto\|print\|skip` | `-OsTuneup auto\|print\|skip` | Non-interactive Track 2 policy for installers and automation. |
+| `--print-os-commands` | `-PrintOsCommands` | Print detected manual admin commands and exit without elevating. |
+
+**Capability gating:** `configure.py` probes host capabilities before writing profile overrides:
+- **`lock_mem_ok`:** features requiring pinned/locked host memory are enabled only when the host
+  memlock limit allows them; otherwise `hydragen.json` stays safely capability-gated.
+- **`cpu_threads >= 24`:** `HG_POOL_AUTO_TASKS` is gated to hosts with at least 24 CPU threads so
+  smaller 12/16-core desktops keep exact `3 * threads` behavior without extra scheduling overhead.
+
+---
+
+## 8. Quantized Paged KV Cache (`M14`)
+
+HydraGen `v0.4.0` supports split-plane quantized paged KV cache with bit-exact FP16 reference
+parity and multi-session capacity expansion:
+
+- `--kv int8` (K8V8): default balanced quantized paged KV cache.
+- `--kv k8v4`: opt-in asymmetric 8-bit keys / 4-bit values for higher concurrent session capacity.
+- `--kv q4`: opt-in full-Hadamard 4-bit keys and values for maximum KV density.
+- `--gdn-state bf16`: keeps recurrent GDN state in `bf16` while paged attention KV is quantized.
+
+**Lossless routing guarantee:** KV quantization applies strictly to cached attention K/V pages and
+introduces **`0` routing approximation** — MoE expert routing decisions remain unquantized.
+
+---
+
+## 9. Zero-Recapture Runtime Auto-Tuners (`M17` & `M19-1`)
+
+All runtime auto-tuners adapt in closed loop without CUDA graph recapture or session teardown:
+
+| Knob | `auto` Behavior |
+|---|---|
+| `--pcie-frac auto` | Closed-loop, concurrency-gated PCIe expert share during decode (`M17-2`). |
+| `--specpilot auto` | Dynamic 4-ring `SpecPilot` speculative depth controller (`M16` / `M19-1`). |
+| `--draft-conf auto` | Adaptive cumulative draft confidence cutoff based on live acceptance (`M19-1`). |
+| `--residency-epoch auto` | Self-tuning async expert residency adaptation epoch (`M19-1`). |
+| `--residency-swaps auto` | Self-tuning per-epoch expert swap budget (`M19-1`). |
+| `--prefix-cache-tokens auto` | Dynamic prefix-cache token budget sized from live memory headroom (`M19-1`). |
+| `HG_QASPLIT_SMIN=auto` | Adaptive minimum slice width for `QaSplit` prefill/decode interleaving (`M13` / `M19-1`). |
+| `HG_COALESCE_DEFER=auto` | Adaptive prefill coalescing deferral window (`M19-1`). |
+| `HG_POOL_AUTO_TASKS=auto` | Unset = `0` (exact `3 * threads` on 12/16-core hosts); `auto` = `32` for high-core/multi-NUMA hosts (`cpu_threads >= 24`). |
+
+---
+
+## 10. Workload-Adaptive Drafter Training & Hot-Reload (`M18`)
+
+To specialize a DFlash2 drafter on real serving traffic without downtime or VRAM growth:
+
+- **Capture taps (`HGTD` v1 `INT8` async flight recorder):**
+  - `--record-draft-taps <path>`: write asynchronous compressed draft tap records.
+  - `--tap-capture-budget <N>`: cap total recorded bytes/samples for bounded disk use.
+  - `--tap-capture-shard <size>`: rotate/shard capture files automatically.
+  - `--tap-capture-stride <K>`: subsample every `K`-th eligible step to minimize overhead.
+- **Train locally:** run `hydragen_train_drafter` (local CUDA micro-trainer) against captured
+  `HGTD` v1 taps to produce an updated `DF2P` drafter artifact.
+- **Zero-recapture hot-reload:** pass `--watch-draft-model` to poll for updated `DF2P` artifacts, or
+  send `RELOAD_DRAFTER` over the serve control channel. Reloads reuse `kring_[0]` in place with
+  `0 B` `cudaMalloc` and zero CUDA graph recapture.

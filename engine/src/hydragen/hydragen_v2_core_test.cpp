@@ -1323,9 +1323,9 @@ static void test_m6_hg_env() {
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=0 disables F5");
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.3.6): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.4.0): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.6", "HYDRAGEN_VERSION is the v0.3.6 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.4.0", "HYDRAGEN_VERSION is the v0.4.0 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -1519,6 +1519,19 @@ static void test_m5a_borrow_posture() {
     CHECK(!Hook::posture_for(s2).owns_streams, "a lone streams borrow was not graded as a borrow");
     CHECK(Hook::posture_for(s2).owns_pool && Hook::posture_for(s2).owns_res,
           "a lone streams borrow dragged the pool/residency axes off the owning path");
+    // Verify owning/const PLE accessors and borrow posture without a model or CUDA context.
+    CompositionHook owner_ple_probe;
+    CHECK(owner_ple_probe.owns_ple(), "a default unopened hook no longer claims it owns its PLE table");
+    CHECK(owner_ple_probe.ple_table() != nullptr, "an owning hook returned a null PLE table pointer");
+    CHECK(!owner_ple_probe.ple_open(), "an unopened owning hook reported ple_open() == true");
+    const CompositionHook& cowner = owner_ple_probe;
+    CHECK(cowner.ple_table() == owner_ple_probe.ple_table(),
+          "const ple_table() overload diverged from non-const ple_table()");
+    CHECK(!cowner.ple_open(), "const ple_open() reported true for an unopened owning hook");
+    Hook::Config pcfg = d;
+    pcfg.shared_ple = owner_ple_probe.ple_table();
+    CHECK(!Hook::posture_for(pcfg).owns_ple,
+          "a hook naming Config::shared_ple still claims it owns a PLE table");
     OK("m5a borrow posture: shipped cap %d, default owns all three + residency + streams, lane-B borrows all "
        "three at cap 4, shared_res_svc = non-owning residency, shared_streams = non-owning streams map", shipped);
 }

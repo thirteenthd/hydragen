@@ -193,7 +193,7 @@ class TestV040M19aRuntimeAutotuners(unittest.TestCase):
             "expected exact 7 serve_ensure_vram_headroom(E, call sites",
         )
         self.assertNotIn("HG_DECODE_STREAM_PRIO", serve)
-        self.assertIn('#define HYDRAGEN_VERSION "0.3.6"', serve)
+        self.assertIn('#define HYDRAGEN_VERSION "0.4.0"', serve)
 
     def test_m19a_unit_registration_and_report(self) -> None:
         test_cpp = read("engine/src/hydragen/hydragen_v2_core_test.cpp")

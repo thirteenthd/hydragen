@@ -2043,7 +2043,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     const int64_t GB = std::min<int64_t>(kPfGdnBlock, pf_rows_);
     const int64_t GRB = std::min<int64_t>(kPfGrBlock, pf_rows_);
     Pf& p = *pf_;
-    const bool ple_open = ple_table_.is_open();
+    const bool ple_open = this->ple_open();
     if (p.cublas) cublasSetStream((cublasHandle_t) p.cublas, s);
 
     // ---- v0.3.5 V1.3: interleaved M-RoPE for the chunk ----------------------------------------------------
@@ -2321,7 +2321,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 }
             }
         }
-        if (!ple_table_.gather_batch(ple_rows.data(), (size_t) n, p.h_ple, err)) {
+        if (!ple_table()->gather_batch(ple_rows.data(), (size_t) n, p.h_ple, err)) {
             err = "bulk PLE: gather_batch failed: " + err; return false;
         }
         for (PfSeg& sg : segs) {
