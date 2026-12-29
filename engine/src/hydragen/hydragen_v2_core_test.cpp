@@ -14441,6 +14441,573 @@ static void test_m16_chain_corpus_specpilot() {
     if (g_failures == f0) OK("M16: tail chaining, 0 B corpus ring, dynamic 4-ring mapper, and SpecPilot cliff fix verified");
 }
 
+static void test_m17a_warmup_and_rerank() {
+    std::printf("[m17a warmup_and_rerank]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    // Part (a): Env helper truth tables.
+    {
+        ScopedEnv e_aw("HG_ASYNC_WARMUP", nullptr);
+        ScopedEnv e_as("HG_ASYNC_WARMUP_SLOTS", nullptr);
+        ScopedEnv e_rl("HG_RES_ADAPT_LAW", nullptr);
+        ScopedEnv e_er("HG_EXPERT_RERANK", nullptr);
+
+        // hg_async_warmup_mode
+        CHECK(hg_async_warmup_mode(true, false, true, 0.0f),
+              "M17a(a) unset live default should enable async warmup");
+        {
+            ScopedEnv e_auto("HG_ASYNC_WARMUP", "auto");
+            CHECK(hg_async_warmup_mode(true, false, true, 0.0f),
+                  "M17a(a) auto live default should enable async warmup");
+            CHECK(!hg_async_warmup_mode(true, false, false, 0.8f),
+                  "M17a(a) auto Gate 2 (res_async=false, prior=0.8) must stay sync");
+            CHECK(!hg_async_warmup_mode(true, false, false, 0.0f),
+                  "M17a(a) auto Gate 2 (res_async=false, prior=0.0) must stay sync");
+            CHECK(!hg_async_warmup_mode(true, false, true, 0.8f),
+                  "M17a(a) auto route_prior=0.8 with res_async=true must stay sync");
+        }
+        CHECK(!hg_async_warmup_mode(true, false, false, 0.8f),
+              "M17a(a) unset Gate 2 (res_async=false, prior=0.8) must stay sync");
+        CHECK(!hg_async_warmup_mode(true, false, false, 0.0f),
+              "M17a(a) unset Gate 2 (res_async=false, prior=0.0) must stay sync");
+        CHECK(!hg_async_warmup_mode(true, false, true, 0.8f),
+              "M17a(a) unset route_prior=0.8 with res_async=true must stay sync");
+        {
+            ScopedEnv e_on("HG_ASYNC_WARMUP", "1");
+            CHECK(!hg_async_warmup_mode(false, false, true, 0.0f),
+                  "M17a(a) has_ranking=false must disable async warmup even when =1");
+            CHECK(!hg_async_warmup_mode(true, true, true, 0.0f),
+                  "M17a(a) kHybrid must disable async warmup even when =1");
+            CHECK(hg_async_warmup_mode(true, false, false, 0.8f),
+                  "M17a(a) explicit =1 enables async warmup when ranked and non-hybrid");
+        }
+        {
+            ScopedEnv e_onw("HG_ASYNC_WARMUP", "on");
+            CHECK(hg_async_warmup_mode(true, false, false, 0.0f),
+                  "M17a(a) explicit on enables async warmup when ranked and non-hybrid");
+        }
+        {
+            ScopedEnv e_off0("HG_ASYNC_WARMUP", "0");
+            CHECK(!hg_async_warmup_mode(true, false, true, 0.0f),
+                  "M17a(a) explicit =0 disables async warmup");
+        }
+        {
+            ScopedEnv e_offw("HG_ASYNC_WARMUP", "off");
+            CHECK(!hg_async_warmup_mode(true, false, true, 0.0f),
+                  "M17a(a) explicit off disables async warmup");
+        }
+
+        // hg_async_warmup_slice_slots
+        CHECK(hg_async_warmup_slice_slots() == 128,
+              "M17a(a) unset slice slots should default to 128");
+        {
+            ScopedEnv e_lo("HG_ASYNC_WARMUP_SLOTS", "4");
+            CHECK(hg_async_warmup_slice_slots() == 16,
+                  "M17a(a) slice slots=4 should clamp to 16");
+        }
+        {
+            ScopedEnv e_hi("HG_ASYNC_WARMUP_SLOTS", "99999");
+            CHECK(hg_async_warmup_slice_slots() == 4096,
+                  "M17a(a) slice slots=99999 should clamp to 4096");
+        }
+        {
+            ScopedEnv e_mid("HG_ASYNC_WARMUP_SLOTS", "256");
+            CHECK(hg_async_warmup_slice_slots() == 256,
+                  "M17a(a) slice slots=256 should remain 256");
+        }
+
+        // hg_expert_rerank_law
+        CHECK(hg_expert_rerank_law(true, true, 0.0f) == 2,
+              "M17a(a) live profiled default should resolve law 2");
+        CHECK(hg_expert_rerank_law(false, false, 0.8f) == 2,
+              "M17a(a) unprofiled Direct-GGUF should resolve law 2 even with res_async=false/prior=0.8");
+        CHECK(hg_expert_rerank_law(false, true, 0.0f) == 2,
+              "M17a(a) unprofiled Direct-GGUF should resolve law 2");
+        CHECK(hg_expert_rerank_law(true, false, 0.0f) == 1,
+              "M17a(a) Gate 2 profiled (res_async=false, prior=0.0) should resolve legacy law 1");
+        CHECK(hg_expert_rerank_law(true, false, 0.8f) == 1,
+              "M17a(a) Gate 2 profiled (res_async=false, prior=0.8) should resolve legacy law 1");
+        CHECK(hg_expert_rerank_law(true, true, 0.8f) == 1,
+              "M17a(a) profiled with route_prior=0.8 should resolve legacy law 1");
+        {
+            ScopedEnv e_auto("HG_EXPERT_RERANK", "auto");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 2,
+                  "M17a(a) auto live profiled should resolve law 2");
+            CHECK(hg_expert_rerank_law(true, false, 0.8f) == 1,
+                  "M17a(a) auto Gate 2 profiled should resolve law 1");
+        }
+        {
+            ScopedEnv e_leg("HG_EXPERT_RERANK", "legacy");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 1,
+                  "M17a(a) legacy string should resolve law 1");
+        }
+        {
+            ScopedEnv e_zero("HG_EXPERT_RERANK", "0");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 1,
+                  "M17a(a) HG_EXPERT_RERANK=0 should resolve law 1");
+        }
+        {
+            ScopedEnv e_st("HG_EXPERT_RERANK", "static");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 0,
+                  "M17a(a) static should resolve law 0");
+        }
+        {
+            ScopedEnv e_none("HG_EXPERT_RERANK", "none");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 0,
+                  "M17a(a) none should resolve law 0");
+        }
+        {
+            ScopedEnv e_ts("HG_EXPERT_RERANK", "twoscale");
+            CHECK(hg_expert_rerank_law(true, false, 0.8f) == 2,
+                  "M17a(a) twoscale should resolve law 2");
+            ScopedEnv e_ov0("HG_RES_ADAPT_LAW", "0");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 0,
+                  "M17a(a) HG_RES_ADAPT_LAW=0 must override HG_EXPERT_RERANK=twoscale");
+        }
+        {
+            ScopedEnv e_one("HG_EXPERT_RERANK", "1");
+            CHECK(hg_expert_rerank_law(true, false, 0.8f) == 2,
+                  "M17a(a) HG_EXPERT_RERANK=1 should resolve law 2");
+        }
+        {
+            ScopedEnv e_ts("HG_EXPERT_RERANK", "twoscale");
+            ScopedEnv e_ov1("HG_RES_ADAPT_LAW", "1");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 1,
+                  "M17a(a) HG_RES_ADAPT_LAW=1 must override HG_EXPERT_RERANK=twoscale");
+        }
+        {
+            ScopedEnv e_ov9("HG_RES_ADAPT_LAW", "9");
+            CHECK(hg_expert_rerank_law(true, false, 0.8f) == 2,
+                  "M17a(a) HG_RES_ADAPT_LAW=9 should clamp to 2");
+        }
+    }
+
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "hg_v040_m17a_unit_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+    std::string err;
+
+    // Part (b): Persisted expert-usage.bin atomic IO, integrity checks, zero-score no-clobber & per-layer seeding.
+    {
+        const uint64_t fp1 = ResidencyService::compute_usage_fingerprint(4, 16, 128, 256);
+        CHECK(fp1 == ResidencyService::compute_usage_fingerprint(4, 16, 128, 256),
+              "M17a(b) fingerprint must be deterministic");
+        const uint64_t fp2 = ResidencyService::compute_usage_fingerprint(4, 16, 128, 257);
+        CHECK(fp2 != fp1, "M17a(b) fingerprint must change when vocab_size changes");
+
+        const std::filesystem::path ufile = tmp / "expert-usage.bin";
+        const std::filesystem::path utmp = tmp / "expert-usage.bin.tmp";
+        std::vector<float> scores(4 * 16, 0.0f);
+        for (size_t i = 0; i < scores.size(); ++i) scores[i] = 0.25f * (float) (i + 1);
+
+        CHECK(ResidencyService::save_usage_file(ufile.string(), 4, 16, fp1, 1234ULL, scores, err),
+              "M17a(b) save_usage_file failed: %s", err.c_str());
+        CHECK(!std::filesystem::exists(utmp), "M17a(b) .tmp file should not remain after save");
+
+        std::vector<float> loaded;
+        uint64_t loaded_win = 0;
+        err.clear();
+        CHECK(ResidencyService::load_usage_file(ufile.string(), 4, 16, fp1, loaded, &loaded_win, err),
+              "M17a(b) load_usage_file failed: %s", err.c_str());
+        CHECK(loaded.size() == scores.size() && loaded_win == 1234ULL,
+              "M17a(b) loaded size/windows mismatch");
+        bool exact_eq = (loaded.size() == scores.size());
+        for (size_t i = 0; i < scores.size() && exact_eq; ++i) {
+            if (std::memcmp(&loaded[i], &scores[i], sizeof(float)) != 0) exact_eq = false;
+        }
+        CHECK(exact_eq, "M17a(b) loaded scores must match bit-for-bit");
+
+        // Atomic overwrite test (exercises Windows remove+rename fallback).
+        CHECK(ResidencyService::save_usage_file(ufile.string(), 4, 16, fp1, 5678ULL, scores, err),
+              "M17a(b) overwrite save_usage_file failed: %s", err.c_str());
+        loaded_win = 0;
+        CHECK(ResidencyService::load_usage_file(ufile.string(), 4, 16, fp1, loaded, &loaded_win, err),
+              "M17a(b) reload after overwrite failed: %s", err.c_str());
+        CHECK(loaded_win == 5678ULL, "M17a(b) overwrite total_windows mismatch: got %llu",
+              (unsigned long long) loaded_win);
+
+        // Rejection: wrong fingerprint.
+        err.clear();
+        CHECK(!ResidencyService::load_usage_file(ufile.string(), 4, 16, fp2, loaded, &loaded_win, err) &&
+              !err.empty(),
+              "M17a(b) wrong fingerprint must be rejected");
+        // Rejection: wrong dimensions.
+        err.clear();
+        CHECK(!ResidencyService::load_usage_file(ufile.string(), 5, 16, fp1, loaded, &loaded_win, err) &&
+              !err.empty(),
+              "M17a(b) wrong dimensions must be rejected");
+        // Rejection: corrupted payload byte.
+        {
+            const std::filesystem::path bad = tmp / "expert-usage-corrupt.bin";
+            std::ifstream ifs(ufile, std::ios::binary);
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
+                                       std::istreambuf_iterator<char>());
+            CHECK(!bytes.empty(), "M17a(b) corrupt copy source empty");
+            if (!bytes.empty()) bytes.back() ^= 0x01u;
+            std::ofstream ofs(bad, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize) bytes.size());
+            ofs.close();
+            err.clear();
+            CHECK(!ResidencyService::load_usage_file(bad.string(), 4, 16, fp1, loaded, &loaded_win, err) &&
+                  !err.empty(),
+                  "M17a(b) corrupted payload byte must be rejected");
+        }
+        // Rejection: truncated file.
+        {
+            const std::filesystem::path trunc = tmp / "expert-usage-trunc.bin";
+            std::ifstream ifs(ufile, std::ios::binary);
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
+                                       std::istreambuf_iterator<char>());
+            if (bytes.size() > 4) bytes.resize(bytes.size() - 4);
+            std::ofstream ofs(trunc, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize) bytes.size());
+            ofs.close();
+            err.clear();
+            CHECK(!ResidencyService::load_usage_file(trunc.string(), 4, 16, fp1, loaded, &loaded_win, err) &&
+                  !err.empty(),
+                  "M17a(b) truncated file must be rejected");
+        }
+
+        // Zero-score no-clobber and per-layer seeding normalization.
+        ResidencyService svc;
+        ResidencyService::Config rcfg;
+        rcfg.enabled = true;
+        rcfg.adapt_law = 2;
+        svc.open(rcfg, 4, 16);
+        std::vector<float> exported;
+        uint64_t exp_win = 0;
+        CHECK(!svc.export_usage_scores(exported, &exp_win),
+              "M17a(b) fresh ResidencyService with zero notes must return false from export_usage_scores");
+
+        std::vector<float> seed_in(4 * 16, 0.0f);
+        seed_in[0 * 16 + 0] = 80.0f;  // scales down by 8.0 / 80.0 = 0.1 -> slow=8.0, fast=4.0 -> 9.0
+        seed_in[1 * 16 + 0] = 4.0f;   // stays 4.0 -> slow=4.0, fast=2.0 -> 4.5
+        svc.seed_usage_scores(seed_in, 42ULL);
+        CHECK(svc.export_usage_scores(exported, &exp_win),
+              "M17a(b) export_usage_scores after seed should return true");
+        CHECK(exp_win == 42ULL, "M17a(b) exported prior_windows mismatch: got %llu",
+              (unsigned long long) exp_win);
+        CHECK(std::fabs(exported[0 * 16 + 0] - 9.0f) < 1e-4f,
+              "M17a(b) layer 0 normalized score mismatch: got %f (want 9.0)", exported[0 * 16 + 0]);
+        CHECK(std::fabs(exported[1 * 16 + 0] - 4.5f) < 1e-4f,
+              "M17a(b) layer 1 normalized score mismatch: got %f (want 4.5)", exported[1 * 16 + 0]);
+        svc.close();
+    }
+
+    // Parts (c) & (d): ModelCore sliced warmup parity/rewind + ResidencyService adapt_law == 2 invariants.
+    {
+        const std::filesystem::path p4 = tmp / "m17a_qwen36_4l.gguf";
+        m10b_synth::CpuModel ref_base;
+        CHECK(m12_synth::build_mapped_model(p4, true, 4, {0, 1, 2, 3}, ref_base),
+              "M17a(c) build_mapped_model 4L failed");
+
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {p4.string()};
+        mcfg.threads = 4;
+        mcfg.include_ple_key = false;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+
+        ModelCore mc_sync;
+        ModelCore mc_async;
+        CHECK(mc_sync.open(mcfg, err), "M17a(c) mc_sync open failed: %s", err.c_str());
+        CHECK(mc_async.open(mcfg, err), "M17a(c) mc_async open failed: %s", err.c_str());
+
+        const auto& g = mc_sync.geometry();
+        const int64_t NL = g.n_layers;
+        const int64_t NE = g.n_expert;
+        const int64_t total_pairs = NL * NE;
+        CHECK(NL == 4 && NE >= 4, "M17a(c) unexpected model shape NL=%lld NE=%lld",
+              (long long) NL, (long long) NE);
+
+        std::vector<float> usage_scores((size_t) total_pairs, 0.0f);
+        for (int64_t l = 0; l < NL; ++l) {
+            for (int64_t e = 0; e < NE; ++e) {
+                usage_scores[(size_t) (l * NE + e)] = 100.0f - (float) e;
+            }
+        }
+        CHECK(mc_sync.seed_ranking_from_usage(usage_scores, err),
+              "M17a(c) mc_sync seed_ranking_from_usage failed: %s", err.c_str());
+        CHECK(mc_async.seed_ranking_from_usage(usage_scores, err),
+              "M17a(c) mc_async seed_ranking_from_usage failed: %s", err.c_str());
+        CHECK(mc_sync.has_expert_ranking() && (int64_t) mc_sync.expert_ranking().size() == total_pairs,
+              "M17a(c) mc_sync ranking size mismatch");
+        CHECK(mc_async.has_expert_ranking() && (int64_t) mc_async.expert_ranking().size() == total_pairs,
+              "M17a(c) mc_async ranking size mismatch");
+        const auto& r0 = mc_sync.expert_ranking();
+        CHECK(r0.size() >= 4 && r0[0].first == 0 && r0[1].first == 1 &&
+              r0[2].first == 2 && r0[3].first == 3,
+              "M17a(c) ranking must be interleaved round-robin across layers 0..3");
+
+        int64_t max_blob = 0;
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        for (int64_t l = 0; l < NL; ++l) {
+            max_blob = std::max<int64_t>(max_blob, (int64_t) lay.blob_bytes(l));
+        }
+        const int64_t slot_bytes = strata::core::ExpertCache::slot_stride(max_blob);
+        const int64_t partial_budget = std::max<int64_t>(8, total_pairs / 2) * slot_bytes;
+
+        CHECK(mc_sync.open_expert_tier(partial_budget, 0, err),
+              "M17a(c) mc_sync open_expert_tier failed: %s", err.c_str());
+        CHECK(mc_async.open_expert_tier(partial_budget, 0, err),
+              "M17a(c) mc_async open_expert_tier failed: %s", err.c_str());
+        CHECK(mc_sync.expert_slots_live() >= 8 && mc_sync.expert_slots_live() < total_pairs,
+              "M17a(c) expected partial tier 8 <= slots < %lld, got %lld",
+              (long long) total_pairs, (long long) mc_sync.expert_slots_live());
+
+        CHECK(mc_sync.fill_expert_tier(err),
+              "M17a(c) mc_sync fill_expert_tier failed: %s", err.c_str());
+        std::vector<int32_t> sync_slots((size_t) total_pairs, strata::core::kNotResident);
+        for (int64_t l = 0; l < NL; ++l) {
+            for (int64_t e = 0; e < NE; ++e) {
+                sync_slots[(size_t) (l * NE + e)] = mc_sync.experts().slot_of(l, e);
+            }
+        }
+
+        mc_async.begin_async_warmup();
+        CHECK(!mc_async.warmup_complete(),
+              "M17a(c) mc_async should not be complete immediately after begin_async_warmup");
+        int iters = 0;
+        std::vector<std::pair<int32_t, int32_t>> seated;
+        while (!mc_async.warmup_complete() && iters < 64) {
+            CHECK(mc_async.warmup_expert_tier_slice(4, &seated, err),
+                  "M17a(c) warmup_expert_tier_slice failed: %s", err.c_str());
+            if (iters == 0) {
+                int layer_seen[4] = {0, 0, 0, 0};
+                for (const auto& pr : seated) {
+                    if (pr.first >= 0 && pr.first < 4) ++layer_seen[pr.first];
+                }
+                CHECK(layer_seen[0] == 1 && layer_seen[1] == 1 &&
+                      layer_seen[2] == 1 && layer_seen[3] == 1,
+                      "M17a(c) first 4-slot slice must seat 1 expert per layer (round-robin)");
+            }
+            ++iters;
+        }
+        CHECK(mc_async.warmup_complete(), "M17a(c) mc_async did not complete within 64 slices");
+        CHECK(mc_async.experts().resident() == mc_sync.experts().resident(),
+              "M17a(c) resident count mismatch async=%lld sync=%lld",
+              (long long) mc_async.experts().resident(), (long long) mc_sync.experts().resident());
+        CHECK(mc_async.warmup_filled_slots() == mc_sync.experts().resident(),
+              "M17a(c) warmup_filled_slots mismatch got=%lld want=%lld",
+              (long long) mc_async.warmup_filled_slots(), (long long) mc_sync.experts().resident());
+        bool parity_ok = true;
+        for (int64_t l = 0; l < NL && parity_ok; ++l) {
+            for (int64_t e = 0; e < NE && parity_ok; ++e) {
+                if (mc_async.experts().slot_of(l, e) != sync_slots[(size_t) (l * NE + e)]) {
+                    parity_ok = false;
+                }
+            }
+        }
+        CHECK(parity_ok, "M17a(c) async warmup slot map must match sync fill_expert_tier exactly");
+
+        // Mid-warmup shrink rewind check.
+        {
+            ModelCore mc_rewind;
+            CHECK(mc_rewind.open(mcfg, err), "M17a(c) mc_rewind open failed: %s", err.c_str());
+            CHECK(mc_rewind.seed_ranking_from_usage(usage_scores, err),
+                  "M17a(c) mc_rewind seed_ranking_from_usage failed: %s", err.c_str());
+            CHECK(mc_rewind.open_expert_tier(partial_budget, 0, err),
+                  "M17a(c) mc_rewind open_expert_tier failed: %s", err.c_str());
+            mc_rewind.begin_async_warmup();
+            CHECK(mc_rewind.warmup_expert_tier_slice(4, &seated, err),
+                  "M17a(c) mc_rewind initial slice failed: %s", err.c_str());
+            CHECK(mc_rewind.experts().resident() == 4,
+                  "M17a(c) mc_rewind expected 4 residents after first slice");
+            if (mc_rewind.experts().segmented()) {
+                const int64_t full_bytes = mc_rewind.experts().full_bytes();
+                CHECK(mc_rewind.experts().shrink(0, err),
+                      "M17a(c) mc_rewind shrink(0) failed: %s", err.c_str());
+                mc_rewind.experts().clear_residency();
+                CHECK(mc_rewind.experts().grow(full_bytes, err),
+                      "M17a(c) mc_rewind grow failed: %s", err.c_str());
+            } else {
+                mc_rewind.experts().clear_residency();
+            }
+            int rw_iters = 0;
+            while (!mc_rewind.warmup_complete() && rw_iters < 64) {
+                CHECK(mc_rewind.warmup_expert_tier_slice(4, &seated, err),
+                      "M17a(c) mc_rewind post-shrink slice failed: %s", err.c_str());
+                ++rw_iters;
+            }
+            CHECK(mc_rewind.warmup_complete() &&
+                  mc_rewind.experts().resident() == mc_sync.experts().resident(),
+                  "M17a(c) mc_rewind did not refill cleanly after mid-warmup shrink");
+            bool rw_parity = true;
+            for (int64_t l = 0; l < NL && rw_parity; ++l) {
+                for (int64_t e = 0; e < NE && rw_parity; ++e) {
+                    if (mc_rewind.experts().slot_of(l, e) != sync_slots[(size_t) (l * NE + e)]) {
+                        rw_parity = false;
+                    }
+                }
+            }
+            CHECK(rw_parity, "M17a(c) mc_rewind slot map must match sync fill_expert_tier after rewind");
+            mc_rewind.close();
+        }
+
+        // Part (d): ResidencyService adapt_law == 2 invariants.
+        auto make_res_vec = [&]() {
+            std::vector<int32_t> r((size_t) total_pairs, strata::core::kNotResident);
+            for (int64_t l = 0; l < NL; ++l) {
+                for (int64_t e = 0; e < NE; ++e) {
+                    r[(size_t) (l * NE + e)] = mc_sync.experts().slot_of(l, e);
+                }
+            }
+            return r;
+        };
+
+        auto find_pair = [&](int64_t layer, bool want_resident) -> int32_t {
+            for (int32_t e = 0; e < (int32_t) NE; ++e) {
+                const bool is_res = (mc_sync.experts().slot_of(layer, e) != strata::core::kNotResident);
+                if (is_res == want_resident) return e;
+            }
+            return -1;
+        };
+
+        const int32_t l0_res = find_pair(0, true);
+        const int32_t l0_cand = find_pair(0, false);
+        const int32_t l2_cand = find_pair(2, false);
+        CHECK(l0_res >= 0 && l0_cand >= 0 && l2_cand >= 0,
+              "M17a(d) partial tier must provide resident and non-resident experts on layers 0 and 2");
+
+        // (d.1) Concurrency-scaled decay (C=8 vs C=1).
+        {
+            ResidencyService::Config rcfg;
+            rcfg.enabled = true;
+            rcfg.adapt_law = 2;
+            rcfg.epoch_windows = 1;
+            rcfg.max_swaps_per_epoch = 4;
+
+            ResidencyService svc_a;
+            ResidencyService svc_b;
+            svc_a.open(rcfg, NL, NE);
+            svc_b.open(rcfg, NL, NE);
+            svc_a.set_active_concurrency(1);
+            svc_b.set_active_concurrency(8);
+
+            auto res_a = make_res_vec();
+            auto res_b = make_res_vec();
+            for (int w = 0; w < 10; ++w) {
+                svc_a.note(0, &l0_res, 1, ResidencyService::Origin::Window);
+                svc_b.note(0, &l0_res, 1, ResidencyService::Origin::Window);
+                CHECK(svc_a.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_a, nullptr, err),
+                      "M17a(d1) svc_a warm failed: %s", err.c_str());
+                CHECK(svc_b.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_b, nullptr, err),
+                      "M17a(d1) svc_b warm failed: %s", err.c_str());
+            }
+            for (int w = 0; w < 32; ++w) {
+                CHECK(svc_a.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_a, nullptr, err),
+                      "M17a(d1) svc_a decay failed: %s", err.c_str());
+                CHECK(svc_b.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_b, nullptr, err),
+                      "M17a(d1) svc_b decay failed: %s", err.c_str());
+            }
+            std::vector<float> sa, sb;
+            CHECK(svc_a.export_usage_scores(sa) && svc_b.export_usage_scores(sb),
+                  "M17a(d1) export_usage_scores failed");
+            CHECK(sb[(size_t) l0_res] > 1.5f * sa[(size_t) l0_res],
+                  "M17a(d1) C=8 must retain heat longer than C=1 (C=8:%f C=1:%f)",
+                  sb[(size_t) l0_res], sa[(size_t) l0_res]);
+            CHECK(svc_b.stats().last_active_c == 8,
+                  "M17a(d1) last_active_c mismatch: got %lld", (long long) svc_b.stats().last_active_c);
+            CHECK(svc_b.stats().twoscale_decisions > 0,
+                  "M17a(d1) twoscale_decisions must be > 0");
+            svc_a.close();
+            svc_b.close();
+        }
+
+        // (d.2) Hysteresis anti-thrash on equal-temperature resident vs non-resident experts.
+        {
+            ResidencyService::Config rcfg;
+            rcfg.enabled = true;
+            rcfg.adapt_law = 2;
+            rcfg.epoch_windows = 1;
+            rcfg.max_swaps_per_epoch = 4;
+
+            ResidencyService svc_h;
+            svc_h.open(rcfg, NL, NE);
+            auto res_h = make_res_vec();
+            for (int w = 0; w < 12; ++w) {
+                svc_h.note(0, &l0_res, 1, ResidencyService::Origin::Window);
+                svc_h.note(0, &l0_cand, 1, ResidencyService::Origin::Window);
+                CHECK(svc_h.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_h, nullptr, err),
+                      "M17a(d2) hysteresis window failed: %s", err.c_str());
+            }
+            CHECK(svc_h.stats().evict_swaps == 0,
+                  "M17a(d2) hysteresis must prevent equal-temperature thrash (got %lld swaps)",
+                  (long long) svc_h.stats().evict_swaps);
+            svc_h.close();
+        }
+
+        // (d.3) Origin::Bulk slow_ewma_ seeding.
+        {
+            ResidencyService::Config rcfg;
+            rcfg.enabled = true;
+            rcfg.adapt_law = 2;
+            ResidencyService svc_bulk;
+            svc_bulk.open(rcfg, NL, NE);
+            for (int i = 0; i < 40; ++i) {
+                svc_bulk.note(0, &l0_cand, 1, ResidencyService::Origin::Bulk);
+            }
+            svc_bulk.note(0, &l0_res, 1, ResidencyService::Origin::Window);
+            std::vector<float> sbulk;
+            CHECK(svc_bulk.export_usage_scores(sbulk),
+                  "M17a(d3) export_usage_scores failed");
+            CHECK(sbulk[(size_t) l0_cand] > 1.0f,
+                  "M17a(d3) Origin::Bulk 40x should warm slow_ewma_ > 1.0 (got %f)",
+                  sbulk[(size_t) l0_cand]);
+            svc_bulk.close();
+        }
+
+        // (d.4) M12-A set_visit_weights prioritization (layer 2 weight=4 beats layer 0 weight=1).
+        {
+            ResidencyService::Config rcfg;
+            rcfg.enabled = true;
+            rcfg.adapt_law = 2;
+            rcfg.epoch_windows = 1;
+            rcfg.max_swaps_per_epoch = 1;
+            ResidencyService svc_v;
+            svc_v.open(rcfg, NL, NE);
+            svc_v.set_visit_weights({1, 1, 4, 4});
+            auto res_v = make_res_vec();
+            for (int i = 0; i < 4; ++i) {
+                svc_v.note(0, &l0_cand, 1, ResidencyService::Origin::Window);
+                svc_v.note(2, &l2_cand, 1, ResidencyService::Origin::Window);
+            }
+            CHECK(svc_v.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_v, nullptr, err),
+                  "M17a(d4) visit-weighted epoch failed: %s", err.c_str());
+            CHECK(svc_v.stats().evict_swaps == 1,
+                  "M17a(d4) expected exactly 1 evict swap (got %lld)",
+                  (long long) svc_v.stats().evict_swaps);
+            CHECK(res_v[(size_t) (2 * NE + l2_cand)] != strata::core::kNotResident,
+                  "M17a(d4) layer 2 (visit_weight=4) must be prioritized over layer 0");
+            CHECK(res_v[(size_t) (0 * NE + l0_cand)] == strata::core::kNotResident,
+                  "M17a(d4) layer 0 (visit_weight=1) should wait behind layer 2");
+            svc_v.close();
+        }
+
+        mc_async.close();
+        mc_sync.close();
+    }
+
+    std::filesystem::remove_all(tmp, ec);
+    if (g_failures == f0) OK("M17a: env truth tables, expert-usage.bin IO, sliced warmup parity/rewind, and two-timescale rerank verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -14517,6 +15084,7 @@ int unit_tests() {
     test_v036_stateio_budgets_and_eviction();  // v0.3.6 Phase 1 Lane 1: S1-S2 StateIOService unified budgets, supersession, coherent disk eviction, boot sweep
     test_m15_high_vram_and_fused_lora();       // v0.4.0 M15: auto-tiering law, dev_hit_plan T=16, D3 conditional graph, fused multi-target/vec4 LoRA
     test_m16_chain_corpus_specpilot();         // v0.4.0 M16: tail chaining, 0 B corpus ring, dynamic 4-ring mapper, SpecPilot cliff fix
+    test_m17a_warmup_and_rerank();             // v0.4.0 M17-1: env truth tables, expert-usage.bin IO, sliced warmup, two-timescale rerank
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
