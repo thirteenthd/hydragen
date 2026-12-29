@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§543 → §519`)
+> Entries on this page: **25** (`§544 → §520`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-544 label=§544 -->
+<a id="entry-544"></a>
+## §544 — ITEM 1c APPROVED ALL FOUR POINTS (Architect msg_233b68388cb3, GO relayed msg_fb0b5ffb649c)
+
+(1) authorized set EXPANDED to engine/src/core/expert_cache.cpp strictly for error-consume hygiene: (void) cudaGetLastError() after formatting err in fill_slot_blocking :947-950 + same consume in siblings fill_slot/fill_slot_queued/fill_slot_queued_parts/sync_queued/verify_slot :900-1034 + regression check in test_m9a_agi_gather_hygiene; strata_core not kernels/prefill so slow_kernel skip valid; re-run G1 + toggle-OFF G2 + W1-Rel on ITEM 1c binary. (2) A-GI re-run on ITEM 1c: 8/8 200 + gather_indexer_failed=0 + 0 clearing lines. (3) SINGLE frozen ITEM 1c binary for ALL perf/parity legs (md5 appended MD5S.txt). (4) NAMED FOLLOW-UP banked in roadmap: --no-residency bulk_close failure - fill_expert_tier OK 2/2 before vram_guard shrink 3792->3597 (serve-i1-hit1.log:156,253) then fill_slot_blocking invalid-argument on EVERY bulk_close after shrink (:352,:450) decode hit 46-52 pct; suspect shrink_segments vs off_[]/mapped_bytes_/layer_lo_ boundary interaction on --no-residency restore path after VMM shrink; shipped residency=ON never hits it. Sequence: ITEM 1c -> re-gate -> A-GI re-verify -> full board (A-P1 2K-standalone+PRIME+STRETCH window-shape, A-P2.3, A-P3 TTFT+warm adoption check, combined -> C4+128K+flood) -> HOLD at breakdown. Counter 393.
+
+<!-- entry:end -->
 
 ---
 
@@ -295,20 +305,5 @@ SEQUENCE: coord wake msg_fd3943ec0bc8 (written before Architect msg_6034a705589b
 
 ---
 
-<!-- entry:start id=entry-519 label=§519 -->
-<a id="entry-519"></a>
-## §519 — ARCHITECT RULING M7-C
-
-line-by-line review of all 13 files 867 diff lines CLEAN; IMMEDIATE ARM GO live C=8 burst (2 legs) dispatched as follow-up ctx_ca4498c151b9 on ctx_ccade40f999a; PRE-AUTHORIZED CONDITIONAL MERGE GO on both-legs-PASS; residue folded into M8/M9-A, no sweep commit in M7-C
-
-REVIEW: server.py latch internals (_full_gate/_full_join/_full_take_slot/_full_leave/_slot_back/_pick_turn stale-latch recovery/_latch_behind_full/_release_refused_slot/give_way+_coalesce guards/apply_queue_policy/finally cleanup) verified sound; rename+dual-compat spotless, strictly in authorized scope. NON-BLOCKING NOTE banked for later (do NOT edit now, would invalidate de11d7d6 hashes): server.py:2604 'alone = not any(self.slot_busy) and self.waiting == 0' lets a new arrival take solo GEN while full_q still holds a waiter - 'and not self.full_q' would make the transition FIFO-strict; harmless under load, minor follow-up.
-LIVE ARMS (spec m7c_live_spec.txt, evidence /var/tmp/m7-logs/live6/): LEG 1 default latch ON --max-queue unset --batch auto zero HG_* overrides, C=8 closed-loop burst 12 GB: 0.0 pct 503, hydragen serve banner, 0 OOM/leaks/null rows, latch-fired + queue counters verbatim. LEG 2 --max-queue 0 strict fail-fast: 429/503 structured rejection, 0 OOM/null rows, engine alive + sanity request after flood. Frozen binary 04482a70 md5-verified before/after each leg, ZERO rebuild/edits, full rig ceremony (boot ea653ca2, clamp untouched, bench.lock, quiesce, single runner, clean teardown), IMMEDIATE-STOP on power cut.
-MERGE LAW (pre-authorized, coord-executed): BOTH legs STRICT ZERO-FAIL on 04482a70 + zero code edits beyond de11d7d6 + docs-only report addendum -> GO to --no-ff merge feat/m7c-queue-v020-365 into main, ff-sync ms01, bundle+prune branch, update Cards 2-4 (M8/M9-A/M9-B) to reference hydragen_serve.cpp, then M8 pre-registration arm table to Architect. Either leg FAIL/hang/error = HARD STOP + escalate.
-RESIDUE DISPOSITION: composition.cpp:356 'hydragen v2 pool:' banner + comment-only old-name refs in 6 files fold into M8 (composition.cpp already in its authorized set) + M9-A (bulk_prefill.cpp, hydragen_serve.cpp); NO separate sweep commit in M7-C (keeps de11d7d6 verified hashes clean). Counter 368.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 12 of 12)
 
-> Entries on this page: **21** (`§353 → §331m`)
+> Entries on this page: **22** (`§354 → §331m`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-354 label=§354 -->
+<a id="entry-354"></a>
+## 354. 349 ignore_eos fix landed and banked: Gate 3 re-arm GO (g349r2 slugs)
+
+Fix commit 62b520c9 on feat/m3-batch-auto-bulk-guard-349 (engine/serve/server.py only, 20+/3-): helper ignore_eos_on(sampling) at :1045 with the exact truthiness of the 348 forward, read once per request in generate_batched and Service._run; three gated sites - stop_ids break (was :6603, now :6620), EOS return (was :2426, now :2440), solo-requeue (was :2624, now :2638). Absent/False/0 keeps shipped shape byte-identical. Disclosed scope limit: EOS_IDS at :2672 (slot-phase requeue bookkeeping) untouched per ruling naming three sites. server.py md5 e520d44bb86087d0d8f1648f67e4fc23 -> c68d2c5c553e97bd5fb53c5dad88606e (tree + rig clone both verified by coordination md5sum).
+
+Tests: test_batch_auto_349.py 7e93cc06ecc287ea96ac6216aa49c48e -> b3d7e716509dfab311bcb65b4cca39c7, 9 -> 14 units, both directions proven against a mock engine decoding past the end-of-turn id (ignore_eos True/1 runs to max_tokens finish length fill 1.0; absent/False/0 terminates finish stop at the stop id as shipped) plus helper truthiness table; ms01 live venv AUTO503TEST-RC=0 OK (testauto349-r2.log). Zero GPU spent on fix+tests.
+
+GATES STAND, verified by coordination md5sum on the scored binaries: cand serve 53e6280e03c011b65c5f9a08b4fcd4b2 + cand core_test d2d499b06d5f9a2dd436d3b656111d2c (build-g349), ctl serve 97f8e66980b29d2ce0a01042702bc49e + ctl core_test 8c3f4b5c666070b8d499429d60373af5 (build-m3cctl) - all four byte-unchanged, so Gate 1 C++ (16:23:38Z) and Gate 2 (8/8, 21:10-21:28 run) stand without re-run; Gate 1 server.py parts re-run per ruling 353 point 3.
+
+HARNESS ARMED (ratified path fix then slug-only, coordination-verified md5sums): m3c_clauses.py b857dae3 -> 6d22ec43 (O/logs/ path fix) -> be5ed23956a1342b49e773d890444e6a (slug-only one line :94, bars untouched); m3c_board2.sh 998d0f28 -> fefa0f938d6822059dd5298507d51021 (slug-only 5 lines, posture args byte-unchanged: BATCH8, TIER_MIB=6394, SERVER_EXTRA=--max-queue 0, PREFIX_CACHE_TOKENS=0 q429). Fresh slugs g349r2-p3-calib / g349r2-p3-q429. R1 set unchanged (quiesce e24bf31b, chain_r1 e96ede49, gate1 68dfa128, parity2 58e76e3f, board1 cca60a2d, board3 ca5932e7). Packet 5h at 49b7f027. RESUME GO: Gate 3 board2 only under R1; on PASS proceed to Gate 4 (g349-auto-scale, g349-auto-flood, g349-coal); 1-strike breaker live. counter 312.
+
+<!-- entry:end -->
 
 ---
 
@@ -2468,5 +2484,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

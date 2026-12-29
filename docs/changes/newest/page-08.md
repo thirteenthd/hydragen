@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§417 → §393`)
+> Entries on this page: **25** (`§418 → §394`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-418 label=§418 -->
+<a id="entry-418"></a>
+## §418 — M5-B (§356) Gate 2 harness-defect stop + coordination ruling + RE-BANK at tip dc748205eb77a5201ca305d8b4210130c12257e8 (Gate 1 PASS at 694ecc7c superseded-by-new-tip; fast G1 re-run + G2 + Step 3a authorized)
+
+GATE 1 at 694ecc7c: PASS verbatim (registered=280 gpu=118 cpu=162 slow_kernel=16 unlabeled=0, failing set exactly {cuda_spill_guard ple_parity}, RC=0, unit incl [m5b lookahead] in serial set passed). Harness correction disclosed pre-PASS: staging build had -DSTRATA_BUILD_TESTS=OFF (skips ctest label block engine/CMakeLists.txt:875-1078 -> unlabeled suite, gate1 refused); reconfigured ON in place (g356_build_tests.sh md5 9672df3205ce02d0ef739f9719e759c2), BOTH banked binary md5s UNCHANGED after rebuild; g356_gate1.sh 726cad85 -> 0becd88fc80822a27ff88cc2805efe3e (--build-dir, --no-quiesce).
+GATE 2 HARD STOP at 694ecc7c (verbatim): arm g356-base, capture OK (72 windows, 138,240 routed entries), replay warmup refused: 'begin_window: stream 0 is at cell 8264, the window asked for 8192', rc=2. Root cause (source-verified): begin_window validates against hook per-stream c.pos_next (composition.cpp:2422-2430); capture pass advanced pos_next 8192->8264 + gdn/ple/indexer state; harness rewind reset only harness-side state. Engine correct; probe-harness defect inside the §416 5-file set. COORDINATION RULING (no bar/gate-clause change; Architect notified for record, not boarded): fix approved = save_state snapshot at prompt boundary + load_state restore before push_tables (existing machinery, precedent core_test:2947-2952). Conditions: (1) core_test.cpp only; (2) new tip + re-banked md5 before re-run, serve identity proof STANDS; (3) fast Gate 1 re-run at new tip (§403 precedent, core_test feeds hydragen_v2_core_unit); (4) NEW HARD CLAUSE: base-arm replay-pass tokens must equal capture-pass tokens exactly (lookahead OFF both passes; mismatch = rewind still broken = every downstream ratio garbage) - printed as 'm5b determinism replay_vs_capture tokens N mismatch M -> EXACT/MISMATCH', mismatch rc=2.
+RE-BANK (coordination-verified at origin): tip dc748205 (parent 694ecc7c) touches ONLY core_test.cpp +57; full diff af06395f..dc748205 = exactly 5 authorized files +829/-21; forbidden-path grep 0. BINARIES: core_test aefd946439abad7610db293e27f6036f (was 394e464b), serve UNCHANGED 6ea69bc9ecf45197cca9948f6251fcfd (identity proof not re-run per §403). Rig: boot 42ceeb65, lock free, GPU idle. Sequence authorized: fast G1 at dc748205 -> G2 (256/256 + 0.000e+00 all 5 arms + determinism clause) -> Step 3a preview per §416 decision rule. Counter 268.
+
+<!-- entry:end -->
 
 ---
 
@@ -348,19 +360,5 @@ NEXT: live G3 arm (bar <=180 s, live rc=0, exact failing set, core_unit PASS, ze
 
 ---
 
-<!-- entry:start id=entry-393 label=§393 -->
-<a id="entry-393"></a>
-## §393 — T1 (§354) G2 arm
-
-wall PASS 843 s vs 850 s with runner-side false FAIL; Architect ruling Option A banked pre-ARM: one-line EXPECTED_SEL fix, read-only re-score of banked G2 logs, live G3 arm on fixed runner, merge pre-authorized on G3 strict zero-fail
-
-G2 ARM (driver 971068e3a40f9e6d9a17a221a7601db7, 17:12:21Z-17:26:44Z, holder t1-g2): wall=843s vs bar 850 rc=1. Suite clean: pass A 43/44, pass B 235/236, failing names exactly {cuda_spill_guard, ple_parity}; invariants green (280=118 gpu XOR 162 cpu, 44 serial XOR 236 parallel, 0 overlap/unlabeled); hydragen_v2_core_unit PASS in pass A serial axis; skips all SKIP_RETURN_CODE 77; zero orphans; lock released; boot 42ceeb65, no power event. Timing (ctest Label Time Summary): pass A 746 s (slow_kernel 699.66 sec*proc/16; folded prefill_fused_iq_test_formats 239.31 s vs 229.8 s for the six replaced entries - fold bought ~nothing in wall, --edge added a little); pass B 88 s (pool_determinism 72.1 s floor); runner 834 s + 9 s overhead. Pre-arm projections held within ~10 s.
-FALSE FAIL ROOT CAUSE (worker-diagnosed, Architect source-verified at tools/gate1_run.sh:237): EXPECTED_SEL filtered KNOWN_FAIL against $SELECTED + $CPU_TESTS; ple_parity carries gpu;parallel, fell out, comm reported it unexpected. Fix: $CPU_TESTS -> $PARALLEL_TESTS (union of both passes' selections = what filtered-to-the-selected-set means). G3 as staged would hit the identical false FAIL.
-RULING (Option A, binding): one-line fix at :237, ZERO CMake/C++ changes (G1 purity stands); re-bank tip + gate1_run.sh md5 + this ruling; re-score banked G2 logs READ-ONLY with fixed logic (zero GPU load, don't-tax), verify rc=0, record G2 PASS wall=843 s disclosing live rc=1 came from the :237 typo; then ARM GO G3 LIVE on fixed runner under R1 quiesce + bench.lock: live rc=0, wall <= 180 s, exact failing set {cuda_spill_guard, ple_parity}, hydragen_v2_core_unit PASS, diff-trigger ON dry-run verified, zero orphans. On G3 strict zero-fail: pre-authorized --no-ff merge chore/test-infra-fold-354 into hydragen-v2 with report-t1.md, prune branch, ff-sync ms01, close ledger, release worker. Counter 243.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

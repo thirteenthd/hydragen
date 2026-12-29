@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§568 → §544`)
+> Entries on this page: **25** (`§569 → §545`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-569 label=§569 -->
+<a id="entry-569"></a>
+## §569 — URGENT OWNER DIRECTIVE (Architect msg_f49addf54942): HALT v0.2.0 RELEASE CUT & STOP bot:Tester BENCHMARK -> INSERT STAGE M9-D (STRATA DECODE PARITY LEVERS) BEFORE v0.2.0 RELEASE
+
+HALT & PARK: (1) Sent urgent STOP (msg_ea6938fdd4d9) to bot:Tester to halt the ms01 6-stage 4K-128K agentic run cleanly, release bench.lock, and keep completed pre-M9-D artifacts intact; (2) feat/v020-release-cut @ dd5560d7 (already gated zero-fail: Windows W1-Rel BUILD_RC=0 dumpbin ZERO nvcuda/strata_engine --unit PASS serve suite 1550/1550 parity + targeted 30/30 OK; ms01 T=16 serve md5 35381b887c1f6bc529dfbca0f0d84610 G1 PASS G2 PASS 8/8 engine=0.2.0 on all 8 banners) PARKED cleanly, main untouched at 9db1b16f; exp/m9c-cond-graph @ 1d5fb11a archive/prune already completed in §568. M9-C TELE_MS_GPU CORRECTION BANKED (doc/designs/v020-throughput-roadmap.md §2): composition.cpp:2655,:3893 tele_.ms_gpu = cudaEventElapsedTime(ev_win_a_, ev_win_b_) measures end-to-end step wall-clock INCLUDING GPU idle waits on CPU AVX2 misses and WAIT_VALUE_32 stalls (~1.5 ms bandwidth / ~5-7 ms actual GPU compute vs ~11-12 ms miss latency + cross-bus handoffs), NOT 96.3 pct pure GPU saturation. STAGE M9-D PRE-REGISTERED (D1-D4 on main @ 9db1b16f): D1 PCIe+CPU miss splitting (HG_PCIE_FRAC + HG_PCIE_STAGED=1 Mode 2 fetch_blobs + PcieAuto; source catch hydragen_serve.cpp:5105-5120 gates --pcie-frac and --tier-rebalance behind HG_PCIE_FRAC/HG_LEVERS, ArenaExpertSource::open already cudaHostRegisters), D2 bulk_close refill fix (bulk_prefill.cpp:977 / residency_service.cpp:313 count_b_ fallback drops hit rate 76.65 -> 58.42 pct) + adapt_law/cadence/tier-rebalance sweep (source catch residency_service.hpp:123 adapt_law=1 forces cadence=1), D3 solo C=1 (!pingpong_active) 1-warp SM wait_flag_ge whole-step graph on exp/m9c-cond-graph (eliminating WAIT_VALUE_32 Command-Processor stall & restoring sh_stream_/fetch_blobs concurrency), D4 DFlash2 --draft-vocab (S1) + S2 HG_M8_COMMIT_GRAPH under ratified §538 HG_RES_ASYNC=0 parity. Counter 418.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ board stopped pre-perf, rig clean): ITEM 1c = bc4103ab consume at all six Expert
 
 ---
 
-<!-- entry:start id=entry-544 label=§544 -->
-<a id="entry-544"></a>
-## §544 — ITEM 1c APPROVED ALL FOUR POINTS (Architect msg_233b68388cb3, GO relayed msg_fb0b5ffb649c)
-
-(1) authorized set EXPANDED to engine/src/core/expert_cache.cpp strictly for error-consume hygiene: (void) cudaGetLastError() after formatting err in fill_slot_blocking :947-950 + same consume in siblings fill_slot/fill_slot_queued/fill_slot_queued_parts/sync_queued/verify_slot :900-1034 + regression check in test_m9a_agi_gather_hygiene; strata_core not kernels/prefill so slow_kernel skip valid; re-run G1 + toggle-OFF G2 + W1-Rel on ITEM 1c binary. (2) A-GI re-run on ITEM 1c: 8/8 200 + gather_indexer_failed=0 + 0 clearing lines. (3) SINGLE frozen ITEM 1c binary for ALL perf/parity legs (md5 appended MD5S.txt). (4) NAMED FOLLOW-UP banked in roadmap: --no-residency bulk_close failure - fill_expert_tier OK 2/2 before vram_guard shrink 3792->3597 (serve-i1-hit1.log:156,253) then fill_slot_blocking invalid-argument on EVERY bulk_close after shrink (:352,:450) decode hit 46-52 pct; suspect shrink_segments vs off_[]/mapped_bytes_/layer_lo_ boundary interaction on --no-residency restore path after VMM shrink; shipped residency=ON never hits it. Sequence: ITEM 1c -> re-gate -> A-GI re-verify -> full board (A-P1 2K-standalone+PRIME+STRETCH window-shape, A-P2.3, A-P3 TTFT+warm adoption check, combined -> C4+128K+flood) -> HOLD at breakdown. Counter 393.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

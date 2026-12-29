@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§442 → §418`)
+> Entries on this page: **25** (`§443 → §419`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-443 label=§443 -->
+<a id="entry-443"></a>
+## §443 — OWNER GO (e547) + §359 CONTRACT BANKED PRE-DISPATCH
+
+Stage M6-Win2 = Windows nvcuda.dll CUDA Graphs + drafting.py DFlash2 Passthrough on feat/m6-v010-release-357 @ 13cf4f4a (offline, zero ms01; worker builds + Python tests only, Architect runs the live RTX 3090 re-benchmark after Coordination confirms the pushed commit)
+
+CONTEXT (Architect live benchmark @ 13cf4f4a on Windows 11 RTX 3090): Release+AVX2 hydragen_v2_serve.exe booted 8-14 s at 20.8-21.5 GiB (-1.6 to -2.3 GiB vs Strata 0.1.67); core_test --unit PASSED 0 failures <5 s; canary 1/1 + 4/4 + 0 leaks + 0 refusals. TWO BUGS EXPOSED: (1) composition.cpp:957-983 cgdrv() loads only Linux libcuda.so.1 via dlopen/dlsym + 6 #if !defined(__linux__) guards (:1382,:1502,:1674,:1805,:1929,:2074) hard-disable DEC_GRAPH/SPEC_GRAPH/dual-lane PINGPONG on Windows (captures=0 replays=0, capture_serial=228/228, mean 58.53 ms/window WDDM eager overhead); (2) strata_control/drafting.py:897-929,1561 _read_form/engine_form scan for legacy b'--draft-fallback', return FORM_NONE on hydragen_v2_serve and silently strip --draft dflash2 --draft-model before launch; server.py:1535-1536 leaves stale drafting_note ('Drafting: MTP (DFlash2 didn't fit)') even when draft_mode=dflash2.
+GOVERNANCE: branch feat/m6-v010-release-357 @ 13cf4f4a (worktree C:/DevOps/HydraGen/m6 clean, = origin verified); ZERO merges into hydragen-v2 (stays af06395f). SAFETY LAWS NON-NEGOTIABLE: OFFLINE zero-ms01; LOCAL-GPU/STRATA-:8080 - DO NOT unload/stop/restart/touch Strata on 127.0.0.1:8080 (local Hermes depends on it), worker MUST NOT launch hydragen_v2_serve.exe against a model or run GPU tests - after Coordination confirms pushed commit + Release build + Python tests, ARCHITECT runs the local Windows engine swap + --unit + apples-to-apples re-benchmark; LINUX-PARITY INVARIANT - under #if defined(__linux__) composition.cpp and hydragen_v2_core_test.cpp MUST emit identical Linux behavior/tokens (zero Phase-B parity delta).
+AUTHORIZED FILE SET (ONLY 6 + Python test files under engine/serve/tests/ or engine/strata_control/tests/): composition.cpp; hydragen_v2_core_test.cpp; engine/strata_control/drafting.py; engine/serve/server.py; docs/reports/report-m6-windows.md; relevant drafting.py/server.py Python unit tests. FORBIDDEN: all production CUDA/SYCL kernels, hydragen_v2_serve.cpp, bulk_prefill.cpp, expert_source.*, vram_pool.*, paged_kv.*, state_io.*, basin_kv.*.
+REQUIRED CHANGES: (a) composition.cpp CgDriver on Windows: #if defined(__linux__)||defined(_WIN32); Linux branch verbatim; #elif defined(_WIN32) with <windows.h> (guarded WIN32_LEAN_AND_MEAN+NOMINMAX) + <cuda.h> + CUDAAPI on the 3 fn-ptr typedefs (cuGraphKernelNodeGetParams_v2, cuGraphExecKernelNodeSetParams_v2, cuFuncGetParamInfo) + LoadLibraryA('nvcuda.dll') + GetProcAddress; flip the 6 guards to #if !defined(__linux__) && !defined(_WIN32); fix any /W4 warnings in newly-compiled Windows graph blocks with zero Linux change. (b) drafting.py: recognize HydraGen v2 binaries (e.g. _MARK_HYDRAGEN = b'hydragen v2 serve' in _read_form -> HydraGen-aware form / FORM_FILE + clean apply() passthrough): NEVER strip --draft dflash2/--draft-model/--draft-vocab/--spec/--draft-conf, NEVER inject legacy --draft-fallback none (not accepted as valued flag by hydragen_v2_serve); legacy strata-engine behavior 100 pct unchanged. (c) server.py:1535-1536: when info draft_mode is not None, sync info['drafting_note'] from draft_mode (DFlash2 / off) so stale launcher notes never leak to /metrics. (d) core_test.cpp:1355,:1399 _WIN32-guarded std::filesystem::temp_directory_path()/'m2a-unit-park' + remove_all so --unit emits zero 'rm is not recognized' on Windows. (e) report-m6-windows.md: document Release+AVX2 configure flags (-DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON) + append M6-Win2 verification packet.
+GATES (worker local, offline, ZERO GPU load): W1-Rel clean MSVC 14.44 + CUDA 13.5 Release+AVX2 build in C:/DevOps/HydraGen/build-m6-win-rel (-G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON -DSTRATA_WERROR=OFF -DSTRATA_BUILD_TESTS=OFF -DCUDA_ARCHITECTURES=86) targeting hydragen_v2_serve + hydragen_v2_core_test: 0 errors, 0 warnings across engine/src/hydragen/ TUs (log grep), zero strata_engine (dumpbin). W2-Py new unit tests: (i) drafting.apply() preserves --draft dflash2 --draft-model --draft-vocab --spec 4 without --draft-fallback on fake binary containing b'hydragen v2 serve'; (ii) legacy strata-engine without --draft-fallback still FORM_NONE; (iii) server.py clears stale drafting_note when INFO draft_mode=dflash2 or none; run serve + strata_control drafting suites, zero regressions vs M6 Phase-A baseline. W3-Linux-Parity: diff audit every C++ change strictly _WIN32-guarded or warning-clean zero Linux semantic delta. Then push to origin, worker released cleanly, report commit SHA + exact exe paths + SHA256s in build-m6-win-rel + W1-Rel/W2-Py/W3 results so Architect runs the live re-benchmark (DEC_GRAPH captures>0, SPEC_GRAPH captures>0, pingpong non-serial, native drafting.py DFlash2 launch). Counter 293.
+
+<!-- entry:end -->
 
 ---
 
@@ -344,17 +360,5 @@ RE-BANK (coordination-verified at origin): tip e0c38d26 (parent dc748205) touche
 
 ---
 
-<!-- entry:start id=entry-418 label=§418 -->
-<a id="entry-418"></a>
-## §418 — M5-B (§356) Gate 2 harness-defect stop + coordination ruling + RE-BANK at tip dc748205eb77a5201ca305d8b4210130c12257e8 (Gate 1 PASS at 694ecc7c superseded-by-new-tip; fast G1 re-run + G2 + Step 3a authorized)
-
-GATE 1 at 694ecc7c: PASS verbatim (registered=280 gpu=118 cpu=162 slow_kernel=16 unlabeled=0, failing set exactly {cuda_spill_guard ple_parity}, RC=0, unit incl [m5b lookahead] in serial set passed). Harness correction disclosed pre-PASS: staging build had -DSTRATA_BUILD_TESTS=OFF (skips ctest label block engine/CMakeLists.txt:875-1078 -> unlabeled suite, gate1 refused); reconfigured ON in place (g356_build_tests.sh md5 9672df3205ce02d0ef739f9719e759c2), BOTH banked binary md5s UNCHANGED after rebuild; g356_gate1.sh 726cad85 -> 0becd88fc80822a27ff88cc2805efe3e (--build-dir, --no-quiesce).
-GATE 2 HARD STOP at 694ecc7c (verbatim): arm g356-base, capture OK (72 windows, 138,240 routed entries), replay warmup refused: 'begin_window: stream 0 is at cell 8264, the window asked for 8192', rc=2. Root cause (source-verified): begin_window validates against hook per-stream c.pos_next (composition.cpp:2422-2430); capture pass advanced pos_next 8192->8264 + gdn/ple/indexer state; harness rewind reset only harness-side state. Engine correct; probe-harness defect inside the §416 5-file set. COORDINATION RULING (no bar/gate-clause change; Architect notified for record, not boarded): fix approved = save_state snapshot at prompt boundary + load_state restore before push_tables (existing machinery, precedent core_test:2947-2952). Conditions: (1) core_test.cpp only; (2) new tip + re-banked md5 before re-run, serve identity proof STANDS; (3) fast Gate 1 re-run at new tip (§403 precedent, core_test feeds hydragen_v2_core_unit); (4) NEW HARD CLAUSE: base-arm replay-pass tokens must equal capture-pass tokens exactly (lookahead OFF both passes; mismatch = rewind still broken = every downstream ratio garbage) - printed as 'm5b determinism replay_vs_capture tokens N mismatch M -> EXACT/MISMATCH', mismatch rc=2.
-RE-BANK (coordination-verified at origin): tip dc748205 (parent 694ecc7c) touches ONLY core_test.cpp +57; full diff af06395f..dc748205 = exactly 5 authorized files +829/-21; forbidden-path grep 0. BINARIES: core_test aefd946439abad7610db293e27f6036f (was 394e464b), serve UNCHANGED 6ea69bc9ecf45197cca9948f6251fcfd (identity proof not re-run per §403). Rig: boot 42ceeb65, lock free, GPU idle. Sequence authorized: fast G1 at dc748205 -> G2 (256/256 + 0.000e+00 all 5 arms + determinism clause) -> Step 3a preview per §416 decision rule. Counter 268.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
