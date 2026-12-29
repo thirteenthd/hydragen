@@ -646,7 +646,11 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                 }
                 double bw_pcie = 12.0;
                 if (pcie_staging_ != nullptr && !cal_blobs.empty() && bb > 0 && pcie_cap > 0) {
-                    (void) cudaMemcpy(pcie_staging_, cal_blobs[0], (size_t) bb, cudaMemcpyHostToDevice);
+                    for (int w = 0; w < 4; ++w) {
+                        const uint8_t* src_b = cal_blobs[(size_t) (w % (int) cal_blobs.size())];
+                        uint8_t* dst_b = pcie_staging_ + (size_t) (w % (int) pcie_cap) * (size_t) max_blob;
+                        (void) cudaMemcpy(dst_b, src_b, (size_t) bb, cudaMemcpyHostToDevice);
+                    }
                     (void) cudaDeviceSynchronize();
                     const int reps = 8;
                     const auto t0 = std::chrono::steady_clock::now();
@@ -1138,7 +1142,7 @@ void CompositionHook::close() {
     pcie_pool_share_ewma_ = 0.45;
     pcie_win_t0_ = 0.0;
     pcie_win_pool0_ = 0.0;
-    pcie_win_was_active_ = false;
+    pcie_win_eligible_ = false;
     row_pcie_win_.clear();
     // §366 (350 M5-A): a borrower never frees what it did not build.  The pointers still go null, so a second
     // close() of the same hook stays as inert as it always was, and the owner's pool / RoPE tables / PLE shard
@@ -4185,6 +4189,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         pcie_win_t0_ = tele_clock_ms();
         pcie_win_pool0_ = st_.ms_pool;
         const bool res_pend = (res_svc_p_ != nullptr && res_svc_p_->async_pending());
+        pcie_win_eligible_ = (active_c_ < 4 && (int) rows_.size() < 4 &&
+                              !ext_pcie_busy_ && !res_pend && pcie_frac_max_ > 0.0);
         const int32_t pnum = compute_auto_pcie_num(
             active_c_, (int) rows_.size(), ext_pcie_busy_, res_pend, pcie_frac_max_,
             pcie_cur_frac_, pcie_pool_share_ewma_, 0.0, 0.0, false);
@@ -4192,10 +4198,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         st_.pcie_auto_last_num = pnum;
         if (pnum > 0) {
             ++st_.pcie_auto_active_windows;
-            pcie_win_was_active_ = true;
         } else {
             ++st_.pcie_auto_gated_windows;
-            pcie_win_was_active_ = false;
         }
     }
     return true;
@@ -5679,13 +5683,13 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     st_.res_swaps = res_svc_p_->stats().swaps;
     st_.res_copy_bytes = res_svc_p_->stats().copy_bytes;
     if (tele_.on) tele_window_end(s);   // §328 A1: close the window's split
-    if (pcie_auto_active_ && pcie_win_was_active_) {
+    if (pcie_auto_active_ && pcie_win_eligible_) {
         const double win_ms = tele_clock_ms() - pcie_win_t0_;
         const double pool_ms = st_.ms_pool - pcie_win_pool0_;
         (void) compute_auto_pcie_num(
             active_c_, 1, false, false, pcie_frac_max_,
             pcie_cur_frac_, pcie_pool_share_ewma_, pool_ms, win_ms, true);
-        pcie_win_was_active_ = false;
+        pcie_win_eligible_ = false;
     }
     return true;
 }

@@ -1367,7 +1367,7 @@ private:
     double pcie_pool_share_ewma_ = 0.45;
     double pcie_win_t0_ = 0.0;
     double pcie_win_pool0_ = 0.0;
-    bool pcie_win_was_active_ = false;
+    bool pcie_win_eligible_ = false;
 
     // ---- §336-C2: three more switches, the same law (env_bool default-ON; =0 restores dc5b2a0e byte for
     // byte, rule #4402).  Resolved once in open(); nothing reads the environment per layer.
