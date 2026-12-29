@@ -589,12 +589,8 @@ public:
         double* W = solo ? W_solo_ : W_multi_;
         bool* seen = solo ? seen_solo_ : seen_multi_;
         const double slope = solo ? kSpecPilotSoloSlope : kSpecPilotMultiSlope;
-        if (!seen[rows]) {
-            seen[rows] = true;
-            W[rows] = 0.50 * W[rows] + 0.50 * ms_window;
-        } else {
-            specpilot_note_window(W, rows, ms_window);
-        }
+        seen[rows] = true;
+        specpilot_note_window(W, rows, ms_window);
         int base_t = 0;
         for (int t = 1; t <= 8; ++t) {
             if (seen[t]) { base_t = t; break; }
