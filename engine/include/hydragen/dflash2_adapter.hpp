@@ -105,11 +105,15 @@ public:
     bool reload_weights(const std::string& path, std::string& err) override;
     int64_t reload_count() const override;
 
+    void set_draft_conf(float c) override;
+    float draft_conf() const override;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool open_ = false;
     bool vocab_head_active_ = false;
+    float draft_conf_ = 0.0f;
     int64_t proposed_total_ = 0;
     int64_t accepted_total_ = 0;
 };

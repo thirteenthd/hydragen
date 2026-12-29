@@ -43,6 +43,8 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
     max_draft_ = cfg.max_draft > 0 ? std::min<int64_t>(7, cfg.max_draft) : 5;
     chain_on_ = hg_hybrid_lookup_chain_on();
     chain_min_match_ = std::max<int64_t>(2, hg_hybrid_chain_min_match());
+    draft_conf_ = std::clamp(cfg.draft_conf, 0.0f, 1.0f);
+    chain_conf_auto_ = hg_hybrid_chain_conf_auto();
     const double env_cc = hg_hybrid_chain_conf();
     chain_conf_ = std::max<double>(cfg.draft_conf > 0.0f ? (double) cfg.draft_conf : 0.0, env_cc);
     chain_rounds_ = 0;
@@ -519,6 +521,19 @@ bool HybridDrafterAdapter::reload_weights(const std::string& path, std::string& 
 
 int64_t HybridDrafterAdapter::reload_count() const {
     return (neural_active_ && neural_) ? neural_->reload_count() : 0;
+}
+
+void HybridDrafterAdapter::set_draft_conf(float c) {
+    const float clamped = std::clamp(c, 0.0f, 1.0f);
+    draft_conf_ = clamped;
+    if (neural_) neural_->set_draft_conf(clamped);
+    if (chain_conf_auto_) {
+        chain_conf_ = std::max(0.25, (double) clamped + 0.08);
+    }
+}
+
+float HybridDrafterAdapter::draft_conf() const {
+    return draft_conf_;
 }
 
 // §v0.3.3 Stage B 4b: the MTP residency facts ride the active neural member - the MTP adapter answers

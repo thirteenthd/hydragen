@@ -120,6 +120,10 @@ public:
     SpecCensus census() const override;
     bool reload_weights(const std::string& path, std::string& err) override;
     int64_t reload_count() const override;
+
+    void set_draft_conf(float c) override;
+    float draft_conf() const override;
+
     /// §v0.3.3 Stage B 4b: forwards to the active neural member (the MTP adapter answers; dflash2 and
     /// the not-present default do not), so the serve census reports the MTP residency even when the
     /// MTP tier is the hybrid's neural member rather than the standalone drafter.
@@ -203,6 +207,8 @@ private:
     bool chain_on_ = true;
     int64_t chain_min_match_ = 3;
     double chain_conf_ = 0.35;
+    float draft_conf_ = 0.0f;
+    bool chain_conf_auto_ = false;
     int64_t chain_rounds_ = 0;
     int64_t chain_proposed_ = 0;
     int64_t chain_accepted_ = 0;

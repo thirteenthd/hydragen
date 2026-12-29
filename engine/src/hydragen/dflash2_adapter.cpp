@@ -188,6 +188,7 @@ bool Dflash2Adapter::open(const DrafterOpenConfig& cfg, std::string& err) {
     // open() is this adapter's session boundary (IDrafterAdapter has no close()), so a re-open starts with
     // no per-stream telemetry instead of carrying the previous pack's EWMAs into the new one.
     impl_->streams.clear();
+    draft_conf_ = std::clamp(cfg.draft_conf, 0.0f, 1.0f);
     if (cfg.model_path.empty()) {
         err = "dflash2 adapter: --draft-model <DF2P pack> is required";
         return false;
@@ -422,6 +423,14 @@ bool Dflash2Adapter::reload_weights(const std::string& path, std::string& err) {
 
 int64_t Dflash2Adapter::reload_count() const {
     return open_ ? impl_->drafter.reloads : 0;
+}
+
+void Dflash2Adapter::set_draft_conf(float c) {
+    draft_conf_ = std::clamp(c, 0.0f, 1.0f);
+}
+
+float Dflash2Adapter::draft_conf() const {
+    return draft_conf_;
 }
 
 void register_dflash2_drafter() {
