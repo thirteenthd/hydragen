@@ -132,6 +132,8 @@ public:
         float rerank_min_gain = 1.25f;
         float rerank_cand_floor = 1.75f;
         float rerank_bulk_slow_weight = 0.05f;
+        // ---- v0.4.0 M19-1: phase-change residency cadence ----
+        bool auto_cadence = false;
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.
@@ -184,6 +186,11 @@ public:
         // v0.4.0 M17-1: two-timescale rerank telemetry.
         int64_t twoscale_decisions = 0;
         int64_t last_active_c = 1;
+        // v0.4.0 M19-1: phase-change residency cadence telemetry.
+        int64_t cadence_bursts = 0;
+        int64_t cadence_quiets = 0;
+        int64_t effective_epoch_windows = 32;
+        int64_t effective_max_swaps = 384;
     };
 
     ResidencyService() = default;
@@ -280,6 +287,11 @@ public:
         force_epoch_ = true;
         if (min_swaps > force_swaps_) force_swaps_ = min_swaps;
     }
+
+    /// v0.4.0 M19-1: accumulate per-window hit/lookup deltas and external PCIe busy flag for auto cadence.
+    void note_window_hit_stats(int64_t delta_hits, int64_t delta_lookups, bool ext_pcie_busy);
+    /// v0.4.0 M19-1: evaluate one phase-change cadence epoch (shared by sync/async epoch paths and tests).
+    void update_auto_cadence_epoch();
 
     /// One window done.  At the epoch boundary, retarget the tier: for every layer, any empty live slots (e.g.
     /// after a bulk-prime tier release + grow) are filled first from the counted routing mass (and optionally
@@ -380,6 +392,16 @@ private:
     int64_t windows_ = 0;
     bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
     int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this
+    // v0.4.0 M19-1: phase-change residency cadence state.
+    int64_t cad_hits_ = 0;
+    int64_t cad_lookups_ = 0;
+    bool cad_ext_pcie_busy_ = false;
+    double cad_h_base_ = -1.0;
+    int cad_quiet_streak_ = 0;
+    int64_t eff_epoch_windows_ = 32;
+    int64_t eff_max_swaps_ = 384;
+    int64_t cad_epochs_run_ = 0;
+    int64_t cad_win_since_eval_ = 0;
     std::vector<uint32_t> count_w_;   ///< per (layer, expert): window-side routing mass (the tier's own corpus)
     std::vector<uint32_t> count_b_;   ///< and bulk-prefill-side mass (combined into count_w_ when window_ranking is off)
     // Small pinned double-buffer for large tier refills (>= 64 blobs, e.g. prompt->decode restore after bulk

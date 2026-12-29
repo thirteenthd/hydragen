@@ -246,6 +246,8 @@ public:
         /// v0.4.0 M15: allow D3 whole-step SM-wait conditional CUDA graph when residency auto-tiering resolves ON.
         /// Ping-pong lane B sets this false so it allocates 0 B of whole-step buffers even on 24 GB+ GPUs.
         bool allow_whole_step_graph = true;
+        /// v0.4.0 M19-1: enable phase-change residency cadence in ResidencyService.
+        bool res_auto_cadence = false;
     };
 
     CompositionHook() = default;
@@ -1361,6 +1363,8 @@ private:
     int64_t pcie_staging_cap_ = 0;         ///< what was actually asked for (HG_PCIE_CAP overrides)
     bool pcie_auto_active_ = false;
     bool ext_pcie_busy_ = false;
+    int64_t res_win_hit0_ = 0;
+    int64_t res_win_look0_ = 0;
     int active_c_ = 1;
     double pcie_frac_max_ = 0.0;
     double pcie_cur_frac_ = 0.0;

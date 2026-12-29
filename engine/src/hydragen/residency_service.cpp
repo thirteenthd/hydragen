@@ -206,6 +206,17 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     force_epoch_ = false;
     force_swaps_ = 0;
     st_ = Stats{};
+    cad_hits_ = 0;
+    cad_lookups_ = 0;
+    cad_ext_pcie_busy_ = false;
+    cad_h_base_ = -1.0;
+    cad_quiet_streak_ = 0;
+    eff_epoch_windows_ = std::max<int64_t>(1, cfg_.epoch_windows);
+    eff_max_swaps_ = std::max<int64_t>(1, cfg_.max_swaps_per_epoch);
+    cad_epochs_run_ = 0;
+    cad_win_since_eval_ = 0;
+    st_.effective_epoch_windows = eff_epoch_windows_;
+    st_.effective_max_swaps = eff_max_swaps_;
     verify_pending_.clear();
     verify_taken_ = 0;
     verify_stream_ = nullptr;
@@ -319,11 +330,69 @@ void ResidencyService::close() {
     total_visits_ = 0;
     adaptive_ = false;
     n_layers_ = n_expert_ = 0;
+    cad_hits_ = 0;
+    cad_lookups_ = 0;
+    cad_ext_pcie_busy_ = false;
+    cad_h_base_ = -1.0;
+    cad_quiet_streak_ = 0;
+    eff_epoch_windows_ = 32;
+    eff_max_swaps_ = 384;
+    cad_epochs_run_ = 0;
+    cad_win_since_eval_ = 0;
     cfg_ = Config{};
     // §336-C2 (3): the service does not own the copy stream or its events (the hook does, and destroys them in
     // its own close), so closing here only drops what it owns: the unpublished batch and the arm flags.
     pending_.clear();
     async_copy_ = async_ev_start_ = async_ev_done_ = async_compute_ = nullptr;
+}
+
+void ResidencyService::note_window_hit_stats(int64_t delta_hits, int64_t delta_lookups,
+                                             bool ext_pcie_busy) {
+    if (!cfg_.enabled || !cfg_.auto_cadence) return;
+    if (delta_lookups > 0) {
+        cad_hits_ += delta_hits;
+        cad_lookups_ += delta_lookups;
+    }
+    cad_ext_pcie_busy_ = cad_ext_pcie_busy_ || ext_pcie_busy;
+}
+
+void ResidencyService::update_auto_cadence_epoch() {
+    if (!cfg_.auto_cadence) return;
+    const double h_e = (cad_lookups_ > 0)
+        ? ((double) cad_hits_ / (double) cad_lookups_)
+        : (cad_h_base_ >= 0.0 ? cad_h_base_ : 0.0);
+    if (cad_h_base_ < 0.0) {
+        cad_h_base_ = h_e;
+    }
+    ++cad_epochs_run_;
+    const bool is_burst = !cad_ext_pcie_busy_ &&
+        (cad_epochs_run_ <= 2 || h_e < cad_h_base_ - 0.08);
+    if (std::fabs(h_e - cad_h_base_) < 0.005) {
+        ++cad_quiet_streak_;
+    } else {
+        cad_quiet_streak_ = 0;
+    }
+    const bool is_quiet = !is_burst && (cad_ext_pcie_busy_ || cad_quiet_streak_ >= 2);
+    if (is_burst) {
+        eff_epoch_windows_ = 12;
+        eff_max_swaps_ = std::max<int64_t>(768, 2 * cfg_.max_swaps_per_epoch);
+        ++st_.cadence_bursts;
+        cad_quiet_streak_ = 0;
+    } else if (is_quiet) {
+        eff_epoch_windows_ = 64;
+        eff_max_swaps_ = std::max<int64_t>(64, cfg_.max_swaps_per_epoch / 2);
+        ++st_.cadence_quiets;
+    } else {
+        eff_epoch_windows_ = std::max<int64_t>(1, cfg_.epoch_windows);
+        eff_max_swaps_ = std::max<int64_t>(1, cfg_.max_swaps_per_epoch);
+    }
+    cad_h_base_ = 0.85 * cad_h_base_ + 0.15 * h_e;
+    st_.effective_epoch_windows = eff_epoch_windows_;
+    st_.effective_max_swaps = eff_max_swaps_;
+    cad_hits_ = 0;
+    cad_lookups_ = 0;
+    cad_ext_pcie_busy_ = false;
+    cad_win_since_eval_ = 0;
 }
 
 bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource& src,
@@ -372,10 +441,18 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
         for (auto& v : slow_ewma_) v *= d_slow;
     }
     const bool transition_refill = force_epoch_;   // §331 refill: set by break_epoch(), i.e. prompt->decode
+    if (cfg_.auto_cadence) {
+        ++cad_win_since_eval_;
+        if (cad_win_since_eval_ >= eff_epoch_windows_ || force_epoch_) {
+            update_auto_cadence_epoch();
+        }
+    }
     // A cadence of 1 decides at every window end, which is what a transition refill wants.  §331d: the exact law
     // FORCES cadence 1 rather than trusting the caller's epoch_windows - a law armed at cadence 32 would silently
     // re-measure the §331c arm and the ledger would not say so.
-    const int64_t cadence = cfg_.adapt_law > 0 ? 1 : cfg_.epoch_windows;
+    const int64_t cadence = cfg_.adapt_law > 0
+        ? 1
+        : (cfg_.auto_cadence ? eff_epoch_windows_ : cfg_.epoch_windows);
     if (++windows_ < cadence && !force_epoch_) return true;
     windows_ = 0;
     force_epoch_ = false;
@@ -406,7 +483,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     st_.ranking_is_window = use_window || use_ewma;
 
     const auto& lay = strata::kernels::cpu::expert_layout();
-    int64_t budget = cfg_.max_swaps_per_epoch;
+    int64_t budget = cfg_.auto_cadence ? eff_max_swaps_ : cfg_.max_swaps_per_epoch;
     if (force_swaps_ > budget) budget = force_swaps_;
     force_swaps_ = 0;
 

@@ -1081,7 +1081,14 @@ int ExpertPool::numa_plan_phase(int per, int nb) {
         ns.h = per * (k + 1) / numa_n_ - ns.row0;
         ns.rows = (int64_t) nb * ns.h;
         // about three tasks per thread of the slice's node; an explicit --pool-tasks is shared between the slices
-        const int64_t want = tasks_ == 0 ? 3 * (int64_t) slice_threads_[(size_t) k] : (int64_t) (std::max)(1, tasks_ / 2);
+        int64_t want = 0;
+        if (tasks_ == 0 && auto_min_rows_ > 0) {
+            const int64_t slice_max = (std::max<int64_t>)(1, 3 * (int64_t) slice_threads_[(size_t) k]);
+            const int64_t scaled = (std::max<int64_t>)(1, (ns.rows + (int64_t) auto_min_rows_ - 1) / (int64_t) auto_min_rows_);
+            want = (std::min<int64_t>)(slice_max, scaled);
+        } else {
+            want = tasks_ == 0 ? 3 * (int64_t) slice_threads_[(size_t) k] : (int64_t) (std::max)(1, tasks_ / 2);
+        }
         ns.tasks = (int) (std::min)(want, ns.rows);
         ns.base = base;
         base += ns.tasks;
@@ -1310,6 +1317,12 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
 }
 
 int ExpertPool::phase_tasks(int64_t rows) const {
+    if (tasks_ == 0 && auto_min_rows_ > 0) {
+        const int threads = n_ + (host_works_ ? 1 : 0);
+        const int max_t = (std::max)(1, 3 * threads);
+        const int64_t scaled = (std::max<int64_t>)(1, (rows + (int64_t) auto_min_rows_ - 1) / (int64_t) auto_min_rows_);
+        return (int) (std::min<int64_t>)(rows, (std::min<int64_t>)(max_t, scaled));
+    }
     return tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : (int) (std::min)(rows, (int64_t) tasks_);
 }
 
