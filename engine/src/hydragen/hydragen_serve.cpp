@@ -5303,11 +5303,11 @@ int32_t argmax_row(const float* row, int64_t n_vocab) {
     return best;
 }
 
-void record_verified_window_taps(Engine& E, Slot& r, int base_row, int64_t pos0, int n_keep,
+void record_verified_window_taps(Engine& E, CompositionHook& hk, Slot& r, int base_row, int64_t pos0, int n_keep,
                                  const int32_t* emitted, const int32_t* greedy_ids, bool is_assistant) {
     if (!E.tap_rec_on || !r.tap_record_turn || n_keep <= 0 || !E.tap_stage_host || E.tap_rec_row_floats == 0) return;
     const int n_copy = std::min(n_keep, 16);
-    const float* dev_ptr = E.hook.tap_row((size_t) base_row);
+    const float* dev_ptr = hk.tap_row((size_t) base_row);
     if (!dev_ptr) return;
     const size_t n_floats = (size_t) n_copy * E.tap_rec_row_floats;
     if (cudaMemcpyAsync(E.tap_stage_host, dev_ptr, n_floats * sizeof(float),
@@ -5319,7 +5319,12 @@ void record_verified_window_taps(Engine& E, Slot& r, int base_row, int64_t pos0,
         m.stream_uid = r.tap_uid;
         const int64_t p = pos0 + j;
         m.pos = (int32_t) p;
-        m.token_id = (p >= 0 && (size_t) p < r.toks.size()) ? r.toks[(size_t) p] : -1;
+        if (j == 0) {
+            m.token_id = (p >= 0 && (size_t) p < r.toks.size()) ? r.toks[(size_t) p] : -1;
+        } else {
+            m.token_id = emitted ? emitted[j - 1]
+                : ((p >= 0 && (size_t) p < r.toks.size()) ? r.toks[(size_t) p] : -1);
+        }
         m.next_token_id = emitted ? emitted[j] : -1;
         m.greedy_teacher_id = greedy_ids ? greedy_ids[j] : -1;
         m.is_assistant = is_assistant ? 1 : 0;
@@ -5525,7 +5530,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
     }
     if (E.tap_rec_on && r.tap_record_turn)
-        record_verified_window_taps(E, r, 0, pos0, n_keep, emitted.data(), greedy_ids.data(), true);
+        record_verified_window_taps(E, E.hook, r, 0, pos0, n_keep, emitted.data(), greedy_ids.data(), true);
     // §343 M4-2b Fix B (Architect): kick the NEXT round's draft on the drafter stream cs_ now, before
     // commit_speculative + the ex sync + the stdout flush below, so the draft graph overlaps them.  The
     // committed rows' taps (this window's rows 0..n_keep-1) are device-synced above, and the graph's first
@@ -5976,7 +5981,7 @@ int run_spec_window_multi(Engine& E) {
             if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
         }
         if (E.tap_rec_on && r.tap_record_turn)
-            record_verified_window_taps(E, r, base, pos0, n_keep, emitted.data(), greedy_ids.data(), true);
+            record_verified_window_taps(E, E.hook, r, base, pos0, n_keep, emitted.data(), greedy_ids.data(), true);
         const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), emitted.back()) != E.eos_ids.end();
         // M11-C: reconcile drafter transcript/commit state BEFORE Fix B overlap draft_launch (pure CPU, 0 sync).
         const int ring = sp_claim_ring(E, r);
@@ -6693,7 +6698,16 @@ bool run_window(Engine& E) {
         // print.  Its cell was still fed to the model by this window - the KV, GDN, PLE and indexer state
         // advanced exactly as before - so the only thing left for it is the slot's position.  With
         // SKIP_PROMPT_LOGITS=0 the flag is true on every row and this is the dc5b2a0e path verbatim.
-        if (!w.need_logits) { ++r.pos; continue; }
+        if (!w.need_logits) {
+            if (E.tap_rec_on && r.tap_record_turn) {
+                const int32_t next_tok = (fed + 1 < r.prompt_tokens && (size_t) (fed + 1) < r.toks.size())
+                    ? r.toks[(size_t) (fed + 1)] : -1;
+                const int32_t neg1 = -1;
+                record_verified_window_taps(E, *hk, r, (int) ri, fed, 1, &next_tok, &neg1, false);
+            }
+            ++r.pos;
+            continue;
+        }
         if (gtopk) { if (!tv || !ti) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; } }
         else if (!lg) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; }
         const double tele_l0 = v2_tele() ? now_ms() : 0.0;
@@ -6707,9 +6721,9 @@ bool run_window(Engine& E) {
         const int32_t best = gtopk ? sample_row_topk64(tv, ti, r, *use)
                                    : sample_row(row.data(), n_vocab, r, *use);
         if (gtopk && v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
-        if (E.tap_rec_on && r.tap_record_turn && !pp && fed + 1 >= r.prompt_tokens) {
+        if (E.tap_rec_on && r.tap_record_turn && fed + 1 >= r.prompt_tokens) {
             const int32_t greedy_id = gtopk ? ti[0] : (r.temperature <= 0.0 ? best : argmax_row(row.data(), n_vocab));
-            record_verified_window_taps(E, r, (int) wi, fed, 1, &best, &greedy_id, true);
+            record_verified_window_taps(E, *hk, r, (int) ri, fed, 1, &best, &greedy_id, true);
         }
         if (pr_last && r.pr_bulk && !r.pr_printed) {
             // §336-C1 (5): admission is complete at this row - the prompt's last cell has been fed and the
@@ -7701,6 +7715,10 @@ int main(int argc, char** argv) {
         E.hook_b.set_basin_kv(E.basin_on ? &E.basin : nullptr);
         if (E.lora_on && !E.hook_b.set_lora_adapter(&E.lora, E.err)) {
             std::fprintf(stderr, "ERR hook_b set_lora_adapter: %s\n", E.err.c_str());
+            return fail_pp();
+        }
+        if (E.tap_rec_on && !E.hook_b.enable_taps(E.tap_rec_layers, E.err)) {
+            std::fprintf(stderr, "ERR hook_b enable_taps: %s\n", E.err.c_str());
             return fail_pp();
         }
         if (cudaStreamCreateWithFlags(&E.pp_stream_b_, cudaStreamNonBlocking) != cudaSuccess ||
