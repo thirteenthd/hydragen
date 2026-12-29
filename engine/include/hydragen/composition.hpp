@@ -1787,8 +1787,6 @@ private:
         float* loop_tmp = nullptr;                ///< device [pf_rows_ * max(r_mix, r_lora)]
         float* loop_flag_dev = nullptr;           ///< device [pf_rows_]
         float* h_loop_flag = nullptr;             ///< pinned [pf_rows_]
-        int64_t loop_cap_rows = 0;
-        int64_t loop_cap_rank = 0;
         void* ple_scratch = nullptr;
         int64_t plan_i32 = 0, ptr_off = 0;
         // §328 B1 anatomy probe (HG_PF_PROBE=1).  Counters and host clocks only: they never change

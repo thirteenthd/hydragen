@@ -1264,6 +1264,7 @@ bool CompositionHook::set_loop_adapter(const StrataLoopAdapter* adapter, std::st
         destroy_graphs();
         destroy_spec_graphs();
         destroy_ws_graphs();
+        if (pf_) bulk_close();
     }
     free_loop_scratch();
     loop_adapter_ = nullptr;

@@ -1084,14 +1084,9 @@ void CompositionHook::bulk_free_buffers() {
     if (p.lora_tmp) { cudaFree(p.lora_tmp); p.lora_tmp = nullptr; }
     if (p.lora_sh_tmp) { cudaFree(p.lora_sh_tmp); p.lora_sh_tmp = nullptr; }
     if (p.lora_moe_tmp) { cudaFree(p.lora_moe_tmp); p.lora_moe_tmp = nullptr; }
-    if (p.loop_R_anchor) { cudaFree(p.loop_R_anchor); p.loop_R_anchor = nullptr; }
-    if (p.loop_R_m0) { cudaFree(p.loop_R_m0); p.loop_R_m0 = nullptr; }
-    if (p.loop_R_mprev) { cudaFree(p.loop_R_mprev); p.loop_R_mprev = nullptr; }
-    if (p.loop_dn) { cudaFree(p.loop_dn); p.loop_dn = nullptr; }
-    if (p.loop_tmp) { cudaFree(p.loop_tmp); p.loop_tmp = nullptr; }
-    if (p.loop_flag_dev) { cudaFree(p.loop_flag_dev); p.loop_flag_dev = nullptr; }
+    f(p.loop_R_anchor); f(p.loop_R_m0); f(p.loop_R_mprev); f(p.loop_dn); f(p.loop_tmp); f(p.loop_flag_dev);
+    p.loop_R_anchor = p.loop_R_m0 = p.loop_R_mprev = p.loop_dn = p.loop_tmp = p.loop_flag_dev = nullptr;
     g(p.h_loop_flag); p.h_loop_flag = nullptr;
-    p.loop_cap_rows = 0; p.loop_cap_rank = 0;
     // v0.3.5 V1.3 + Lane 1b (V1c): the chunk M-RoPE table is the pass's own pair of blocks - the device table and
     // the pinned host staging it is uploaded through.  Every launch that used the table named it as an argument, so
     // these frees drop the engine's last reference to it; there is no slot to unbind.
@@ -1442,6 +1437,9 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
         {"fp16 down product", kPfMoe}, {"fused int8 activations", kPfMoe},
         {"fused int8 swiglu image", kPfMoe}, {"fused group tables", kPfMoe},
         {"fused pair -> dm row map", kPfMoe}, {"fused dm row -> token map", kPfMoe},
+        // Loop adapter scratch (allocated only when loop_adapter_ is active; loop_dn aliases kPfQsa).
+        {"loop_R_anchor", kPfPersist}, {"loop_R_m0", kPfPersist}, {"loop_R_mprev", kPfPersist},
+        {"loop_tmp", kPfPersist}, {"loop_flag_dev", kPfPersist}, {"loop_dn", kPfQsa},
     };
     auto cls_of = [&](const char* what) -> uint8_t {
         for (const PfClsRow& row : kPfCls)
@@ -1473,6 +1471,17 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
     dev((void**) &p.inj, has_hc ? (size_t) PF * HC * 4 : 0, "inj");
     dev((void**) &p.inj2, has_hc ? (size_t) PF * HC * 4 : 0, "inj2");
     dev((void**) &p.rs, has_hc ? (size_t) PF * HC * 4 : 0, "rs");
+    if (loop_adapter_ && loop_adapter_->active()) {
+        const size_t l_r_bytes = (size_t) PF * hc_dim * 4;
+        const size_t l_rk = (size_t) std::max<int64_t>(1, std::max(loop_adapter_->meta().r_mix, loop_adapter_->meta().r_lora));
+        dev((void**) &p.loop_R_anchor, l_r_bytes, "loop_R_anchor");
+        dev((void**) &p.loop_R_m0, l_r_bytes, "loop_R_m0");
+        dev((void**) &p.loop_R_mprev, l_r_bytes, "loop_R_mprev");
+        dev((void**) &p.loop_dn, l_r_bytes, "loop_dn");
+        dev((void**) &p.loop_tmp, (size_t) PF * l_rk * 4, "loop_tmp");
+        dev((void**) &p.loop_flag_dev, (size_t) PF * 4, "loop_flag_dev");
+        pin((void**) &p.h_loop_flag, (size_t) PF * 4, "h_loop_flag");
+    }
     dev((void**) &p.lo, has_hc ? (size_t) PF * g.hc_lr * 4 : 0, "lo");
     dev((void**) &p.tok, (size_t) PF * 4, "tok");
     dev((void**) &p.step, (size_t) PF * sk::kStepCount * 4, "step");
@@ -2457,42 +2466,10 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             err = "bulk: loop adapter requires matching hyper-connection hc_dim";
             return false;
         }
-        const int64_t need_rows = pf_rows_;
-        const int64_t need_rank = std::max<int64_t>(1, std::max(loop_adapter_->meta().r_mix, loop_adapter_->meta().r_lora));
-        if (p.loop_cap_rows < need_rows || p.loop_cap_rank < need_rank ||
-            !p.loop_R_anchor || !p.loop_R_m0 || !p.loop_R_mprev || !p.loop_dn ||
+        if (!p.loop_R_anchor || !p.loop_R_m0 || !p.loop_R_mprev || !p.loop_dn ||
             !p.loop_tmp || !p.loop_flag_dev || !p.h_loop_flag) {
-            if (p.loop_R_anchor) { cudaFree(p.loop_R_anchor); p.loop_R_anchor = nullptr; }
-            if (p.loop_R_m0) { cudaFree(p.loop_R_m0); p.loop_R_m0 = nullptr; }
-            if (p.loop_R_mprev) { cudaFree(p.loop_R_mprev); p.loop_R_mprev = nullptr; }
-            if (p.loop_dn) { cudaFree(p.loop_dn); p.loop_dn = nullptr; }
-            if (p.loop_tmp) { cudaFree(p.loop_tmp); p.loop_tmp = nullptr; }
-            if (p.loop_flag_dev) { cudaFree(p.loop_flag_dev); p.loop_flag_dev = nullptr; }
-            if (p.h_loop_flag) { cudaFreeHost(p.h_loop_flag); p.h_loop_flag = nullptr; }
-            p.loop_cap_rows = 0; p.loop_cap_rank = 0;
-            const size_t r_bytes = (size_t) need_rows * (size_t) g.hc_dim() * sizeof(float);
-            const size_t tmp_bytes = (size_t) need_rows * (size_t) need_rank * sizeof(float);
-            const size_t flag_bytes = (size_t) need_rows * sizeof(float);
-            if (cudaMalloc((void**) &p.loop_R_anchor, r_bytes) != cudaSuccess ||
-                cudaMalloc((void**) &p.loop_R_m0, r_bytes) != cudaSuccess ||
-                cudaMalloc((void**) &p.loop_R_mprev, r_bytes) != cudaSuccess ||
-                cudaMalloc((void**) &p.loop_dn, r_bytes) != cudaSuccess ||
-                cudaMalloc((void**) &p.loop_tmp, tmp_bytes) != cudaSuccess ||
-                cudaMalloc((void**) &p.loop_flag_dev, flag_bytes) != cudaSuccess ||
-                cudaHostAlloc((void**) &p.h_loop_flag, flag_bytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                if (p.loop_R_anchor) { cudaFree(p.loop_R_anchor); p.loop_R_anchor = nullptr; }
-                if (p.loop_R_m0) { cudaFree(p.loop_R_m0); p.loop_R_m0 = nullptr; }
-                if (p.loop_R_mprev) { cudaFree(p.loop_R_mprev); p.loop_R_mprev = nullptr; }
-                if (p.loop_dn) { cudaFree(p.loop_dn); p.loop_dn = nullptr; }
-                if (p.loop_tmp) { cudaFree(p.loop_tmp); p.loop_tmp = nullptr; }
-                if (p.loop_flag_dev) { cudaFree(p.loop_flag_dev); p.loop_flag_dev = nullptr; }
-                if (p.h_loop_flag) { cudaFreeHost(p.h_loop_flag); p.h_loop_flag = nullptr; }
-                err = "bulk: failed to allocate per-pass loop scratch";
-                return false;
-            }
-            p.loop_cap_rows = need_rows;
-            p.loop_cap_rank = need_rank;
+            err = "bulk: loop scratch was not planned";
+            return false;
         }
         const int32_t think_end_id = loop_adapter_->think_end_id();
         pf_all_bypass = !segs.empty();
