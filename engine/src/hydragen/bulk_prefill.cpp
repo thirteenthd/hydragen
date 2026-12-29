@@ -942,7 +942,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
             std::fill(res_.begin(), res_.end(), sc::kNotResident);
             res_svc_.invalidate_at_or_above(0);                  // the whole tier is gone: nothing may publish into it
         }
-        if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the released tier is not the tier the router reads
+        if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;   // §331f / M15: the released tier is not the tier the router reads
         tier_released_ = true;
         size_t f_after = 0;
         cudaMemGetInfo(&f_after, &t_total);
@@ -1161,7 +1161,7 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
     for (auto& r : res_)
         if (r >= live) r = sc::kNotResident;
     res_svc_.invalidate_at_or_above(live);   // §336-C2 (3): a pending publish must not name a removed slot
-    if (route_prior_ > 0.0f) res_dirty_ = true;                 // §331f: the shrunk tier is not the tier the router reads
+    if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;                 // §331f / M15: the shrunk tier is not the tier the router reads
     size_t f_after = 0;
     cudaMemGetInfo(&f_after, &t_total);
     std::fprintf(stderr, "v2 vram guard (§336-A): shrank expert tier (%lld MiB -> %lld MiB, %lld/%lld live slots); "
@@ -1223,7 +1223,7 @@ bool CompositionHook::try_grow_expert_tier(int64_t headroom_bytes, int64_t min_d
                     res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
         }
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;       // §331f: the regrown tier is not the tier the router read
+    if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;       // §331f / M15: the regrown tier is not the tier the router read
     const auto t1 = std::chrono::steady_clock::now();
     size_t f_after = 0;
     cudaMemGetInfo(&f_after, &t_total);
@@ -1268,7 +1268,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
                         res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
             }
         }
-        if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: a refill re-seats slots; the next window's router
+        if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;   // §331f / M15: a refill re-seats slots; the next window's router
                                                       // must read the restored table, not the borrowed one
         const auto t1 = std::chrono::steady_clock::now();
         tier_borrowed_ = false;
@@ -1337,7 +1337,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
                     res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
         }
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: a restore re-seats slots; the next window's router must
+    if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;   // §331f / M15: a restore re-seats slots; the next window's router must
                                                   // read the restored table, not the released one
     const auto t2 = std::chrono::steady_clock::now();
     tier_kept_slots_ = 0;   // the tier is whole again: the next release starts from the §325 baseline
@@ -1729,7 +1729,7 @@ bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
         std::fill(res_.begin(), res_.end(), sc::kNotResident);
         res_svc_.invalidate_at_or_above(0);
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the borrowed tier is not the tier the router reads
+    if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;   // §331f / M15: the borrowed tier is not the tier the router reads
     tier_borrowed_ = true;
     tier_kept_slots_ = keep_slots;
     std::fprintf(stderr,
@@ -3557,12 +3557,14 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     return v == nullptr || std::atoi(v) != 0;
                 }();
                 const int stride = (int) lora_->dense_adapter_stride();
+                const bool fused_lora = hg_lora_fused_on();
                 auto sh_lora = [&](LoraTarget tgt, const float* x, float* y, int64_t row_off, int nb, int in_d, int out_d) -> bool {
                     if (!lora_->has_dense(phys, tgt)) return true;
                     const int toff = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
                     return lora_k::dense_add_f32(x, y, p.lora_sh_tmp, lora_->dense_descs_dev(),
                                                  row_lora_v + row_off, nb, in_d, out_d,
-                                                 lora_->max_rank(), stride, toff, (void*) sh_stream_);
+                                                 lora_->max_rank(), stride, toff, (void*) sh_stream_,
+                                                 fused_lora);
                 };
                 for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
                     const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
@@ -3572,9 +3574,18 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     float* sb = p.shared + (size_t) b * N;
                     sk::native_quantize_q8_1(xb, p.xq, (int) N, nb, (void*) sh_stream_);
                     sk::native_mmvq(wsg->native_type, wsg->native_data, p.xq, gb, (int) N, (int) NFF_SH, nb, (void*) sh_stream_);
-                    if (!sh_lora(LoraTarget::kShGate, xb, gb, b, nb, (int) N, (int) NFF_SH)) { err = "bulk: sh_gate LoRA failed"; return false; }
                     sk::native_mmvq(wsu->native_type, wsu->native_data, p.xq, ub, (int) N, (int) NFF_SH, nb, (void*) sh_stream_);
-                    if (!sh_lora(LoraTarget::kShUp, xb, ub, b, nb, (int) N, (int) NFF_SH)) { err = "bulk: sh_up LoRA failed"; return false; }
+                    lora_k::LoraDenseTarget sh_tgts[2];
+                    int sh_nt = 0;
+                    if (lora_->has_dense(phys, LoraTarget::kShGate))
+                        sh_tgts[sh_nt++] = { gb, (int) NFF_SH, (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kShGate) };
+                    if (lora_->has_dense(phys, LoraTarget::kShUp))
+                        sh_tgts[sh_nt++] = { ub, (int) NFF_SH, (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kShUp) };
+                    if (sh_nt > 0 && !lora_k::dense_multi_add_f32(xb, p.lora_sh_tmp, lora_->dense_descs_dev(),
+                                                                  row_lora_v + b, nb, (int) N, lora_->max_rank(),
+                                                                  stride, sh_tgts, sh_nt, (void*) sh_stream_, fused_lora)) {
+                        err = "bulk: shared gate/up LoRA failed"; return false;
+                    }
                     if (fused_swiglu_q81) {
                         sk::native_swiglu_quantize_q8_1(gb, ub, p.xq, (int) NFF_SH, nb, (void*) sh_stream_);
                         if (lora_->has_dense(phys, LoraTarget::kShDown)) {

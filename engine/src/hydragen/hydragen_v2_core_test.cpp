@@ -27,6 +27,7 @@
 #include "hydragen/qwen35_moe_adapter.hpp"
 #include "hydragen/layer_schedule.hpp"  // §364 M12: the layer-schedule contract ([m12 layer_schedule])
 #include "hydragen/lora_adapter.hpp"    // M12-B: pluggable multi-LoRA & per-visit GPU LoRA adapter
+#include "hydragen/dev_hit_plan.hpp"    // v0.4.0 M15: 1-warp device hit-plan + D3 SM-wait kernels
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -13395,6 +13396,443 @@ static void test_v036_stateio_budgets_and_eviction() {
     if (g_failures == f0) OK("v0.3.6 S1-S2: unified host RAM budget, ancestor supersession, coherent --park eviction, and boot zombie sweep verified");
 }
 
+static void test_m15_high_vram_and_fused_lora() {
+    std::printf("[m15 high_vram_and_fused_lora]\n");
+    const int f0 = g_failures;
+
+    // 1. Auto-tiering residency law (v2_resolve_high_vram_fastpath) + M7-A pure predicates (CPU-only).
+    {
+        CHECK(!v2_resolve_high_vram_fastpath(4032, 24576, "auto"), "16.4% auto must be false");
+        CHECK(!v2_resolve_high_vram_fastpath(8703, 10240, "auto"), "84.99% auto must be false");
+        CHECK(v2_resolve_high_vram_fastpath(8704, 10240, "auto"), "85.00% auto must be true");
+        CHECK(v2_resolve_high_vram_fastpath(10240, 10240, "auto"), "100% auto must be true");
+        CHECK(!v2_resolve_high_vram_fastpath(0, 0, "auto"), "dense 0/0 auto must be false");
+        CHECK(!v2_resolve_high_vram_fastpath(100, 0, ""), "total=0 must be false");
+        CHECK(!v2_resolve_high_vram_fastpath(0, 100, ""), "slots=0 must be false");
+        for (const char* on_v : {"1", "true", "on"})
+            CHECK(v2_resolve_high_vram_fastpath(4032, 24576, on_v), "explicit %s must force ON", on_v);
+        for (const char* off_v : {"0", "false", "off"})
+            CHECK(!v2_resolve_high_vram_fastpath(10240, 10240, off_v), "explicit %s must force OFF", off_v);
+
+        CHECK(!m7a_fused_hits_eligible(false, true, true, 10, true, 1), "M7-A OFF must reject T=1");
+        CHECK(m7a_fused_hits_eligible(true, true, true, 10, true, 1), "M7-A ON must accept T=1");
+        CHECK(m7a_fused_hits_eligible(true, true, true, 160, true, 16), "M7-A ON must accept T=16");
+        CHECK(!m7a_fused_hits_eligible(true, true, true, 170, true, 17), "M7-A ON must reject T=17");
+        CHECK(!m7a_fused_hits_eligible(true, false, true, 10, true, 1), "dec_fast=false must reject");
+        CHECK(!m7a_fused_hits_eligible(true, true, false, 10, true, 1), "hits_on=false must reject");
+        CHECK(!m7a_fused_hits_eligible(true, true, true, 0, true, 1), "pub_entries=0 must reject");
+        CHECK(m7a_all_hit_combine_eligible(true, true, 160, 16, 10), "all-hit 16x10 must be true");
+        CHECK(!m7a_all_hit_combine_eligible(true, true, 159, 16, 10), "partial 159/160 must be false");
+        CHECK(!m7a_all_hit_combine_eligible(false, true, 160, 16, 10), "M7-A OFF must disable all-hit");
+    }
+
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
+        (void) cudaGetLastError();
+        if (g_failures == f0) OK("M15 CPU predicates verified (no CUDA device for device subtests)");
+        return;
+    }
+
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreate(&st) == cudaSuccess && st != nullptr, "M15 cudaStreamCreate");
+    if (!st) return;
+
+    // 2. build_dev_hit_plan_cuda byte-exact vs build_host_hit_plan_ref across T=1,2,4,8,16 for
+    //    K=10 (NE=512) and K=8 (NE=256) with all-hit, partial, all-miss, and duplicate-expert patterns.
+    {
+        const uint64_t kBase = 0x100000000ull;
+        const int cap = kDevHitPlanMaxEntries;
+        const int plan_i32 = 4 + (cap + 1) + 2 * cap;
+        const int ptr_off = (plan_i32 + 1) & ~1;
+        const int plan_words = ptr_off + 2 * cap;
+        const int max_ne = 512;
+
+        std::vector<uint64_t> h_soff(max_ne);
+        for (int i = 0; i < max_ne; ++i) h_soff[i] = (uint64_t) i * 4096ull;
+        uint64_t* d_soff = nullptr;
+        int32_t* d_ids = nullptr;
+        int32_t* d_res = nullptr;
+        int32_t* d_plan = nullptr;
+        int32_t* d_flag = nullptr;
+        CHECK(cudaMalloc(&d_soff, h_soff.size() * sizeof(uint64_t)) == cudaSuccess, "d_soff alloc");
+        CHECK(cudaMalloc(&d_ids, (size_t) cap * sizeof(int32_t)) == cudaSuccess, "d_ids alloc");
+        CHECK(cudaMalloc(&d_res, (size_t) max_ne * sizeof(int32_t)) == cudaSuccess, "d_res alloc");
+        CHECK(cudaMalloc(&d_plan, (size_t) plan_words * sizeof(int32_t)) == cudaSuccess, "d_plan alloc");
+        CHECK(cudaMalloc(&d_flag, sizeof(int32_t)) == cudaSuccess, "d_flag alloc");
+        if (d_soff && d_ids && d_res && d_plan && d_flag) {
+            cudaMemcpy(d_soff, h_soff.data(), h_soff.size() * sizeof(uint64_t), cudaMemcpyHostToDevice);
+            struct ShapeCfg { int K; int NE; };
+            for (ShapeCfg sc_ : { ShapeCfg{10, 512}, ShapeCfg{8, 256} }) {
+                for (int T : {1, 2, 4, 8, 16}) {
+                    for (int pat = 0; pat < 4; ++pat) {
+                        std::vector<int32_t> h_res(sc_.NE, -1);
+                        std::vector<int32_t> h_ids(T * sc_.K, 0);
+                        for (int r = 0; r < T * sc_.K; ++r) {
+                            if (pat == 3) h_ids[r] = (r % 3) * 7 + (r / sc_.K) % 2;  // duplicates
+                            else h_ids[r] = (r * 13 + pat * 5) % sc_.NE;
+                        }
+                        for (int e = 0; e < sc_.NE; ++e) {
+                            if (pat == 0 || pat == 3) h_res[e] = e;              // all-hit
+                            else if (pat == 1 && (e % 2 == 0)) h_res[e] = e;     // partial
+                            else h_res[e] = -1;                                  // all-miss
+                        }
+                        std::vector<int32_t> ref_plan(plan_words, 0x5a5a5a5a);
+                        std::vector<int32_t> gpu_plan(plan_words, 0x5a5a5a5a);
+                        int32_t ref_flag = -1, gpu_flag = -1;
+                        build_host_hit_plan_ref(h_ids.data(), h_res.data(), kBase, h_soff.data(),
+                                                T, sc_.K, sc_.NE, cap, ref_plan.data(), ptr_off, &ref_flag);
+                        cudaMemcpyAsync(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                        cudaMemcpyAsync(d_res, h_res.data(), h_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                        cudaMemcpyAsync(d_plan, gpu_plan.data(), gpu_plan.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                        DevHitPlanParams dhp{};
+                        dhp.ids_dev = d_ids; dhp.res_layer_dev = d_res; dhp.cache_base_addr = kBase;
+                        dhp.slot_off_dev = d_soff; dhp.n_tok = T; dhp.K = sc_.K; dhp.n_expert = sc_.NE;
+                        dhp.cap = cap; dhp.plan_dev = d_plan; dhp.ptr_off = ptr_off;
+                        dhp.all_hit_flag_dev = d_flag; dhp.stream = (void*) st;
+                        build_dev_hit_plan_cuda(dhp);
+                        cudaMemcpyAsync(gpu_plan.data(), d_plan, gpu_plan.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                        cudaMemcpyAsync(&gpu_flag, d_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                        cudaStreamSynchronize(st);
+                        CHECK(gpu_flag == ref_flag, "dev_hit_plan flag K=%d T=%d pat=%d got=%d want=%d",
+                              sc_.K, T, pat, gpu_flag, ref_flag);
+                        const int ng = ref_plan[0], ne = ref_plan[1];
+                        CHECK(gpu_plan[0] == ng && gpu_plan[1] == ne,
+                              "dev_hit_plan counts K=%d T=%d pat=%d", sc_.K, T, pat);
+                        for (int i = 0; i <= ng; ++i)
+                            CHECK(gpu_plan[4 + i] == ref_plan[4 + i], "dev_hit_plan gs[%d] K=%d T=%d pat=%d", i, sc_.K, T, pat);
+                        for (int i = 0; i < ne; ++i) {
+                            CHECK(gpu_plan[4 + (cap + 1) + i] == ref_plan[4 + (cap + 1) + i], "dst mismatch");
+                            CHECK(gpu_plan[4 + (cap + 1) + cap + i] == ref_plan[4 + (cap + 1) + cap + i], "tok mismatch");
+                        }
+                        const unsigned long long* rp = (const unsigned long long*) (ref_plan.data() + ptr_off);
+                        const unsigned long long* gp = (const unsigned long long*) (gpu_plan.data() + ptr_off);
+                        for (int i = 0; i < ng; ++i)
+                            CHECK(gp[i] == rp[i], "dev_hit_plan ptr[%d] K=%d T=%d pat=%d", i, sc_.K, T, pat);
+                    }
+                }
+            }
+        }
+        if (d_soff) cudaFree(d_soff);
+        if (d_ids) cudaFree(d_ids);
+        if (d_res) cudaFree(d_res);
+        if (d_plan) cudaFree(d_plan);
+        if (d_flag) cudaFree(d_flag);
+    }
+
+    // 3. D3 whole-step conditional graph test: 48-visit AND looped 8L -> 16V.
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    {
+        auto run_d3_test = [&](const char* label, const std::vector<int64_t>& v2p, int n_phys) {
+            const int V = (int) v2p.size();
+            const int T = 4, K = 10, NE = 64, cap = kDevHitPlanMaxEntries;
+            const int ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1;
+            const int plan_words = ptr_off + 2 * cap;
+            uint32_t *h_db = nullptr, *d_db = nullptr, *h_rep = nullptr, *d_rep = nullptr;
+            int32_t *d_ids = nullptr, *d_res = nullptr, *d_plan = nullptr;
+            uint64_t* d_soff = nullptr;
+            std::vector<uint64_t> h_soff(NE);
+            for (int i = 0; i < NE; ++i) h_soff[i] = (uint64_t) i * 256ull;
+            cudaHostAlloc((void**) &h_db, (size_t) (V + 1) * sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable);
+            cudaHostAlloc((void**) &h_rep, (size_t) (V + 1) * sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable);
+            cudaHostGetDevicePointer((void**) &d_db, h_db, 0);
+            cudaHostGetDevicePointer((void**) &d_rep, h_rep, 0);
+            cudaMalloc(&d_soff, (size_t) NE * sizeof(uint64_t));
+            cudaMalloc(&d_ids, (size_t) T * K * sizeof(int32_t));
+            cudaMalloc(&d_res, (size_t) n_phys * NE * sizeof(int32_t));
+            cudaMalloc(&d_plan, (size_t) plan_words * sizeof(int32_t));
+            cudaMemcpy(d_soff, h_soff.data(), (size_t) NE * sizeof(uint64_t), cudaMemcpyHostToDevice);
+            std::vector<int32_t> h_ids(T * K);
+            for (int i = 0; i < T * K; ++i) h_ids[i] = i % NE;
+            cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+            cudaGraph_t master = nullptr;
+            CHECK(cudaGraphCreate(&master, 0) == cudaSuccess && master != nullptr, "%s cudaGraphCreate", label);
+            std::vector<cudaGraphNode_t> prev_deps;
+            bool built = true;
+            for (int v = 0; v < V && built; ++v) {
+                const int64_t phys = v2p[(size_t) v];
+                cudaGraphConditionalHandle ch = 0;
+                if (cudaGraphConditionalHandleCreate(&ch, master, 0, 0) != cudaSuccess) { built = false; break; }
+                cudaStreamBeginCaptureToGraph(st, master, prev_deps.empty() ? nullptr : prev_deps.data(),
+                                              nullptr, prev_deps.size(), cudaStreamCaptureModeThreadLocal);
+                DevHitPlanParams dhp{};
+                dhp.ids_dev = d_ids;
+                dhp.res_layer_dev = d_res + (size_t) phys * (size_t) NE;
+                dhp.cache_base_addr = 0x200000000ull;
+                dhp.slot_off_dev = d_soff;
+                dhp.n_tok = T; dhp.K = K; dhp.n_expert = NE; dhp.cap = cap;
+                dhp.plan_dev = d_plan; dhp.ptr_off = ptr_off; dhp.stream = (void*) st;
+                built = build_dev_hit_plan_and_signal_cuda(dhp, (uint64_t) ch, d_db + v, nullptr);
+                std::vector<cudaGraphNode_t> deps;
+                cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+                const cudaGraphNode_t* dp = nullptr; size_t nd = 0;
+#if CUDART_VERSION >= 13000
+                cudaStreamGetCaptureInfo(st, &cst, nullptr, nullptr, &dp, nullptr, &nd);
+#else
+                cudaStreamGetCaptureInfo_v2(st, &cst, nullptr, nullptr, &dp, &nd);
+#endif
+                if (dp && nd > 0) deps.assign(dp, dp + nd);
+                cudaGraph_t out_g = nullptr;
+                cudaStreamEndCapture(st, &out_g);
+                if (!built || out_g != master) { built = false; break; }
+
+                cudaGraphNodeParams cnp{};
+                cnp.type = cudaGraphNodeTypeConditional;
+                cnp.conditional.handle = ch;
+                cnp.conditional.type = cudaGraphCondTypeIf;
+                cnp.conditional.size = 2;
+                cudaGraphNode_t cn = nullptr;
+#if CUDART_VERSION >= 13000
+                cudaGraphAddNode(&cn, master, deps.empty() ? nullptr : deps.data(), nullptr, deps.size(), &cnp);
+#else
+                cudaGraphAddNode(&cn, master, deps.empty() ? nullptr : deps.data(), deps.size(), &cnp);
+#endif
+                cudaGraph_t then_g = cnp.conditional.phGraph_out[0];
+                cudaStreamBeginCaptureToGraph(st, then_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal);
+                ws_wait_and_reset_cuda(d_rep + v, (void*) st);
+                cudaGraph_t out_t = nullptr;
+                cudaStreamEndCapture(st, &out_t);
+                prev_deps.assign(1, cn);
+                if (v == V - 1) {
+                    cudaStreamBeginCaptureToGraph(st, master, prev_deps.data(), nullptr, 1, cudaStreamCaptureModeThreadLocal);
+                    ws_signal_done_cuda(d_db + V, (void*) st);
+                    cudaGraph_t out_done = nullptr;
+                    cudaStreamEndCapture(st, &out_done);
+                }
+            }
+            cudaGraphExec_t exec = nullptr;
+            CHECK(built && cudaGraphInstantiate(&exec, master, 0ULL) == cudaSuccess, "%s instantiate", label);
+            if (exec) {
+                // All-hit step: 0 CPU doorbells.
+                std::vector<int32_t> h_res(n_phys * NE, 0);
+                for (int p = 0; p < n_phys; ++p)
+                    for (int e = 0; e < NE; ++e) h_res[p * NE + e] = e;
+                cudaMemcpy(d_res, h_res.data(), h_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                std::memset(h_db, 0, (size_t) (V + 1) * sizeof(uint32_t));
+                std::memset(h_rep, 0, (size_t) (V + 1) * sizeof(uint32_t));
+                cudaGraphLaunch(exec, st);
+                cudaStreamSynchronize(st);
+                int hit_dbs = 0;
+                for (int v = 0; v < V; ++v) if (h_db[v] != 0u) ++hit_dbs;
+                CHECK(hit_dbs == 0 && h_db[V] == 1u, "%s all-hit: dbs=%d done=%u", label, hit_dbs, h_db[V]);
+
+                // Mixed step: odd physical layers miss.
+                int expect_miss = 0;
+                for (int v = 0; v < V; ++v) if ((v2p[(size_t) v] & 1) != 0) ++expect_miss;
+                for (int p = 0; p < n_phys; ++p)
+                    if ((p & 1) != 0) h_res[p * NE + 0] = -1;
+                cudaMemcpy(d_res, h_res.data(), h_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                std::memset(h_db, 0, (size_t) (V + 1) * sizeof(uint32_t));
+                std::memset(h_rep, 0, (size_t) (V + 1) * sizeof(uint32_t));
+                cudaGraphLaunch(exec, st);
+                (void) hg_query_take(cudaStreamQuery(st));
+                int seen_miss = 0;
+                for (;;) {
+                    bool fired = false;
+                    for (int v = 0; v < V; ++v) {
+                        if (h_db[v] != 0u) {
+                            h_db[v] = 0u;
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_rep[v] = 1u;
+                            ++seen_miss;
+                            fired = true;
+                        }
+                    }
+                    if (h_db[V] != 0u) break;
+                    if (!fired) {
+                        if (hg_query_take(cudaStreamQuery(st)) != cudaErrorNotReady) break;
+                    }
+                }
+                cudaStreamSynchronize(st);
+                CHECK(seen_miss == expect_miss, "%s mixed: seen_miss=%d expect=%d", label, seen_miss, expect_miss);
+                cudaGraphExecDestroy(exec);
+            }
+            if (master) cudaGraphDestroy(master);
+            cudaFreeHost(h_db);
+            cudaFreeHost(h_rep);
+            cudaFree(d_soff); cudaFree(d_ids); cudaFree(d_res); cudaFree(d_plan);
+        };
+
+        std::vector<int64_t> v48(48);
+        std::iota(v48.begin(), v48.end(), 0);
+        run_d3_test("D3-48V", v48, 48);
+        const std::vector<int64_t> v16 = {0,1, 2,3,4,5, 2,3,4,5, 2,3,4,5, 6,7};
+        run_d3_test("D3-loop8to16V", v16, 8);
+    }
+#endif
+
+    // 4. Fused multi-target dense_multi_add_f32 / dense_multi_add_f16in + transposed vec4 MoE LoRA.
+    {
+        std::mt19937 rng(20261229u);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        for (bool use_bf16 : {true, false}) {
+            for (int r : {8, 16, 64, 128}) {
+                const int in_d = 128;
+                const int out_dims[3] = {128, 64, 96};
+                const LoraTarget tgts_enum[3] = {LoraTarget::kAttnK, LoraTarget::kAttnV, LoraTarget::kAttnQ};
+                GpuLoraAdapter bank;
+                std::string berr;
+                CHECK(bank.open(1, 1, berr), "M15 LoRA bank open: %s", berr.c_str());
+                const int32_t a1 = bank.begin_adapter("lora1", berr);
+                const int32_t a2 = bank.begin_adapter("lora2", berr);
+                CHECK(a1 == 1 && a2 == 2, "M15 adapter ids");
+                for (int32_t aid : {a1, a2}) {
+                    for (int m = 0; m < 3; ++m) {
+                        std::vector<float> A((size_t) r * in_d), B((size_t) out_dims[m] * r);
+                        for (float& v : A) v = dist(rng);
+                        for (float& v : B) v = dist(rng);
+                        CHECK(bank.add_dense_proj(aid, 0, tgts_enum[m], in_d, out_dims[m], r, (float) r,
+                                                  A.data(), B.data(), berr, use_bf16),
+                              "M15 add_dense_proj");
+                    }
+                    // MoE LoRA with NE=4
+                    std::vector<float> mA((size_t) 4 * r * in_d), mB((size_t) 4 * in_d * r);
+                    for (float& v : mA) v = dist(rng);
+                    for (float& v : mB) v = dist(rng);
+                    CHECK(bank.add_moe_exps(aid, 0, 4, in_d, r, (float) r, mA.data(), mB.data(), berr, use_bf16),
+                          "M15 add_moe_exps");
+                }
+                CHECK(bank.finalize_device(berr), "M15 finalize_device: %s", berr.c_str());
+
+                for (int T : {1, 4, 16, 64}) {
+                    std::vector<float> h_x((size_t) T * in_d);
+                    std::vector<uint16_t> h_xf16((size_t) T * in_d);
+                    std::vector<int32_t> h_aid((size_t) T);
+                    for (int t = 0; t < T; ++t) h_aid[t] = t % 3;  // mixed [0=base, 1=lora1, 2=lora2]
+                    for (size_t i = 0; i < h_x.size(); ++i) {
+                        h_x[i] = dist(rng);
+                        h_xf16[i] = strata::kernels::f32_to_f16_bits(h_x[i]);
+                    }
+                    float* d_x = nullptr;
+                    uint16_t* d_xf16 = nullptr;
+                    int32_t* d_aid = nullptr;
+                    float* d_tmp = nullptr;
+                    float* d_y_fused[3] = {};
+                    float* d_y_ref[3] = {};
+                    cudaMalloc(&d_x, h_x.size() * sizeof(float));
+                    cudaMalloc(&d_xf16, h_xf16.size() * sizeof(uint16_t));
+                    cudaMalloc(&d_aid, h_aid.size() * sizeof(int32_t));
+                    cudaMalloc(&d_tmp, (size_t) T * r * sizeof(float));
+                    cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_xf16, h_xf16.data(), h_xf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_aid, h_aid.data(), h_aid.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                    for (int m = 0; m < 3; ++m) {
+                        std::vector<float> base_y((size_t) T * out_dims[m], 0.5f);
+                        cudaMalloc(&d_y_fused[m], base_y.size() * sizeof(float));
+                        cudaMalloc(&d_y_ref[m], base_y.size() * sizeof(float));
+                        cudaMemcpy(d_y_fused[m], base_y.data(), base_y.size() * sizeof(float), cudaMemcpyHostToDevice);
+                        cudaMemcpy(d_y_ref[m], base_y.data(), base_y.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    }
+                    for (int M = 1; M <= 3; ++M) {
+                        lora_k::LoraDenseTarget tf[3], tr[3];
+                        for (int m = 0; m < M; ++m) {
+                            tf[m] = { d_y_fused[m], out_dims[m], (int) tgts_enum[m] };
+                            tr[m] = { d_y_ref[m], out_dims[m], (int) tgts_enum[m] };
+                        }
+                        CHECK(lora_k::dense_multi_add_f32(d_x, d_tmp, bank.dense_descs_dev(), d_aid,
+                                                          T, in_d, r, (int) bank.dense_adapter_stride(),
+                                                          tf, M, (void*) st, true),
+                              "dense_multi_add_f32 fused");
+                        CHECK(lora_k::dense_multi_add_f32(d_x, d_tmp, bank.dense_descs_dev(), d_aid,
+                                                          T, in_d, r, (int) bank.dense_adapter_stride(),
+                                                          tr, M, (void*) st, false),
+                              "dense_multi_add_f32 unfused");
+                        cudaStreamSynchronize(st);
+                        for (int m = 0; m < M; ++m) {
+                            std::vector<float> gf((size_t) T * out_dims[m]), gr((size_t) T * out_dims[m]);
+                            cudaMemcpy(gf.data(), d_y_fused[m], gf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                            cudaMemcpy(gr.data(), d_y_ref[m], gr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                            float max_d = 0.0f;
+                            for (int t = 0; t < T; ++t) {
+                                for (int o = 0; o < out_dims[m]; ++o) {
+                                    const float vf = gf[(size_t) t * out_dims[m] + o];
+                                    const float vr = gr[(size_t) t * out_dims[m] + o];
+                                    if (h_aid[t] == 0) {
+                                        CHECK(vf == 0.5f && vr == 0.5f, "base row mutated!");
+                                    }
+                                    max_d = std::max(max_d, std::fabs(vf - vr));
+                                }
+                            }
+                            CHECK(max_d < 1e-4f, "f32 multi diff %.3e (bf16=%d r=%d T=%d M=%d)",
+                                  max_d, (int) use_bf16, r, T, M);
+                        }
+                    }
+                    // Reset and verify dense_multi_add_f16in (M=3)
+                    for (int m = 0; m < 3; ++m) {
+                        std::vector<float> base_y((size_t) T * out_dims[m], -0.25f);
+                        cudaMemcpy(d_y_fused[m], base_y.data(), base_y.size() * sizeof(float), cudaMemcpyHostToDevice);
+                        cudaMemcpy(d_y_ref[m], base_y.data(), base_y.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    }
+                    lora_k::LoraDenseTarget tf[3], tr[3];
+                    for (int m = 0; m < 3; ++m) {
+                        tf[m] = { d_y_fused[m], out_dims[m], (int) tgts_enum[m] };
+                        tr[m] = { d_y_ref[m], out_dims[m], (int) tgts_enum[m] };
+                    }
+                    CHECK(lora_k::dense_multi_add_f16in(d_xf16, d_tmp, bank.dense_descs_dev(), d_aid,
+                                                        T, in_d, r, (int) bank.dense_adapter_stride(),
+                                                        tf, 3, (void*) st, true),
+                          "dense_multi_add_f16in fused");
+                    CHECK(lora_k::dense_multi_add_f16in(d_xf16, d_tmp, bank.dense_descs_dev(), d_aid,
+                                                        T, in_d, r, (int) bank.dense_adapter_stride(),
+                                                        tr, 3, (void*) st, false),
+                          "dense_multi_add_f16in unfused");
+                    cudaStreamSynchronize(st);
+                    for (int m = 0; m < 3; ++m) {
+                        std::vector<float> gf((size_t) T * out_dims[m]), gr((size_t) T * out_dims[m]);
+                        cudaMemcpy(gf.data(), d_y_fused[m], gf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                        cudaMemcpy(gr.data(), d_y_ref[m], gr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                        float max_d = 0.0f;
+                        for (int t = 0; t < T; ++t) {
+                            for (int o = 0; o < out_dims[m]; ++o) {
+                                const float vf = gf[(size_t) t * out_dims[m] + o];
+                                const float vr = gr[(size_t) t * out_dims[m] + o];
+                                if (h_aid[t] == 0) CHECK(vf == -0.25f && vr == -0.25f, "f16in base row mutated!");
+                                max_d = std::max(max_d, std::fabs(vf - vr));
+                            }
+                        }
+                        CHECK(max_d < 1e-4f, "f16in multi diff %.3e (bf16=%d r=%d T=%d)",
+                              max_d, (int) use_bf16, r, T);
+                    }
+                    // Verify transposed/vectorized MoE LoRA leaves base rows 0.000e+00 untouched.
+                    const int K = 2;
+                    std::vector<int32_t> h_mids((size_t) T * K);
+                    std::vector<float> h_mw((size_t) T * K, 0.5f);
+                    for (int i = 0; i < T * K; ++i) h_mids[i] = i % 4;
+                    int32_t* d_mids = nullptr;
+                    float *d_mw = nullptr, *d_mout = nullptr, *d_mtmp = nullptr;
+                    cudaMalloc(&d_mids, h_mids.size() * sizeof(int32_t));
+                    cudaMalloc(&d_mw, h_mw.size() * sizeof(float));
+                    cudaMalloc(&d_mout, (size_t) T * in_d * sizeof(float));
+                    cudaMalloc(&d_mtmp, (size_t) T * K * r * sizeof(float));
+                    cudaMemcpy(d_mids, h_mids.data(), h_mids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_mw, h_mw.data(), h_mw.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemset(d_mout, 0, (size_t) T * in_d * sizeof(float));
+                    CHECK(lora_k::moe_post_route_f32(d_x, d_mids, d_mw, d_mout, d_mtmp,
+                                                     bank.moe_descs_dev(), d_aid, T, in_d, K, r,
+                                                     (int) bank.moe_adapter_stride(), 0, false, (void*) st),
+                          "moe_post_route_f32");
+                    cudaStreamSynchronize(st);
+                    std::vector<float> h_mout((size_t) T * in_d);
+                    cudaMemcpy(h_mout.data(), d_mout, h_mout.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    for (int t = 0; t < T; ++t) {
+                        if (h_aid[t] == 0) {
+                            for (int o = 0; o < in_d; ++o)
+                                CHECK(h_mout[(size_t) t * in_d + o] == 0.0f, "MoE LoRA base row mutated!");
+                        }
+                    }
+                    cudaFree(d_mids); cudaFree(d_mw); cudaFree(d_mout); cudaFree(d_mtmp);
+                    for (int m = 0; m < 3; ++m) { cudaFree(d_y_fused[m]); cudaFree(d_y_ref[m]); }
+                    cudaFree(d_x); cudaFree(d_xf16); cudaFree(d_aid); cudaFree(d_tmp);
+                }
+                bank.close();
+            }
+        }
+    }
+
+    cudaStreamDestroy(st);
+    if (g_failures == f0) OK("M15: high-VRAM auto-tiering, dev_hit_plan T=16, D3 48V/looped-16V conditional graph, and fused multi-target/vec4 LoRA verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -13469,6 +13907,7 @@ int unit_tests() {
     test_c10b_wire_terminator_law(); // v0.3.4 C10b: single-terminator wire law (compile-PENDING)
     test_v035_vision_mrope_and_cache();  // v0.3.5 Lane 2: serve --vision laws, offline verbatim replica (pure CPU, compile-PENDING)
     test_v036_stateio_budgets_and_eviction();  // v0.3.6 Phase 1 Lane 1: S1-S2 StateIOService unified budgets, supersession, coherent disk eviction, boot sweep
+    test_m15_high_vram_and_fused_lora();       // v0.4.0 M15: auto-tiering law, dev_hit_plan T=16, D3 conditional graph, fused multi-target/vec4 LoRA
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
