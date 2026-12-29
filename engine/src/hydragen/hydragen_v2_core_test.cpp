@@ -28,6 +28,8 @@
 #include "hydragen/layer_schedule.hpp"  // §364 M12: the layer-schedule contract ([m12 layer_schedule])
 #include "hydragen/lora_adapter.hpp"    // M12-B: pluggable multi-LoRA & per-visit GPU LoRA adapter
 #include "hydragen/dev_hit_plan.hpp"    // v0.4.0 M15: 1-warp device hit-plan + D3 SM-wait kernels
+#include "hydragen/tap_recorder.hpp"    // v0.4.0 M18-A: async HGTD v1 INT8 tap flight recorder
+#include "hydragen/drafter_trainer.hpp" // v0.4.0 M18-B: DF2P row quantizers, pack merger & micro-trainer
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -61,6 +63,7 @@
 #include <random>
 #include <limits>
 #include <chrono>
+#include <thread>
 #include <filesystem>
 
 #ifdef _WIN32
@@ -15627,6 +15630,519 @@ static void test_m17b_pcie_and_tuneup() {
     if (g_failures == f0) OK("M17b: PCIe auto-share precedence, closed-loop gating, and synthetic GPU parity verified");
 }
 
+// v0.4.0 M18: TapFlightRecorder / HGTD v1 binary round-trip + truncation recovery + budget eviction,
+// pure-CPU Q8_0/Q4_0 row quantizers & lossless df2_merge_pack_deltas, and GPU zero-recapture
+// Dflash2Drafter::reload_weights + mismatch refusal.
+static void test_m18_tap_recorder_and_trainer() {
+    std::printf("[m18 tap_recorder_and_trainer]\n");
+    const int f0 = g_failures;
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "hg_v040_m18_unit_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+
+    // ---- Part (a): M18-A env helpers (hg_env.hpp) -------------------------------------------------
+    {
+        auto clear_m18_env = []() {
+            unsetenv("HG_TAP_CAPTURE");
+            unsetenv("HYDRAGEN_V2_TAP_CAPTURE");
+            unsetenv("STRATA_TAP_CAPTURE");
+            unsetenv("HG_TAP_CAPTURE_BUDGET_MIB");
+            unsetenv("HYDRAGEN_V2_TAP_CAPTURE_BUDGET_MIB");
+            unsetenv("STRATA_TAP_CAPTURE_BUDGET_MIB");
+            unsetenv("HG_TAP_CAPTURE_SHARD_MIB");
+            unsetenv("HYDRAGEN_V2_TAP_CAPTURE_SHARD_MIB");
+            unsetenv("STRATA_TAP_CAPTURE_SHARD_MIB");
+            unsetenv("HG_TAP_CAPTURE_STRIDE");
+            unsetenv("HYDRAGEN_V2_TAP_CAPTURE_STRIDE");
+            unsetenv("STRATA_TAP_CAPTURE_STRIDE");
+            unsetenv("HG_WATCH_DRAFT_MODEL");
+            unsetenv("HYDRAGEN_V2_WATCH_DRAFT_MODEL");
+            unsetenv("STRATA_WATCH_DRAFT_MODEL");
+        };
+
+        clear_m18_env();
+        CHECK(hydragen::hg_tap_capture_dir().empty(), "M18(a) tap dir unset -> empty");
+        setenv("HG_TAP_CAPTURE", "taps_out_dir", 1);
+        CHECK(hydragen::hg_tap_capture_dir() == "taps_out_dir", "M18(a) tap dir set -> exact string");
+
+        CHECK(hydragen::hg_tap_capture_budget_bytes() == (512LL << 20), "M18(a) budget unset -> 512 MiB");
+        setenv("HG_TAP_CAPTURE_BUDGET_MIB", "1", 1);
+        CHECK(hydragen::hg_tap_capture_budget_bytes() == (8LL << 20), "M18(a) budget '1' clamps to 8 MiB");
+        setenv("HG_TAP_CAPTURE_BUDGET_MIB", "999999", 1);
+        CHECK(hydragen::hg_tap_capture_budget_bytes() == (64LL << 30), "M18(a) budget '999999' clamps to 64 GiB");
+
+        CHECK(hydragen::hg_tap_capture_shard_bytes() == (32LL << 20), "M18(a) shard unset -> 32 MiB");
+        setenv("HG_TAP_CAPTURE_SHARD_MIB", "0", 1);
+        CHECK(hydragen::hg_tap_capture_shard_bytes() == (1LL << 20), "M18(a) shard '0' clamps to 1 MiB");
+        setenv("HG_TAP_CAPTURE_SHARD_MIB", "5000", 1);
+        CHECK(hydragen::hg_tap_capture_shard_bytes() == (1024LL << 20), "M18(a) shard '5000' clamps to 1024 MiB");
+
+        CHECK(hydragen::hg_tap_capture_stride(1) == 1 &&
+              hydragen::hg_tap_capture_stride(2) == 1 &&
+              hydragen::hg_tap_capture_stride(3) == 1 &&
+              hydragen::hg_tap_capture_stride(4) == 2 &&
+              hydragen::hg_tap_capture_stride(8) == 4,
+              "M18(a) stride unset auto law");
+        setenv("HG_TAP_CAPTURE_STRIDE", "auto", 1);
+        CHECK(hydragen::hg_tap_capture_stride(1) == 1 &&
+              hydragen::hg_tap_capture_stride(2) == 1 &&
+              hydragen::hg_tap_capture_stride(3) == 1 &&
+              hydragen::hg_tap_capture_stride(4) == 2 &&
+              hydragen::hg_tap_capture_stride(8) == 4,
+              "M18(a) stride 'auto' law");
+        setenv("HG_TAP_CAPTURE_STRIDE", "3", 1);
+        CHECK(hydragen::hg_tap_capture_stride(1) == 3 &&
+              hydragen::hg_tap_capture_stride(4) == 3 &&
+              hydragen::hg_tap_capture_stride(8) == 3,
+              "M18(a) stride explicit '3' overrides active_c");
+
+        CHECK(!hydragen::hg_watch_draft_model_on(), "M18(a) watch unset -> false");
+        setenv("HG_WATCH_DRAFT_MODEL", "1", 1);
+        CHECK(hydragen::hg_watch_draft_model_on(), "M18(a) watch '1' -> true");
+        clear_m18_env();
+    }
+
+    // ---- Part (b): TapFlightRecorder & HGTD v1 round-trip, truncation recovery & eviction --------
+    {
+        const std::filesystem::path tap_dir = tmp / "hgtd_rt";
+        const std::vector<int> taps = {5, 15, 25, 35, 45};
+        constexpr uint32_t kNEmbd = 64;
+        constexpr uint32_t kVocab = 1024;
+        constexpr int kRows = 40;
+        const size_t rf = taps.size() * (size_t) kNEmbd;
+
+        hydragen::TapFlightRecorder rec;
+        hydragen::TapFlightRecorder::Config cfg;
+        cfg.dir = tap_dir.string();
+        cfg.tap_layers = taps;
+        cfg.n_embd = kNEmbd;
+        cfg.vocab_size = kVocab;
+        cfg.shard_bytes = 64LL << 10;
+        cfg.budget_bytes = 1LL << 20;
+        cfg.ring_slots = 64;
+
+        std::string err;
+        CHECK(rec.open(cfg, err), "M18(b) open recorder: %s", err.c_str());
+
+        std::vector<float> rows((size_t) kRows * rf, 0.0f);
+        std::vector<hydragen::HgtdRowMeta> metas((size_t) kRows);
+        for (int r = 0; r < kRows; ++r) {
+            metas[(size_t) r].stream_uid = (r < 20) ? 1001ULL : 2002ULL;
+            metas[(size_t) r].pos = r;
+            metas[(size_t) r].token_id = 10 + r;
+            metas[(size_t) r].next_token_id = 11 + r;
+            metas[(size_t) r].greedy_teacher_id = (r % 3 == 0) ? -1 : (200 + r);
+            metas[(size_t) r].is_assistant = (uint8_t) (r & 1);
+            float* rp = rows.data() + (size_t) r * rf;
+            for (size_t t = 0; t < taps.size(); ++t) {
+                if (r == 0 && t == 0) {
+                    // Leave all-zero tap slice to verify scale == 0.0f exact handling.
+                    continue;
+                }
+                const float amp = 0.25f * (float) (t + 1) + 0.05f * (float) (r + 1);
+                for (uint32_t c = 0; c < kNEmbd; ++c) {
+                    const float phase = (float) (c + 1) * 0.13f + (float) r * 0.07f;
+                    rp[t * (size_t) kNEmbd + (size_t) c] = amp * std::sin(phase);
+                }
+            }
+        }
+
+        const int pushed = rec.try_enqueue_rows(rows.data(), metas.data(), kRows);
+        CHECK(pushed == kRows, "M18(b) enqueued %d/%d rows", pushed, kRows);
+        rec.close();
+
+        const auto st = rec.stats();
+        CHECK(st.written_rows == kRows && st.dropped_rows == 0 && st.shards_opened >= 1,
+              "M18(b) stats written=%lld dropped=%lld shards=%lld",
+              (long long) st.written_rows, (long long) st.dropped_rows, (long long) st.shards_opened);
+
+        hydragen::HgtdHeader hdr;
+        std::vector<hydragen::HgtdRecord> recs;
+        CHECK(hydragen::load_hgtd_path(tap_dir.string(), hdr, recs, err),
+              "M18(b) load_hgtd_path: %s", err.c_str());
+        CHECK(hdr.version == 1 && hdr.n_taps == 5 && hdr.n_embd == kNEmbd && hdr.vocab_size == kVocab,
+              "M18(b) header mismatch v=%u nt=%u ne=%u vocab=%u",
+              hdr.version, hdr.n_taps, hdr.n_embd, hdr.vocab_size);
+        CHECK(recs.size() == (size_t) kRows, "M18(b) loaded record count %zu != %d", recs.size(), kRows);
+
+        if (recs.size() == (size_t) kRows) {
+            std::vector<float> deq(rf, 0.0f);
+            bool meta_ok = true;
+            bool quant_ok = true;
+            bool zero_ok = true;
+            for (int r = 0; r < kRows; ++r) {
+                const auto& rr = recs[(size_t) r];
+                const auto& em = metas[(size_t) r];
+                if (rr.meta.stream_uid != em.stream_uid || rr.meta.pos != em.pos ||
+                    rr.meta.token_id != em.token_id || rr.meta.next_token_id != em.next_token_id ||
+                    rr.meta.greedy_teacher_id != em.greedy_teacher_id ||
+                    rr.meta.is_assistant != em.is_assistant) {
+                    meta_ok = false;
+                }
+                hydragen::dequantize_hgtd_taps(rr, hdr.n_taps, hdr.n_embd, deq.data());
+                const float* rp = rows.data() + (size_t) r * rf;
+                for (size_t t = 0; t < taps.size(); ++t) {
+                    const float sc = rr.scales[t];
+                    if (r == 0 && t == 0) {
+                        if (sc != 0.0f) zero_ok = false;
+                        for (uint32_t c = 0; c < kNEmbd; ++c) {
+                            if (deq[t * (size_t) kNEmbd + (size_t) c] != 0.0f) zero_ok = false;
+                        }
+                        continue;
+                    }
+                    const float tol = sc * 0.5f + 1e-5f;
+                    for (uint32_t c = 0; c < kNEmbd; ++c) {
+                        const float diff = std::fabs(deq[t * (size_t) kNEmbd + (size_t) c] - rp[t * (size_t) kNEmbd + (size_t) c]);
+                        if (diff > tol) quant_ok = false;
+                    }
+                }
+            }
+            CHECK(meta_ok, "M18(b) exact metadata match across all 40 records");
+            CHECK(quant_ok, "M18(b) dequantized tap error within scale*0.5+1e-5");
+            CHECK(zero_ok, "M18(b) all-zero tap slice preserves exact 0.0 scale and values");
+        }
+
+        // Crash/partial-shard truncation recovery test.
+        std::filesystem::path first_shard;
+        for (const auto& entry : std::filesystem::directory_iterator(tap_dir, ec)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".hgtd") {
+                first_shard = entry.path();
+                break;
+            }
+        }
+        CHECK(!first_shard.empty(), "M18(b) located .hgtd shard for truncation test");
+        if (!first_shard.empty()) {
+            hydragen::HgtdHeader orig_hdr;
+            std::vector<hydragen::HgtdRecord> orig_recs;
+            CHECK(hydragen::load_hgtd_file(first_shard.string(), orig_hdr, orig_recs, err),
+                  "M18(b) load original shard: %s", err.c_str());
+
+            const std::filesystem::path trunc_path = tmp / "trunc.hgtd";
+            std::filesystem::copy_file(first_shard, trunc_path, std::filesystem::copy_options::overwrite_existing, ec);
+            {
+                std::fstream tf(trunc_path, std::ios::in | std::ios::out | std::ios::binary);
+                CHECK(tf.is_open(), "M18(b) open trunc.hgtd for patching");
+                uint64_t zero_n = 0;
+                tf.seekp(48, std::ios::beg);
+                tf.write(reinterpret_cast<const char*>(&zero_n), sizeof(zero_n));
+                tf.seekp(0, std::ios::end);
+                const uint8_t garbage[17] = {0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+                tf.write(reinterpret_cast<const char*>(garbage), sizeof(garbage));
+            }
+            hydragen::HgtdHeader trunc_hdr;
+            std::vector<hydragen::HgtdRecord> trunc_recs;
+            CHECK(hydragen::load_hgtd_file(trunc_path.string(), trunc_hdr, trunc_recs, err),
+                  "M18(b) load truncated shard: %s", err.c_str());
+            CHECK(trunc_recs.size() == orig_recs.size(),
+                  "M18(b) truncation recovery count %zu != %zu", trunc_recs.size(), orig_recs.size());
+        }
+
+        // Shard rotation & budget eviction test (~140 rows of 5 * 2048 INT8 = ~1.4 MiB > 1 MiB budget).
+        {
+            const std::filesystem::path ev_dir = tmp / "hgtd_evict";
+            constexpr uint32_t kBigEmbd = 2048;
+            constexpr int kEvRows = 140;
+            const size_t big_rf = taps.size() * (size_t) kBigEmbd;
+            std::vector<float> one_row(big_rf, 0.1f);
+
+            hydragen::TapFlightRecorder ev_rec;
+            hydragen::TapFlightRecorder::Config ev_cfg;
+            ev_cfg.dir = ev_dir.string();
+            ev_cfg.tap_layers = taps;
+            ev_cfg.n_embd = kBigEmbd;
+            ev_cfg.vocab_size = kVocab;
+            ev_cfg.shard_bytes = 64LL << 10;
+            ev_cfg.budget_bytes = 1LL << 20;
+            ev_cfg.ring_slots = 32;
+            CHECK(ev_rec.open(ev_cfg, err), "M18(b) open eviction recorder: %s", err.c_str());
+
+            for (int r = 0; r < kEvRows; ++r) {
+                hydragen::HgtdRowMeta m;
+                m.stream_uid = 9001ULL;
+                m.pos = r;
+                m.token_id = r;
+                m.next_token_id = r + 1;
+                m.greedy_teacher_id = r + 1;
+                m.is_assistant = 1;
+                int tries = 0;
+                while (ev_rec.try_enqueue_rows(one_row.data(), &m, 1) != 1 && tries < 200) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    ++tries;
+                }
+                CHECK(tries < 200, "M18(b) eviction ring drained for row %d", r);
+            }
+            ev_rec.close();
+            const auto est = ev_rec.stats();
+            CHECK(est.shards_opened >= 4 && est.shards_evicted >= 1,
+                  "M18(b) rotation/eviction expected opened>=4 evicted>=1 got opened=%lld evicted=%lld",
+                  (long long) est.shards_opened, (long long) est.shards_evicted);
+        }
+    }
+
+    // ---- Part (c): Pure-CPU Q8_0 / Q4_0 row quantizers & lossless df2_merge_pack_deltas ---------
+    const std::filesystem::path base_p = tmp / "base_m18.df2p";
+    const std::filesystem::path merged_p = tmp / "merged_m18.df2p";
+    const std::filesystem::path bad_p = tmp / "bad_m18.df2p";
+    constexpr int kN = 512;
+    constexpr int kNH = 16;
+    constexpr int kNKV = 2;
+    constexpr int kHD = 128;
+    constexpr int kAttnIn = kNH * kHD;  // 2048
+    constexpr int kI = 512;
+    constexpr int kDynStride = 4 * (kN / 16);  // 128
+    constexpr int kRank = 4;
+
+    std::vector<float> base_norm((size_t) kN, 1.0f);
+    std::vector<float> dg((size_t) kN, 0.0f);
+    for (int i = 0; i < kN; ++i) dg[(size_t) i] = 0.02f + 0.0001f * (float) (i % 17);
+
+    std::vector<float> A_d((size_t) kRank * (size_t) kN, 0.0f);
+    std::vector<float> B_d((size_t) kN * (size_t) kRank, 0.0f);
+    std::vector<float> A_o((size_t) kRank * (size_t) kAttnIn, 0.0f);
+    std::vector<float> B_o((size_t) kN * (size_t) kRank, 0.0f);
+    for (int c = 0; c < kN; ++c) A_d[(size_t) c] = 0.25f;
+    for (int r = 0; r < kN; ++r) B_d[(size_t) r * (size_t) kRank] = 0.20f;
+    for (int c = 0; c < kAttnIn; ++c) A_o[(size_t) c] = 0.50f;
+    for (int r = 0; r < kN; ++r) B_o[(size_t) r * (size_t) kRank] = 0.50f;
+
+    {
+        // Q8_0 and Q4_0 round-trip accuracy over 256 floats.
+        constexpr int kCols = 256;
+        std::vector<float> src(kCols), rec8(kCols), rec4(kCols);
+        for (int i = 0; i < kCols; ++i) {
+            src[(size_t) i] = std::sin((float) i * 0.17f) * 0.85f + 0.1f * std::cos((float) i * 0.07f);
+        }
+        std::vector<uint8_t> q8((size_t) (kCols / 32) * 34u);
+        std::vector<uint8_t> q4((size_t) (kCols / 32) * 18u);
+        hydragen::df2_quantize_q8_0_row(src.data(), kCols, q8.data());
+        hydragen::df2_dequantize_q8_0_row(q8.data(), kCols, rec8.data());
+        hydragen::df2_quantize_q4_0_row(src.data(), kCols, q4.data());
+        hydragen::df2_dequantize_q4_0_row(q4.data(), kCols, rec4.data());
+        float max_e8 = 0.0f, max_e4 = 0.0f;
+        for (int i = 0; i < kCols; ++i) {
+            max_e8 = std::max(max_e8, std::fabs(rec8[(size_t) i] - src[(size_t) i]));
+            max_e4 = std::max(max_e4, std::fabs(rec4[(size_t) i] - src[(size_t) i]));
+        }
+        CHECK(max_e8 < 0.02f, "M18(c) Q8_0 round-trip max_abs=%.6f >= 0.02", (double) max_e8);
+        CHECK(max_e4 < 0.15f, "M18(c) Q4_0 round-trip max_abs=%.6f >= 0.15", (double) max_e4);
+
+        // Build minimal valid DF2P v1 pack (L=1, N=512, NH=16, NKV=2, HD=128, I=512, window=64).
+        struct SynthT {
+            std::string name, dtype;
+            int64_t rows, cols;
+            uint64_t off, bytes;
+            std::vector<uint8_t> data;
+        };
+        std::vector<SynthT> tensors;
+        uint64_t cur_off = 0;
+        auto align256 = [](uint64_t x) { return (x + 255u) & ~uint64_t(255u); };
+        auto add_q = [&](const char* name, const char* dtype, int64_t rows, int64_t cols, float fill_val) {
+            const bool is_q8 = (std::strcmp(dtype, "q8_0") == 0);
+            const size_t row_b = is_q8 ? (size_t) (cols / 32) * 34u : (size_t) (cols / 32) * 18u;
+            SynthT t;
+            t.name = name; t.dtype = dtype; t.rows = rows; t.cols = cols;
+            t.off = cur_off; t.bytes = (uint64_t) rows * (uint64_t) row_b;
+            t.data.assign((size_t) t.bytes, 0);
+            std::vector<float> rbuf((size_t) cols, fill_val);
+            for (int64_t r = 0; r < rows; ++r) {
+                if (is_q8) hydragen::df2_quantize_q8_0_row(rbuf.data(), (int) cols, t.data.data() + (size_t) r * row_b);
+                else hydragen::df2_quantize_q4_0_row(rbuf.data(), (int) cols, t.data.data() + (size_t) r * row_b);
+            }
+            cur_off = align256(cur_off + t.bytes);
+            tensors.push_back(std::move(t));
+        };
+        auto add_f32 = [&](const char* name, const std::vector<float>& vals) {
+            SynthT t;
+            t.name = name; t.dtype = "f32"; t.rows = (int64_t) vals.size(); t.cols = 1;
+            t.off = cur_off; t.bytes = (uint64_t) vals.size() * 4u;
+            t.data.resize((size_t) t.bytes);
+            std::memcpy(t.data.data(), vals.data(), (size_t) t.bytes);
+            cur_off = align256(cur_off + t.bytes);
+            tensors.push_back(std::move(t));
+        };
+
+        add_q("fc.weight", "q4_0", kN, 2 * kN, 0.1f);
+        add_f32("hidden_norm.weight", std::vector<float>((size_t) kN, 1.0f));
+        add_f32("layers.0.input_layernorm.weight", std::vector<float>((size_t) kN, 1.0f));
+        add_f32("layers.0.attention_conv.base_kernel", std::vector<float>((size_t) (4 * kN), 0.0f));
+        add_q("layers.0.attention_conv.kernel_projection.weight", "q4_0", kDynStride, kN, 0.05f);
+        add_q("layers.0.self_attn.q_proj.weight", "q4_0", kAttnIn, kN, 0.05f);
+        add_q("layers.0.self_attn.k_proj.weight", "q4_0", kNKV * kHD, kN, 0.05f);
+        add_q("layers.0.self_attn.v_proj.weight", "q4_0", kNKV * kHD, kN, 0.05f);
+        add_f32("layers.0.self_attn.q_norm.weight", std::vector<float>((size_t) kHD, 1.0f));
+        add_f32("layers.0.self_attn.k_norm.weight", std::vector<float>((size_t) kHD, 1.0f));
+        add_q("layers.0.self_attn.o_proj.weight", "q4_0", kN, kAttnIn, 0.0f);
+        add_f32("layers.0.post_attention_layernorm.weight", std::vector<float>((size_t) kN, 1.0f));
+        add_f32("layers.0.mlp_conv.base_kernel", std::vector<float>((size_t) (4 * kN), 0.0f));
+        add_q("layers.0.mlp_conv.kernel_projection.weight", "q4_0", kDynStride, kN, 0.05f);
+        add_q("layers.0.mlp.gate_proj.weight", "q4_0", kI, kN, 0.05f);
+        add_q("layers.0.mlp.up_proj.weight", "q4_0", kI, kN, 0.05f);
+        add_q("layers.0.mlp.down_proj.weight", "q8_0", kN, kI, 0.0f);
+        add_f32("norm.weight", base_norm);
+        add_q("candidate_selector.hidden_projection.weight", "q4_0", 256, kN, 0.05f);
+        add_q("candidate_selector.predecessor_codebook", "q4_0", 1024, 256, 0.0f);
+        add_q("candidate_selector.successor_codebook", "q4_0", 1024, 256, 0.0f);
+
+        std::ostringstream idx_ss;
+        idx_ss << "cfg hidden " << kN << "\n"
+               << "cfg layers 1\n"
+               << "cfg heads " << kNH << "\n"
+               << "cfg kv_heads " << kNKV << "\n"
+               << "cfg head_dim " << kHD << "\n"
+               << "cfg inter " << kI << "\n"
+               << "cfg window 64\n"
+               << "cfg rope_theta 10000000\n"
+               << "cfg eps 1e-6\n"
+               << "cfg conv_group 16\n"
+               << "cfg conv_kernel 2\n"
+               << "cfg block 8\n"
+               << "cfg rank 256\n"
+               << "cfg mask_token 1000\n"
+               << "cfg vocab 1024\n"
+               << "cfg taps 0,1\n";
+        for (const auto& t : tensors) {
+            idx_ss << "t " << t.name << " " << t.dtype << " "
+                   << t.rows << " " << t.cols << " " << t.off << " " << t.bytes << "\n";
+        }
+        const std::string idx_str = idx_ss.str();
+        std::vector<uint8_t> blob((size_t) cur_off, 0);
+        for (const auto& t : tensors) {
+            std::memcpy(blob.data() + (size_t) t.off, t.data.data(), (size_t) t.bytes);
+        }
+        auto write_df2p = [&](const std::filesystem::path& p, const std::string& istr, const std::vector<uint8_t>& b) {
+            std::ofstream out(p, std::ios::binary);
+            uint32_t h[3];
+            std::memcpy(h, "DF2P", 4);
+            h[1] = 1;
+            h[2] = (uint32_t) istr.size();
+            out.write(reinterpret_cast<const char*>(h), 12);
+            out.write(istr.data(), (std::streamsize) istr.size());
+            out.write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+        };
+        write_df2p(base_p, idx_str, blob);
+        // Truncated bad pack for mismatch-refusal test.
+        std::vector<uint8_t> short_blob(blob.begin(), blob.begin() + 128);
+        write_df2p(bad_p, idx_str, short_blob);
+
+        std::string err;
+        CHECK(hydragen::df2_merge_pack_deltas(
+                  base_p.string(), merged_p.string(),
+                  "layers.0.mlp.down_proj.weight", A_d, B_d, kRank,
+                  "layers.0.self_attn.o_proj.weight", A_o, B_o, kRank,
+                  dg, err),
+              "M18(c) df2_merge_pack_deltas: %s", err.c_str());
+
+        auto read_all = [](const std::filesystem::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        const auto base_bytes = read_all(base_p);
+        const auto merged_bytes = read_all(merged_p);
+        hydragen::Df2PackIndex bidx, midx;
+        CHECK(hydragen::df2_parse_index(base_bytes.data(), base_bytes.size(), bidx, err),
+              "M18(c) parse base pack: %s", err.c_str());
+        CHECK(hydragen::df2_parse_index(merged_bytes.data(), merged_bytes.size(), midx, err),
+              "M18(c) parse merged pack: %s", err.c_str());
+        CHECK(bidx.N == midx.N && bidx.L == midx.L && bidx.NH == midx.NH && bidx.NKV == midx.NKV &&
+              bidx.HD == midx.HD && bidx.I == midx.I && bidx.window == midx.window &&
+              bidx.data_bytes == midx.data_bytes && bidx.tensors.size() == midx.tensors.size(),
+              "M18(c) merged geometry/table matches base identically");
+
+        bool table_same = (bidx.tensors.size() == midx.tensors.size());
+        for (size_t i = 0; i < bidx.tensors.size() && table_same; ++i) {
+            const auto& a = bidx.tensors[i];
+            const auto& b = midx.tensors[i];
+            if (a.name != b.name || a.dtype != b.dtype || a.rows != b.rows || a.cols != b.cols ||
+                a.off != b.off || a.bytes != b.bytes) {
+                table_same = false;
+            }
+        }
+        CHECK(table_same, "M18(c) every tensor descriptor matches base identically");
+
+        uint32_t bh[3] = {}, mh[3] = {};
+        std::memcpy(bh, base_bytes.data(), 12);
+        std::memcpy(mh, merged_bytes.data(), 12);
+        const uint8_t* bdata = base_bytes.data() + 12u + (size_t) bh[2];
+        const uint8_t* mdata = merged_bytes.data() + 12u + (size_t) mh[2];
+
+        // Untouched fc.weight must be byte-identical.
+        if (const auto* fc = bidx.find("fc.weight")) {
+            CHECK(std::memcmp(bdata + fc->off, mdata + fc->off, (size_t) fc->bytes) == 0,
+                  "M18(c) untouched fc.weight is byte-identical");
+        }
+        // norm.weight shifted by exact dg.
+        if (const auto* nw = bidx.find("norm.weight")) {
+            float max_nd = 0.0f;
+            for (int i = 0; i < kN; ++i) {
+                float bv = 0.0f, mv = 0.0f;
+                std::memcpy(&bv, bdata + nw->off + (size_t) i * 4u, 4);
+                std::memcpy(&mv, mdata + nw->off + (size_t) i * 4u, 4);
+                max_nd = std::max(max_nd, std::fabs((mv - bv) - dg[(size_t) i]));
+            }
+            CHECK(max_nd < 1e-6f, "M18(c) norm.weight delta max_err=%.8f", (double) max_nd);
+        }
+        // down_proj (q8_0) shifted positive (~ +0.05).
+        if (const auto* dp = bidx.find("layers.0.mlp.down_proj.weight")) {
+            std::vector<float> row((size_t) kI);
+            hydragen::df2_dequantize_q8_0_row(mdata + dp->off, kI, row.data());
+            CHECK(row[0] > 0.03f && row[0] < 0.07f, "M18(c) down_proj merged row[0]=%.5f", (double) row[0]);
+        }
+        // o_proj (q4_0) shifted positive (~ +0.25).
+        if (const auto* op = bidx.find("layers.0.self_attn.o_proj.weight")) {
+            std::vector<float> row((size_t) kAttnIn);
+            hydragen::df2_dequantize_q4_0_row(mdata + op->off, kAttnIn, row.data());
+            CHECK(row[0] > 0.15f && row[0] < 0.35f, "M18(c) o_proj merged row[0]=%.5f", (double) row[0]);
+        }
+    }
+
+    // ---- Part (d): GPU Dflash2Drafter::reload_weights zero-recapture & mismatch refusal ----------
+    {
+        hydragen::Dflash2Drafter drafter;
+        std::string err;
+        CHECK(drafter.load(base_p.string(), 0, err), "M18(d) load base DF2P: %s", err.c_str());
+        if (drafter.loaded()) {
+            const int64_t vram_before = drafter.vram_bytes();
+            const int64_t nodes_before = drafter.graph_nodes;
+            const int64_t reloads_before = drafter.reloads;
+            CHECK(reloads_before == 0, "M18(d) initial reloads == 0");
+
+            CHECK(!drafter.reload_weights(bad_p.string(), err),
+                  "M18(d) reload_weights refuses truncated/mismatched pack");
+            CHECK(drafter.reloads == 0 && drafter.loaded(),
+                  "M18(d) failed reload preserves reloads==0 and loaded==true");
+
+            CHECK(drafter.reload_weights(merged_p.string(), err),
+                  "M18(d) reload_weights merged pack: %s", err.c_str());
+            CHECK(drafter.reloads == 1, "M18(d) reloads == 1 after hot-reload");
+            CHECK(drafter.vram_bytes() == vram_before,
+                  "M18(d) 0 B persistent VRAM delta (%lld vs %lld)",
+                  (long long) drafter.vram_bytes(), (long long) vram_before);
+            CHECK(drafter.graph_nodes == nodes_before,
+                  "M18(d) 0 new graph captures (%lld vs %lld)",
+                  (long long) drafter.graph_nodes, (long long) nodes_before);
+            CHECK(drafter.ring_state(0).epoch > 1,
+                  "M18(d) ring 0 epoch bumped (%d)", drafter.ring_state(0).epoch);
+
+            std::vector<float> nw;
+            CHECK(drafter.copy_f32_tensor_to_host("norm.weight", nw, err),
+                  "M18(d) copy_f32_tensor_to_host(norm.weight): %s", err.c_str());
+            if (nw.size() == (size_t) kN) {
+                float max_err = 0.0f;
+                for (int i = 0; i < kN; ++i) {
+                    max_err = std::max(max_err, std::fabs(nw[(size_t) i] - (base_norm[(size_t) i] + dg[(size_t) i])));
+                }
+                CHECK(max_err < 1e-6f, "M18(d) live norm.weight matches merged within 1e-6 (got %.8f)", (double) max_err);
+            } else {
+                CHECK(false, "M18(d) norm.weight size %zu != %d", nw.size(), kN);
+            }
+        }
+    }
+
+    std::filesystem::remove_all(tmp, ec);
+    if (g_failures == f0) OK("M18: env helpers, HGTD v1 round-trip/recovery/eviction, quantizers/merge, and zero-recapture hot-reload verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -15705,6 +16221,7 @@ int unit_tests() {
     test_m16_chain_corpus_specpilot();         // v0.4.0 M16: tail chaining, 0 B corpus ring, dynamic 4-ring mapper, SpecPilot cliff fix
     test_m17a_warmup_and_rerank();             // v0.4.0 M17-1: env truth tables, expert-usage.bin IO, sliced warmup, two-timescale rerank
     test_m17b_pcie_and_tuneup();               // v0.4.0 M17-2: auto PCIe share precedence, closed-loop gating, synthetic GPU parity
+    test_m18_tap_recorder_and_trainer();       // v0.4.0 M18: HGTD v1 recorder, quantizers/merge, zero-recapture reload_weights
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
