@@ -104,6 +104,17 @@ public:
     bool fill_expert_tier(std::string& err);
     int64_t expert_tier_filled() const { return cache_.resident(); }
 
+    /// v0.4.0 M17-1: incremental sliced warmup helpers & usage-seeded ranking.
+    bool has_expert_ranking() const { return !ranked_.empty(); }
+    bool seed_ranking_from_usage(const std::vector<float>& scores, std::string& err);
+    void begin_async_warmup();
+    bool warmup_complete() const;
+    int64_t warmup_filled_slots() const { return warmup_filled_slots_; }
+    double warmup_ms() const { return warmup_ms_; }
+    bool warmup_expert_tier_slice(int64_t max_slots,
+                                  std::vector<std::pair<int32_t, int32_t>>* newly_seated,
+                                  std::string& err);
+
     /// §355 M2-C: after `fill_expert_tier`, pin the profile-ranked HOT complement of the VRAM tier in
     /// host RAM (kHybrid only; kArena/kMmap are a no-op that returns true).  Call AFTER the fill:
     /// `pin_cache_complement` requires the tier fully filled (expert_source.cpp:3583) because the
@@ -183,6 +194,15 @@ private:
     strata::core::ExpertCache cache_;
     std::vector<std::pair<int32_t, int32_t>> ranked_;   ///< the profile's ranking, for the residency service
     int64_t profile_slots_ = 0;
+    std::vector<std::pair<int32_t, int32_t>> warmup_order_;
+    size_t warmup_cursor_ = 0;
+    bool warmup_done_ = false;
+    bool warmup_verified_ = false;
+    bool warmup_wrapped_ = false;
+    int64_t warmup_filled_slots_ = 0;
+    int64_t warmup_filled_bytes_ = 0;
+    int64_t warmup_last_resident_ = 0;
+    double warmup_ms_ = 0.0;
     void* weight_arena_ = nullptr;
     uint64_t weight_arena_bytes_ = 0;
     int64_t fixed_bytes_ = 0;
