@@ -415,6 +415,15 @@ SpecCensus Dflash2Adapter::census() const {
     return c;
 }
 
+bool Dflash2Adapter::reload_weights(const std::string& path, std::string& err) {
+    if (!open_) { err = "dflash2 adapter: not open"; return false; }
+    return impl_->drafter.reload_weights(path, err);
+}
+
+int64_t Dflash2Adapter::reload_count() const {
+    return open_ ? impl_->drafter.reloads : 0;
+}
+
 void register_dflash2_drafter() {
     DrafterRegistry::instance().register_drafter("dflash2", []() {
         return std::make_unique<Dflash2Adapter>();

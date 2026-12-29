@@ -102,6 +102,9 @@ public:
     const char* head_mode() const override { return vocab_head_active_ ? "vocab" : "native"; }
     SpecCensus census() const override;
 
+    bool reload_weights(const std::string& path, std::string& err) override;
+    int64_t reload_count() const override;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

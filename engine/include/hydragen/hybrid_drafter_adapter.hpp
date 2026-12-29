@@ -118,6 +118,8 @@ public:
     uint64_t vram_bytes() const override;
     const char* head_mode() const override;
     SpecCensus census() const override;
+    bool reload_weights(const std::string& path, std::string& err) override;
+    int64_t reload_count() const override;
     /// §v0.3.3 Stage B 4b: forwards to the active neural member (the MTP adapter answers; dflash2 and
     /// the not-present default do not), so the serve census reports the MTP residency even when the
     /// MTP tier is the hybrid's neural member rather than the standalone drafter.

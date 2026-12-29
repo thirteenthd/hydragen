@@ -263,6 +263,14 @@ public:
     virtual const char* head_mode() const { return "none"; }
     virtual SpecCensus census() const = 0;
 
+    /// M18-B: hot-reload drafter weights in place without recapturing CUDA graphs.
+    virtual bool reload_weights(const std::string& path, std::string& err) {
+        (void) path;
+        err = std::string(name()) + ": reload_weights not supported";
+        return false;
+    }
+    virtual int64_t reload_count() const { return 0; }
+
     /// §v0.3.3 Stage B 4b: the MTP residency facts for the serve census / Monitor (see MtpCensusFacts).
     /// Virtual with a not-present default so every adapter that is not the MTP stays link-safe and its
     /// census surface unchanged; MtpAdapter overrides it, and HybridDrafterAdapter forwards to its
