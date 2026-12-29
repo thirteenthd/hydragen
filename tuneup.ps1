@@ -53,8 +53,15 @@ function Invoke-DoctorReport {
   [string[]]$argsList = @()
   $argsList += $PyInfo.Prefix
   $argsList += @($cfgScript, "--check-env", "--config", $CfgPath)
-  $stdout = & $PyInfo.Exe @argsList 2>$null
-  if ($LASTEXITCODE -ne 0 -or -not $stdout) {
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $stdout = & $PyInfo.Exe @argsList 2>$null
+    $rc = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  if ($rc -ne 0 -or -not $stdout) {
     return $null
   }
   $text = ($stdout -join "`n").Trim()

@@ -956,7 +956,13 @@ Write-Host "  Start:  .venv\Scripts\python.exe engine\serve\server.py --engine h
 if ((Test-Path $VenvPy) -and (Test-Path (Join-Path $RepoDir "engine\tools\configure.py"))) {
   Write-Host ""
   Write-Host "install.ps1: Running advisory host environment check ..."
-  $docOut = & $VenvPy (Join-Path $RepoDir "engine\tools\configure.py") --check-env --config $ConfigPath
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $docOut = & $VenvPy (Join-Path $RepoDir "engine\tools\configure.py") --check-env --config $ConfigPath
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
   $warnCount = 0
   if ($docOut) {
     try {
