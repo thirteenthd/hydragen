@@ -688,6 +688,9 @@ public:
     /// break_epoch transition refill, close): those would race the in-flight H2D.
     bool drain_residency_async(std::string& err);
     bool residency_async_pending() const { return res_svc_p_->async_pending(); }
+    void set_active_concurrency(int c_active);
+    bool export_expert_usage(std::vector<float>& scores_out, uint64_t* total_windows_out = nullptr) const;
+    void seed_expert_usage(const std::vector<float>& scores, uint64_t prior_windows = 0);
 
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the per-QSA-layer indexer running state (idx_tail, idx_dead, idx_block_pos), the two PLE
