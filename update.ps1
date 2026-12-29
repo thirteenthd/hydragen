@@ -34,7 +34,9 @@ param(
   [switch]$ForceRebuild,
   [switch]$NoRestart,
   [switch]$DryRun,
-  [switch]$SkipFetch
+  [switch]$SkipFetch,
+  [switch]$Tuneup,
+  [switch]$NoTuneup
 )
 
 $ErrorActionPreference = "Stop"
@@ -61,6 +63,50 @@ function Show-StaleStrataServiceNote {
   if ($legacy) {
     Write-Host "update.ps1: a Windows service named 'strata' exists here (state: $($legacy.Status)); it was not created by install.ps1 or update.ps1."
     Write-Host "update.ps1: nothing is renamed or removed - HydraGen on Windows is the server process you start (or your own service around it)."
+  }
+}
+
+function Invoke-TuneupOfferIfNeeded {
+  param([string]$PyExe, [string[]]$PyPrefix = @(), [string]$CfgPath)
+  if ($DryRun) { return }
+  $cfgScript = Join-Path $RepoDir "engine\tools\configure.py"
+  if ((-not $PyExe) -or (-not (Test-Path $cfgScript))) { return }
+  Write-Host "update.ps1: Running advisory host environment check ..."
+  [string[]]$docArgs = @()
+  $docArgs += $PyPrefix
+  $docArgs += @($cfgScript, "--check-env", "--config", $CfgPath)
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $docOut = & $PyExe @docArgs
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  $warnCount = 0
+  if ($docOut) {
+    try {
+      $docObj = ($docOut -join "`n").Trim() | ConvertFrom-Json
+      if ($docObj -and $null -ne $docObj.warning_count) { $warnCount = [int]$docObj.warning_count }
+    } catch {
+      $warnCount = 0
+    }
+  }
+  if ($warnCount -gt 0) {
+    $tuneupScript = Join-Path $RepoDir "tuneup.ps1"
+    if ($NoTuneup) {
+      Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
+    } elseif ($Tuneup) {
+      if (Test-Path $tuneupScript) { & $tuneupScript -Config $CfgPath -Yes }
+    } elseif (([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) -or ($env:HYDRAGEN_ASSUME_TTY -eq "1")) {
+      $reply = Read-Host "Untuned host settings detected. Run .\tuneup.ps1 now for optimal MoE performance? [Y/n]"
+      if ((-not $reply) -or ($reply.Trim() -match '^(y|yes)$')) {
+        if (Test-Path $tuneupScript) { & $tuneupScript -Config $CfgPath -Yes }
+      } else {
+        Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
+      }
+    } else {
+      Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
+    }
   }
 }
 
@@ -105,6 +151,7 @@ if ($Reconfigure) {
   if ((-not $DryRun) -and (-not $NoRestart)) {
     Write-Host "update.ps1: If HydraGen is running, restart your server process (or its Windows service) to apply the updated config."
   }
+  Invoke-TuneupOfferIfNeeded -PyExe $CfgPy -PyPrefix $(if ($IsPyLauncher) { @("-3") } else { @() }) -CfgPath $ConfigPath
   exit 0
 }
 
@@ -519,3 +566,4 @@ Write-Host "update.ps1: Update complete at $TargetRef ($ShortSha) -> $BinPath"
 if (-not $NoRestart) {
   Write-Host "update.ps1: If HydraGen is running, restart your server process (or its Windows service) to load the updated binary."
 }
+Invoke-TuneupOfferIfNeeded -PyExe $VenvPy -CfgPath $ConfigPath

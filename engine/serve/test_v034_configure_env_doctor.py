@@ -67,6 +67,11 @@ def _clean_host() -> dict:
         "rlimit_memlock_bytes": 8 * 1024 * 1024 * 1024,
         "nvidia_rows": [{"index": "0", "name": "Mock GPU A", "persistence_mode": "Enabled"}],
         "windows_commit_mib": None,
+        "cpu_governors": ["performance"],
+        "cpu_epp": ["balance_performance"],
+        "systemd_user_memlock_bytes": -1,
+        "nvme_apst_max_latency_us": 0,
+        "nvme_pm_qos_us": [0],
     }
 
 
@@ -394,6 +399,233 @@ class DoctorWindowsCommitHeadroomProbe(unittest.TestCase):
         )
 
 
+class DoctorLinuxCpuPowerGovernorProbe(unittest.TestCase):
+    """M17-E: powersave + power/balance_power/missing EPP warns; performance or balanced_perf clears."""
+
+    def test_powersave_with_power_epp_warns(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        warning = configure.probe_linux_cpu_power_governor(
+            cfg,
+            platform="linux",
+            cpu_governors=["powersave", "powersave"],
+            cpu_epp=["power", "power"],
+        )
+        self.assertIsNotNone(warning)
+        self.assertEqual(warning["id"], "linux_cpu_power_governor")
+        self.assertIn("./tuneup.sh", warning["remediation"])
+
+    def test_powersave_with_balance_power_or_missing_epp_warns(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        for epp in (["balance_power"], None, []):
+            warning = configure.probe_linux_cpu_power_governor(
+                cfg, platform="linux", cpu_governors=["powersave"], cpu_epp=epp
+            )
+            self.assertIsInstance(warning, dict)
+            self.assertEqual(warning["id"], "linux_cpu_power_governor")
+
+    def test_performance_or_balance_performance_epp_clears(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        self.assertIsNone(
+            configure.probe_linux_cpu_power_governor(
+                cfg, platform="linux", cpu_governors=["performance"], cpu_epp=["performance"]
+            )
+        )
+        self.assertIsNone(
+            configure.probe_linux_cpu_power_governor(
+                cfg, platform="linux", cpu_governors=["powersave"], cpu_epp=["balance_performance"]
+            )
+        )
+        self.assertIsNone(
+            configure.probe_linux_cpu_power_governor(
+                cfg, platform="linux", cpu_governors=["schedutil"], cpu_epp=None
+            )
+        )
+
+    def test_windows_or_missing_sysfs_skips(self) -> None:
+        cfg = {"platform": "windows", "ram": 32 * 1024}
+        self.assertIn(
+            "skipped",
+            configure.probe_linux_cpu_power_governor(cfg, platform="windows", cpu_governors=["powersave"]),
+        )
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        self.assertIn(
+            "skipped",
+            configure.probe_linux_cpu_power_governor(cfg, platform="linux", cpu_governors=None),
+        )
+
+
+class DoctorLinuxSystemdUserMemlockProbe(unittest.TestCase):
+    """M17-E: systemd user DefaultLimitMEMLOCK below pin floor warns on hybrid or arena_pin_gib > 0."""
+
+    def test_low_limit_warns_on_hybrid_and_arena_pin(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        w1 = configure.probe_linux_systemd_user_memlock(
+            cfg, platform="linux", host_expert_mode="hybrid", arena_pin_gib=0,
+            host_pin_mib=8192, systemd_user_memlock_bytes=64 * 1024 * 1024,
+        )
+        self.assertIsInstance(w1, dict)
+        self.assertEqual(w1["id"], "linux_systemd_user_memlock")
+        self.assertIn("99-hydragen-memlock.conf", w1["remediation"])
+        w2 = configure.probe_linux_systemd_user_memlock(
+            cfg, platform="linux", host_expert_mode=None, arena_pin_gib=2,
+            host_pin_mib=0, systemd_user_memlock_bytes=64 * 1024 * 1024,
+        )
+        self.assertIsInstance(w2, dict)
+        self.assertEqual(w2["id"], "linux_systemd_user_memlock")
+
+    def test_infinity_or_sufficient_or_not_applicable_clears(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        self.assertIsNone(
+            configure.probe_linux_systemd_user_memlock(
+                cfg, platform="linux", host_expert_mode="hybrid", arena_pin_gib=2,
+                systemd_user_memlock_bytes=-1,
+            )
+        )
+        self.assertIsNone(
+            configure.probe_linux_systemd_user_memlock(
+                cfg, platform="linux", host_expert_mode="hybrid", arena_pin_gib=2,
+                host_pin_mib=4096, systemd_user_memlock_bytes=8 * 1024 * 1024 * 1024,
+            )
+        )
+        self.assertIsNone(
+            configure.probe_linux_systemd_user_memlock(
+                cfg, platform="linux", host_expert_mode="arena", arena_pin_gib=0,
+                systemd_user_memlock_bytes=8 * 1024 * 1024,
+            )
+        )
+        self.assertIsNone(
+            configure.probe_linux_systemd_user_memlock(
+                cfg, platform="windows", host_expert_mode="hybrid", arena_pin_gib=2,
+                systemd_user_memlock_bytes=8 * 1024 * 1024,
+            )
+        )
+
+    def test_unreadable_limit_skips(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        res = configure.probe_linux_systemd_user_memlock(
+            cfg, platform="linux", host_expert_mode="hybrid", systemd_user_memlock_bytes=None
+        )
+        self.assertIsInstance(res, str)
+        self.assertIn("skipped", res)
+
+
+class DoctorLinuxNvmeApstLatencyProbe(unittest.TestCase):
+    """M17-E: NVMe APST max latency >= 25000 us with non-zero/missing pm_qos warns."""
+
+    def test_high_latency_without_zero_qos_warns(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        for qos in (None, [], [100000], [0, 50000]):
+            warning = configure.probe_linux_nvme_apst_latency(
+                cfg, platform="linux", nvme_apst_max_latency_us=100000, nvme_pm_qos_us=qos
+            )
+            self.assertIsInstance(warning, dict)
+            self.assertEqual(warning["id"], "linux_nvme_apst_latency")
+            self.assertIn("./tuneup.sh", warning["remediation"])
+
+    def test_zero_latency_or_zero_qos_or_non_linux_clears(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        self.assertIsNone(
+            configure.probe_linux_nvme_apst_latency(
+                cfg, platform="linux", nvme_apst_max_latency_us=0, nvme_pm_qos_us=[100000]
+            )
+        )
+        self.assertIsNone(
+            configure.probe_linux_nvme_apst_latency(
+                cfg, platform="linux", nvme_apst_max_latency_us=100000, nvme_pm_qos_us=[0, 0]
+            )
+        )
+        self.assertIsNone(
+            configure.probe_linux_nvme_apst_latency(
+                cfg, platform="windows", nvme_apst_max_latency_us=100000, nvme_pm_qos_us=None
+            )
+        )
+
+    def test_missing_nvme_skips(self) -> None:
+        cfg = {"platform": "linux", "ram": 128 * 1024}
+        res = configure.probe_linux_nvme_apst_latency(
+            cfg, platform="linux", nvme_apst_max_latency_us=None, nvme_pm_qos_us=None
+        )
+        self.assertIsInstance(res, str)
+        self.assertIn("skipped", res)
+
+
+class DoctorWindowsLockMemoryPrivilegeProbe(unittest.TestCase):
+    """M17-E: Windows SeLockMemoryPrivilege missing on pinned host warns."""
+
+    def test_missing_privilege_warns(self) -> None:
+        cfg = {"platform": "windows", "ram": 64 * 1024}
+        warning = configure.probe_windows_lock_memory_privilege(
+            cfg, platform="windows", host_expert_mode="hybrid", windows_se_lock_memory=False
+        )
+        self.assertIsInstance(warning, dict)
+        self.assertEqual(warning["id"], "windows_lock_memory_privilege")
+        self.assertIn("tuneup.ps1", warning["remediation"])
+
+    def test_present_or_not_applicable_clears(self) -> None:
+        cfg = {"platform": "windows", "ram": 64 * 1024}
+        self.assertIsNone(
+            configure.probe_windows_lock_memory_privilege(
+                cfg, platform="windows", arena_pin_gib=16, windows_se_lock_memory=True
+            )
+        )
+        self.assertIsNone(
+            configure.probe_windows_lock_memory_privilege(
+                cfg, platform="windows", host_expert_mode="arena", arena_pin_gib=0, windows_se_lock_memory=False
+            )
+        )
+        self.assertIsNone(
+            configure.probe_windows_lock_memory_privilege(
+                cfg, platform="linux", host_expert_mode="hybrid", windows_se_lock_memory=False
+            )
+        )
+
+    def test_unavailable_skips(self) -> None:
+        cfg = {"platform": "windows", "ram": 64 * 1024}
+        res = configure.probe_windows_lock_memory_privilege(
+            cfg, platform="windows", arena_pin_gib=16, windows_se_lock_memory=None
+        )
+        self.assertIsInstance(res, str)
+        self.assertIn("skipped", res)
+
+
+class DoctorWindowsPowerPlanProbe(unittest.TestCase):
+    """M17-E: Windows Balanced/Power saver plan warns; High/Ultimate performance clears."""
+
+    def test_balanced_or_power_saver_warns(self) -> None:
+        cfg = {"platform": "windows", "ram": 64 * 1024}
+        for scheme in (
+            "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)",
+            "Power Scheme GUID: a1841308-3541-4fab-bc81-f71556f20b4a  (Power saver)",
+        ):
+            warning = configure.probe_windows_power_plan(
+                cfg, platform="windows", windows_power_scheme=scheme
+            )
+            self.assertIsInstance(warning, dict)
+            self.assertEqual(warning["id"], "windows_power_plan")
+            self.assertIn("tuneup.ps1", warning["remediation"])
+
+    def test_high_or_ultimate_performance_or_linux_clears(self) -> None:
+        cfg = {"platform": "windows", "ram": 64 * 1024}
+        for scheme in (
+            "Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)",
+            "Power Scheme GUID: e9a42b02-d5df-448d-aa00-03f14749eb61  (Ultimate Performance)",
+        ):
+            self.assertIsNone(
+                configure.probe_windows_power_plan(cfg, platform="windows", windows_power_scheme=scheme)
+            )
+        self.assertIsNone(
+            configure.probe_windows_power_plan(cfg, platform="linux", windows_power_scheme="Balanced")
+        )
+
+    def test_unavailable_skips(self) -> None:
+        cfg = {"platform": "windows", "ram": 64 * 1024}
+        res = configure.probe_windows_power_plan(
+            cfg, platform="windows", windows_power_scheme=None
+        )
+        self.assertIsInstance(res, str)
+        self.assertIn("skipped", res)
+
+
 class DoctorReportAssembly(unittest.TestCase):
     """C9: report assembly - clean hosts, all-five warnings, skip-on-crash."""
 
@@ -409,6 +641,11 @@ class DoctorReportAssembly(unittest.TestCase):
                 "probe_linux_zram_swap",
                 "probe_linux_session_compositor",
                 "probe_windows_commit_headroom",
+                "probe_linux_cpu_power_governor",
+                "probe_linux_systemd_user_memlock",
+                "probe_linux_nvme_apst_latency",
+                "probe_windows_lock_memory_privilege",
+                "probe_windows_power_plan",
             ],
         )
 
@@ -417,7 +654,7 @@ class DoctorReportAssembly(unittest.TestCase):
         self.assertTrue(report["check_env"])
         self.assertEqual(report["warning_count"], 0)
         self.assertEqual(report["warnings"], [])
-        self.assertEqual(len(report["clear"]), 7)
+        self.assertEqual(len(report["clear"]), 12)
         self.assertTrue(report["clear"])
 
     def test_all_five_warnings_grade_with_remediation(self) -> None:

@@ -1592,6 +1592,297 @@ def probe_windows_commit_headroom(cfg: dict[str, Any], **ctx: Any) -> dict[str, 
     }
 
 
+def _doctor_cpu_governors() -> list[str] | None:
+    """Read cpufreq scaling_governor values across CPU cores (None if unavailable)."""
+    paths = sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_governor"))
+    if not paths:
+        return None
+    values: list[str] = []
+    for p in paths:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace").strip().lower()
+            if text:
+                values.append(text)
+        except OSError:
+            continue
+    return values if values else None
+
+
+def _doctor_cpu_epp() -> list[str] | None:
+    """Read cpufreq energy_performance_preference values across CPU cores (None if unavailable)."""
+    paths = sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/energy_performance_preference"))
+    if not paths:
+        return None
+    values: list[str] = []
+    for p in paths:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace").strip().lower()
+            if text:
+                values.append(text)
+        except OSError:
+            continue
+    return values if values else None
+
+
+def _parse_memlock_limit(raw: str) -> int | None:
+    """Parse a systemd LimitMEMLOCK value into bytes (-1 for infinity/unlimited)."""
+    val = raw.strip().lower()
+    if not val:
+        return None
+    if val in ("infinity", "unlimited", "-1"):
+        return DOCTOR_RLIMIT_UNLIMITED
+    m = re.match(r"^(\d+)\s*([kmgtp]?)b?$", val)
+    if not m:
+        return None
+    num = int(m.group(1))
+    unit = m.group(2)
+    mult = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4, "p": 1024 ** 5}[unit]
+    return num * mult
+
+
+def _doctor_systemd_user_memlock_bytes() -> int | None:
+    """Read systemd user DefaultLimitMEMLOCK in bytes (-1 = infinity), or None if unreadable."""
+    files: list[Path] = []
+    base = Path("/etc/systemd/user.conf")
+    if base.is_file():
+        files.append(base)
+    dropin_dir = Path("/etc/systemd/user.conf.d")
+    if dropin_dir.is_dir():
+        try:
+            files.extend(sorted(dropin_dir.glob("*.conf")))
+        except OSError:
+            pass
+
+    found: int | None = None
+    for path in files:
+        text = _doctor_read_text(str(path))
+        if not text:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+                continue
+            m = re.match(r"^DefaultLimitMEMLOCK\s*=\s*(.+)$", stripped, re.IGNORECASE)
+            if m:
+                parsed = _parse_memlock_limit(m.group(1))
+                if parsed is not None:
+                    found = parsed
+    if found is not None:
+        return found
+
+    if os.environ.get("PATH"):
+        try:
+            completed = subprocess.run(
+                ["systemctl", "--user", "show", "--property=DefaultLimitMEMLOCK", "--value"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if completed.returncode == 0:
+                return _parse_memlock_limit(completed.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return None
+
+
+def _doctor_nvme_apst_max_latency_us() -> int | None:
+    """Read nvme_core default_ps_max_latency_us when at least one NVMe controller is present."""
+    if not list(Path("/sys/class/nvme").glob("nvme*")):
+        return None
+    text = _doctor_read_text("/sys/module/nvme_core/parameters/default_ps_max_latency_us")
+    if text is None:
+        return None
+    try:
+        return int(text.strip())
+    except ValueError:
+        return None
+
+
+def _doctor_nvme_pm_qos_us() -> list[int] | None:
+    """Read per-controller NVMe pm_qos_latency_tolerance_us values (None if absent/unreadable)."""
+    paths = sorted(Path("/sys/class/nvme").glob("nvme*/power/pm_qos_latency_tolerance_us"))
+    if not paths:
+        return None
+    values: list[int] = []
+    for p in paths:
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace").strip()
+            values.append(int(raw))
+        except (OSError, ValueError):
+            continue
+    return values if values else None
+
+
+def _doctor_windows_se_lock_memory(timeout_sec: float = 4.0) -> bool | None:
+    """Check whether the current Windows token holds SeLockMemoryPrivilege."""
+    if os.name != "nt" or not os.environ.get("PATH"):
+        return None
+    try:
+        completed = subprocess.run(
+            ["whoami", "/priv"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return "SeLockMemoryPrivilege" in completed.stdout
+
+
+def _doctor_windows_power_scheme(timeout_sec: float = 4.0) -> str | None:
+    """Read the active Windows power scheme string via powercfg /getactivescheme."""
+    if os.name != "nt" or not os.environ.get("PATH"):
+        return None
+    try:
+        completed = subprocess.run(
+            ["powercfg", "/getactivescheme"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    out = completed.stdout.strip()
+    return out if out else None
+
+
+def probe_linux_cpu_power_governor(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """CPU powersave governor paired with power/balance_power EPP bottlenecks MoE ExpertPool decode."""
+    if ctx.get("platform") != "linux":
+        return "skipped: probe does not apply on windows"
+    cpu_governors = _doctor_ctx_value(ctx, "cpu_governors", _doctor_cpu_governors)
+    if not cpu_governors:
+        return "skipped: cpufreq scaling_governor sysfs unavailable"
+    cpu_epp = _doctor_ctx_value(ctx, "cpu_epp", _doctor_cpu_epp)
+    govs = [str(g).strip().lower() for g in cpu_governors if str(g).strip()]
+    epps = [str(e).strip().lower() for e in (cpu_epp or ()) if str(e).strip()]
+    if any(g == "powersave" for g in govs) and (
+        not epps or any(e in ("power", "balance_power") for e in epps)
+    ):
+        epp_desc = ", ".join(dict.fromkeys(epps)) if epps else "unreadable"
+        return {
+            "id": "linux_cpu_power_governor",
+            "severity": "warning",
+            "summary": (
+                f"CPU scaling governor includes powersave with energy_performance_preference={epp_desc}; "
+                "throttled CPU cores bottleneck MoE ExpertPool decode"
+            ),
+            "remediation": (
+                "run ./tuneup.sh to set EPP to balance_performance "
+                "(or governor to performance when EPP is unavailable)"
+            ),
+        }
+    return None
+
+
+def probe_linux_systemd_user_memlock(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Systemd user manager DefaultLimitMEMLOCK below the pinned memory requirement."""
+    if ctx.get("platform") != "linux":
+        return None
+    host_expert_mode = ctx.get("host_expert_mode")
+    arena_pin_gib = int(ctx.get("arena_pin_gib") or 0)
+    if host_expert_mode != "hybrid" and arena_pin_gib <= 0:
+        return None
+    limit_bytes = _doctor_ctx_value(ctx, "systemd_user_memlock_bytes", _doctor_systemd_user_memlock_bytes)
+    if limit_bytes is None:
+        return "skipped: systemd user DefaultLimitMEMLOCK not readable"
+    if limit_bytes == DOCTOR_RLIMIT_UNLIMITED:
+        return None
+    floor_bytes = max(int(ctx.get("host_pin_mib") or 0), DOCTOR_MEMLOCK_MIN_MIB) * MIB_BYTES
+    if limit_bytes >= floor_bytes:
+        return None
+    return {
+        "id": "linux_systemd_user_memlock",
+        "severity": "warning",
+        "summary": (
+            f"systemd user DefaultLimitMEMLOCK is {limit_bytes} bytes, "
+            f"below the {floor_bytes} bytes needed for pinned MoE host memory"
+        ),
+        "remediation": (
+            "run ./tuneup.sh to install /etc/systemd/user.conf.d/99-hydragen-memlock.conf "
+            "with DefaultLimitMEMLOCK=infinity"
+        ),
+    }
+
+
+def probe_linux_nvme_apst_latency(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """NVMe APST deep-sleep latency tolerance risks mid-stream PCIe drops during sustained MoE I/O."""
+    if ctx.get("platform") != "linux":
+        return None
+    max_lat = _doctor_ctx_value(ctx, "nvme_apst_max_latency_us", _doctor_nvme_apst_max_latency_us)
+    if max_lat is None:
+        return "skipped: no NVMe controller or APST sysfs unavailable"
+    pm_qos = _doctor_ctx_value(ctx, "nvme_pm_qos_us", _doctor_nvme_pm_qos_us)
+    if max_lat >= 25000 and (not pm_qos or any(int(v) > 0 for v in pm_qos)):
+        qos_desc = ", ".join(str(v) for v in pm_qos) if pm_qos else "unavailable"
+        return {
+            "id": "linux_nvme_apst_latency",
+            "severity": "warning",
+            "summary": (
+                f"nvme_core default_ps_max_latency_us={max_lat} (pm_qos={qos_desc}); "
+                "NVMe APST PS4 deep-sleep risks mid-stream PCIe drop under heavy park/spill I/O"
+            ),
+            "remediation": (
+                "run ./tuneup.sh to set default_ps_max_latency_us=0 and "
+                "pm_qos_latency_tolerance_us=0 persistently"
+            ),
+        }
+    return None
+
+
+def probe_windows_lock_memory_privilege(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Windows SeLockMemoryPrivilege missing on a host that pins MoE memory."""
+    if ctx.get("platform") != "windows":
+        return None
+    host_expert_mode = ctx.get("host_expert_mode")
+    arena_pin_gib = int(ctx.get("arena_pin_gib") or 0)
+    if host_expert_mode != "hybrid" and arena_pin_gib <= 0:
+        return None
+    has_priv = _doctor_ctx_value(ctx, "windows_se_lock_memory", _doctor_windows_se_lock_memory)
+    if has_priv is None:
+        return "skipped: whoami /priv unavailable"
+    if has_priv is False:
+        return {
+            "id": "windows_lock_memory_privilege",
+            "severity": "warning",
+            "summary": (
+                "current Windows user lacks SeLockMemoryPrivilege (Lock pages in memory) "
+                "needed for optimal pinned MoE host memory"
+            ),
+            "remediation": (
+                "run .\\tuneup.ps1 to grant SeLockMemoryPrivilege (Lock pages in memory) "
+                "to the current user"
+            ),
+        }
+    return None
+
+
+def probe_windows_power_plan(cfg: dict[str, Any], **ctx: Any) -> dict[str, str] | None | str:
+    """Windows Balanced or Power saver plan throttles CPU frequency during MoE decode."""
+    if ctx.get("platform") != "windows":
+        return None
+    scheme = _doctor_ctx_value(ctx, "windows_power_scheme", _doctor_windows_power_scheme)
+    if not scheme:
+        return "skipped: powercfg /getactivescheme unavailable"
+    low = str(scheme).lower()
+    if ("power saver" in low or "balanced" in low) and (
+        "high performance" not in low and "ultimate performance" not in low
+    ):
+        return {
+            "id": "windows_power_plan",
+            "severity": "warning",
+            "summary": (
+                f"active Windows power plan ({scheme}) may throttle CPU cores during MoE decode"
+            ),
+            "remediation": "run .\\tuneup.ps1 to switch the active power plan to High performance",
+        }
+    return None
+
+
 ENV_DOCTOR_PROBES = (
     probe_btrfs_park_cow,
     probe_linux_memlock_low,
@@ -1600,6 +1891,11 @@ ENV_DOCTOR_PROBES = (
     probe_linux_zram_swap,
     probe_linux_session_compositor,
     probe_windows_commit_headroom,
+    probe_linux_cpu_power_governor,
+    probe_linux_systemd_user_memlock,
+    probe_linux_nvme_apst_latency,
+    probe_windows_lock_memory_privilege,
+    probe_windows_power_plan,
 )
 
 
