@@ -277,23 +277,19 @@ inline int64_t hg_async_warmup_slice_slots() {
 }
 
 inline int64_t hg_expert_rerank_law(bool has_offline_profile, bool res_async_on, float route_prior) {
+    (void) has_offline_profile;
+    (void) res_async_on;
+    (void) route_prior;
     if (const char* raw_law = hg_env("HG_RES_ADAPT_LAW"); raw_law && *raw_law) {
         return std::max<int64_t>(0, std::min<int64_t>(2, static_cast<int64_t>(std::atoll(raw_law))));
     }
     const char* rr = hg_env("HG_EXPERT_RERANK");
-    if (!rr || !*rr) {
-        if (!has_offline_profile) return 2;
-        return (res_async_on && route_prior == 0.0f) ? 2 : 1;
-    }
+    if (!rr || !*rr) return 1;
     const std::string v = hg_env_detail::to_lower_ascii(rr);
-    if (v == "auto") {
-        if (!has_offline_profile) return 2;
-        return (res_async_on && route_prior == 0.0f) ? 2 : 1;
-    }
-    if (v == "2" || v == "1" || v == "true" || v == "on" || v == "yes" || v == "twoscale") return 2;
-    if (v == "0" || v == "false" || v == "off" || v == "no" || v == "legacy") return 1;
-    if (v == "static" || v == "none") return 0;
-    return (!has_offline_profile || (res_async_on && route_prior == 0.0f)) ? 2 : 1;
+    if (v == "auto" || v == "1" || v == "true" || v == "on" || v == "yes" || v == "legacy") return 1;
+    if (v == "2" || v == "twoscale") return 2;
+    if (v == "0" || v == "false" || v == "off" || v == "no" || v == "static" || v == "none") return 0;
+    return 1;
 }
 
 }  // namespace hydragen

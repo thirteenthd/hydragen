@@ -573,7 +573,9 @@ bool ModelCore::warmup_expert_tier_slice(int64_t max_slots,
                                          std::vector<std::pair<int32_t, int32_t>>* newly_seated,
                                          std::string& err) {
     if (newly_seated != nullptr) newly_seated->clear();
-    if (warmup_complete() || max_slots <= 0 || cache_.slots() <= 0) return true;
+    if (warmup_complete() || max_slots <= 0) return true;
+    const int64_t live = cache_.slots();
+    if (live <= 0) return true;
     if (src_ == nullptr) {
         err = "ModelCore::warmup_expert_tier_slice: expert source is not open";
         return false;
@@ -584,6 +586,33 @@ bool ModelCore::warmup_expert_tier_slice(int64_t max_slots,
     if (cur_res < warmup_last_resident_) {
         warmup_cursor_ = 0;
         warmup_wrapped_ = false;
+    }
+
+    std::vector<uint8_t> slot_used((size_t) live, 0);
+    int64_t live_claimed = 0;
+    for (int64_t l = 0; l < g_.n_layers; ++l) {
+        for (int64_t e = 0; e < g_.n_expert; ++e) {
+            const int32_t s = cache_.slot_of(l, e);
+            if (s >= 0 && s < live && !slot_used[(size_t) s]) {
+                slot_used[(size_t) s] = 1;
+                ++live_claimed;
+            }
+        }
+    }
+    if (live_claimed >= live) {
+        warmup_done_ = true;
+        return true;
+    }
+
+    std::vector<int64_t> layer_cur((size_t) g_.n_layers, 0);
+    std::vector<int64_t> layer_hi((size_t) g_.n_layers, 0);
+    for (int64_t l = 0; l < g_.n_layers; ++l) {
+        int64_t lo = 0, hi = 0;
+        cache_.layer_slot_range(l, lo, hi);
+        lo = std::max<int64_t>(0, lo);
+        hi = std::max<int64_t>(lo, std::min<int64_t>(hi, live));
+        layer_cur[(size_t) l] = lo;
+        layer_hi[(size_t) l] = hi;
     }
 
     struct AdmittedItem {
@@ -597,35 +626,38 @@ bool ModelCore::warmup_expert_tier_slice(int64_t max_slots,
     std::vector<std::pair<int32_t, int32_t>> advise_block;
     advise_block.reserve(admitted.capacity());
 
-    size_t pass_scanned = 0;
+    const auto& lay = strata::kernels::cpu::expert_layout();
     while ((int64_t) admitted.size() < max_slots) {
         if (warmup_cursor_ >= n_order) {
-            if (cache_.resident() < cache_.slots() && !warmup_wrapped_) {
+            if (!admitted.empty()) {
+                break;
+            } else if (live_claimed < live && !warmup_wrapped_) {
                 warmup_wrapped_ = true;
                 warmup_cursor_ = 0;
             } else {
-                if (admitted.empty()) warmup_done_ = true;
+                warmup_done_ = true;
                 break;
             }
         }
         const auto& pr = warmup_order_[warmup_cursor_++];
-        ++pass_scanned;
+        if (pr.first < 0 || pr.first >= g_.n_layers || pr.second < 0 || pr.second >= g_.n_expert) continue;
         if (cache_.slot_of(pr.first, pr.second) != strata::core::kNotResident) continue;
-        const int32_t slot = cache_.admit(pr.first, pr.second);
-        if (slot == strata::core::kNotResident) continue;
+        const int64_t nb = (int64_t) lay.blob_bytes(pr.first);
+        int64_t& cur = layer_cur[(size_t) pr.first];
+        const int64_t hi_l = layer_hi[(size_t) pr.first];
+        while (cur < hi_l && (slot_used[(size_t) cur] || (int64_t) cache_.slot_room((int32_t) cur) < nb)) ++cur;
+        if (cur >= hi_l) continue;
+        const int32_t slot = (int32_t) cur++;
+        slot_used[(size_t) slot] = 1;
+        ++live_claimed;
         admitted.push_back({pr.first, pr.second, slot});
         advise_block.push_back(pr);
-        if (cache_.resident() >= cache_.slots()) break;
-        if (warmup_wrapped_ && admitted.empty() && pass_scanned >= n_order) {
-            warmup_done_ = true;
-            break;
-        }
+        if (live_claimed >= live) break;
     }
 
     if (!advise_block.empty()) {
         src_->advise_pairs(advise_block.data(), (int64_t) advise_block.size());
     }
-    const auto& lay = strata::kernels::cpu::expert_layout();
     for (const auto& item : admitted) {
         const int64_t nb = (int64_t) lay.blob_bytes(item.layer);
         const uint8_t* b = src_->blob_stable(item.layer, item.expert);
@@ -646,6 +678,10 @@ bool ModelCore::warmup_expert_tier_slice(int64_t max_slots,
                 return false;
             }
             warmup_verified_ = true;
+        }
+        if (!cache_.assign_slot(item.layer, item.expert, item.slot)) {
+            err = "ModelCore::warmup_expert_tier_slice: assign_slot rejected slot " + std::to_string(item.slot);
+            return false;
         }
         if (newly_seated != nullptr) {
             newly_seated->emplace_back(item.layer, item.expert);

@@ -66,6 +66,7 @@ class TestM17AWarmupAndRerank(unittest.TestCase):
             self.assertIn(sym, mc_c, f"missing {sym} in model_core.cpp")
         self.assertIn("verify_slot", mc_c, "first warmup slice must preserve verify_slot check")
         self.assertIn("!warmup_verified_", mc_c)
+        self.assertIn("assign_slot", mc_c, "warmup_expert_tier_slice must publish via assign_slot")
 
     def test_residency_service_twoscale_and_usage_io_contract(self) -> None:
         rs_h = read("engine/include/hydragen/residency_service.hpp")
@@ -85,6 +86,7 @@ class TestM17AWarmupAndRerank(unittest.TestCase):
                       "expected HGUS magic check in residency_service.cpp")
         self.assertIn("cfg_.adapt_law == 1", rs_c, "legacy adapt_law == 1 must stay intact")
         self.assertIn("cfg_.adapt_law == 2", rs_c, "two-timescale adapt_law == 2 must be wired")
+        self.assertIn("free_by_room.empty()", rs_c, "plan_global must fast-exit when seat_only has no free slots")
 
     def test_composition_and_serve_plumbing_contract(self) -> None:
         comp_h = read("engine/include/hydragen/composition.hpp")

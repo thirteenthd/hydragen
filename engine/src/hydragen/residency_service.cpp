@@ -233,8 +233,9 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     const size_t total_pairs = (size_t) n_layers_ * (size_t) n_expert_;
     if (cfg_.enabled && cfg_.adapt_law == 1)
         usage_.assign(total_pairs, 0.0f);
-    if (cfg_.enabled && cfg_.adapt_law == 2) {
+    if (cfg_.enabled && cfg_.adapt_law == 2)
         fast_ewma_.assign(total_pairs, 0.0f);
+    if (cfg_.enabled && (cfg_.adapt_law == 1 || cfg_.adapt_law == 2)) {
         slow_ewma_.assign(total_pairs, 0.0f);
         twoscale_cnt_.assign(total_pairs, 0u);
     }
@@ -357,6 +358,10 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     if (cfg_.adapt_law == 1) {
         const float d = cfg_.adapt_decay;
         for (auto& v : usage_) v *= d;
+        if (!slow_ewma_.empty()) {
+            const float d_slow = std::exp(-0.69314718f / std::max(4.0f, cfg_.rerank_slow_half_life));
+            for (auto& v : slow_ewma_) v *= d_slow;
+        }
     } else if (cfg_.adapt_law == 2) {
         const float c_eff = (float) std::max(1, active_concurrency_);
         const float hl_fast = std::max(1.0f, cfg_.rerank_fast_half_life) * c_eff;
@@ -428,16 +433,18 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     }
     auto t_dec = std::chrono::steady_clock::now();
     if (cfg_.adapt_law == 2) {
-        const float w_fast = cfg_.rerank_fast_weight;
-        const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
-        if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
-        for (size_t i = 0; i < total; ++i) {
-            const float s = w_fast * fast_ewma_[i] + (1.0f - w_fast) * slow_ewma_[i];
-            twoscale_cnt_[i] = (s > 0.0f)
-                ? std::max<uint32_t>(1u, (uint32_t) std::min<double>(4.0e9, std::ceil((double) s * 1024.0)))
-                : (count_w_[i] + count_b_[i]);
+        if (cache.resident() < live_slots) {
+            const float w_fast = cfg_.rerank_fast_weight;
+            const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+            if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
+            for (size_t i = 0; i < total; ++i) {
+                const float s = w_fast * fast_ewma_[i] + (1.0f - w_fast) * slow_ewma_[i];
+                twoscale_cnt_[i] = (s > 0.0f)
+                    ? std::max<uint32_t>(1u, (uint32_t) std::min<double>(4.0e9, std::ceil((double) s * 1024.0)))
+                    : (count_w_[i] + count_b_[i]);
+            }
+            plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
         }
-        plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
         const int64_t remaining = budget - (int64_t) plan.size();
         if (remaining > 0) plan_twoscale_law(cache, res, remaining, transition_refill, plan);
     }
@@ -449,7 +456,16 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
         // the holes first, from the same census and the profile fallback that §331c used, then let the law spend
         // what the round budget leaves.  Order matters - a hole filled by the law's floor-2.0 candidate would
         // compete for the same budget as a hole filled by the profile's hottest pair.
-        plan_global(cache, res, cnt, fallback_ranking, budget, plan, /*seat_only=*/true);
+        if (cache.resident() < live_slots) {
+            if (!fallback_ranking || fallback_ranking->empty()) {
+                const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+                if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
+                for (size_t i = 0; i < total; ++i) twoscale_cnt_[i] = count_w_[i] + count_b_[i];
+                plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
+            } else {
+                plan_global(cache, res, cnt, fallback_ranking, budget, plan, /*seat_only=*/true);
+            }
+        }
         const int64_t left = budget - (int64_t) plan.size();
         if (left > 0) plan_adapt_law(cache, res, left, plan);
     }
@@ -961,6 +977,7 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
         ++total_by_room[room];
         if (!used[(size_t) s]) free_by_room[room].push_back(s);
     }
+    if (seat_only && free_by_room.empty()) return true;
     // A layer's own claim on the pool: how many slots in the WHOLE tier are sized for it (the smallest class
     // that fits its blob).  This replaces `hi - lo` from the per-layer pass, and it is the cap that keeps the
     // global form from repeating 331h-hit's starvation: a 1,305,600-byte layer could physically use every slot
@@ -1505,7 +1522,7 @@ bool ResidencyService::export_usage_scores(std::vector<float>& scores_out,
         if (cfg_.adapt_law == 2 && i < slow_ewma_.size() && i < fast_ewma_.size()) {
             v = slow_ewma_[i] + 0.25f * fast_ewma_[i];
         } else if (cfg_.adapt_law == 1 && i < usage_.size()) {
-            v = usage_[i];
+            v = (i < slow_ewma_.size() ? slow_ewma_[i] : 0.0f) + 0.25f * usage_[i];
         } else if (i < count_w_.size() && i < count_b_.size()) {
             v = (float) count_w_[i] + 0.25f * (float) count_b_[i];
         }
@@ -1540,8 +1557,9 @@ void ResidencyService::seed_usage_scores(const std::vector<float>& scores,
             if (cfg_.adapt_law == 2 && idx < slow_ewma_.size() && idx < fast_ewma_.size()) {
                 slow_ewma_[idx] = norm_s;
                 fast_ewma_[idx] = 0.5f * norm_s;
-            } else if (cfg_.adapt_law == 1 && idx < usage_.size()) {
-                usage_[idx] = norm_s;
+            } else if (cfg_.adapt_law == 1) {
+                if (idx < slow_ewma_.size()) slow_ewma_[idx] = norm_s;
+                if (idx < usage_.size()) usage_[idx] = 0.5f * norm_s;
             }
         }
     }
