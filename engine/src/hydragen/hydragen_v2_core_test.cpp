@@ -13985,6 +13985,444 @@ static void test_m15_high_vram_and_fused_lora() {
     if (g_failures == f0) OK("M15: high-VRAM auto-tiering, dev_hit_plan T=16, D3 48V/looped-16V conditional graph, and fused multi-target/vec4 LoRA verified");
 }
 
+static void test_m16_chain_corpus_specpilot() {
+    std::printf("[m16 chain_corpus_specpilot]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            setenv(k, v, 1);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    struct ChainMockState {
+        std::vector<int32_t> reply_ids;
+        std::vector<float> reply_probs;
+        int64_t max_draft_tokens = 5;
+        int64_t last_prop = -1;
+        int64_t last_acc = -1;
+        int64_t commit_calls = 0;
+        int64_t launches = 0;
+    };
+
+    class ChainMockNeural final : public IDrafterAdapter {
+    public:
+        explicit ChainMockNeural(ChainMockState* st) : st_(st) {}
+        const char* name() const override { return "m16_mock_neural"; }
+        TapSpec taps() const override {
+            TapSpec ts;
+            ts.layers = {0};
+            ts.hidden_states = true;
+            ts.max_draft_tokens = st_->max_draft_tokens;
+            ts.supports_async_overlap = true;
+            return ts;
+        }
+        bool open(const DrafterOpenConfig&, std::string&) override { return true; }
+        bool bind_stream(int64_t, std::string&) override { return true; }
+        void unbind_stream(int64_t) override {}
+        bool on_window_context(int64_t, const void*, const int32_t*, int64_t, int64_t,
+                               std::string&, int) override { return true; }
+        bool draft_launch(int64_t, const DraftLaunchInput&, std::string&) override {
+            ++st_->launches;
+            return true;
+        }
+        int64_t draft_finish(int64_t, int32_t* out_ids, float* out_probs, int64_t out_cap,
+                             std::string&) override {
+            const int64_t n = std::min<int64_t>(out_cap, (int64_t) st_->reply_ids.size());
+            for (int64_t j = 0; j < n; ++j) {
+                if (out_ids) out_ids[j] = st_->reply_ids[(size_t) j];
+                if (out_probs) out_probs[j] = (j < (int64_t) st_->reply_probs.size()) ? st_->reply_probs[(size_t) j] : 0.9f;
+            }
+            return n;
+        }
+        void on_commit_rollback(int64_t, int64_t proposed, int64_t accepted,
+                                const int32_t*, int64_t, int64_t, int) override {
+            st_->last_prop = proposed;
+            st_->last_acc = accepted;
+            ++st_->commit_calls;
+        }
+        SpecCensus census() const override { return SpecCensus{}; }
+    private:
+        ChainMockState* st_;
+    };
+
+    // (a) Intra-window DFlash2/MTP -> ngram tail chaining
+    {
+        std::string err;
+        // 1-token MTP-style neural mock: {50} @ 0.90f extended by verified corpus [30,40,50,60,70,80]
+        // -> nd == 4, out_ids == {50, 60, 70, 80}, stops at corpus boundary (no trailing filler).
+        {
+            ChainMockState mst;
+            mst.reply_ids = {50};
+            mst.reply_probs = {0.90f};
+            mst.max_draft_tokens = 1;
+            HybridDrafterAdapter hy(std::make_unique<ChainMockNeural>(&mst), 3, 8);
+            DrafterOpenConfig cfg;
+            cfg.max_draft = 5;
+            cfg.draft_conf = 0.25f;
+            cfg.multi_mode_support = true;
+            CHECK(hy.open(cfg, err), "M16(a) mtp-chain open: %s", err.c_str());
+            CHECK(hy.taps().max_draft_tokens >= 5, "M16(a) hybrid taps ceiling >= 5, got %lld",
+                  (long long) hy.taps().max_draft_tokens);
+            CHECK(hy.bind_stream(1, err) && hy.bind_stream(2, err), "M16(a) bind: %s", err.c_str());
+
+            const std::vector<int32_t> seed = {30, 40, 50, 60, 70, 80};
+            hy.on_verified_tokens(1, seed.data(), (int64_t) seed.size(), 0);
+
+            const std::vector<int32_t> hist = {11, 12, 30};
+            hy.begin_turn(2, hist.data(), (int64_t) hist.size(), 0);
+            DraftLaunchInput in{};
+            in.dev_tap_row = (const void*) 0x1;
+            in.n_new = 1;
+            in.pos0 = 2;  // HybridDrafterAdapter passes pos0 + n_new == 3 == hist.size() to ngram.
+            in.anchor_token = 40;
+            in.max_draft = 5;
+            CHECK(hy.draft_launch(2, in, err), "M16(a) mtp-chain launch: %s", err.c_str());
+
+            int32_t out_ids[8] = {};
+            float out_probs[8] = {};
+            const int64_t nd = hy.draft_finish(2, out_ids, out_probs, 5, err);
+            CHECK(nd == 4, "M16(a) mtp-chain nd=%lld (want 4)", (long long) nd);
+            CHECK(out_ids[0] == 50 && out_ids[1] == 60 && out_ids[2] == 70 && out_ids[3] == 80,
+                  "M16(a) mtp-chain ids={%d,%d,%d,%d} (want 50,60,70,80)",
+                  out_ids[0], out_ids[1], out_ids[2], out_ids[3]);
+            CHECK(out_probs[1] == 0.75f && out_probs[2] == 0.75f && out_probs[3] == 0.75f,
+                  "M16(a) mtp-chain initial calibrated chain prob != 0.75f");
+            CHECK(hy.census().hybrid_chain_rounds == 1, "M16(a) hybrid_chain_rounds=%lld (want 1)",
+                  (long long) hy.census().hybrid_chain_rounds);
+
+            // Direct read-only check: extend_tail must not mutate st.tokens before on_commit_rollback.
+            NgramSuffixAdapter ng_ro;
+            CHECK(ng_ro.open(cfg, err) && ng_ro.bind_stream(0, err), "M16(a) ng_ro open/bind");
+            const std::vector<int32_t> ng_hist = {30, 40, 50, 60, 70, 80, 99, 30, 40};
+            ng_ro.begin_turn(0, ng_hist.data(), (int64_t) ng_hist.size(), 0);
+            const int64_t len_before = ng_ro.stream_transcript_len(0);
+            const int32_t pref[1] = {50};
+            int32_t ext[4] = {};
+            const int64_t got_ext = ng_ro.extend_tail(0, pref, 1, 3, 3, ext);
+            CHECK(got_ext == 3 && ext[0] == 60 && ext[1] == 70 && ext[2] == 80,
+                  "M16(a) ng_ro extend_tail got=%lld", (long long) got_ext);
+            CHECK(ng_ro.stream_transcript_len(0) == len_before,
+                  "M16(a) extend_tail polluted st.tokens before commit");
+        }
+
+        // 5-token DFlash2-style mock: k_neural = 2 (0.92, 0.782 >= 0.35; 0.06256 < 0.35).
+        // Also tests chain-miss passthrough, rollback attribution, and HG_HYBRID_LOOKUP_CHAIN=0 opt-out.
+        {
+            ChainMockState mst;
+            mst.reply_ids = {50, 60, 991, 992, 993};
+            mst.reply_probs = {0.92f, 0.85f, 0.08f, 0.05f, 0.04f};
+            mst.max_draft_tokens = 5;
+            HybridDrafterAdapter hy(std::make_unique<ChainMockNeural>(&mst), 3, 8);
+            DrafterOpenConfig cfg;
+            cfg.max_draft = 5;
+            cfg.draft_conf = 0.25f;
+            cfg.multi_mode_support = true;
+            CHECK(hy.open(cfg, err) && hy.bind_stream(3, err) && hy.bind_stream(4, err),
+                  "M16(a) dflash2-chain open/bind: %s", err.c_str());
+
+            // Stream 4 has no matching suffix: chain-miss passthrough must keep ids and probs bit-exact.
+            const std::vector<int32_t> miss_hist = {1, 2, 3, 4};
+            hy.begin_turn(4, miss_hist.data(), (int64_t) miss_hist.size(), 0);
+            DraftLaunchInput in_miss{};
+            in_miss.dev_tap_row = (const void*) 0x1;
+            in_miss.n_new = 1;
+            in_miss.pos0 = 3;  // HybridDrafterAdapter passes pos0 + n_new == 4 == miss_hist.size().
+            in_miss.anchor_token = 4;
+            in_miss.max_draft = 5;
+            CHECK(hy.draft_launch(4, in_miss, err), "M16(a) miss launch");
+            int32_t out_ids[8] = {};
+            float out_probs[8] = {};
+            const int64_t nd_miss = hy.draft_finish(4, out_ids, out_probs, 5, err);
+            CHECK(nd_miss == 5, "M16(a) miss nd=%lld (want 5)", (long long) nd_miss);
+            CHECK(out_ids[0] == 50 && out_ids[1] == 60 && out_ids[2] == 991 &&
+                  out_ids[3] == 992 && out_ids[4] == 993, "M16(a) miss ids mismatch");
+            CHECK(out_probs[0] == 0.92f && out_probs[1] == 0.85f && out_probs[2] == 0.08f &&
+                  out_probs[3] == 0.05f && out_probs[4] == 0.04f, "M16(a) miss probs not bit-exact");
+            CHECK(hy.census().hybrid_chain_rounds == 0, "M16(a) miss incremented hybrid_chain_rounds");
+
+            // Stream 3 contains [30,40,50,60,70,80,90,99,30] + anchor 40 -> splices [70,80,90].
+            const std::vector<int32_t> hit_hist = {30, 40, 50, 60, 70, 80, 90, 99, 30};
+            hy.begin_turn(3, hit_hist.data(), (int64_t) hit_hist.size(), 0);
+            DraftLaunchInput in_hit{};
+            in_hit.dev_tap_row = (const void*) 0x1;
+            in_hit.n_new = 1;
+            in_hit.pos0 = 8;  // HybridDrafterAdapter passes pos0 + n_new == 9 == hit_hist.size().
+            in_hit.anchor_token = 40;
+            in_hit.max_draft = 5;
+            CHECK(hy.draft_launch(3, in_hit, err), "M16(a) hit launch");
+            const int64_t nd_hit = hy.draft_finish(3, out_ids, out_probs, 5, err);
+            CHECK(nd_hit == 5, "M16(a) hit nd=%lld (want 5)", (long long) nd_hit);
+            CHECK(out_ids[0] == 50 && out_ids[1] == 60 && out_ids[2] == 70 &&
+                  out_ids[3] == 80 && out_ids[4] == 90,
+                  "M16(a) hit ids={%d,%d,%d,%d,%d} (want 50,60,70,80,90)",
+                  out_ids[0], out_ids[1], out_ids[2], out_ids[3], out_ids[4]);
+            CHECK(hy.census().hybrid_chain_rounds == 1, "M16(a) hit hybrid_chain_rounds != 1");
+
+            // Partial accept inside neural prefix: proposed=5, accepted=1 (< k_neural=2).
+            // Chain EWMA must NOT be penalized.
+            const int32_t comm1[2] = {40, 50};
+            hy.on_commit_rollback(3, 5, 1, comm1, 2, 10, 0);
+            CHECK(hy.census().hybrid_chain_proposed == 3, "M16(a) partial1 chain_proposed=%lld (want 3)",
+                  (long long) hy.census().hybrid_chain_proposed);
+            CHECK(hy.census().hybrid_chain_accepted == 0, "M16(a) partial1 chain_accepted=%lld (want 0)",
+                  (long long) hy.census().hybrid_chain_accepted);
+            CHECK(mst.last_prop == 2 && mst.last_acc == 1, "M16(a) partial1 neural got (%lld,%lld) want (2,1)",
+                  (long long) mst.last_prop, (long long) mst.last_acc);
+
+            // Next chained round: verify chain prob remained at initial 0.75f prior.
+            hy.begin_turn(3, hit_hist.data(), (int64_t) hit_hist.size(), 0);
+            CHECK(hy.draft_launch(3, in_hit, err), "M16(a) hit2 launch");
+            const int64_t nd_hit2 = hy.draft_finish(3, out_ids, out_probs, 5, err);
+            CHECK(nd_hit2 == 5 && out_probs[2] == 0.75f && out_probs[3] == 0.75f && out_probs[4] == 0.75f,
+                  "M16(a) chain EWMA was penalized on neural-prefix reject (prob=%.4f)", out_probs[2]);
+
+            // Accept reaching chained tail: proposed=5, accepted=4 -> neural(2,2), chain(3,2).
+            const int32_t comm2[5] = {40, 50, 60, 70, 80};
+            hy.on_commit_rollback(3, 5, 4, comm2, 5, 10, 0);
+            CHECK(hy.census().hybrid_chain_proposed == 6, "M16(a) tail chain_proposed=%lld (want 6)",
+                  (long long) hy.census().hybrid_chain_proposed);
+            CHECK(hy.census().hybrid_chain_accepted == 2, "M16(a) tail chain_accepted=%lld (want 2)",
+                  (long long) hy.census().hybrid_chain_accepted);
+            CHECK(mst.last_prop == 2 && mst.last_acc == 2, "M16(a) tail neural got (%lld,%lld) want (2,2)",
+                  (long long) mst.last_prop, (long long) mst.last_acc);
+        }
+
+        // HG_HYBRID_LOOKUP_CHAIN=0 opt-out.
+        {
+            ScopedEnv off("HG_HYBRID_LOOKUP_CHAIN", "0");
+            ChainMockState mst;
+            mst.reply_ids = {50, 60, 991, 992, 993};
+            mst.reply_probs = {0.92f, 0.85f, 0.08f, 0.05f, 0.04f};
+            mst.max_draft_tokens = 5;
+            HybridDrafterAdapter hy(std::make_unique<ChainMockNeural>(&mst), 3, 8);
+            DrafterOpenConfig cfg;
+            cfg.max_draft = 5;
+            cfg.draft_conf = 0.25f;
+            cfg.multi_mode_support = true;
+            CHECK(hy.open(cfg, err) && hy.bind_stream(3, err), "M16(a) opt-out open/bind");
+            const std::vector<int32_t> hit_hist = {30, 40, 50, 60, 70, 80, 90, 99, 30};
+            hy.begin_turn(3, hit_hist.data(), (int64_t) hit_hist.size(), 0);
+            DraftLaunchInput in_hit{};
+            in_hit.dev_tap_row = (const void*) 0x1;
+            in_hit.n_new = 1;
+            in_hit.pos0 = 8;  // HybridDrafterAdapter passes pos0 + n_new == 9 == hit_hist.size().
+            in_hit.anchor_token = 40;
+            in_hit.max_draft = 5;
+            CHECK(hy.draft_launch(3, in_hit, err), "M16(a) opt-out launch");
+            int32_t out_ids[8] = {};
+            float out_probs[8] = {};
+            const int64_t nd = hy.draft_finish(3, out_ids, out_probs, 5, err);
+            CHECK(nd == 5 && out_ids[2] == 991 && out_ids[3] == 992 && out_ids[4] == 993,
+                  "M16(a) opt-out altered neural tail");
+            CHECK(hy.census().hybrid_chain_rounds == 0, "M16(a) opt-out hybrid_chain_rounds != 0");
+        }
+    }
+
+    // (b) 0 B-VRAM Cross-Slot Verified Reply Corpus Ring (HG_NGRAM_CORPUS)
+    {
+        std::string err;
+        NgramSuffixAdapter ng;
+        DrafterOpenConfig cfg;
+        cfg.max_draft = 5;
+        CHECK(ng.open(cfg, err), "M16(b) open: %s", err.c_str());
+        CHECK(ng.vram_bytes() == 0, "M16(b) ngram vram_bytes != 0");
+        CHECK(ng.bind_stream(5, err) && ng.bind_stream(9, err) && ng.bind_stream(14, err) &&
+              ng.bind_stream(1, err) && ng.bind_stream(2, err) && ng.bind_stream(3, err),
+              "M16(b) bind: %s", err.c_str());
+
+        const std::vector<int32_t> s5 = {500, 501, 502, 503, 504, 505};
+        ng.on_commit_rollback(5, 0, 0, s5.data(), (int64_t) s5.size(), 0, 0);
+        const std::vector<int32_t> s9 = {600, 601, 602, 603, 604};
+        ng.on_verified_tokens(9, s9.data(), (int64_t) s9.size(), 0);
+
+        // Slot 14 hits slot 5's corpus entry.
+        const std::vector<int32_t> q1 = {500, 501};
+        ng.begin_turn(14, q1.data(), (int64_t) q1.size(), 0);
+        DraftLaunchInput in1{};
+        in1.pos0 = 2; in1.anchor_token = 502; in1.max_draft = 5;
+        CHECK(ng.draft_launch(14, in1, err), "M16(b) q1 launch");
+        int32_t out_ids[8] = {};
+        int64_t nd = ng.draft_finish(14, out_ids, nullptr, 5, err);
+        CHECK(nd == 3 && out_ids[0] == 503 && out_ids[1] == 504 && out_ids[2] == 505,
+              "M16(b) q1 nd=%lld ids={%d,%d,%d} (want 503,504,505)",
+              (long long) nd, out_ids[0], out_ids[1], out_ids[2]);
+
+        // Slot 14 hits slot 9's corpus entry.
+        const std::vector<int32_t> q2 = {600, 601};
+        ng.begin_turn(14, q2.data(), (int64_t) q2.size(), 0);
+        DraftLaunchInput in2{};
+        in2.pos0 = 2; in2.anchor_token = 602; in2.max_draft = 5;
+        CHECK(ng.draft_launch(14, in2, err), "M16(b) q2 launch");
+        nd = ng.draft_finish(14, out_ids, nullptr, 5, err);
+        CHECK(nd == 2 && out_ids[0] == 603 && out_ids[1] == 604,
+              "M16(b) q2 nd=%lld ids={%d,%d} (want 603,604)",
+              (long long) nd, out_ids[0], out_ids[1]);
+
+        CHECK(ng.census().ngram_corpus_hits >= 2, "M16(b) corpus_hits=%lld (want >= 2)",
+              (long long) ng.census().ngram_corpus_hits);
+        CHECK(ng.census().ngram_corpus_tokens >= 5, "M16(b) corpus_tokens=%lld (want >= 5)",
+              (long long) ng.census().ngram_corpus_tokens);
+
+        // Boundary sentinel -1 proof: disjoint commits [10,11] and [20,21,22] must never match across seam.
+        const std::vector<int32_t> sa = {10, 11};
+        const std::vector<int32_t> sb = {20, 21, 22};
+        ng.on_commit_rollback(1, 0, 0, sa.data(), (int64_t) sa.size(), 0, 0);
+        ng.on_commit_rollback(2, 0, 0, sb.data(), (int64_t) sb.size(), 0, 0);
+        const std::vector<int32_t> seam1 = {10, 11};
+        ng.begin_turn(3, seam1.data(), (int64_t) seam1.size(), 0);
+        DraftLaunchInput ins1{};
+        ins1.pos0 = 2; ins1.anchor_token = 20; ins1.max_draft = 5;
+        CHECK(ng.draft_launch(3, ins1, err), "M16(b) seam1 launch");
+        CHECK(ng.draft_finish(3, out_ids, nullptr, 5, err) == 0,
+              "M16(b) corpus matched across -1 sentinel seam (10,11,20)");
+
+        const std::vector<int32_t> seam2 = {9, 10};
+        ng.begin_turn(3, seam2.data(), (int64_t) seam2.size(), 0);
+        DraftLaunchInput ins2{};
+        ins2.pos0 = 2; ins2.anchor_token = 11; ins2.max_draft = 5;
+        CHECK(ng.draft_launch(3, ins2, err), "M16(b) seam2 launch");
+        CHECK(ng.draft_finish(3, out_ids, nullptr, 5, err) == 0,
+              "M16(b) corpus matched across -1 sentinel seam (9,10,11)");
+
+        // Verified-only proof: prompt tokens from begin_turn/on_prefill_taps never enter corpus.
+        const std::vector<int32_t> unv = {700, 701, 702, 703, 704};
+        ng.begin_turn(1, unv.data(), (int64_t) unv.size(), 0);
+        ng.on_prefill_taps(1, unv.data(), (int64_t) unv.size(), 0, nullptr, err, 0);
+        const std::vector<int32_t> uq = {700, 701};
+        ng.begin_turn(3, uq.data(), (int64_t) uq.size(), 0);
+        DraftLaunchInput inu{};
+        inu.pos0 = 2; inu.anchor_token = 702; inu.max_draft = 5;
+        CHECK(ng.draft_launch(3, inu, err), "M16(b) unverified query launch");
+        CHECK(ng.draft_finish(3, out_ids, nullptr, 5, err) == 0,
+              "M16(b) unverified prompt tokens leaked into corpus");
+
+        // HG_NGRAM_CORPUS=0 opt-out.
+        {
+            ScopedEnv off("HG_NGRAM_CORPUS", "0");
+            NgramSuffixAdapter iso;
+            CHECK(iso.open(cfg, err) && iso.bind_stream(5, err) && iso.bind_stream(14, err),
+                  "M16(b) opt-out open/bind");
+            iso.on_commit_rollback(5, 0, 0, s5.data(), (int64_t) s5.size(), 0, 0);
+            iso.begin_turn(14, q1.data(), (int64_t) q1.size(), 0);
+            CHECK(iso.draft_launch(14, in1, err), "M16(b) opt-out launch");
+            CHECK(iso.draft_finish(14, out_ids, nullptr, 5, err) == 0,
+                  "M16(b) HG_NGRAM_CORPUS=0 did not isolate slots");
+            CHECK(iso.census().ngram_corpus_hits == 0, "M16(b) opt-out corpus_hits != 0");
+        }
+    }
+
+    // (c) Dynamic Ring Mapping & Owner Invalidation (slots 0..15 -> rings 0..3)
+    {
+        DrafterRingMapper rm(4);
+        const int64_t high_slots[4] = {5, 11, 14, 15};
+        int assigned[4] = {-1, -1, -1, -1};
+        bool seen_ring[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            int64_t evicted = 999;
+            bool fresh = false;
+            assigned[i] = rm.assign(high_slots[i], 1, &evicted, &fresh);
+            CHECK(assigned[i] >= 0 && assigned[i] < 4, "M16(c) invalid ring %d", assigned[i]);
+            CHECK(!seen_ring[assigned[i]], "M16(c) duplicate ring %d", assigned[i]);
+            seen_ring[assigned[i]] = true;
+            CHECK(evicted == -1 && fresh, "M16(c) slot %lld evicted=%lld fresh=%d",
+                  (long long) high_slots[i], (long long) evicted, fresh ? 1 : 0);
+        }
+        // Re-claim inside same round returns identical ring, evicted == -1, fresh == false.
+        for (int i = 0; i < 4; ++i) {
+            int64_t evicted = 999;
+            bool fresh = true;
+            const int r2 = rm.assign(high_slots[i], 1, &evicted, &fresh);
+            CHECK(r2 == assigned[i] && evicted == -1 && !fresh,
+                  "M16(c) reclaim slot %lld got r=%d evicted=%lld fresh=%d",
+                  (long long) high_slots[i], r2, (long long) evicted, fresh ? 1 : 0);
+        }
+        // 5th slot 7 in next round evicts LRU slot 5.
+        const int old_ring_5 = rm.ring_of(5);
+        int64_t evicted5 = -1;
+        bool fresh7 = false;
+        const int r7 = rm.assign(7, 2, &evicted5, &fresh7);
+        CHECK(evicted5 == 5 && fresh7, "M16(c) evict got evicted=%lld fresh=%d (want 5,1)",
+              (long long) evicted5, fresh7 ? 1 : 0);
+        CHECK(rm.ring_of(5) == -1 && rm.ring_of(7) == old_ring_5 && r7 == old_ring_5,
+              "M16(c) post-evict ring_of(5)=%d ring_of(7)=%d old=%d",
+              rm.ring_of(5), rm.ring_of(7), old_ring_5);
+
+        // Pure-CPU Dflash2Drafter multi-mode owner bookkeeping.
+        Dflash2Drafter df;
+        df.set_multi_mode(true);
+        CHECK(df.multi_mode(), "M16(c) Dflash2Drafter multi_mode should be true");
+        df.set_ring_owner(2, 14);
+        CHECK(df.ring_state(2).owner_slot_id == 14, "M16(c) ring_state(2).owner_slot_id=%d (want 14)",
+              df.ring_state(2).owner_slot_id);
+        const auto ep0 = df.ring_state(2).epoch;
+        df.invalidate_ring(2);
+        CHECK(df.ring_state(2).epoch == ep0 + 1 && df.ring_state(2).have_ctx == 0,
+              "M16(c) invalidate_ring(2) did not bump epoch / clear have_ctx");
+
+        // Unopened Dflash2Adapter invalidation calls are safe no-ops.
+        Dflash2Adapter dfa;
+        dfa.invalidate_stream(14);
+        dfa.invalidate_all();
+    }
+
+    // (d) SpecPilotScheduler Unvisited Cliff Fix & Legacy Signature Identity
+    {
+        const double W[9] = {0.0, 20.0, 26.0, 32.0, 38.0, 44.0, 52.0, 60.0, 69.0};
+        const double p[4][7] = {
+            {0.90, 0.85, 0.80, 0.70, 0.60, 0.50, 0.40},
+            {0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20},
+            {0.75, 0.65, 0.55, 0.45, 0.35, 0.25, 0.15},
+            {0.60, 0.50, 0.40, 0.30, 0.20, 0.10, 0.05},
+        };
+        const int avail[4] = {6, 6, 6, 6};
+        const int cap[4] = {6, 6, 6, 6};
+        const double ones[4] = {1.0, 1.0, 1.0, 1.0};
+        const SpecPilotPlan pl8 = specpilot_allocate(3, p, avail, cap, W, 8, 0.25, 0.5);
+        const SpecPilotPlan pl9 = specpilot_allocate(3, p, avail, cap, W, 8, 0.25, 0.5, ones);
+        const SpecPilotPlan pl10 = specpilot_allocate(3, p, avail, cap, W, 8, 0.25, 0.5, ones, 5.0);
+        CHECK(pl8.T == pl10.T && pl9.T == pl10.T && pl8.expected == pl10.expected && pl9.expected == pl10.expected,
+              "M16(d) 8/9-arg specpilot_allocate drifted from 10-arg default dW_floor=5.0");
+        for (int i = 0; i < 4; ++i) {
+            CHECK(pl8.k[i] == pl10.k[i] && pl9.k[i] == pl10.k[i],
+                  "M16(d) specpilot_allocate k[%d] mismatch", i);
+        }
+        CHECK(specpilot_sreq(2, W, 0.5) == specpilot_sreq(2, W, 0.5, 5.0),
+              "M16(d) 3-arg specpilot_sreq drifted from 4-arg default 5.0");
+
+        CHECK(specpilot_dw_floor(0.0) == 5.0, "M16(d) dw_floor(0.0)");
+        CHECK(std::fabs(specpilot_dw_floor(11.5) - 1.15) < 1e-12, "M16(d) dw_floor(11.5)=%.6f",
+              specpilot_dw_floor(11.5));
+        CHECK(specpilot_dw_floor(3.0) == 0.5, "M16(d) dw_floor(3.0)=%.6f", specpilot_dw_floor(3.0));
+        CHECK(specpilot_dw_floor(80.0) == 5.0, "M16(d) dw_floor(80.0)=%.6f", specpilot_dw_floor(80.0));
+
+        SpecPilotScheduler sched(8, 0.25f);
+        for (int i = 0; i < 10; ++i) sched.note_window(1, 1, 11.5);
+        for (int t = 2; t <= 8; ++t) {
+            const double step = sched.W_solo()[t] - sched.W_solo()[t - 1];
+            CHECK(step > 0.0 && step < 10.0,
+                  "M16(d) unvisited cliff at T=%d: step=%.3f (W=%g -> %g)",
+                  t, step, sched.W_solo()[t - 1], sched.W_solo()[t]);
+        }
+        const float hi_p[5] = {0.85f, 0.80f, 0.75f, 0.70f, 0.65f};
+        const int kd_hi = sched.plan_solo(hi_p, 5, 8);
+        CHECK(kd_hi >= 3, "M16(d) high-conf plan_solo kd=%d (want >= 3)", kd_hi);
+        const float lo_p[5] = {0.10f, 0.08f, 0.05f, 0.04f, 0.03f};
+        const int kd_lo = sched.plan_solo(lo_p, 5, 8);
+        CHECK(kd_lo == 0, "M16(d) low-conf plan_solo kd=%d (want 0)", kd_lo);
+    }
+
+    if (g_failures == f0) OK("M16: tail chaining, 0 B corpus ring, dynamic 4-ring mapper, and SpecPilot cliff fix verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -14060,6 +14498,7 @@ int unit_tests() {
     test_v035_vision_mrope_and_cache();  // v0.3.5 Lane 2: serve --vision laws, offline verbatim replica (pure CPU, compile-PENDING)
     test_v036_stateio_budgets_and_eviction();  // v0.3.6 Phase 1 Lane 1: S1-S2 StateIOService unified budgets, supersession, coherent disk eviction, boot sweep
     test_m15_high_vram_and_fused_lora();       // v0.4.0 M15: auto-tiering law, dev_hit_plan T=16, D3 conditional graph, fused multi-target/vec4 LoRA
+    test_m16_chain_corpus_specpilot();         // v0.4.0 M16: tail chaining, 0 B corpus ring, dynamic 4-ring mapper, SpecPilot cliff fix
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
