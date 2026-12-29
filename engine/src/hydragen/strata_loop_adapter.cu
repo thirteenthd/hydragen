@@ -792,6 +792,23 @@ const TensorEntry* require_tensor_1d(const ParsedSafetensors& ps, const std::str
     return &te;
 }
 
+const TensorEntry* require_tensor_hc_vec(const ParsedSafetensors& ps, const std::string& name,
+                                         int64_t hc, int64_t n_embd, std::string& err) {
+    auto it = ps.tensors.find(name);
+    if (it == ps.tensors.end()) {
+        err = "strata_loop_adapter: missing tensor: " + name;
+        return nullptr;
+    }
+    const TensorEntry& te = it->second;
+    const bool ok_1d = (te.shape.size() == 1 && te.shape[0] == hc * n_embd);
+    const bool ok_2d = (te.shape.size() == 2 && te.shape[0] == hc && te.shape[1] == n_embd);
+    if (!ok_1d && !ok_2d) {
+        err = "strata_loop_adapter: unexpected shape for tensor: " + name;
+        return nullptr;
+    }
+    return &te;
+}
+
 const TensorEntry* require_tensor_2d(const ParsedSafetensors& ps, const std::string& name,
                                      int64_t rows, int64_t cols, std::string& err) {
     auto it = ps.tensors.find(name);
@@ -1297,7 +1314,7 @@ bool StrataLoopAdapter::load(const StrataLoopConfig& cfg,
         const std::string pfx = "mixers." + std::to_string(il) + ".";
         MixerWeightsDev& mw = impl_->mixers[static_cast<size_t>(step)];
 
-        const TensorEntry* t_norm = require_tensor_1d(ps, pfx + "norm.weight", hc_dim, err);
+        const TensorEntry* t_norm = require_tensor_hc_vec(ps, pfx + "norm.weight", hc, n_embd, err);
         if (!t_norm || !load_tensor_f32(ifs, ps, *t_norm, tmp_f32, err)) {
             return fail();
         }
@@ -1309,7 +1326,7 @@ bool StrataLoopAdapter::load(const StrataLoopConfig& cfg,
             return fail();
         }
 
-        const TensorEntry* t_gate = require_tensor_1d(ps, pfx + "gate.weight", hc_dim, err);
+        const TensorEntry* t_gate = require_tensor_hc_vec(ps, pfx + "gate.weight", hc, n_embd, err);
         if (!t_gate || !load_tensor_f32(ifs, ps, *t_gate, tmp_f32, err)) {
             return fail();
         }

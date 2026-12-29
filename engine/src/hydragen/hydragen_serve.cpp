@@ -7860,15 +7860,23 @@ int main(int argc, char** argv) {
                 else if (lv == "0" || lv == "off" || lv == "false") lcfg.direct_t1 = 0;
             }
         }
+        auto fail_loop = [&]() -> int {
+            E.loop_adapter.close();
+            E.loop_adapter_on = false;
+            if (E.state_io_on) { E.state_io.close(); E.state_io_on = false; }
+            E.ex.close(); E.hook.close();
+            if (E.basin_on) { E.basin.close(); E.basin_on = false; }
+            E.kv.close(); E.states.close(); E.pool.close(); E.mc.close();
+            return 3;
+        };
         const auto& g = E.mc.geometry();
         if (!E.loop_adapter.load(lcfg, g.n_layers, g.n_embd, g.hc, E.err)) {
             std::fprintf(stderr, "ERR --loop-adapter load: %s\n", E.err.c_str());
-            return 3;
+            return fail_loop();
         }
         if (!E.hook.set_loop_adapter(&E.loop_adapter, E.err)) {
             std::fprintf(stderr, "ERR hook set_loop_adapter: %s\n", E.err.c_str());
-            E.loop_adapter.close();
-            return 3;
+            return fail_loop();
         }
         E.loop_adapter_on = E.loop_adapter.active();
     }

@@ -16652,7 +16652,7 @@ static void test_v041_strata_loop_adapter(int& fail) {
         for (int il = kCoreStart; il < kCoreEnd; ++il) {
             const std::string pfx = "mixers." + std::to_string(il) + ".";
             push_tensor(pfx + "norm.weight", {kHcDim}, seed_id++, 0.2f);
-            push_tensor(pfx + "gate.weight", {kHcDim}, seed_id++, 0.8f);
+            push_tensor(pfx + "gate.weight", {kHc, kNEmbd}, seed_id++, 0.8f);
             push_tensor(pfx + "mix_a.weight", {kRMix, kHcDim}, seed_id++, 0.25f);
             push_tensor(pfx + "mix_b.weight", {kHcDim, kRMix}, seed_id++, 0.25f);
         }
