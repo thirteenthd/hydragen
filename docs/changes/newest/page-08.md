@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§414 → §390`)
+> Entries on this page: **25** (`§415 → §391`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-415 label=§415 -->
+<a id="entry-415"></a>
+## §415 — M2-C (§355) CLOSED + MERGED
+
+feat/m2c-hybrid-host-tier-355 merged --no-ff into hydragen-v2 at af06395f, branch pruned local+origin, ms01 ~/hydragen-sync180 ff-synced, worker release directed - STAGE PAYOFF DELIVERED
+
+MERGE VERIFICATION (merge-window law): final tip 051cd0549f7a0d134319bc16b48942a67553bcc0 (parent f5c997af, report-only +144 lines); full branch diff 5afb601e..051cd054 = exactly 8 files +1,200/-93 ALL inside the §396 set (model_core.hpp/.cpp, residency_service.hpp/.cpp, bulk_prefill.cpp, hydragen_v2_core_test.cpp, hydragen_v2_serve.cpp, report-m2c.md); forbidden-path grep (expert_source|kernels/|server.py|sycl|generate|verify|mtp|dflash2) CLEAN. Merge commit af06395f on hydragen-v2, pushed to origin. Prune: origin branch deleted; local deleted after detaching m2c worktree HEAD at 051cd054 (worktree kept, bank-don't-delete). ms01 acceptance tree ff to af06395f verified by git log. Worker ctx_8e4aa025aa7e directed to report worker_done (release completes on settle).
+STAGE SUMMARY: opt-in HYDRAGEN_V2_HOST_EXPERT_MODE arena|hybrid|mmap (default arena, byte-identical shipped posture, loud refuse unknown); hybrid PIN_MIB=24576 = profile-ranked pinned-hot complement + mmap-cold tail + §401 boot drop_cached_pages; measured 15,797 MiB non-reclaimable / 40,372 MiB RssAnon saved per serve process, C1 dec 91.8-96.3 pct / C4 dec 88.3-90.7 pct of full-arena, PRIME warm ~59 pct (uniform-prefill physics floor at 24 GiB cap on 40.1 GiB model), integrity zero across all four paired boards, bit-exact G3 0.000e+00. Gates: G1 PASS 118 s; G2 banks 8c14097c/5994c3dc byte-identical; G3 28/28; G4 Round-4 54/54 after pre-ARM §408 capacity-tier bars, §410 directional swap clause, §412 variance-anchored C1/C4 bars (all bar moves pre-ARM, all FAILs on record: R1 5-throughput + refusal, R2 52/54, R3 53/54). §406 mechanism fixes (io_prefetch default OFF, advise pinned-skip, blob_parts direct-into-pinned-rings, parallel unpinned copies, pinned async staging) removed the entire copy-path tax: PRIME 554->1196, residency 20.4->10.3 s, bulk_close 747->289 ms. ms01 boot 42ceeb65 carried the entire stage (8 paired boards + 3 G3 phase sets + spot) with zero power deaths. Ledger §396-§415. Counter 265.
+
+<!-- entry:end -->
 
 ---
 
@@ -355,24 +368,5 @@ PROCESS: worker updates label lists + sharding strictly within the same 6 files,
 
 ---
 
-<!-- entry:start id=entry-390 label=§390 -->
-<a id="entry-390"></a>
-## §390 — T1 (§354 milestone) PRE-REGISTRATION CONTRACT banked per owner GO via Architect
-
-Test-Infra Cleanup, Parameterized-Test Folding & Native CTest Labels on chore/test-infra-fold-354 from hydragen-v2 @ 32c61511; M2-B certified
-
-M2-B CERTIFIED at 32c61511 (§389). Remote branch feat/m2b-basinkv-353 pruned per owner branch-hygiene rule. doc/designs/v007-hydragen-engine.md (30957c8e) carries M2-B certified + T1 in flight + owner v0.1.0 / M6 HG_* consolidation plan.
-BRANCH/WORKER: chore/test-infra-fold-354 cut from origin/hydragen-v2 @ 32c61511. Top-level Orca worker (parentWorktreeId null, hermes local qwen3.8-flash-next-iq3_s xhigh, never bazzite/opencode2), worktree C:/DevOps/HydraGen/t1, rig dirs /var/tmp/hydragen-t1 + /var/tmp/t1-logs. Bank-then-arm + R1 quiesce + ~/g9/bench.lock + settle rails apply.
-AUTHORIZED FILE SET (10 max, ZERO production engine/kernel/server.py edits): engine/CMakeLists.txt; engine/cmake/backends/{cpu,cuda,quant}.cmake; engine/cmake/strata_gpu_engine.cmake; engine/cmake/hydragen_v2.cmake; engine/src/kernels/native_expert_parity.cpp (standalone, not linked into libhydragen_v2_core.a or hydragen_v2_serve); engine/tests/cuda/prefill_fused_iq_test.cpp (optional, only if needed for multi-only/clean folding); tools/gate1_run.sh (NEW standardized Gate 1 runner); docs/reports/report-t1.md (NEW). HARD BOUNDARY: zero edits to engine/src/hydragen/*, engine/src/prefill/moe_fused_iq.cu or any production kernel, engine/serve/server.py, engine/sycl/*.
-SPEC 1 CTEST LABELS: audit all 339 add_test(); 100 pct tagged gpu XOR cpu (zero unlabeled, empty intersection); any test touching CUDA/cuBLAS/cudaMemGetInfo incl #137 conversation_copy_streams_test + #78 expert_cache_segmented_test MUST be gpu; pure-CPU serial-Pass-A traps (pool_determinism 69.7 s, ple_reader_stress 33.7 s, quant_parity 14.2 s, native_expert_parity*, native_arithmetic_parity* etc) MUST be cpu for parallel Pass B -j 8; the 5 pure low-level slow CUDA kernel families (verified none link libhydragen_v2_core.a) get gpu;slow_kernel: prefill_fused_iq_test*, prefill_fused_q36_test*, gemm_w16_parity, native_i8_parity, pf_wmma_parity; hydragen_v2_core_test suites get gpu;hydragen_v2 or cpu;hydragen_v2.
-SPEC 2 FOLDING (zero coverage loss, zero production static-const edits): native_expert_parity 63 ctests -> grouped multi-pair sweeps via extended --synthetic comma-separated/multi-pair + --synthetic-hadamard (groups v31/new/hadamard + edge refuses_q6_K/q5_1_min/bf16_embd), every pair still executes, fail loud per-pair. prefill_fused_iq_test* (16 ctests 581.5 s) + prefill_fused_q36_test (62.3 s): moe_fused_iq.cu caches STRATA_PF_FUSED_* in static const locals and is NOT edited; add --no-timing to the Part-2 micro-benchmark ctest entries (prefill_fused_iq_test, _f16, _nt256, _nvfp4, prefill_fused_q36_test), keep --timing as explicit flag; fold disjoint format-pair ctests (q50, q8d, q8gu, q6k, kq, tq, q2n) where static-const flags target disjoint pairs; keep mutually exclusive kernel-variant switches (default, nt256, f16, ws, sm75, tqh, kqbits, hostblobs, nvfp4) SEPARATE - static-const dispatch never violated; every format pair + mode still covered, verified in report-t1.md. native_arithmetic_parity_* (8) + iq_multi_parity_* (4) stay separate (static-const env, Pass B ~15 s).
-SPEC 3 tools/gate1_run.sh: CLI --build-dir <dir> [--base-ref <ref>] [--full-slow-kernel] [--no-quiesce]. Diff-trigger law (owner 2026-12-14): git diff --name-only base..HEAD; include slow_kernel (ctest -L gpu -j 1) ONLY if --full-slow-kernel OR any production file under engine/src/kernels/ or engine/src/prefill/ changed (excluding standalone test/parity sources matching _(test|parity)[^/]*\.(cpp|cu)$); else fast Pass A ctest -L gpu -LE slow_kernel -j 1; always Pass B ctest -L cpu -j 8. Partition invariant: count(-L gpu)+count(-L cpu)==count(all) and intersection empty (hard FAIL on unlabeled/dual). Map ALL failing names against ctest -N (never indexes, never pre-filtering) and assert exact failing-name set == {ple_parity, cuda_spill_guard} filtered to selected set. Enforce R1 quiesce pre-check + process-group/trap teardown: zero background processes survive exit (incl watch_restarts() per §365 debt); if ms01 ~/g9/opt298 carries the orphan bug, log/fix cleanly as disclosed rig hygiene.
-GATES (no opt298 board - zero production changes): G1 PURITY: git diff --name-only 32c61511..HEAD strictly inside the 10-file set; hydragen_v2_serve .text/.rodata (objcopy --dump-section + md5) and libhydragen_v2_core.a object .text/.rodata byte-identical to 32c61511 baseline. G2 FULL COVERAGE (--full-slow-kernel): under R1 quiesce + bench.lock, gate1_run.sh --full-slow-kernel rc=0; partition invariant PASS; every folded pair/format/variant executes PASS (pair-count table before vs after in report-t1.md); failing-name set exactly {ple_parity, cuda_spill_guard}; full wall <= 480 s (baseline 1,052 s). G3 DEFAULT FAST: gate1_run.sh --base-ref 32c61511 selects fast path (slow_kernel skipped, zero production kernel/prefill files changed) rc=0; fast wall <= 180 s; failing-name set exact; hydragen_v2_core_test suites rc=0; zero orphaned processes after exit; dry-run verify that touching a production file under engine/src/kernels/ or engine/src/prefill/ flips the diff-trigger ON.
-MERGE PRE-AUTH: strict zero-FAIL G1-G3 -> --no-ff merge chore/test-infra-fold-354 into hydragen-v2 with report-t1.md, prune branch, ff-sync ms01 ~/hydragen-sync180, bank closure ledger on dev, release worker. Any gate failure or scope need -> HARD STOP, board Architect.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

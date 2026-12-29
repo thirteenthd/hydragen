@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§540 → §516`)
+> Entries on this page: **25** (`§541 → §517`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-541 label=§541 -->
+<a id="entry-541"></a>
+## §541 — M9-A PHASE 2 OFFLINE IMPL COMPLETE, HOLD BOARD msg_5a3fafac3cd7 (worker ctx_feb6cfc1598c held not released; lane @ be866542 report, engine tip b893bce
+
+a, 8 commits over 4a58c749, 9 files +934/-62 all authorized-set, coord-verified from origin): A-GI ROOT CAUSE = STALE THREAD-LOCAL CUDA ERROR (Architect's diagnostic exactly right): instrument printed pre=1(invalid-argument) post=1 stale=1 on all four streams with a WELL-FORMED gather - not a launch failure; after tolerated probes consumed their own status the 4-simultaneous probe returned HTTP 200 all four slots gather_indexer_failed=0. OPEN QUESTION boarded: fix consumes stale error at observation site; TRUE upstream producer unnamed in step_executor.cpp/residency_service.cpp OUTSIDE authorized set - coord lean (a) accept consumption fix as hygiene if review agrees no masking (gather proven well-formed, post-state 200s proven) + named follow-up lane for producer hunt; (b) expand set now. Commits: c51e629b instrument, 34ad7ee5 fix, d1c7ae78 unit-arm (test_m9a_agi_gather_hygiene), 87df851a A-P1 HG_M9A_PF_CHUNK_OPT, d4ebac49 A-P2.3 HG_M9A_GDN_FUSE, 2f67ea1c A-P3 HG_M9A_TTFT_OPT, b893bcea A-P3 safety net; all perf levers default OFF in hg_env.hpp. GATES GREEN on final tip: build-m9a2-tests T=16 md5s appended, G1 exact failing set {cuda_spill_guard, ple_parity} RC=0 both new unit arms green rep-diff 0, toggle-OFF G2 8/8 r1==r2 both banks, Windows NEW=[] GONE=[] both suites. HELD perf arms: A-P1 same-shape + stretch, A-P2.3 same-shape, A-P3 TTFT lever-on. Counter 390.
+
+<!-- entry:end -->
 
 ---
 
@@ -308,17 +318,5 @@ TWO dispatches (ctx_b8289d202e98, ctx_1279f9236abf) died identically on first tu
 
 ---
 
-<!-- entry:start id=entry-516 label=§516 -->
-<a id="entry-516"></a>
-## §516 — STAGE M7-C DISPATCHED (Card 1.5 §487)
-
-ctx_b8289d202e98 / task_2083e9b20b25 on new worktree C:/DevOps/HydraGen/m7c branch feat/m7c-queue-v020-365 @ 62252446 (v0.1.1); §478 path-embedding tip CONFIRMED empirically
-
-DISPATCH (per Architect IMMEDIATE in msg_2700497be207): worker on frozen v0.1.1 base, spec m7c_spec.md = §487 contract verbatim scope: Deliverable A server.py engine_full FIFO queue latch (OVERLOADED+active_slots>0 latches, FIFO on slot_cv, BDONE wakes head, 503/429 fail-fast preserved, --max-queue 0 strict); Deliverable B hydragen_v2_serve.cpp -> hydragen_serve.cpp git mv + cmake target + banners + drafting.py:896-901 dual-match + server.py scraper backward-compat. Bars: full Python serve+terminal suites green incl 6 named unit proofs (a)-(f); Linux tests-ON W1-Rel zero-warning build of hydragen_serve with zero strata_engine deps (build-only on ms01, NO GPU arms this dispatch); clause-table closeout. Authorized-file whitelist + FORBIDDEN list (kernels/prefill/composition/bulk_prefill/bench/CHANGES.md) in spec; commits on lane branch only, HOLD on merges. PATH-EMBEDDING CONFIRMED: wasted build-restore514b (same source v0.1.1, different path) produced hydragen_v2_serve b9aa3c94bcd4cd5c6b9db96b1bacb5e1 != f9fc8156 - exactly the §478 nvcc absolute-path embedding the Architect predicted; only the original-path ninja relink reproduces the certified md5 byte-exactly. M7-Cert fully closed: G1a/G1b/a1/bsol/ARM1-1a-1b certified, ARM2 kill-bar FAIL -> exp/m7b-dev-hit-plan archived unmerged, ARM3 cancelled, m9s harness identity restored f9fc8156+65088277. Counter 365.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

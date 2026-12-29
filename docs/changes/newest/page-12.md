@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 12 of 12)
 
-> Entries on this page: **18** (`§350 → §331m`)
+> Entries on this page: **19** (`§351 → §331m`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-351 label=§351 -->
+<a id="entry-351"></a>
+## 351. 349 R1 harness staged: md5 chain banked, arm GO (bank-then-arm complete)
+
+R1 quiesce gate implemented once as /var/tmp/m3c-logs/m3c_quiesce.sh (md5 e24bf31b6f4a116d2d95f6c4c927f4b0) and called at every engine/probe invocation: chain stage boundaries, every parity leg, every board arm, both Gate-1 probe arms. Semantics per ruling letter: (a) zero hydragen_v2_* procs, (b) nvidia-smi memory.used <= 512 MiB AND utilization.gpu <= 5 pct, (c) MemAvailable >= 41943040 kB (40 GiB), (d) sleep 5 s. Worker additions kept: QUIESCE_MAX_WAIT_S=300 timeout = hard-stop FAIL sentinel never launch-anyway; QUIESCE_POLL_S=10; boot-id breaker (boot-id.txt vs live boot id -> rc 3) making the 1-strike breaker mechanical. Dry-run proven on idle box both paths (clear GATE-RC=0; faked boot-id BREAKER-RC=3); patched parity driver PYCOMPILE-OK under ~/hydragen-live-venv.
+
+MD5 CHAIN armed -> staged (local == ms01, no CRLF drift; live armed harness re-checked byte-unchanged at staging time): m3c_chain.sh 6ceeb7ef842f7a56122f4c2bf107f80d -> m3c_chain_r1.sh 777df65f8c16bb279116b2dda5db91cf; m3c_gate1.sh 9c0d3e4ccde281a5c26eb71ff395aab9 -> 68dfa128d31b813cca1f675d81de3ced (carried safety patch only: r2 ad-hoc 24x5s memory loop replaced by shared gate at both probe arms; Gate 1 not re-run); m3c_parity2.py 17218586b36ba8dec39b46767ae7aa7a -> 58e76e3f16f7fffeac40055f016b4065 (per-leg gate call; gate failure breaks leg loop so missing legs FAIL the verdict); m3c_board1.sh 663776e7c259df743193707d9c36d56f -> cca60a2d566998d3e1ce144e64cf2ab5; m3c_board2.sh 76051bea096e53dda23be2747c3a9f11 -> 998d0f282f9b913ecf499b0a67e24694; m3c_board3.sh 015af58a713050a1b26812d5c20da6ea -> ca5932e74599db3d22e81009288ac151. Chain r1 records GATE1: [STANDS] naming the 16:23:38Z verdict + four binary md5s, auto-ensures ramwatch (e35cc0f2), prints boot id at start.
+
+SCORED-GATE1 RECORD CORRECTED (worker self-disclosure, adopted): the scored Gate 1 is the 15:52:50Z-16:23:38Z run on the unchanged binaries (cand 53e6280e/d2d499b0, comparator 97f8e669/8c3f4b5c); the 19:18:38Z re-run remains disclosure only. Packet section 5f at d7fec5ca on feat/m3-batch-auto-bulk-guard-349. ARM GO: worker installs staged files (mv), arms Gate 2 parity with g349 slugs under R1, ramwatch live throughout; 1-strike breaker in force; no -pl change of any kind. counter 309.
+
+<!-- entry:end -->
 
 ---
 
@@ -2428,5 +2442,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

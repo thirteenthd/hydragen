@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§439 → §415`)
+> Entries on this page: **25** (`§440 → §416`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-440 label=§440 -->
+<a id="entry-440"></a>
+## §440 — M6-Win (§358) GATE W1 AMENDED PRE-ARM by Architect
+
+/WX dropped - W1 now /W4 with STRATA_WERROR=OFF (matches shipped default engine/CMakeLists.txt:209) + ZERO warnings strictly enforced across ALL HydraGen-owned sources engine/{include,src}/hydragen/* verified by compile-log grep over hydragen/ TUs; out-of-scope Strata warning inventory recorded verbatim in report-m6-windows.md
+
+TRIGGER: first MSVC build proved §439's literal /W4 /WX zero-warnings unachievable in authorized scope - C2220 on warnings in forbidden files (engine/src/platform/io_priority.cpp(20), engine/src/core/weights.cpp(96,106,113...), engine/include/strata/kernels/qsa.hpp(136) C4996; engine/include/strata/kernels/ngram.hpp(34,41) C4244 int64->int; engine/src/kernels/ngram.cpp(284,292) C4458 member hiding). Worker correctly refused forbidden-path edits and self-authorization; boarded options (a) diagnostic / (b) /wd suppressions / (c) separate fix stage.
+RULING (option (a) PERMANENT): no global /wd4244 /wd4458 on strata_warnings (would mask genuine narrowing/shadowing bugs in HydraGen-owned code); no edits to forbidden shared/legacy files during M6-Win; MSVC-only _CRT_SECURE_NO_WARNINGS commit df0318b3 ACCEPTED (Linux flags byte-identical). W1 PASS = zero errors + zero warnings across engine/{include,src}/hydragen/* TUs (compile-log grep proof) + verbatim out-of-scope inventory (file:line + MSVC warning code) in the report. Worker proceeds W1/W2/W3 under amended clause. Counter 290.
+
+<!-- entry:end -->
 
 ---
 
@@ -340,18 +353,5 @@ GATES: G1 fast gate1_run.sh --base-ref af06395f PASS ~2.1 min (slow_kernel skipp
 
 ---
 
-<!-- entry:start id=entry-415 label=§415 -->
-<a id="entry-415"></a>
-## §415 — M2-C (§355) CLOSED + MERGED
-
-feat/m2c-hybrid-host-tier-355 merged --no-ff into hydragen-v2 at af06395f, branch pruned local+origin, ms01 ~/hydragen-sync180 ff-synced, worker release directed - STAGE PAYOFF DELIVERED
-
-MERGE VERIFICATION (merge-window law): final tip 051cd0549f7a0d134319bc16b48942a67553bcc0 (parent f5c997af, report-only +144 lines); full branch diff 5afb601e..051cd054 = exactly 8 files +1,200/-93 ALL inside the §396 set (model_core.hpp/.cpp, residency_service.hpp/.cpp, bulk_prefill.cpp, hydragen_v2_core_test.cpp, hydragen_v2_serve.cpp, report-m2c.md); forbidden-path grep (expert_source|kernels/|server.py|sycl|generate|verify|mtp|dflash2) CLEAN. Merge commit af06395f on hydragen-v2, pushed to origin. Prune: origin branch deleted; local deleted after detaching m2c worktree HEAD at 051cd054 (worktree kept, bank-don't-delete). ms01 acceptance tree ff to af06395f verified by git log. Worker ctx_8e4aa025aa7e directed to report worker_done (release completes on settle).
-STAGE SUMMARY: opt-in HYDRAGEN_V2_HOST_EXPERT_MODE arena|hybrid|mmap (default arena, byte-identical shipped posture, loud refuse unknown); hybrid PIN_MIB=24576 = profile-ranked pinned-hot complement + mmap-cold tail + §401 boot drop_cached_pages; measured 15,797 MiB non-reclaimable / 40,372 MiB RssAnon saved per serve process, C1 dec 91.8-96.3 pct / C4 dec 88.3-90.7 pct of full-arena, PRIME warm ~59 pct (uniform-prefill physics floor at 24 GiB cap on 40.1 GiB model), integrity zero across all four paired boards, bit-exact G3 0.000e+00. Gates: G1 PASS 118 s; G2 banks 8c14097c/5994c3dc byte-identical; G3 28/28; G4 Round-4 54/54 after pre-ARM §408 capacity-tier bars, §410 directional swap clause, §412 variance-anchored C1/C4 bars (all bar moves pre-ARM, all FAILs on record: R1 5-throughput + refusal, R2 52/54, R3 53/54). §406 mechanism fixes (io_prefetch default OFF, advise pinned-skip, blob_parts direct-into-pinned-rings, parallel unpinned copies, pinned async staging) removed the entire copy-path tax: PRIME 554->1196, residency 20.4->10.3 s, bulk_close 747->289 ms. ms01 boot 42ceeb65 carried the entire stage (8 paired boards + 3 G3 phase sets + spot) with zero power deaths. Ledger §396-§415. Counter 265.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

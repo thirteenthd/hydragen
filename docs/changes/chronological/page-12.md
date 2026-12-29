@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **18** (`§573 → §590`)
+> Entries on this page: **19** (`§573 → §591`)
 
-[Jump to latest (§590)](../newest/page-01.md#entry-590) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](../newest/page-01.md#entry-591) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -239,5 +239,27 @@ Version and audit. HYDRAGEN_VERSION stays 0.3.6 and no tag was cut: M14 is stage
 
 ---
 
-[Jump to latest (§590)](../newest/page-01.md#entry-590) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-591 label=§591 -->
+<a id="entry-591"></a>
+## §591 — HYDRAGEN v0.4.0 M15 HIGH-VRAM AUTO-TIERED FASTPATHS (M7-A + PURE D3 SM-WAIT CONDITIONAL GRAPH) AND 2-STAGE BATCHED MULTI-TARGET / VEC4 MOE LORA, CERTIFIED ON DUAL-PLATFORM GPUS WITH 100% BIT-EXACT PARITY
+
+M15 landed as --no-ff merge fd2e0034 of feat/v040-m15-highvram-and-lora (c2b8fc3f) onto main from f8df32a1: 14 files, +2,806 / -77, four new files (engine/include/hydragen/dev_hit_plan.hpp, engine/src/hydragen/dev_hit_plan.cu, engine/serve/test_v040_m15_highvram_lora.py, docs/reports/report-m15-highvram-and-lora.md). The merged tree is byte-identical to the campaign tip (git diff c2b8fc3f fd2e0034 is empty), and the code tip d94cd386 carries the exact C++/CUDA sources certified on both platforms (c2b8fc3f is docs-only).
+
+M15-A (residency auto-tiering, M7-A fast MoE combine, and pure D3 SM-wait conditional CUDA graph). v2_resolve_high_vram_fastpath(vram_expert_slots, total_routed_experts, env_val) in hg_env.hpp auto-enables HG_M7A_FAST_COMBINE and HG_WS_SM_WAIT (with legacy HG_M9D_WS_SM_WAIT fallback) at boot iff >= 85% of routed experts fit in VRAM, while leaving < 85% hosts untouched (0 B extra VRAM, 0 extra boot/shutdown stderr lines). dev_hit_plan.{hpp,cu} is revived with kDevHitPlanMaxEntries = 160 to cover T = 1..16 across K <= 10. CompositionHook ships pure D3 (zero retired M9-C worker threads, mutexes, condition_variables, or cuGraphAddBatchMemOpNode / WAIT_VALUE_32 symbols), honoring all five multi-model/looped/LoRA invariants: looped V = n_visits_ and visit_phys_[l], NFF_EXP = g.n_ff vs NFF_SH = g.n_ff_shexp, !g.has_hyper_connections() last-visit residual + tap/indexer guards, LoRA inside D3 (device-predicated split sh_stream_ LoRA + SegB moe_lora_out_dev_ add_inplace + ws_shape/ws_sig LoRA bit), and allow_whole_step_graph = false on ping-pong hook_b (0 B whole-step allocation).
+
+M15-B (2-stage batched multi-target dense LoRA and host-transposed vec4 MoE LoRA). Replacing single-launch A+B (which either starved B_T DRAM bandwidth at 1..6 CTAs or duplicated Phase A ~10,400x/tok at 32..192 CTAs), k_lora_multi_a (dim3(nr, max_rank, n_targets), 128 threads) and k_lora_multi_b_add_vec4_f32 (dim3(cta_base[n_targets], nr, 1), 64 threads, kMultiChunk = 10922, 3x tmp scratch) compute Phase A once per target at full occupancy and stream B_T with coalesced float4 reads across all SMs, matching unfused HG_LORA_FUSED=0 0.000e+00 bit-for-bit. Batched call sites cover GDN {kAttnQkv, kAttnGate}, QSA {kAttnK, kAttnV, kAttnQ}, and SharedExpert {kShGate, kShUp} (cutting 130-pair graph nodes 260 -> 160 and 250-pair launches 500 -> 320). GpuLoraAdapter::add_moe_exps host-transposes MoE B -> B_T_all [n_expert, rank, n_embd] at load time for vectorized float4 k_lora_moe_a_f32 and k_lora_moe_b_vec4_f32.
+
+Dual-platform certification at d94cd386. Windows x64 W1-Rel (T=16, 86-real, 24 GB GPU): hydragen_serve.exe (md5 7de27624c0e9f2db9aef50d12aea3f7a) and hydragen_v2_core_test.exe (md5 ac98ac36977952497266af956494c88b) passed --unit with 0 failures including [m15 high_vram_and_fused_lora] (CHECK(max_d == 0.0f) bit-exactness, dev_hit_plan T=1..16, D3 48V + looped 8L->16V, and MoE LoRA CPU ref + GGUF round-trip). Linux x64 Release (T=16, 86-real, 12 GB GPU): hydragen_serve (59,138,600 B, md5 759476b6a9585f8b197cb35f1c503d03) and hydragen_v2_core_test (60,770,768 B, md5 3ede67dfd67b6ce1174b8cc5abc15d96) passed 2x HG_RES_ASYNC=0 --unit (0 failures, BYTE_IDENTICAL), --mtp-pool-latch, ctest -L cpu -j 8 (162 tests), Gate 1 (RC=0, 282 registered, exact {cuda_spill_guard, ple_parity}), and Gate 2 (8/8 PASS, exact §462 banks 8c14097c925655ef pinned / 5994c3dc0af604fc unpinned, 0 M15/whole_step/m7a stderr lines).
+
+Stage 2.2 (M15-A parity and natural auto-tiering). Leg A forced-ON M7-A + D3 passed 5/5 with 100% bit-exact greedy tokens, repatch_failures=0, fallbacks=0, and 0 leaks across Flash-Next (--drafter none and hybrid/DFlash2) and Qwen3.6-35B-A3B (--drafter none, ngram --spec 4, and --loop-schedule 46V). Leg B on a natural 100%-resident 32L MoE GGUF (slots 512/512, zero env overrides) auto-enabled M7A_FAST_COMBINE 1 WS_SM_WAIT 1 on hook A (WS_SM_WAIT 0 on hook B), lifting solo decode 136.22 -> 139.17 tok/s (+2.16%, 26,496 all-hit / 0 miss layers) and ngram --spec 4 322.40 -> 323.39 tok/s (+0.31%, 6,912 all-hit / 0 miss layers), 100% bit-exact with 0 leaks.
+
+Stage 2.3 (M15-B 40L Qwen3.6-35B-A3B LoRA). Base invariance (lora=base vs no --lora) passed 0.000e+00; non-zero B 250-pair HG_LORA_FUSED=1 vs 0 matched 256/256 greedy tokens bit-for-bit (sha256 0b69674c0cf6a781, active output modified); composed D3 + LoRA (HG_WS_SM_WAIT=1 vs 0) passed 100% exact with 0 leaks (captures=1, replays=63). On warm C=1 zero-confound zeroB benchmarks (8,347 identical swaps, 92.10% hit rate; Arm 0 baseline 98.35 tok/s, 10.168 ms/tok, 779 graph nodes): 130-pair Attn+GDN improved 91.15 -> 92.93 tok/s (10.971 -> 10.761 ms/tok, -0.210 ms/tok = -26.2% overhead, 1,039 -> 939 graph nodes matching Ampere's ~2.1 us/node floor), and 250-pair Attn+GDN+ShExp improved 85.43 -> 88.75 tok/s (11.705 -> 11.268 ms/tok, -0.438 ms/tok = -28.5% overhead, +3.89% tok/s vs unfused). Remaining +0.507 ms/tok between 130-pair and 250-pair on < 85% residency GPUs is eager post_publish() splitting of shared_expert_multi outside the §337 graph (already captured inside D3 Segment A on >= 85% GPUs; LoRA-aware shared_expert_multi kernel deferred as a future follow-up).
+
+Version and suites. HYDRAGEN_VERSION stays 0.3.6 with no git tag cut (M15 is stage 3 of 6 for v0.4.0). All three offline Python contract suites pass on main (test_v040_m15_highvram_lora.py 8/8, test_v040_m14_quantized_kv.py 20/20, test_v040_m13_interleave.py 13/13). Next milestone is M16.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§591)](../newest/page-01.md#entry-591) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

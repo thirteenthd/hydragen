@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§565 → §541`)
+> Entries on this page: **25** (`§566 → §542`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-566 label=§566 -->
+<a id="entry-566"></a>
+## §566 — M9-C PHASE 1 B0 BASELINE + PHASE 2 OFFLINE IMPL COMPLETE & DUAL-PLATFORM BATCH-GATED -> HOLD FOR ARCHITECT LINE-BY-LINE REVIEW (origin/feat/m9c-cond-graph-v020-375 @ e624fae2, engine tip 4bbcdbee, report docs/reports/report-m9c-cond-graph.md)
+
+PHASE 1 ON main @ 9db1b16f (ms01 /var/tmp/hydragen-m9c/build-m9c-tests WINDOW_MAX_T=16, serve md5 3119726631e793896cfad4524b3cf4f0): G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0; G2 PASS 8/8 exact on 8c14097c/5994c3dc; B0 TABLE: C=1 undrafted median 50.75 tok/s ([49.00, 51.14, 50.75]); HG_DECODE_TELE=1 (T=1 n=541) host 18.88 / gpu 18.19 / pool 4.06 ms/win, all-win (n=549) pub_wait 10.56 + exec 1.91 + upload 0.30 + combine 0.15 = 12.92 ms (~68 pct of T=1 step wall), expert hit 83.43 pct; C=1 DFlash2 (--spec 6) median 66.21 tok/s ([61.18, 84.32, 66.21], mean_acc 2.87, spec_graph=1, repatch_failures=0); Canonical PRIME 1,953.5 tok/s, C=1 dec 49.2 / TTFT T234 1,801 ms, C=4 dec 66.8 / fleet 60.2 / TTFT T234 5,440 ms (pp_windows=1847), needles 12/12, canary 5/5, 0 leaks/errors; HG_RES_ASYNC=0 2-boot parity anchors EXACT: undrafted e18581ee91a49fc5, DFlash2 fb4f50324cf07916. PHASE 2 ENGINE COMMIT 4bbcdbee (exact 8/8 locked files, +1629/-34, HG_M9C_WHOLE_STEP_GRAPH default OFF, 0 extra VRAM/threads/logs when off): 1-warp build_dev_hit_plan_and_signal_cuda (dev_hit_plan.hpp/.cu), dynamic cuGraphAddBatchMemOpNode + cuCtxGetCurrent via cudaGetDriverEntryPointByVersion(12000) (zero static nvcuda/-lcuda link), 48L cudaStreamBeginCaptureToGraph + top-level BatchMemOpNode(WAIT_VALUE_32 + WRITE_VALUE_32(0)) + cudaGraphCondTypeIf(size=2) THEN(copy_rows_from_mapped + native_moe_combine_multi_hits_added)/ELSE(native_moe_combine_multi(hit_out_)), shared_expert_multi inline on stream s (zero sh_stream_ fork/join), persistent pure-CPU miss worker (plan=nullptr, pcie_num=0, unconditional reply=1 release), per-layer pinned h_ws_ids_ for exact ResidencyService::note replay, deferred scatter_indexer, §385 BasinKV destroy_ws_graphs(), serve hooks in run_spec_window/run_spec_window_multi/run_window(!pp only), and [m9c whole_step_graph] unit test. PHASE 2 BATCH GATES STRICT ZERO-FAIL: Windows W1-Rel (build-m9c-win-rel, RTX 3090 WDDM CUDA 13.5) BUILD_RC=0 0 warnings in edited C++ hunks, dumpbin /dependents ZERO nvcuda and ZERO strata_engine on both hydragen_serve.exe (9564451f) and hydragen_v2_core_test.exe (ae4dabf6), --unit PASS (0 failures); ms01 T=16 (4bbcdbee, 84 steps, WINDOW_MAX_T=16 asserted) serve md5 8f0face2bdef99591b2fc0173f808c78 / core_test md5 b0767ee130f55d24473f5a08d94ae020 banked in MD5S.txt, G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0 ([m9c whole_step_graph] PASS), toggle-OFF G2 PASS 8/8 exact on 8c14097c/5994c3dc r1==r2 x4 0 leaks/errors/spin/split, rig clean (lock released). HOLDING at 4bbcdbee (frozen 8f0face2bdef99591b2fc0173f808c78) for Architect line-by-line review + Phase 3 live A/B GO. Counter 415.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ A-GI APPROVED option (a) no scope expansion - review verified 34ad7ee5 found the
 
 ---
 
-<!-- entry:start id=entry-541 label=§541 -->
-<a id="entry-541"></a>
-## §541 — M9-A PHASE 2 OFFLINE IMPL COMPLETE, HOLD BOARD msg_5a3fafac3cd7 (worker ctx_feb6cfc1598c held not released; lane @ be866542 report, engine tip b893bce
-
-a, 8 commits over 4a58c749, 9 files +934/-62 all authorized-set, coord-verified from origin): A-GI ROOT CAUSE = STALE THREAD-LOCAL CUDA ERROR (Architect's diagnostic exactly right): instrument printed pre=1(invalid-argument) post=1 stale=1 on all four streams with a WELL-FORMED gather - not a launch failure; after tolerated probes consumed their own status the 4-simultaneous probe returned HTTP 200 all four slots gather_indexer_failed=0. OPEN QUESTION boarded: fix consumes stale error at observation site; TRUE upstream producer unnamed in step_executor.cpp/residency_service.cpp OUTSIDE authorized set - coord lean (a) accept consumption fix as hygiene if review agrees no masking (gather proven well-formed, post-state 200s proven) + named follow-up lane for producer hunt; (b) expand set now. Commits: c51e629b instrument, 34ad7ee5 fix, d1c7ae78 unit-arm (test_m9a_agi_gather_hygiene), 87df851a A-P1 HG_M9A_PF_CHUNK_OPT, d4ebac49 A-P2.3 HG_M9A_GDN_FUSE, 2f67ea1c A-P3 HG_M9A_TTFT_OPT, b893bcea A-P3 safety net; all perf levers default OFF in hg_env.hpp. GATES GREEN on final tip: build-m9a2-tests T=16 md5s appended, G1 exact failing set {cuda_spill_guard, ple_parity} RC=0 both new unit arms green rep-diff 0, toggle-OFF G2 8/8 r1==r2 both banks, Windows NEW=[] GONE=[] both suites. HELD perf arms: A-P1 same-shape + stretch, A-P2.3 same-shape, A-P3 TTFT lever-on. Counter 390.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

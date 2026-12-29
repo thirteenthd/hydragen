@@ -1,9 +1,28 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§389 → §365`)
+> Entries on this page: **25** (`§390 → §366`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-390 label=§390 -->
+<a id="entry-390"></a>
+## §390 — T1 (§354 milestone) PRE-REGISTRATION CONTRACT banked per owner GO via Architect
+
+Test-Infra Cleanup, Parameterized-Test Folding & Native CTest Labels on chore/test-infra-fold-354 from hydragen-v2 @ 32c61511; M2-B certified
+
+M2-B CERTIFIED at 32c61511 (§389). Remote branch feat/m2b-basinkv-353 pruned per owner branch-hygiene rule. doc/designs/v007-hydragen-engine.md (30957c8e) carries M2-B certified + T1 in flight + owner v0.1.0 / M6 HG_* consolidation plan.
+BRANCH/WORKER: chore/test-infra-fold-354 cut from origin/hydragen-v2 @ 32c61511. Top-level Orca worker (parentWorktreeId null, hermes local qwen3.8-flash-next-iq3_s xhigh, never bazzite/opencode2), worktree C:/DevOps/HydraGen/t1, rig dirs /var/tmp/hydragen-t1 + /var/tmp/t1-logs. Bank-then-arm + R1 quiesce + ~/g9/bench.lock + settle rails apply.
+AUTHORIZED FILE SET (10 max, ZERO production engine/kernel/server.py edits): engine/CMakeLists.txt; engine/cmake/backends/{cpu,cuda,quant}.cmake; engine/cmake/strata_gpu_engine.cmake; engine/cmake/hydragen_v2.cmake; engine/src/kernels/native_expert_parity.cpp (standalone, not linked into libhydragen_v2_core.a or hydragen_v2_serve); engine/tests/cuda/prefill_fused_iq_test.cpp (optional, only if needed for multi-only/clean folding); tools/gate1_run.sh (NEW standardized Gate 1 runner); docs/reports/report-t1.md (NEW). HARD BOUNDARY: zero edits to engine/src/hydragen/*, engine/src/prefill/moe_fused_iq.cu or any production kernel, engine/serve/server.py, engine/sycl/*.
+SPEC 1 CTEST LABELS: audit all 339 add_test(); 100 pct tagged gpu XOR cpu (zero unlabeled, empty intersection); any test touching CUDA/cuBLAS/cudaMemGetInfo incl #137 conversation_copy_streams_test + #78 expert_cache_segmented_test MUST be gpu; pure-CPU serial-Pass-A traps (pool_determinism 69.7 s, ple_reader_stress 33.7 s, quant_parity 14.2 s, native_expert_parity*, native_arithmetic_parity* etc) MUST be cpu for parallel Pass B -j 8; the 5 pure low-level slow CUDA kernel families (verified none link libhydragen_v2_core.a) get gpu;slow_kernel: prefill_fused_iq_test*, prefill_fused_q36_test*, gemm_w16_parity, native_i8_parity, pf_wmma_parity; hydragen_v2_core_test suites get gpu;hydragen_v2 or cpu;hydragen_v2.
+SPEC 2 FOLDING (zero coverage loss, zero production static-const edits): native_expert_parity 63 ctests -> grouped multi-pair sweeps via extended --synthetic comma-separated/multi-pair + --synthetic-hadamard (groups v31/new/hadamard + edge refuses_q6_K/q5_1_min/bf16_embd), every pair still executes, fail loud per-pair. prefill_fused_iq_test* (16 ctests 581.5 s) + prefill_fused_q36_test (62.3 s): moe_fused_iq.cu caches STRATA_PF_FUSED_* in static const locals and is NOT edited; add --no-timing to the Part-2 micro-benchmark ctest entries (prefill_fused_iq_test, _f16, _nt256, _nvfp4, prefill_fused_q36_test), keep --timing as explicit flag; fold disjoint format-pair ctests (q50, q8d, q8gu, q6k, kq, tq, q2n) where static-const flags target disjoint pairs; keep mutually exclusive kernel-variant switches (default, nt256, f16, ws, sm75, tqh, kqbits, hostblobs, nvfp4) SEPARATE - static-const dispatch never violated; every format pair + mode still covered, verified in report-t1.md. native_arithmetic_parity_* (8) + iq_multi_parity_* (4) stay separate (static-const env, Pass B ~15 s).
+SPEC 3 tools/gate1_run.sh: CLI --build-dir <dir> [--base-ref <ref>] [--full-slow-kernel] [--no-quiesce]. Diff-trigger law (owner 2026-12-14): git diff --name-only base..HEAD; include slow_kernel (ctest -L gpu -j 1) ONLY if --full-slow-kernel OR any production file under engine/src/kernels/ or engine/src/prefill/ changed (excluding standalone test/parity sources matching _(test|parity)[^/]*\.(cpp|cu)$); else fast Pass A ctest -L gpu -LE slow_kernel -j 1; always Pass B ctest -L cpu -j 8. Partition invariant: count(-L gpu)+count(-L cpu)==count(all) and intersection empty (hard FAIL on unlabeled/dual). Map ALL failing names against ctest -N (never indexes, never pre-filtering) and assert exact failing-name set == {ple_parity, cuda_spill_guard} filtered to selected set. Enforce R1 quiesce pre-check + process-group/trap teardown: zero background processes survive exit (incl watch_restarts() per §365 debt); if ms01 ~/g9/opt298 carries the orphan bug, log/fix cleanly as disclosed rig hygiene.
+GATES (no opt298 board - zero production changes): G1 PURITY: git diff --name-only 32c61511..HEAD strictly inside the 10-file set; hydragen_v2_serve .text/.rodata (objcopy --dump-section + md5) and libhydragen_v2_core.a object .text/.rodata byte-identical to 32c61511 baseline. G2 FULL COVERAGE (--full-slow-kernel): under R1 quiesce + bench.lock, gate1_run.sh --full-slow-kernel rc=0; partition invariant PASS; every folded pair/format/variant executes PASS (pair-count table before vs after in report-t1.md); failing-name set exactly {ple_parity, cuda_spill_guard}; full wall <= 480 s (baseline 1,052 s). G3 DEFAULT FAST: gate1_run.sh --base-ref 32c61511 selects fast path (slow_kernel skipped, zero production kernel/prefill files changed) rc=0; fast wall <= 180 s; failing-name set exact; hydragen_v2_core_test suites rc=0; zero orphaned processes after exit; dry-run verify that touching a production file under engine/src/kernels/ or engine/src/prefill/ flips the diff-trigger ON.
+MERGE PRE-AUTH: strict zero-FAIL G1-G3 -> --no-ff merge chore/test-infra-fold-354 into hydragen-v2 with report-t1.md, prune branch, ff-sync ms01 ~/hydragen-sync180, bank closure ledger on dev, release worker. Any gate failure or scope need -> HARD STOP, board Architect.
+
+<!-- entry:end -->
 
 ---
 
@@ -374,18 +393,5 @@ GATE 4 GO issued on the same frozen pair d7f0aa50/cf42c29e at 43775f79, §352+§
 
 ---
 
-<!-- entry:start id=entry-365-2 label=§365 -->
-<a id="entry-365-2"></a>
-## §365 — 352 Round-3 Gate 1 binding FAIL = the §361 flaky-class victim draw (expert_cache_segmented_test #78); disposition pre-registered at §361 executed
-
-class-wide Pass A isolation, re-bank, Gate 1 re-run
-
-VERBATIM: DONE-M2A-GATE1-RUN-FAIL 2026-12-14T11:40:44Z; PARTITION-CLAUSE PASS (49+290=339); FAILED-SET = 74 expert_cache_segmented_test + 125 ple_parity + 338 cuda_spill_guard (filtered numbering); REGISTERED-MAP 78#expert_cache_segmented_test;142#ple_parity;338#cuda_spill_guard; CTEST-CLAUSE FAIL; UNIT/NM/ENGAGE PASS; GATE1-VERDICT FAIL. Lock-take md5s d7f0aa50/cf42c29e at 43775f79 verified; the two registered victims failed as expected; the extra victim is the §361 banked class member (engine/tests/core/expert_cache_segmented_test.cpp free_vram() = global cudaMemGetInfo, 0.36 s fail, unstable under passB -j8, identical across candidate/comparator per §361 discriminators). The amended scorer did exactly its job: the class draw now fails loud instead of being silently dropped. r3-board archived (14 files + MANIFEST.md5; gate1-status.txt 5c8a3657fd6422a33f320cd66ded87b2).
-DISPOSITION (pre-registered at §361: "if a future Gate 1 re-run draws a class victim, order isolation-into-Pass-A or a read-only rescore at that time" - choosing isolation, root-cause over dice): g352_gate1.sh unfrozen for ONE class-wide edit: grep engine/tests + engine/src/core test sources for cudaMemGetInfo; promote EVERY test file that reads global VRAM state into the Pass A GPU_REGEX (serial), so the whole class is isolated in one stroke and no future arm re-draws a victim; baseline test files stay untouched (off-limits); re-bank g352_gate1.sh md5 + 20-file aggregate; re-run Gate 1. This follows the Architect's §360 promotion precedent (conversation_copy_streams_test) and is a partition fix, not a bar change. Architect notified for concurrence.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
