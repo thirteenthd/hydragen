@@ -47,7 +47,9 @@ param(
   [switch]$BuildFromSource,
   [string]$ReleaseTag = "",
   [string]$PrebuiltUrl = "",
-  [switch]$DryRun
+  [switch]$DryRun,
+  [switch]$Tuneup,
+  [switch]$NoTuneup
 )
 
 $ErrorActionPreference = "Stop"
@@ -949,3 +951,36 @@ Write-Host "HydraGen install complete."
 Write-Host "  Binary: $BinPath"
 Write-Host "  Config: $ConfigPath"
 Write-Host "  Start:  .venv\Scripts\python.exe engine\serve\server.py --engine hydragen --config `"$ConfigPath`" --port $Port --api-monitor"
+
+# ------------------------------------------------------------------ advisory host-environment doctor & tuneup offer
+if ((Test-Path $VenvPy) -and (Test-Path (Join-Path $RepoDir "engine\tools\configure.py"))) {
+  Write-Host ""
+  Write-Host "install.ps1: Running advisory host environment check ..."
+  $docOut = & $VenvPy (Join-Path $RepoDir "engine\tools\configure.py") --check-env --config $ConfigPath
+  $warnCount = 0
+  if ($docOut) {
+    try {
+      $docObj = ($docOut -join "`n").Trim() | ConvertFrom-Json
+      if ($docObj -and $null -ne $docObj.warning_count) { $warnCount = [int]$docObj.warning_count }
+    } catch {
+      $warnCount = 0
+    }
+  }
+  if ($warnCount -gt 0) {
+    $tuneupScript = Join-Path $RepoDir "tuneup.ps1"
+    if ($NoTuneup) {
+      Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
+    } elseif ($Tuneup) {
+      if (Test-Path $tuneupScript) { & $tuneupScript -Config $ConfigPath -Yes }
+    } elseif (([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) -or ($env:HYDRAGEN_ASSUME_TTY -eq "1")) {
+      $reply = Read-Host "Untuned host settings detected. Run .\tuneup.ps1 now for optimal MoE performance? [Y/n]"
+      if ((-not $reply) -or ($reply.Trim() -match '^(y|yes)$')) {
+        if (Test-Path $tuneupScript) { & $tuneupScript -Config $ConfigPath -Yes }
+      } else {
+        Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
+      }
+    } else {
+      Write-Host "Tip: run .\tuneup.ps1 to apply recommended host tuning."
+    }
+  }
+}

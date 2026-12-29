@@ -25,6 +25,7 @@ TARGET_TAG=""
 FORCE_REBUILD=0
 NO_RESTART=0
 DRY_RUN=0
+TUNEUP_FLAG=""
 SKIP_FETCH=0
 RECONFIGURE=0
 BUILD_FROM_SOURCE=0
@@ -64,6 +65,8 @@ Options:
   --force-rebuild     Rebuild hydragen_serve even if HEAD already matches target
   --no-restart        Do not restart hydragen.service after building/reconfiguring
   --dry-run           Print resolved target, prebuilt/build plan, and restart plan without mutating disk
+  --tuneup            Automatically run ./tuneup.sh --yes when host warnings are detected
+  --no-tuneup         Skip interactive ./tuneup.sh offer (print 1-line tip instead)
   -h, --help          Show this help
 EOF
 }
@@ -86,6 +89,8 @@ while [ $# -gt 0 ]; do
     --force-rebuild) FORCE_REBUILD=1; shift ;;
     --no-restart) NO_RESTART=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --tuneup) TUNEUP_FLAG="yes"; shift ;;
+    --no-tuneup) TUNEUP_FLAG="no"; shift ;;
     --skip-fetch) SKIP_FETCH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "update.sh: unknown argument: $1 (try --help)" >&2; exit 2 ;;
@@ -149,7 +154,7 @@ clear_stale_strata_alias() {
   fi
 }
 
-# ------------------------------------------------------------------ advisory host-environment doctor (v0.3.5 Lane 5 B5)
+# ------------------------------------------------------------------ advisory host-environment doctor & tuneup offer
 run_env_doctor_advisory() {
   [ "$DRY_RUN" -eq 0 ] || return 0
   [ -z "${HG_UPDATER_REEXEC:-}" ] || return 0
@@ -163,7 +168,37 @@ run_env_doctor_advisory() {
     esac
   fi
   echo "update.sh: Running advisory host environment check ..."
-  "$pybin" "$REPO_DIR/engine/tools/configure.py" --check-env --config "$cfg_arg" >/dev/null || true
+  local doc_json warn_count reply
+  doc_json="$("$pybin" "$REPO_DIR/engine/tools/configure.py" --check-env --config "$cfg_arg" || true)"
+  warn_count=0
+  if [ -n "$doc_json" ]; then
+    warn_count="$("$pybin" -c 'import json,sys; print(int((json.loads(sys.argv[1]) or {}).get("warning_count", 0)))' "$doc_json" 2>/dev/null || echo 0)"
+  fi
+  if [ "${warn_count:-0}" -gt 0 ] 2>/dev/null; then
+    if [ "$TUNEUP_FLAG" = "no" ]; then
+      echo "Tip: run ./tuneup.sh to apply recommended host tuning."
+    elif [ "$TUNEUP_FLAG" = "yes" ]; then
+      if [ -x "$REPO_DIR/tuneup.sh" ]; then
+        "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" --yes
+      fi
+    elif ([ -t 0 ] && [ -t 1 ]) || [ "${HYDRAGEN_ASSUME_TTY:-0}" = "1" ]; then
+      printf "Untuned host settings detected. Run ./tuneup.sh now for optimal MoE performance? [Y/n] "
+      reply=""
+      read -r reply || true
+      case "$reply" in
+        ""|[Yy]|[Yy][Ee][Ss])
+          if [ -x "$REPO_DIR/tuneup.sh" ]; then
+            "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" --yes
+          fi
+          ;;
+        *)
+          echo "Tip: run ./tuneup.sh to apply recommended host tuning."
+          ;;
+      esac
+    else
+      echo "Tip: run ./tuneup.sh to apply recommended host tuning."
+    fi
+  fi
 }
 
 # ------------------------------------------------------------------ --reconfigure (no rebuild)
@@ -614,7 +649,7 @@ fi
 # about to restart and health-gate below.
 if [ "$HEAD_ADVANCED" -eq 1 ] && [ -z "${HG_UPDATER_REEXEC:-}" ] && [ -x "$REPO_DIR/update.sh" ]; then
   echo "update.sh: Re-running the checked-out update.sh once for post-checkout unit hygiene ..."
-  HG_UPDATER_REEXEC=1 "$REPO_DIR/update.sh" --skip-fetch --no-restart || \
+  HG_UPDATER_REEXEC=1 "$REPO_DIR/update.sh" --skip-fetch --no-restart --no-tuneup || \
     echo "update.sh: the hygiene pass reported a problem; the upgrade result stands." >&2
 fi
 
