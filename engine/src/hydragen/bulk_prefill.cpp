@@ -1820,7 +1820,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     if (ok && lora_ != nullptr && lora_->active()) {
         const int64_t rmax = std::max<int64_t>(1, lora_->max_rank());
         const size_t id_bytes = (size_t) std::max<int64_t>(1, n_visits_) * (size_t) pf_rows_ * sizeof(int32_t);
-        const size_t tmp_bytes = (size_t) pf_rows_ * (size_t) rmax * sizeof(float);
+        const size_t tmp_bytes = (size_t) std::max<int64_t>(pf_rows_, 3 * (int64_t) sk::kVerifyMaxT) * (size_t) rmax * sizeof(float);
         const size_t moe_tmp_bytes = (size_t) pf_rows_ * (size_t) std::max<int64_t>(1, K) * (size_t) rmax * sizeof(float);
         if (cudaHostAlloc((void**) &p.h_row_lora, id_bytes, cudaHostAllocDefault) != cudaSuccess ||
             cudaMalloc((void**) &p.row_lora, id_bytes) != cudaSuccess ||
