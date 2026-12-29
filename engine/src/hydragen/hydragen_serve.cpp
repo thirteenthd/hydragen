@@ -45,6 +45,7 @@
 #include "hydragen/basin_kv.hpp"
 #include "hydragen/state_io_service.hpp"
 #include "hydragen/step_executor.hpp"
+#include "hydragen/tap_recorder.hpp"
 #include "hydragen/vram_pool.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -225,6 +226,11 @@ struct Options {
     // shipped INT8 page - never with a guess at a quantized one.
     std::string kv;
     std::string expert_usage_path;
+    std::string record_draft_taps;       // v0.4.0 M18-C: --record-draft-taps <dir>
+    int64_t tap_capture_budget_mib = 0;  // --tap-capture-budget <mib> (0 -> env default)
+    int64_t tap_capture_shard_mib = 0;   // --tap-capture-shard <mib> (0 -> env default)
+    int tap_capture_stride = 0;          // --tap-capture-stride <n|auto> (0 -> auto)
+    bool watch_draft_model = false;      // --watch-draft-model (OR'd with env)
     std::vector<std::string> ignored;
 };
 
@@ -282,7 +288,8 @@ bool takes_value(const std::string& f) {
         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-min-free-mib",
         "--expert-profile-save", "--adapt-every", "--adapt-decay", "--adapt-async", "--prefill-until",
         "--kv-resident", "--pool-affinity", "--loop-schedule", "--layer-schedule", "--lora", "--visit-lora",
-        "--expert-usage"};
+        "--expert-usage",
+        "--record-draft-taps", "--tap-capture-budget", "--tap-capture-shard", "--tap-capture-stride"};
     for (const char* k : kv) if (f == k) return true;
     return false;
 }
@@ -363,6 +370,17 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") { if (!take(a.c_str())) return false; o.draft_vocab = v; i += 1; }
         else if (a == "--spec") { if (!take("--spec")) return false; o.spec = atoi(v.c_str()); i += 1; }
         else if (a == "--draft-conf") { if (!take("--draft-conf")) return false; o.draft_conf = (float) atof(v.c_str()); i += 1; }
+        else if (a == "--record-draft-taps") { if (!take("--record-draft-taps")) return false; o.record_draft_taps = v; i += 1; }
+        else if (a == "--tap-capture-budget") { if (!take("--tap-capture-budget")) return false; o.tap_capture_budget_mib = atoll(v.c_str()); i += 1; }
+        else if (a == "--tap-capture-shard") { if (!take("--tap-capture-shard")) return false; o.tap_capture_shard_mib = atoll(v.c_str()); i += 1; }
+        else if (a == "--tap-capture-stride") {
+            if (!take("--tap-capture-stride")) return false;
+            std::string lv = v;
+            for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            o.tap_capture_stride = (lv == "auto") ? 0 : atoi(v.c_str());
+            i += 1;
+        }
+        else if (a == "--watch-draft-model") o.watch_draft_model = true;
         else if (a == "--residency-epoch") { if (!take("--residency-epoch")) return false; o.res_epoch = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
         // §328f: the decode path's PCIe expert share, and the tier's unequal per-layer split.  Both opt-in; with
@@ -733,6 +751,8 @@ struct Slot {
     int64_t df_taps_first = 0, df_taps_rows = 0;
     bool df_taps_ready = false;
     int64_t df_offered = 0, df_taken = 0;   // per-request draft fields for DONE
+    uint64_t tap_uid = 0;                   // v0.4.0 M18-C: monotonic per-turn capture ID
+    bool tap_record_turn = false;           // v0.4.0 M18-C: stride-selected turn capture flag
     // §345 M4-3B: SpecPilot per-slot state.  sp_cool is the selective-draft cooldown: a draft round whose
     // first pick's confidence fell under the honest S_req(T=C->C+1) threshold skips the full draft_launch
     // and feeds its committed rows through context_from_dev for sp_cool more windows (8) before the ring
@@ -915,6 +935,26 @@ struct Engine {
     double ms_logits_sum = 0.0, ms_bulk_open_sum = 0.0, ms_bulk_close_sum = 0.0;
     int64_t logits_rows = 0, bulk_opens = 0, bulk_closes = 0;
     int64_t hits_lookups = 0, hits_hits = 0;
+    // v0.4.0 M18-C: verified tap flight recorder and window-boundary drafter hot-reload state.
+    hydragen::TapFlightRecorder tap_rec;
+    bool tap_rec_on = false;
+    std::vector<int> tap_rec_layers;
+    size_t tap_rec_row_floats = 0;
+    cudaStream_t tap_rec_stream = nullptr;
+    float* tap_stage_host = nullptr;
+    uint64_t tap_uid_next = 1;
+    bool watch_draft_model = false;
+    std::string active_draft_model_path;
+    std::filesystem::file_time_type watch_last_mtime{};
+    bool watch_have_mtime = false;
+    double watch_pending_since_ms = 0.0;
+    std::filesystem::file_time_type watch_pending_mtime{};
+    bool watch_pending = false;
+    double watch_last_poll_ms = 0.0;
+    int64_t drafter_reloads_total = 0;
+    std::string pending_reload_path;
+    bool pending_reload = false;
+    bool pending_reload_emit_wire = false;
     // §347 M3-1: the coalesce census.  bco_cmds counts BCO lines admitted; bco_adopted_full counts follower
     // slots that adopted a co-prefilled shared prefix instead of re-reading it; coprefill_dedup_tokens sums
     // the prompt tokens NOT re-computed because of that adoption; coalesce_passes/segs/rows count the
@@ -3736,6 +3776,20 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         if (b >= 0 && b < (int) E.slots.size()) E.slots[(size_t) b].stop_req = true;
         return true;
     }
+    if (line == "RELOAD_DRAFTER" || line.rfind("RELOAD_DRAFTER ", 0) == 0) {
+        std::string rpath;
+        if (line.size() > 14) {
+            rpath = line.substr(15);
+            const size_t a = rpath.find_first_not_of(" \t\r\n");
+            const size_t b = rpath.find_last_not_of(" \t\r\n");
+            rpath = (a == std::string::npos) ? std::string() : rpath.substr(a, b - a + 1);
+        }
+        if (rpath.empty()) rpath = E.active_draft_model_path.empty() ? E.o.draft_model : E.active_draft_model_path;
+        E.pending_reload_path = rpath;
+        E.pending_reload = true;
+        E.pending_reload_emit_wire = true;
+        return true;
+    }
     if (line.rfind("VRAM", 0) == 0) {           // the elastic-KV command: v2 sizes its pools at open
         trace_in("VRAM", line);
         std::printf("VRAM refused: the v2 core sizes its pools at start\n");
@@ -3881,6 +3935,15 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     // §336-A bug 2: checkpoint ownership is per REQUEST, not per slot.  PRIME, C1 and C4 Agent a3 all ran on
     // slot 0, so ck_trim's owner-based eviction took the fresh Turn-3 checkpoint down with the old C1 entries.
     if (prefix_fix()) r.req_id = E.next_req_id++;
+    if (E.tap_rec_on) {
+        r.tap_uid = E.tap_uid_next++;
+        int active_c = 0;
+        for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_c;
+        const int stride = E.o.tap_capture_stride > 0
+            ? E.o.tap_capture_stride
+            : hg_tap_capture_stride(std::max(1, active_c));
+        r.tap_record_turn = (stride <= 1) || ((r.tap_uid % (uint64_t) stride) == 0);
+    }
     r.solo = !rq.is_batch;
     r.toks = rq.ids;
     r.prompt_tokens = (int64_t) rq.ids.size();
@@ -4238,7 +4301,9 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     bool want_cap = false;
     int64_t cap_first = 0;
     size_t cap_bytes = 0;
-    if (E.draft_on && E.drafter && !E.drafter->taps().token_only() && (r.solo || E.specpilot) &&
+    const bool want_drafter_cap = E.draft_on && E.drafter && !E.drafter->taps().token_only() && (r.solo || E.specpilot);
+    const bool want_rec_cap = E.tap_rec_on && r.tap_record_turn && E.tap_rec_row_floats > 0;
+    if ((want_drafter_cap || want_rec_cap) &&
         (r.pos < boundary || (r.pos == boundary && rem > 0 && vision_bulk_need(r) > r.pos))) {
         if (r.df_host_taps) {
             // v0.4.0 M13-A Lane 2: reuse the pinned tap buffer an earlier slice of this turn allocated.
@@ -4247,11 +4312,21 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
             cap.n_rows = r.prompt_tokens - r.df_taps_first;
             cap_on = true;
         } else {
-            const TapSpec ts = E.drafter->taps();
-            if (ts.ctx_window > 1 && ts.tap_row_floats > 0) {
-                const int64_t cap_win = r.solo ? (ts.ctx_window - 1) : std::min<int64_t>(ts.ctx_window - 1, 512);
+            int64_t cap_win = 0;
+            size_t row_floats = 0;
+            if (want_drafter_cap) {
+                const TapSpec ts = E.drafter->taps();
+                if (ts.ctx_window > 1 && ts.tap_row_floats > 0) {
+                    cap_win = r.solo ? (ts.ctx_window - 1) : std::min<int64_t>(ts.ctx_window - 1, 512);
+                    row_floats = (size_t) ts.tap_row_floats;
+                }
+            } else {
+                cap_win = std::min<int64_t>(r.prompt_tokens, 512);
+                row_floats = E.tap_rec_row_floats;
+            }
+            if (cap_win > 0 && row_floats > 0) {
                 const int64_t first = std::max<int64_t>(0, r.prompt_tokens - cap_win);
-                const size_t bytes = (size_t) (r.prompt_tokens - first) * (size_t) ts.tap_row_floats * sizeof(float);
+                const size_t bytes = (size_t) (r.prompt_tokens - first) * row_floats * sizeof(float);
                 if (bytes <= (size_t) 100 * 1024 * 1024) {
                     cap_first = first;
                     cap_bytes = bytes;
@@ -4510,8 +4585,32 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     // finishes; intermediate slices retain r.df_host_taps for reuse, and end_slot frees it on cancel/error.
     if (bulk_done) {
         if (cap_on && r.pos > cap.first_pos) {
-            r.df_taps_rows = r.pos - cap.first_pos;
-            r.df_taps_ready = true;
+            if (E.tap_rec_on && r.tap_record_turn && r.df_host_taps && E.tap_rec_row_floats > 0) {
+                const int64_t n_rec = r.pos - cap.first_pos;
+                HgtdRowMeta metas[16];
+                for (int64_t off = 0; off < n_rec; off += 16) {
+                    const int chunk = (int) std::min<int64_t>(16, n_rec - off);
+                    for (int j = 0; j < chunk; ++j) {
+                        const int64_t p = cap.first_pos + off + j;
+                        HgtdRowMeta& m = metas[j];
+                        m.stream_uid = r.tap_uid;
+                        m.pos = (int32_t) p;
+                        m.token_id = (p >= 0 && (size_t) p < r.toks.size()) ? r.toks[(size_t) p] : -1;
+                        m.next_token_id = (p + 1 < r.prompt_tokens && (size_t) (p + 1) < r.toks.size())
+                            ? r.toks[(size_t) (p + 1)] : -1;
+                        m.greedy_teacher_id = -1;
+                        m.is_assistant = 0;
+                    }
+                    E.tap_rec.try_enqueue_rows(r.df_host_taps + (size_t) off * E.tap_rec_row_floats, metas, chunk);
+                }
+            }
+            if (want_drafter_cap) {
+                r.df_taps_rows = r.pos - cap.first_pos;
+                r.df_taps_ready = true;
+            } else if (r.df_host_taps) {
+                cudaFreeHost(r.df_host_taps);
+                r.df_host_taps = nullptr;
+            }
         } else if (cap_on && r.df_host_taps) {
             cudaFreeHost(r.df_host_taps);
             r.df_host_taps = nullptr;
@@ -5194,6 +5293,119 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
 // run_spec_window_multi (the three window paths below/after it are its callers).
 void sp_note_window_telemetry(Engine& E, const std::vector<CompositionHook::WindowRow>& wrows);
 
+int32_t argmax_row(const float* row, int64_t n_vocab) {
+    if (!row || n_vocab <= 0) return -1;
+    int32_t best = 0;
+    float bv = row[0];
+    for (int64_t i = 1; i < n_vocab; ++i) {
+        if (row[i] > bv) { bv = row[i]; best = (int32_t) i; }
+    }
+    return best;
+}
+
+void record_verified_window_taps(Engine& E, CompositionHook& hk, Slot& r, int base_row, int64_t pos0, int n_keep,
+                                 const int32_t* emitted, const int32_t* greedy_ids, bool is_assistant) {
+    if (!E.tap_rec_on || !r.tap_record_turn || n_keep <= 0 || !E.tap_stage_host || E.tap_rec_row_floats == 0) return;
+    const int n_copy = std::min(n_keep, 16);
+    const float* dev_ptr = hk.tap_row((size_t) base_row);
+    if (!dev_ptr) return;
+    const size_t n_floats = (size_t) n_copy * E.tap_rec_row_floats;
+    if (cudaMemcpyAsync(E.tap_stage_host, dev_ptr, n_floats * sizeof(float),
+                        cudaMemcpyDeviceToHost, E.tap_rec_stream) != cudaSuccess) return;
+    if (cudaStreamSynchronize(E.tap_rec_stream) != cudaSuccess) return;
+    HgtdRowMeta metas[16];
+    for (int j = 0; j < n_copy; ++j) {
+        HgtdRowMeta& m = metas[j];
+        m.stream_uid = r.tap_uid;
+        const int64_t p = pos0 + j;
+        m.pos = (int32_t) p;
+        if (j == 0) {
+            m.token_id = (p >= 0 && (size_t) p < r.toks.size()) ? r.toks[(size_t) p] : -1;
+        } else {
+            m.token_id = emitted ? emitted[j - 1]
+                : ((p >= 0 && (size_t) p < r.toks.size()) ? r.toks[(size_t) p] : -1);
+        }
+        m.next_token_id = emitted ? emitted[j] : -1;
+        m.greedy_teacher_id = greedy_ids ? greedy_ids[j] : -1;
+        m.is_assistant = is_assistant ? 1 : 0;
+    }
+    E.tap_rec.try_enqueue_rows(E.tap_stage_host, metas, n_copy);
+}
+
+bool perform_drafter_reload(Engine& E, const std::string& path, bool emit_wire) {
+    if (!E.draft_on || !E.drafter) {
+        if (emit_wire) { std::printf("ERR drafter_reload no active drafter\n"); std::fflush(stdout); }
+        return false;
+    }
+    if (E.df_inflight) {
+        int32_t d[8]; float p[8]; std::string derr;
+        const double dt0 = now_ms();
+        const int64_t sid = E.df_inflight_slot >= 0 ? (int64_t) E.df_inflight_slot : 0;
+        if (E.drafter->draft_finish(sid, d, p, 8, derr) < 0)
+            std::fprintf(stderr, "v2 draft: reload drain failed: %s\n", derr.c_str());
+        E.df_ms += now_ms() - dt0;
+        E.df_inflight = false;
+        E.df_inflight_slot = -1;
+    }
+    std::string rerr;
+    const double t0 = now_ms();
+    if (!E.drafter->reload_weights(path, rerr)) {
+        if (emit_wire) {
+            std::printf("ERR drafter_reload %s\n", rerr.c_str());
+            std::fflush(stdout);
+        } else {
+            std::fprintf(stderr, "hydragen serve drafter_reload failed: path=%s err=%s\n",
+                         path.c_str(), rerr.c_str());
+            std::fflush(stderr);
+        }
+        return false;
+    }
+    const double ms = now_ms() - t0;
+    for (auto& s : E.slots) { s.df_started = false; s.df_src_n = 0; }
+    E.active_draft_model_path = path;
+    E.drafter_reloads_total = E.drafter->reload_count();
+    std::fprintf(stderr, "hydragen serve drafter_reload: path=%s ms=%.1f reloads=%lld\n",
+                 path.c_str(), ms, (long long) E.drafter_reloads_total);
+    std::fflush(stderr);
+    if (emit_wire) {
+        std::printf("INFO drafter_reloaded path=%s ms=%.1f reloads=%lld\n",
+                    path.c_str(), ms, (long long) E.drafter_reloads_total);
+        std::fflush(stdout);
+    }
+    return true;
+}
+
+void poll_watch_draft_model(Engine& E) {
+    if (!E.watch_draft_model || !E.draft_on || !E.drafter || E.active_draft_model_path.empty()) return;
+    const double now = now_ms();
+    if (now - E.watch_last_poll_ms < 250.0) return;
+    E.watch_last_poll_ms = now;
+    std::error_code ec;
+    const auto mt = std::filesystem::last_write_time(E.active_draft_model_path, ec);
+    if (ec) return;
+    if (!E.watch_have_mtime) {
+        E.watch_last_mtime = mt;
+        E.watch_have_mtime = true;
+        return;
+    }
+    if (mt == E.watch_last_mtime) {
+        E.watch_pending = false;
+        return;
+    }
+    if (!E.watch_pending || mt != E.watch_pending_mtime) {
+        E.watch_pending = true;
+        E.watch_pending_mtime = mt;
+        E.watch_pending_since_ms = now;
+        return;
+    }
+    if (now - E.watch_pending_since_ms >= 1500.0) {
+        E.watch_pending = false;
+        if (perform_drafter_reload(E, E.active_draft_model_path, false)) {
+            E.watch_last_mtime = mt;
+        }
+    }
+}
+
 // One speculative window: 1 anchor row + kd draft rows (WindowRow::speculative), verified against the
 // target's own logits with the slot's own sampler, then committed as a prefix.  The page-boundary work is
 // the k=1 law verbatim at k == 0; the draft rows never cross a boundary because df_draft capped them.
@@ -5290,7 +5502,9 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     const bool gtopk = E.hook.gpu_topk_enabled();
     float first_val[64]; int32_t first_id[64];
     std::vector<int32_t> emitted;
+    std::vector<int32_t> greedy_ids;
     emitted.reserve((size_t) kd + 1);
+    if (E.tap_rec_on && r.tap_record_turn) greedy_ids.reserve((size_t) kd + 1);
     int n_keep = kd + 1;
     for (int j = 0; j <= kd; ++j) {
         const float* lg = E.hook.logits_row((size_t) j);
@@ -5308,11 +5522,15 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             t = sample_row(row.data(), n_vocab, r, r.rng);
         }
         emitted.push_back(t);
+        if (E.tap_rec_on && r.tap_record_turn)
+            greedy_ids.push_back(gtopk ? ti[0] : (r.temperature <= 0.0 ? t : argmax_row(row.data(), n_vocab)));
         n_keep = j + 1;
         if (j < kd && t != drafts[j]) break;
         if (std::find(E.eos_ids.begin(), E.eos_ids.end(), t) != E.eos_ids.end() && !r.ignore_eos) break;
         if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
     }
+    if (E.tap_rec_on && r.tap_record_turn)
+        record_verified_window_taps(E, E.hook, r, 0, pos0, n_keep, emitted.data(), greedy_ids.data(), true);
     // §343 M4-2b Fix B (Architect): kick the NEXT round's draft on the drafter stream cs_ now, before
     // commit_speculative + the ex sync + the stdout flush below, so the draft graph overlaps them.  The
     // committed rows' taps (this window's rows 0..n_keep-1) are device-synced above, and the graph's first
@@ -5732,7 +5950,9 @@ int run_spec_window_multi(Engine& E) {
         const int k = dk[i];
         const int base = row_of[i];
         std::vector<int32_t> emitted;
+        std::vector<int32_t> greedy_ids;
         emitted.reserve((size_t) k + 1);
+        if (E.tap_rec_on && r.tap_record_turn) greedy_ids.reserve((size_t) k + 1);
         int n_keep = k + 1;
         for (int j = 0; j <= k; ++j) {
             const float* lg = E.hook.logits_row((size_t) base + j);
@@ -5753,11 +5973,15 @@ int run_spec_window_multi(Engine& E) {
                 t = sample_row(row.data(), n_vocab, r, r.rng);
             }
             emitted.push_back(t);
+            if (E.tap_rec_on && r.tap_record_turn)
+                greedy_ids.push_back(gtopk ? ti[0] : (r.temperature <= 0.0 ? t : argmax_row(row.data(), n_vocab)));
             n_keep = j + 1;
             if (j < k && t != dset[i][j]) break;
             if (std::find(E.eos_ids.begin(), E.eos_ids.end(), t) != E.eos_ids.end() && !r.ignore_eos) break;
             if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
         }
+        if (E.tap_rec_on && r.tap_record_turn)
+            record_verified_window_taps(E, E.hook, r, base, pos0, n_keep, emitted.data(), greedy_ids.data(), true);
         const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), emitted.back()) != E.eos_ids.end();
         // M11-C: reconcile drafter transcript/commit state BEFORE Fix B overlap draft_launch (pure CPU, 0 sync).
         const int ring = sp_claim_ring(E, r);
@@ -6474,7 +6698,16 @@ bool run_window(Engine& E) {
         // print.  Its cell was still fed to the model by this window - the KV, GDN, PLE and indexer state
         // advanced exactly as before - so the only thing left for it is the slot's position.  With
         // SKIP_PROMPT_LOGITS=0 the flag is true on every row and this is the dc5b2a0e path verbatim.
-        if (!w.need_logits) { ++r.pos; continue; }
+        if (!w.need_logits) {
+            if (E.tap_rec_on && r.tap_record_turn) {
+                const int32_t next_tok = (fed + 1 < r.prompt_tokens && (size_t) (fed + 1) < r.toks.size())
+                    ? r.toks[(size_t) (fed + 1)] : -1;
+                const int32_t neg1 = -1;
+                record_verified_window_taps(E, *hk, r, (int) ri, fed, 1, &next_tok, &neg1, false);
+            }
+            ++r.pos;
+            continue;
+        }
         if (gtopk) { if (!tv || !ti) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; } }
         else if (!lg) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; }
         const double tele_l0 = v2_tele() ? now_ms() : 0.0;
@@ -6488,6 +6721,10 @@ bool run_window(Engine& E) {
         const int32_t best = gtopk ? sample_row_topk64(tv, ti, r, *use)
                                    : sample_row(row.data(), n_vocab, r, *use);
         if (gtopk && v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
+        if (E.tap_rec_on && r.tap_record_turn && fed + 1 >= r.prompt_tokens) {
+            const int32_t greedy_id = gtopk ? ti[0] : (r.temperature <= 0.0 ? best : argmax_row(row.data(), n_vocab));
+            record_verified_window_taps(E, *hk, r, (int) ri, fed, 1, &best, &greedy_id, true);
+        }
         if (pr_last && r.pr_bulk && !r.pr_printed) {
             // §336-C1 (5): admission is complete at this row - the prompt's last cell has been fed and the
             // first answer token sampled - so this is where the prime's wall can be split.  `tail_win` is the
@@ -7313,10 +7550,85 @@ int main(int argc, char** argv) {
     }
     // §343 M4-2 / M11-A1: enable_taps ONLY when the active drafter consumes hidden taps (!token_only()).
     // Token-only drafters (NgramSuffixAdapter) and SPEC-OFF leave tap_bytes == 0.
-    if (E.draft_on && E.drafter && !E.drafter->taps().token_only() &&
-        !E.hook.enable_taps(E.drafter->taps().layer_ints(), E.err)) {
+    const bool drafter_needs_taps = E.draft_on && E.drafter && !E.drafter->taps().token_only();
+    if (drafter_needs_taps && !E.hook.enable_taps(E.drafter->taps().layer_ints(), E.err)) {
         std::fprintf(stderr, "ERR enable_taps: %s\n", E.err.c_str());
         return 3;
+    }
+    // v0.4.0 M18-C: verified tap flight recorder (default-OFF: zero allocs, zero CUDA calls, zero stderr lines).
+    {
+        const std::string tap_dir = !E.o.record_draft_taps.empty() ? E.o.record_draft_taps : hg_tap_capture_dir();
+        if (!tap_dir.empty()) {
+            if (drafter_needs_taps) {
+                E.tap_rec_layers = E.drafter->taps().layer_ints();
+            } else {
+                const char* ev = hg_env("HG_TAP_LAYERS");
+                if (ev && *ev) {
+                    std::istringstream ls(ev);
+                    std::string tok;
+                    while (std::getline(ls, tok, ',')) {
+                        if (tok.empty()) continue;
+                        const int li = atoi(tok.c_str());
+                        if (li >= 0 && li < (int) E.rg.n_layers) E.tap_rec_layers.push_back(li);
+                    }
+                }
+                if (E.tap_rec_layers.empty()) {
+                    const int def_layers[] = {5, 15, 25, 35, 45};
+                    for (int li : def_layers) {
+                        if (li < (int) E.rg.n_layers) E.tap_rec_layers.push_back(li);
+                    }
+                    if (E.tap_rec_layers.empty()) E.tap_rec_layers.push_back(0);
+                }
+                if (!E.hook.enable_taps(E.tap_rec_layers, E.err)) {
+                    std::fprintf(stderr, "ERR enable_taps: %s\n", E.err.c_str());
+                    return 3;
+                }
+            }
+            hydragen::TapFlightRecorder::Config tcfg;
+            tcfg.dir = tap_dir;
+            tcfg.tap_layers = E.tap_rec_layers;
+            tcfg.n_embd = (uint32_t) E.rg.n_embd;
+            tcfg.vocab_size = (uint32_t) E.rg.vocab_size;
+            tcfg.budget_bytes = E.o.tap_capture_budget_mib > 0
+                ? (E.o.tap_capture_budget_mib << 20) : hg_tap_capture_budget_bytes();
+            tcfg.shard_bytes = E.o.tap_capture_shard_mib > 0
+                ? (E.o.tap_capture_shard_mib << 20) : hg_tap_capture_shard_bytes();
+            tcfg.ring_slots = 192;
+            if (!E.tap_rec.open(tcfg, E.err)) {
+                std::fprintf(stderr, "ERR tap_capture open: %s\n", E.err.c_str());
+                return 3;
+            }
+            E.tap_rec_row_floats = E.tap_rec.row_floats();
+            if (cudaStreamCreateWithFlags(&E.tap_rec_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                E.tap_rec.close();
+                std::fprintf(stderr, "ERR tap_capture stream create failed\n");
+                return 3;
+            }
+            if (cudaHostAlloc((void**) &E.tap_stage_host,
+                              16 * E.tap_rec_row_floats * sizeof(float),
+                              cudaHostAllocDefault) != cudaSuccess) {
+                cudaStreamDestroy(E.tap_rec_stream);
+                E.tap_rec_stream = nullptr;
+                E.tap_rec.close();
+                std::fprintf(stderr, "ERR tap_capture staging alloc failed\n");
+                return 3;
+            }
+            E.tap_rec_on = true;
+            const std::string stride_str = E.o.tap_capture_stride > 0
+                ? std::to_string(E.o.tap_capture_stride) : std::string("auto");
+            std::fprintf(stderr, "hydragen serve tap_capture: dir=%s layers=%zu budget_mib=%lld shard_mib=%lld stride=%s\n",
+                         tap_dir.c_str(), E.tap_rec_layers.size(),
+                         (long long) (tcfg.budget_bytes >> 20), (long long) (tcfg.shard_bytes >> 20),
+                         stride_str.c_str());
+            std::fflush(stderr);
+        }
+    }
+    E.watch_draft_model = E.o.watch_draft_model || hg_watch_draft_model_on();
+    if (E.watch_draft_model && E.draft_on && !E.o.draft_model.empty()) {
+        E.active_draft_model_path = E.o.draft_model;
+        std::error_code ec;
+        const auto mt = std::filesystem::last_write_time(E.active_draft_model_path, ec);
+        if (!ec) { E.watch_last_mtime = mt; E.watch_have_mtime = true; }
     }
     std::vector<LayerHook*> hs((size_t) E.n_visits, &E.hook);
     if (!E.ex.open((int) E.n_visits, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
@@ -7403,6 +7715,10 @@ int main(int argc, char** argv) {
         E.hook_b.set_basin_kv(E.basin_on ? &E.basin : nullptr);
         if (E.lora_on && !E.hook_b.set_lora_adapter(&E.lora, E.err)) {
             std::fprintf(stderr, "ERR hook_b set_lora_adapter: %s\n", E.err.c_str());
+            return fail_pp();
+        }
+        if (E.tap_rec_on && !E.hook_b.enable_taps(E.tap_rec_layers, E.err)) {
+            std::fprintf(stderr, "ERR hook_b enable_taps: %s\n", E.err.c_str());
             return fail_pp();
         }
         if (cudaStreamCreateWithFlags(&E.pp_stream_b_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -7654,6 +7970,14 @@ int main(int argc, char** argv) {
         }
         for (const auto& l : lines) if (!handle_line(E, l, rng)) break;
         if (g_stop_run) break;
+        if (E.pending_reload) {
+            const std::string rp = E.pending_reload_path;
+            const bool ew = E.pending_reload_emit_wire;
+            E.pending_reload = false;
+            E.pending_reload_path.clear();
+            perform_drafter_reload(E, rp, ew);
+        }
+        poll_watch_draft_model(E);
         // §347 M3-1: a staged slot whose follower never arrives (the request died server-side after the
         // preslot was reserved) is ended after 60 s, so its stream, pages and pins come back.
         for (auto& r : E.slots)
@@ -8170,6 +8494,17 @@ int main(int argc, char** argv) {
     for (cudaEvent_t ev : E.basin_ev_free_) cudaEventDestroy(ev);
     E.basin_ev_free_.clear();
     if (E.basin_spill_stream_) { cudaStreamDestroy(E.basin_spill_stream_); E.basin_spill_stream_ = nullptr; }
+    if (E.tap_rec_on) {
+        E.tap_rec.close();
+        const auto ts = E.tap_rec.stats();
+        std::fprintf(stderr, "hydragen serve tap_capture: enqueued=%lld written=%lld dropped=%lld shards=%lld evicted=%lld bytes=%lld\n",
+                     (long long) ts.enqueued_rows, (long long) ts.written_rows, (long long) ts.dropped_rows,
+                     (long long) ts.shards_opened, (long long) ts.shards_evicted, (long long) ts.bytes_written);
+        std::fflush(stderr);
+        if (E.tap_stage_host) { cudaFreeHost(E.tap_stage_host); E.tap_stage_host = nullptr; }
+        if (E.tap_rec_stream) { cudaStreamDestroy(E.tap_rec_stream); E.tap_rec_stream = nullptr; }
+        E.tap_rec_on = false;
+    }
     step("executor");   E.ex.close();
     step("hook");       E.hook.close();
     step("lora");       E.lora.close();
