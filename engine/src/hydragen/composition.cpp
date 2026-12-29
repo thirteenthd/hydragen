@@ -72,11 +72,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -598,6 +600,121 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                          disp_.pcie_num, cfg_.pcie_frac, sink_.pcie_mode,
                          sink_.pcie_mode == 2 ? "fetch_blobs stages into VRAM" : "direct from the arena",
                          (long long) sink_.staging_cap, (long long) pcie_layers, (long long) g.n_layers);
+        } else if (cfg_.pcie_auto) {
+            int64_t pcie_layers = 0;
+            int64_t cal_l = -1;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (disp_.src && disp_.src->pcie_layer(l)) {
+                    ++pcie_layers;
+                    if (cal_l < 0) cal_l = l;
+                }
+            }
+            if (pcie_layers <= 0 || whole_step_graph_ || !res_owner_) {
+                pcie_auto_active_ = false;
+                disp_.pcie_num = 0;
+                std::fprintf(stderr, "hydragen v2 composition: PCIe auto-share inert "
+                                     "(pcie_layers=%lld/%lld, whole_step_graph=%d, 0 B staging)\n",
+                             (long long) pcie_layers, (long long) g.n_layers, (int) whole_step_graph_);
+            } else {
+                const auto& lay_cal = sk::cpu::expert_layout();
+                const int64_t max_blob = (int64_t) lay_cal.max_blob;
+                int64_t pcie_cap = 64;
+                const char* cap_env = hg_env("HG_PCIE_CAP");
+                const int64_t cap_set = cap_env ? std::atoll(cap_env) : 0;
+                if (cap_set > 0) pcie_cap = cap_set;
+                if (pcie_staged_) {
+                    if (cap_set <= 0) pcie_cap = kPcieStagingBlobs;
+                    if (cudaMalloc((void**) &pcie_staging_, (size_t) pcie_cap * (size_t) max_blob) != cudaSuccess) {
+                        err = "CompositionHook: the PCIe staging buffer could not be allocated";
+                        close(); return false;
+                    }
+                    pcie_staging_cap_ = pcie_cap;
+                    sink_.pcie_mode = 2;
+                    sink_.staging_cap = pcie_cap;
+                } else {
+                    sink_.pcie_mode = 1;
+                    sink_.staging_cap = pcie_cap;
+                }
+                const int64_t bb = (cal_l >= 0) ? (int64_t) lay_cal.blob_bytes(cal_l) : 0;
+                std::vector<const uint8_t*> cal_blobs;
+                if (cal_l >= 0 && bb > 0) {
+                    cal_blobs.reserve(16);
+                    for (int64_t k = 0; k < g.n_expert && (int64_t) cal_blobs.size() < 16; ++k) {
+                        const uint8_t* bp = disp_.src->blob_stable(cal_l, k);
+                        if (bp != nullptr) cal_blobs.push_back(bp);
+                    }
+                }
+                double bw_pcie = 12.0;
+                if (pcie_staging_ != nullptr && !cal_blobs.empty() && bb > 0 && pcie_cap > 0) {
+                    (void) cudaMemcpy(pcie_staging_, cal_blobs[0], (size_t) bb, cudaMemcpyHostToDevice);
+                    (void) cudaDeviceSynchronize();
+                    const int reps = 8;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < reps; ++r) {
+                        const uint8_t* src_b = cal_blobs[(size_t) (r % (int) cal_blobs.size())];
+                        uint8_t* dst_b = pcie_staging_ + (size_t) (r % (int) pcie_cap) * (size_t) max_blob;
+                        (void) cudaMemcpy(dst_b, src_b, (size_t) bb, cudaMemcpyHostToDevice);
+                    }
+                    (void) cudaDeviceSynchronize();
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    bw_pcie = (double) ((int64_t) reps * bb) / (std::max(1e-6, sec) * 1e9);
+                }
+                double bw_cpu = 8.0;
+                if (!cal_blobs.empty() && bb > 0) {
+                    volatile uint64_t warm_sink = 0;
+                    for (const uint8_t* bp : cal_blobs) {
+                        uint64_t acc = 0;
+                        for (int64_t off = 0; off + 8 <= bb; off += 64) {
+                            uint64_t v = 0;
+                            std::memcpy(&v, bp + off, sizeof(v));
+                            acc += v;
+                        }
+                        warm_sink += acc;
+                    }
+                    (void) warm_sink;
+                    const int nth = std::min<int>(8, std::max<int>(1, pool_ ? pool_->workers() : 4));
+                    std::vector<std::thread> ths;
+                    ths.reserve((size_t) nth);
+                    std::vector<uint64_t> sums((size_t) nth, 0);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int ti = 0; ti < nth; ++ti) {
+                        ths.emplace_back([&, ti]() {
+                            uint64_t acc = 0;
+                            for (size_t bi = (size_t) ti; bi < cal_blobs.size(); bi += (size_t) nth) {
+                                const uint8_t* bp = cal_blobs[bi];
+                                for (int64_t off = 0; off + 8 <= bb; off += 64) {
+                                    uint64_t v = 0;
+                                    std::memcpy(&v, bp + off, sizeof(v));
+                                    acc += v;
+                                }
+                            }
+                            sums[(size_t) ti] = acc;
+                        });
+                    }
+                    for (auto& th : ths) th.join();
+                    volatile uint64_t total_sink = 0;
+                    for (uint64_t s_val : sums) total_sink += s_val;
+                    (void) total_sink;
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    const double total_bytes = (double) cal_blobs.size() * (double) bb;
+                    bw_cpu = std::max(8.0, total_bytes / (std::max(1e-6, sec) * 1e9));
+                }
+                pcie_frac_max_ = std::max(0.05, std::min(hg_pcie_auto_max_frac(), bw_pcie / (bw_cpu + bw_pcie)));
+                pcie_cur_frac_ = 0.5 * pcie_frac_max_;
+                pcie_pool_share_ewma_ = 0.45;
+                pcie_auto_active_ = true;
+                disp_.pcie_num = (int32_t) std::max<int64_t>(1, std::min<int64_t>(256, std::llround(pcie_cur_frac_ * 256.0)));
+                st_.pcie_cal_bw_pcie_gbs = bw_pcie;
+                st_.pcie_cal_bw_cpu_gbs = bw_cpu;
+                st_.pcie_auto_frac_max = pcie_frac_max_;
+                st_.pcie_auto_last_num = disp_.pcie_num;
+                std::fprintf(stderr, "hydragen v2 composition: PCIe auto-share armed - bw_pcie=%.2f GB/s "
+                                     "bw_cpu=%.2f GB/s frac_max=%.3f init_num=%d/256 mode=%d staging_cap=%lld "
+                                     "(%lld/%lld layers addressable)\n",
+                             bw_pcie, bw_cpu, pcie_frac_max_, disp_.pcie_num,
+                             (int) sink_.pcie_mode, (long long) sink_.staging_cap,
+                             (long long) pcie_layers, (long long) g.n_layers);
+            }
         }
         if (cudaMalloc((void**) &plan_dev_, h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &hit_out_, (size_t) mt_cap_ * topk_ * g.n_embd * 4) != cudaSuccess ||
@@ -1013,6 +1130,16 @@ void CompositionHook::close() {
     // every tier release, and it exists only when pcie_frac > 0 && pcie_staged_.
     if (pcie_staging_) cudaFree(pcie_staging_);
     pcie_staging_ = nullptr; pcie_staging_cap_ = 0;
+    pcie_auto_active_ = false;
+    ext_pcie_busy_ = false;
+    active_c_ = 1;
+    pcie_frac_max_ = 0.0;
+    pcie_cur_frac_ = 0.0;
+    pcie_pool_share_ewma_ = 0.45;
+    pcie_win_t0_ = 0.0;
+    pcie_win_pool0_ = 0.0;
+    pcie_win_was_active_ = false;
+    row_pcie_win_.clear();
     // §366 (350 M5-A): a borrower never frees what it did not build.  The pointers still go null, so a second
     // close() of the same hook stays as inert as it always was, and the owner's pool / RoPE tables / PLE shard
     // outlive every borrower's teardown.
@@ -3556,11 +3683,15 @@ bool CompositionHook::try_run_whole_step(cudaStream_t s, double& ms_out, bool& r
 
 /// §331d: read one stream's own tier counters.  bind_stream builds a fresh StreamCtx and refuses a double bind, and
 /// unbind_stream erases it, so these are per-request by construction - the caller reads them before unbinding.
-bool CompositionHook::stream_expert_stats(int64_t stream_id, int64_t& hit, int64_t& look) const {
+bool CompositionHook::stream_expert_stats(int64_t stream_id, int64_t& hit, int64_t& look, int64_t* pcie) const {
     auto it = sm().find(stream_id);
-    if (it == sm().end()) return false;
+    if (it == sm().end()) {
+        if (pcie) *pcie = 0;
+        return false;
+    }
     hit = it->second.exp_hit;
     look = it->second.exp_look;
+    if (pcie) *pcie = it->second.exp_pcie;
     return true;
 }
 
@@ -4049,6 +4180,23 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         if (hg_query_take(cudaEventRecord(ev_win_a_, s)) == cudaSuccess) { win_pair_ = true; tele_prev_T_ = (int) rows_.size(); }
         tele_t0_ = tele_t0;
         tele_pool0_ = st_.ms_pool;
+    }
+    if (pcie_auto_active_) {
+        pcie_win_t0_ = tele_clock_ms();
+        pcie_win_pool0_ = st_.ms_pool;
+        const bool res_pend = (res_svc_p_ != nullptr && res_svc_p_->async_pending());
+        const int32_t pnum = compute_auto_pcie_num(
+            active_c_, (int) rows_.size(), ext_pcie_busy_, res_pend, pcie_frac_max_,
+            pcie_cur_frac_, pcie_pool_share_ewma_, 0.0, 0.0, false);
+        disp_.pcie_num = pnum;
+        st_.pcie_auto_last_num = pnum;
+        if (pnum > 0) {
+            ++st_.pcie_auto_active_windows;
+            pcie_win_was_active_ = true;
+        } else {
+            ++st_.pcie_auto_gated_windows;
+            pcie_win_was_active_ = false;
+        }
     }
     return true;
 }
@@ -5185,16 +5333,26 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // each row belongs to (begin_window fills it for this window).
         if ((int) row_ctx_.size() == n) {
             row_hit_win_.assign((size_t) n, 0);
+            row_pcie_win_.assign((size_t) n, 0);
             const int32_t vend = sink_.counts[2] > 0 ? sink_.start2[0] : sink_.counts[1];
             for (int32_t j = 0; j < vend; ++j) {
                 const int32_t i = sink_.dst[j];
                 if (i < 0 || i >= n * (int) K) continue;
                 ++row_hit_win_[(size_t) i / (size_t) K];
             }
+            if (disp_.pcie_num > 0 && sink_.counts[2] > 0) {
+                const int32_t e0 = sink_.start2[0], e1 = sink_.counts[1];
+                for (int32_t j = e0; j < e1; ++j) {
+                    const int32_t i = sink_.dst[j];
+                    if (i < 0 || i >= n * (int) K) continue;
+                    ++row_pcie_win_[(size_t) i / (size_t) K];
+                }
+            }
             for (int row = 0; row < n; ++row) {
                 auto it = sm().find(row_ctx_[(size_t) row]);
                 if (it == sm().end()) continue;
                 it->second.exp_hit += row_hit_win_[(size_t) row];
+                it->second.exp_pcie += row_pcie_win_[(size_t) row];
                 it->second.exp_look += (int64_t) K;
             }
         }
@@ -5521,6 +5679,14 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     st_.res_swaps = res_svc_p_->stats().swaps;
     st_.res_copy_bytes = res_svc_p_->stats().copy_bytes;
     if (tele_.on) tele_window_end(s);   // §328 A1: close the window's split
+    if (pcie_auto_active_ && pcie_win_was_active_) {
+        const double win_ms = tele_clock_ms() - pcie_win_t0_;
+        const double pool_ms = st_.ms_pool - pcie_win_pool0_;
+        (void) compute_auto_pcie_num(
+            active_c_, 1, false, false, pcie_frac_max_,
+            pcie_cur_frac_, pcie_pool_share_ewma_, pool_ms, win_ms, true);
+        pcie_win_was_active_ = false;
+    }
     return true;
 }
 
@@ -5665,7 +5831,30 @@ bool CompositionHook::drain_residency_async(std::string& err) {
 }
 
 void CompositionHook::set_active_concurrency(int c_active) {
-    if (res_owner_ && res_svc_p_) res_svc_p_->set_active_concurrency(c_active);
+    active_c_ = c_active > 1 ? c_active : 1;
+    if (res_owner_ && res_svc_p_) res_svc_p_->set_active_concurrency(active_c_);
+}
+
+int32_t CompositionHook::compute_auto_pcie_num(int active_c, int window_rows, bool ext_busy,
+                                               bool res_async_pending, double frac_max,
+                                               double& cur_frac, double& pool_share_ewma,
+                                               double last_pool_ms, double last_win_ms,
+                                               bool update_ewma) {
+    if (update_ewma && last_win_ms > 0.0) {
+        const double win_ms = std::max(0.1, last_win_ms);
+        const double pool_ms = std::max(0.0, last_pool_ms);
+        const double pool_share = std::max(0.0, std::min(1.0, pool_ms / win_ms));
+        pool_share_ewma = 0.85 * pool_share_ewma + 0.15 * pool_share;
+        if (pool_share_ewma > 0.55) {
+            cur_frac = std::min(frac_max, cur_frac + 0.02);
+        } else if (pool_share_ewma < 0.35) {
+            cur_frac = std::max(0.0, cur_frac - 0.02);
+        }
+    }
+    if (active_c >= 4 || window_rows >= 4 || ext_busy || res_async_pending || frac_max <= 0.0) return 0;
+    const double c_scale = (active_c <= 1) ? 1.0 : 0.65;
+    const double eff = std::max(0.0, std::min(frac_max, cur_frac * c_scale));
+    return (eff > 0.002) ? (int32_t) std::max<int64_t>(1, std::min<int64_t>(256, std::llround(eff * 256.0))) : 0;
 }
 
 bool CompositionHook::export_expert_usage(std::vector<float>& scores_out, uint64_t* total_windows_out) const {

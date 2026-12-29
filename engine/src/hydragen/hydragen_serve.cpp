@@ -167,6 +167,7 @@ struct Options {
     /// §328f: the PCIe expert share of the decode path's misses (0: every miss goes to the CPU pool, as shipped)
     /// and the tier's unequal per-layer split (off by default: the equal division is the shipped geometry).
     double pcie_frac = 0.0;
+    std::string pcie_frac_arg;
     bool tier_rebalance = false;
     int tier_min_slots = 16;
     // §320 defect 2: the tier retarget the prompt read earns, at the prompt->decode transition.  The figure is
@@ -366,7 +367,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
         // §328f: the decode path's PCIe expert share, and the tier's unequal per-layer split.  Both opt-in; with
         // them absent the v2 core runs the geometry and the miss path it ran before.
-        else if (a == "--pcie-frac") { if (!take("--pcie-frac")) return false; o.pcie_frac = atof(v.c_str()); i += 1; }
+        else if (a == "--pcie-frac") { if (!take("--pcie-frac")) return false; o.pcie_frac_arg = v; o.pcie_frac = atof(v.c_str()); i += 1; }
         else if (a == "--tier-rebalance") {
             if (!take("--tier-rebalance")) return false;
             o.tier_rebalance = atoi(v.c_str()) != 0;
@@ -3346,18 +3347,32 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     const long long look = (long long) ((st.hit_entries + st.miss_entries) -
                                         (r.start_stats.hit_entries + r.start_stats.miss_entries));
     const bool do_announce = announce && !r.ctl_err_sent;
+    int64_t s_exp_hit = 0, s_exp_look = 0, s_exp_pcie = 0;
+    const bool have_s_exp = E.hook.stream_expert_stats((int64_t) r.id, s_exp_hit, s_exp_look, &s_exp_pcie);
     if (r.solo && do_announce) {
         // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered>
         //      <reused> <hits> <lookups> <ram_blobs> <file_blobs> <file_mb> <prompt_read>
         // §343 M4-2: the two draft fields carry this request's speculative counts (accepted = draft tokens
         // that survived verify, offered = draft tokens proposed).  SPEC-OFF leaves both at 0, so the line is
         // the pre-M4-2 bytes exactly.
-        std::printf("DONE %lld %lld %lld %lld %s %lld %lld %lld %lld %lld %lld %lld 0 %lld\n",
-                    (long long) r.produced, (long long) r.prompt_tokens, (long long) r.prompt_ms,
-                    (long long) r.decode_ms, finish,
-                    (long long) r.df_taken, (long long) r.df_offered,
-                    (long long) r.adopted_cells,
-                    hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
+        const long long out_hit = (have_s_exp && s_exp_look > 0) ? (long long) s_exp_hit : hit_e;
+        const long long out_look = (have_s_exp && s_exp_look > 0) ? (long long) s_exp_look : look;
+        const long long out_pcie = (have_s_exp && s_exp_look > 0) ? (long long) s_exp_pcie : 0LL;
+        if (out_pcie > 0)
+            std::printf("DONE %lld %lld %lld %lld %s %lld %lld %lld %lld %lld %lld %lld 0 %lld %lld\n",
+                        (long long) r.produced, (long long) r.prompt_tokens, (long long) r.prompt_ms,
+                        (long long) r.decode_ms, finish,
+                        (long long) r.df_taken, (long long) r.df_offered,
+                        (long long) r.adopted_cells,
+                        out_hit, out_look, (long long) 0, (long long) 0, (long long) r.prompt_tokens,
+                        out_pcie);
+        else
+            std::printf("DONE %lld %lld %lld %lld %s %lld %lld %lld %lld %lld %lld %lld 0 %lld\n",
+                        (long long) r.produced, (long long) r.prompt_tokens, (long long) r.prompt_ms,
+                        (long long) r.decode_ms, finish,
+                        (long long) r.df_taken, (long long) r.df_offered,
+                        (long long) r.adopted_cells,
+                        out_hit, out_look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
     } else if (do_announce) {
         // v0.2.1 F3: keep f[4] as wall-clock decode ms for backwards compatibility, and append pure active decode
         // ms (excluding peer bulk_prefill + bulk_close pauses) and non-overlapping fleet share ms.
@@ -3367,13 +3382,23 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
             r.fleet_decode_ms > 0.0 ? std::min(active_decode_ms, r.fleet_decode_ms) : active_decode_ms;
         // §v0.3.4 C5: with speculation on the slot's own draft counters ride the line, in the DONE order
         // (accepted then offered).  SPEC-OFF keeps the seven fields byte-identical.
-        if (E.draft_on)
-            std::printf("BDONE %d %lld %s %.1f %.1f %.1f %lld %lld\n", r.id, (long long) r.produced, finish,
-                        wall_ms, active_decode_ms, fleet_decode_ms,
-                        (long long) r.df_taken, (long long) r.df_offered);
+        if (!have_s_exp || s_exp_look <= 0) {
+            if (E.draft_on)
+                std::printf("BDONE %d %lld %s %.1f %.1f %.1f %lld %lld\n", r.id, (long long) r.produced, finish,
+                            wall_ms, active_decode_ms, fleet_decode_ms,
+                            (long long) r.df_taken, (long long) r.df_offered);
+            else
+                std::printf("BDONE %d %lld %s %.1f %.1f %.1f\n", r.id, (long long) r.produced, finish,
+                            wall_ms, active_decode_ms, fleet_decode_ms);
+        } else if (E.draft_on)
+            std::printf("BDONE %d %lld %s %.1f %.1f %.1f %lld %lld hits=%lld lookups=%lld offloaded=%lld\n",
+                        r.id, (long long) r.produced, finish, wall_ms, active_decode_ms, fleet_decode_ms,
+                        (long long) r.df_taken, (long long) r.df_offered,
+                        (long long) s_exp_hit, (long long) s_exp_look, (long long) s_exp_pcie);
         else
-            std::printf("BDONE %d %lld %s %.1f %.1f %.1f\n", r.id, (long long) r.produced, finish,
-                        wall_ms, active_decode_ms, fleet_decode_ms);
+            std::printf("BDONE %d %lld %s %.1f %.1f %.1f hits=%lld lookups=%lld offloaded=%lld\n",
+                        r.id, (long long) r.produced, finish, wall_ms, active_decode_ms, fleet_decode_ms,
+                        (long long) s_exp_hit, (long long) s_exp_look, (long long) s_exp_pcie);
     }
     std::fflush(stdout);
     // §331d: attribute this request's tier counters to its wave bucket BEFORE the stream is unbound - the counters
@@ -5948,6 +5973,9 @@ bool run_window(Engine& E) {
             if (s.active && !s.co_hold) ++c_active;
         if (c_active < 1) c_active = 1;
         E.hook.set_active_concurrency(c_active);
+        const bool ext_dma = !E.pending_basin_spills.empty() ||
+                             (E.async_warmup_on && !E.mc.warmup_complete());
+        E.hook.set_external_pcie_busy(ext_dma);
     }
     reap_basin_spills(E, false);
     // §v0.3.3 Stage A 3a-a (Architect ruling msg_735b365181ef): the SpecPilot / 2-lane ping-pong
@@ -7144,16 +7172,15 @@ int main(int argc, char** argv) {
     // and lost at T=4 (res_copy_stream_ colliding with 386K unintended fetch_blobs).  A CLI flag is not an opt-in
     // to a lever the bank ruled net-negative: the opt-in is HG_PCIE_FRAC=f with f > 0, or
     // HG_LEVERS=1.  PCIE_STAGED then chooses the transport for whatever share IS opted in.
-    const char* pcie_frac_env = hg_env("HG_PCIE_FRAC");
-    const double pcie_frac_ask = pcie_frac_env ? std::atof(pcie_frac_env) : -1.0;
-    const bool pcie_opt_in = (pcie_frac_ask > 0.0) || hg_env("HG_LEVERS") != nullptr;
-    if (o.pcie_frac > 0.0 && !pcie_opt_in) {
+    const hydragen::PcieFracSpec pf_spec = hydragen::hg_resolve_pcie_frac(o.pcie_frac_arg);
+    if (pf_spec.cli_numeric_held_off) {
         std::fprintf(stderr, "hydragen serve: --pcie-frac %.3f is HELD OFF by the §329 bank ruling "
                              "(net-negative in §328f); set HG_PCIE_FRAC=f with f > 0, or "
-                             "HG_LEVERS=1, to arm\n", o.pcie_frac);
-        o.pcie_frac = 0.0;
+                             "HG_LEVERS=1, to arm\n", pf_spec.held_off_cli_val);
     }
-    if (pcie_frac_ask >= 0.0) o.pcie_frac = pcie_frac_ask;   // =0 is an explicit OFF either way
+    const bool pcie_opt_in = (pf_spec.mode != hydragen::PcieFracMode::kOff) || hg_env("HG_LEVERS") != nullptr;
+    o.pcie_frac = (pf_spec.mode == hydragen::PcieFracMode::kFixed) ? pf_spec.fixed_frac : 0.0;
+    hc.pcie_auto = (pf_spec.mode == hydragen::PcieFracMode::kAuto);
     if (o.tier_rebalance && !pcie_opt_in) {
         std::fprintf(stderr, "hydragen serve: --tier-rebalance is HELD OFF by the §329 bank ruling "
                              "(net-negative in §328f); set HG_PCIE_FRAC=f with f > 0, or "
@@ -7348,6 +7375,8 @@ int main(int argc, char** argv) {
         bc.window_max_t = 4;                 // lane cap: C4 -> 2+2 ... C8 -> 4+4, all inside kGraphMaxT
         bc.residency.enabled = false;        // hook A owns the epoch; hook B only mirrors its view
         bc.allow_whole_step_graph = false;   // M15: ping-pong lane B allocates 0 B of whole-step buffers
+        bc.pcie_auto = false;
+        bc.pcie_frac = 0.0;
         size_t pf0 = 0, pt0 = 0, pf1 = 0, pt1 = 0;
         cudaMemGetInfo(&pf0, &pt0);
         auto fail_pp = [&]() {
@@ -7912,6 +7941,16 @@ int main(int argc, char** argv) {
                      (long long) E.hook.residency_stats().async_commits,
                      (long long) E.hook.residency_stats().async_deferred,
                      (long long) hstats.pcie_entries, (long long) hstats.pcie_groups);
+        if (hstats.pcie_auto_active_windows + hstats.pcie_auto_gated_windows > 0) {
+            std::fprintf(stderr, "hydragen serve pcie_auto: active_win %lld gated_win %lld last_num %d/256 "
+                                 "bw_pcie %.2f GB/s bw_cpu %.2f GB/s frac_max %.3f\n",
+                         (long long) hstats.pcie_auto_active_windows,
+                         (long long) hstats.pcie_auto_gated_windows,
+                         (int) hstats.pcie_auto_last_num,
+                         hstats.pcie_cal_bw_pcie_gbs,
+                         hstats.pcie_cal_bw_cpu_gbs,
+                         hstats.pcie_auto_frac_max);
+        }
         // §331d: the per-wave hit rate the frozen gate's C1 clause and the reference's C4 figure are actually
         // talking about.  `solo` counts only requests that never shared a decode window with another stream;
         // `concurrent` counts those that rode a window of two or more.  The `sum` tail is the self-check: the
