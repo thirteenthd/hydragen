@@ -127,7 +127,7 @@ public:
         std::vector<float> h_final_base;   // [kRows * N] final h_ after layer L-1 conv_rms_quant
         std::vector<float> fn_ref;         // [kDrafts * N] exact fn_ + N output from Dflash2Drafter
         std::vector<float> swiglu_act;     // [kRows * I] exact silu(gate_) * up_ feeding layers.{L-1}.mlp.down_proj
-        std::vector<float> attn_act;       // [kRows * N] exact dequantized (xqp_, xdp_) feeding layers.{L-1}.self_attn.o_proj
+        std::vector<float> attn_act;       // [kRows * NH * HD] exact dequantized (xqp_, xdp_) feeding layers.{L-1}.self_attn.o_proj
         std::vector<float> dyn_m_half;     // [kRows * dyn_half] MLP residual conv dynamic terms
         std::vector<float> dyn_a_half;     // [kRows * dyn_half] Attn residual conv dynamic terms
     };

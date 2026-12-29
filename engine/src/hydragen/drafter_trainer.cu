@@ -716,6 +716,7 @@ bool train_dflash2_drafter(const DrafterTrainConfig& cfg, DrafterTrainResult& re
     const int N = idx.N;
     const int I = idx.I;
     const int L = idx.L;
+    const int attn_in = idx.NH * idx.HD;
     const int B = Dflash2Drafter::kRows;
     const int D = Dflash2Drafter::kDrafts;
     const int R = cfg.rank;
@@ -935,7 +936,7 @@ bool train_dflash2_drafter(const DrafterTrainConfig& cfg, DrafterTrainResult& re
 
     const size_t sz_Ad = (size_t) R * (size_t) I;
     const size_t sz_Bd = (size_t) N * (size_t) R;
-    const size_t sz_Ao = (size_t) R * (size_t) N;
+    const size_t sz_Ao = (size_t) R * (size_t) attn_in;
     const size_t sz_Bo = (size_t) N * (size_t) R;
     const size_t sz_dg = (size_t) N;
 
@@ -968,7 +969,7 @@ bool train_dflash2_drafter(const DrafterTrainConfig& cfg, DrafterTrainResult& re
         d_norm_w.alloc((size_t) N * 4, err, "norm_w") &&
         d_h_base.alloc((size_t) B * N * 4, err, "h_base") &&
         d_swiglu.alloc((size_t) B * I * 4, err, "swiglu") &&
-        d_attn.alloc((size_t) B * N * 4, err, "attn") &&
+        d_attn.alloc((size_t) B * (size_t) attn_in * 4, err, "attn") &&
         d_dyn_m.alloc((size_t) B * dyn_half * 4, err, "dyn_m") &&
         d_dyn_a.alloc((size_t) B * dyn_half * 4, err, "dyn_a") &&
         d_zd.alloc((size_t) B * R * 4, err, "zd") &&
@@ -1004,7 +1005,7 @@ bool train_dflash2_drafter(const DrafterTrainConfig& cfg, DrafterTrainResult& re
     // Zero-init B_down, B_o, delta_gamma for exact step-0 parity; small normal init for A_down, A_o.
     std::vector<float> h_Ad(sz_Ad), h_Ao(sz_Ao);
     std::normal_distribution<float> nd_d(0.0f, 1.0f / std::sqrt((float) I));
-    std::normal_distribution<float> nd_o(0.0f, 1.0f / std::sqrt((float) N));
+    std::normal_distribution<float> nd_o(0.0f, 1.0f / std::sqrt((float) attn_in));
     for (auto& v : h_Ad) v = nd_d(rng);
     for (auto& v : h_Ao) v = nd_o(rng);
 
@@ -1029,7 +1030,7 @@ bool train_dflash2_drafter(const DrafterTrainConfig& cfg, DrafterTrainResult& re
     auto upload_window = [&](const TrainWindow& w) -> float {
         cudaMemcpy(d_h_base.ptr, w.feat.h_final_base.data(), (size_t) B * N * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_swiglu.ptr, w.feat.swiglu_act.data(), (size_t) B * I * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_attn.ptr, w.feat.attn_act.data(), (size_t) B * N * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_attn.ptr, w.feat.attn_act.data(), (size_t) B * (size_t) attn_in * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_dyn_m.ptr, w.feat.dyn_m_half.data(), (size_t) B * dyn_half * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_dyn_a.ptr, w.feat.dyn_a_half.data(), (size_t) B * dyn_half * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_targets.ptr, w.targets, (size_t) D * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -1045,8 +1046,8 @@ bool train_dflash2_drafter(const DrafterTrainConfig& cfg, DrafterTrainResult& re
                     d_Ad.as<float>(), I, d_swiglu.as<float>(), I, &zero, d_zd.as<float>(), R);
         cublasSgemm(blas.h, CUBLAS_OP_T, CUBLAS_OP_N, N, B, R, &one,
                     d_Bd.as<float>(), R, d_zd.as<float>(), R, &zero, d_dd_mlp.as<float>(), N);
-        cublasSgemm(blas.h, CUBLAS_OP_T, CUBLAS_OP_N, R, B, N, &one,
-                    d_Ao.as<float>(), N, d_attn.as<float>(), N, &zero, d_zo.as<float>(), R);
+        cublasSgemm(blas.h, CUBLAS_OP_T, CUBLAS_OP_N, R, B, attn_in, &one,
+                    d_Ao.as<float>(), attn_in, d_attn.as<float>(), attn_in, &zero, d_zo.as<float>(), R);
         cublasSgemm(blas.h, CUBLAS_OP_T, CUBLAS_OP_N, N, B, R, &one,
                     d_Bo.as<float>(), R, d_zo.as<float>(), R, &zero, d_dd_o.as<float>(), N);
 
@@ -1170,8 +1171,8 @@ bool train_dflash2_drafter(const DrafterTrainConfig& cfg, DrafterTrainResult& re
                         d_zo.as<float>(), R, d_g_do.as<float>(), N, &one, d_gBo.as<float>(), R);
             cublasSgemm(blas.h, CUBLAS_OP_N, CUBLAS_OP_N, R, B, N, &one,
                         d_Bo.as<float>(), R, d_g_do.as<float>(), N, &zero, d_dzo.as<float>(), R);
-            cublasSgemm(blas.h, CUBLAS_OP_N, CUBLAS_OP_T, N, R, B, &one,
-                        d_attn.as<float>(), N, d_dzo.as<float>(), R, &one, d_gAo.as<float>(), N);
+            cublasSgemm(blas.h, CUBLAS_OP_N, CUBLAS_OP_T, attn_in, R, B, &one,
+                        d_attn.as<float>(), attn_in, d_dzo.as<float>(), R, &one, d_gAo.as<float>(), attn_in);
         }
 
         // Global L2 gradient clipping at norm 1.0.

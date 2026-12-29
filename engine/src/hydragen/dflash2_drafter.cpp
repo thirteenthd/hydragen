@@ -515,6 +515,7 @@ bool Dflash2Drafter::extract_last_layer_features(int64_t anchor_pos, int32_t anc
     const OnDevice on_device(device_);
     const RingGeom g = geom_for(ring);
     const int B = kRows, N = idx_.N, NH = idx_.NH, NKV = idx_.NKV, I = idx_.I;
+    const int attn_in = NH * idx_.HD;
     const int dyn_stride = idx_.dyn_stride, dyn_half = idx_.dyn_half;
 
     for (int i = 0; i < 8; ++i) {
@@ -531,12 +532,12 @@ bool Dflash2Drafter::extract_last_layer_features(int64_t anchor_pos, int32_t anc
     out.h_final_base.assign((size_t) B * (size_t) N, 0.0f);
     out.fn_ref.assign((size_t) kDrafts * (size_t) N, 0.0f);
     out.swiglu_act.assign((size_t) B * (size_t) I, 0.0f);
-    out.attn_act.assign((size_t) B * (size_t) N, 0.0f);
+    out.attn_act.assign((size_t) B * (size_t) attn_in, 0.0f);
     out.dyn_m_half.assign((size_t) B * (size_t) dyn_half, 0.0f);
     out.dyn_a_half.assign((size_t) B * (size_t) dyn_half, 0.0f);
 
-    std::vector<int8_t> h_xqp((size_t) B * (size_t) N);
-    std::vector<float> h_xdp((size_t) B * (size_t) (N / 32));
+    std::vector<int8_t> h_xqp((size_t) B * (size_t) attn_in);
+    std::vector<float> h_xdp((size_t) B * (size_t) (attn_in / 32));
     std::vector<float> h_gate((size_t) B * (size_t) I);
     std::vector<float> h_up((size_t) B * (size_t) I);
     std::vector<float> h_dyn_a((size_t) B * (size_t) dyn_stride);
@@ -603,11 +604,11 @@ bool Dflash2Drafter::extract_last_layer_features(int64_t anchor_pos, int32_t anc
         return false;
     }
 
-    const int nb = N / 32;
+    const int nb = attn_in / 32;
     for (int b = 0; b < B; ++b) {
-        const size_t row_off = (size_t) b * (size_t) N;
+        const size_t row_off = (size_t) b * (size_t) attn_in;
         const size_t blk_off = (size_t) b * (size_t) nb;
-        for (int c = 0; c < N; ++c) {
+        for (int c = 0; c < attn_in; ++c) {
             out.attn_act[row_off + (size_t) c] = (float) h_xqp[row_off + (size_t) c] * h_xdp[blk_off + (size_t) (c / 32)];
         }
         const size_t d_src = (size_t) b * (size_t) dyn_stride + (size_t) dyn_half;
