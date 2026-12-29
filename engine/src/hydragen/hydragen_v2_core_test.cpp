@@ -41,6 +41,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -13676,6 +13677,7 @@ static void test_m15_high_vram_and_fused_lora() {
                 const int32_t a1 = bank.begin_adapter("lora1", berr);
                 const int32_t a2 = bank.begin_adapter("lora2", berr);
                 CHECK(a1 == 1 && a2 == 2, "M15 adapter ids");
+                std::vector<std::vector<float>> ref_mA(3), ref_mB(3);
                 for (int32_t aid : {a1, a2}) {
                     for (int m = 0; m < 3; ++m) {
                         std::vector<float> A((size_t) r * in_d), B((size_t) out_dims[m] * r);
@@ -13691,6 +13693,15 @@ static void test_m15_high_vram_and_fused_lora() {
                     for (float& v : mB) v = dist(rng);
                     CHECK(bank.add_moe_exps(aid, 0, 4, in_d, r, (float) r, mA.data(), mB.data(), berr, use_bf16),
                           "M15 add_moe_exps");
+                    // Store quantized host copies matching device BF16/FP16 storage for active-row CPU reference.
+                    ref_mA[(size_t) aid].resize(mA.size());
+                    ref_mB[(size_t) aid].resize(mB.size());
+                    for (size_t i = 0; i < mA.size(); ++i)
+                        ref_mA[(size_t) aid][i] = use_bf16 ? m10b_synth::bf16_to_f32(m10b_synth::f32_to_bf16(mA[i]))
+                                                           : m10b_synth::f16_to_f32(m10b_synth::f32_to_f16(mA[i]));
+                    for (size_t i = 0; i < mB.size(); ++i)
+                        ref_mB[(size_t) aid][i] = use_bf16 ? m10b_synth::bf16_to_f32(m10b_synth::f32_to_bf16(mB[i]))
+                                                           : m10b_synth::f16_to_f32(m10b_synth::f32_to_f16(mB[i]));
                 }
                 CHECK(bank.finalize_device(berr), "M15 finalize_device: %s", berr.c_str());
 
@@ -13701,7 +13712,7 @@ static void test_m15_high_vram_and_fused_lora() {
                     for (int t = 0; t < T; ++t) h_aid[t] = t % 3;  // mixed [0=base, 1=lora1, 2=lora2]
                     for (size_t i = 0; i < h_x.size(); ++i) {
                         h_x[i] = dist(rng);
-                        h_xf16[i] = strata::kernels::f32_to_f16_bits(h_x[i]);
+                        h_xf16[i] = strata::kernels::f16_from_f32(h_x[i]);
                     }
                     float* d_x = nullptr;
                     uint16_t* d_xf16 = nullptr;
@@ -13793,7 +13804,7 @@ static void test_m15_high_vram_and_fused_lora() {
                         CHECK(max_d < 1e-4f, "f16in multi diff %.3e (bf16=%d r=%d T=%d)",
                               max_d, (int) use_bf16, r, T);
                     }
-                    // Verify transposed/vectorized MoE LoRA leaves base rows 0.000e+00 untouched.
+                    // Verify transposed/vectorized MoE LoRA: 0.000e+00 on base rows AND < 1e-4f vs CPU ref on active rows.
                     const int K = 2;
                     std::vector<int32_t> h_mids((size_t) T * K);
                     std::vector<float> h_mw((size_t) T * K, 0.5f);
@@ -13814,18 +13825,159 @@ static void test_m15_high_vram_and_fused_lora() {
                     cudaStreamSynchronize(st);
                     std::vector<float> h_mout((size_t) T * in_d);
                     cudaMemcpy(h_mout.data(), d_mout, h_mout.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    float max_moe_d = 0.0f;
+                    std::vector<float> tmp_z((size_t) r, 0.0f);
                     for (int t = 0; t < T; ++t) {
-                        if (h_aid[t] == 0) {
+                        const int32_t aid = h_aid[(size_t) t];
+                        if (aid == 0) {
                             for (int o = 0; o < in_d; ++o)
                                 CHECK(h_mout[(size_t) t * in_d + o] == 0.0f, "MoE LoRA base row mutated!");
+                            continue;
+                        }
+                        const float* x_row = h_x.data() + (size_t) t * in_d;
+                        const std::vector<float>& rA = ref_mA[(size_t) aid];
+                        const std::vector<float>& rB = ref_mB[(size_t) aid];
+                        // scale = alpha / rank = r / r = 1.0f
+                        for (int o = 0; o < in_d; ++o) {
+                            float ref_val = 0.0f;
+                            for (int ki = 0; ki < K; ++ki) {
+                                const int e = h_mids[(size_t) t * K + ki];
+                                const float wk = h_mw[(size_t) t * K + ki];
+                                const float* Ae = rA.data() + (size_t) e * r * in_d;
+                                const float* Be = rB.data() + (size_t) e * in_d * r;
+                                float e_dot = 0.0f;
+                                for (int ri = 0; ri < r; ++ri) {
+                                    float z = 0.0f;
+                                    const float* Aer = Ae + (size_t) ri * in_d;
+                                    for (int j = 0; j < in_d; ++j) z += x_row[j] * Aer[j];
+                                    tmp_z[(size_t) ri] = z;
+                                }
+                                const float* Beo = Be + (size_t) o * r;
+                                for (int ri = 0; ri < r; ++ri) e_dot += tmp_z[(size_t) ri] * Beo[ri];
+                                ref_val += wk * e_dot;
+                            }
+                            max_moe_d = std::max(max_moe_d, std::fabs(h_mout[(size_t) t * in_d + o] - ref_val));
                         }
                     }
+                    CHECK(max_moe_d < 1e-4f, "MoE LoRA active diff %.3e (bf16=%d r=%d T=%d)",
+                          max_moe_d, (int) use_bf16, r, T);
                     cudaFree(d_mids); cudaFree(d_mw); cudaFree(d_mout); cudaFree(d_mtmp);
                     for (int m = 0; m < 3; ++m) { cudaFree(d_y_fused[m]); cudaFree(d_y_ref[m]); }
                     cudaFree(d_x); cudaFree(d_xf16); cudaFree(d_aid); cudaFree(d_tmp);
                 }
                 bank.close();
             }
+        }
+
+        // Compact GGUF save/load round-trip: programmatic vs load_gguf must be 0.000e+00 on both
+        // fused dense_multi_add_f32 and transposed vec4 moe_post_route_f32.
+        {
+            const int in_d = 128, out_d = 128, r = 16, NE = 4, T = 4, K = 2;
+            const float alpha = 16.0f;
+            std::vector<float> qA((size_t) r * in_d), qB((size_t) out_d * r);
+            std::vector<float> mA((size_t) NE * r * in_d), mB((size_t) NE * in_d * r);
+            for (float& v : qA) v = dist(rng);
+            for (float& v : qB) v = dist(rng);
+            for (float& v : mA) v = dist(rng);
+            for (float& v : mB) v = dist(rng);
+
+            auto make_f32_qt = [](std::vector<uint64_t> shape, const std::vector<float>& vals) {
+                m10b_synth::QTensor qt;
+                qt.type = 0u;
+                qt.shape = std::move(shape);
+                qt.f32 = vals;
+                qt.raw.resize(vals.size() * sizeof(float));
+                std::memcpy(qt.raw.data(), vals.data(), qt.raw.size());
+                return qt;
+            };
+            const std::filesystem::path gguf_rt = std::filesystem::temp_directory_path() / "hydragen_m15_lora_rt.gguf";
+            std::vector<m10b_synth::GgufKv> kvs = {
+                {"general.alignment", 4u, 32u, 0.0f, ""},
+                {"adapter.lora.alpha", 6u, 0u, alpha, ""},
+            };
+            std::vector<m10b_synth::GgufEntry> ents = {
+                {"blk.0.attn_q.weight.lora_a", make_f32_qt({(uint64_t) in_d, (uint64_t) r}, qA)},
+                {"blk.0.attn_q.weight.lora_b", make_f32_qt({(uint64_t) r, (uint64_t) out_d}, qB)},
+                {"blk.0.ffn_exps.weight.lora_a", make_f32_qt({(uint64_t) in_d, (uint64_t) r, (uint64_t) NE}, mA)},
+                {"blk.0.ffn_exps.weight.lora_b", make_f32_qt({(uint64_t) r, (uint64_t) in_d, (uint64_t) NE}, mB)},
+            };
+            CHECK(m10b_synth::write_synth_gguf(gguf_rt, kvs, ents), "M15 write synth lora gguf");
+
+            GpuLoraAdapter g_prog, g_file;
+            std::string lerr;
+            CHECK(g_prog.open(1, 1, lerr) && g_file.open(1, 1, lerr), "M15 rt open: %s", lerr.c_str());
+            const int32_t pid = g_prog.begin_adapter("rt", lerr);
+            CHECK(pid == 1 &&
+                  g_prog.add_dense_proj(pid, 0, LoraTarget::kAttnQ, in_d, out_d, r, alpha, qA.data(), qB.data(), lerr) &&
+                  g_prog.add_moe_exps(pid, 0, NE, in_d, r, alpha, mA.data(), mB.data(), lerr) &&
+                  g_prog.finalize_device(lerr), "M15 rt prog finalize: %s", lerr.c_str());
+            const int32_t fid = g_file.load_gguf(gguf_rt.string(), "rt", 1, NE, in_d, lerr);
+            CHECK(fid == 1 && g_file.finalize_device(lerr), "M15 rt load_gguf: %s", lerr.c_str());
+
+            std::vector<float> h_x((size_t) T * in_d);
+            for (float& v : h_x) v = dist(rng);
+            std::vector<int32_t> h_aid = {0, 1, 1, 0};
+            std::vector<int32_t> h_mids = {0, 1, 2, 3, 1, 2, 3, 0};
+            std::vector<float> h_mw((size_t) T * K, 0.5f);
+            float *d_x = nullptr, *d_tmp = nullptr, *d_yp = nullptr, *d_yf = nullptr;
+            float *d_mw = nullptr, *d_mp = nullptr, *d_mf = nullptr, *d_mtmp = nullptr;
+            int32_t *d_aid = nullptr, *d_mids = nullptr;
+            cudaMalloc(&d_x, h_x.size() * sizeof(float));
+            cudaMalloc(&d_tmp, (size_t) T * r * sizeof(float));
+            cudaMalloc(&d_yp, (size_t) T * out_d * sizeof(float));
+            cudaMalloc(&d_yf, (size_t) T * out_d * sizeof(float));
+            cudaMalloc(&d_mw, h_mw.size() * sizeof(float));
+            cudaMalloc(&d_mp, (size_t) T * in_d * sizeof(float));
+            cudaMalloc(&d_mf, (size_t) T * in_d * sizeof(float));
+            cudaMalloc(&d_mtmp, (size_t) T * K * r * sizeof(float));
+            cudaMalloc(&d_aid, h_aid.size() * sizeof(int32_t));
+            cudaMalloc(&d_mids, h_mids.size() * sizeof(int32_t));
+            cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_aid, h_aid.data(), h_aid.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_mids, h_mids.data(), h_mids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_mw, h_mw.data(), h_mw.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemset(d_yp, 0, (size_t) T * out_d * sizeof(float));
+            cudaMemset(d_yf, 0, (size_t) T * out_d * sizeof(float));
+            cudaMemset(d_mp, 0, (size_t) T * in_d * sizeof(float));
+            cudaMemset(d_mf, 0, (size_t) T * in_d * sizeof(float));
+
+            lora_k::LoraDenseTarget tp = { d_yp, out_d, (int) LoraTarget::kAttnQ };
+            lora_k::LoraDenseTarget tf = { d_yf, out_d, (int) LoraTarget::kAttnQ };
+            CHECK(lora_k::dense_multi_add_f32(d_x, d_tmp, g_prog.dense_descs_dev(), d_aid,
+                                              T, in_d, r, (int) g_prog.dense_adapter_stride(), &tp, 1, (void*) st, true),
+                  "M15 rt prog dense");
+            CHECK(lora_k::dense_multi_add_f32(d_x, d_tmp, g_file.dense_descs_dev(), d_aid,
+                                              T, in_d, r, (int) g_file.dense_adapter_stride(), &tf, 1, (void*) st, true),
+                  "M15 rt file dense");
+            CHECK(lora_k::moe_post_route_f32(d_x, d_mids, d_mw, d_mp, d_mtmp,
+                                             g_prog.moe_descs_dev(), d_aid, T, in_d, K, r,
+                                             (int) g_prog.moe_adapter_stride(), 0, false, (void*) st),
+                  "M15 rt prog moe");
+            CHECK(lora_k::moe_post_route_f32(d_x, d_mids, d_mw, d_mf, d_mtmp,
+                                             g_file.moe_descs_dev(), d_aid, T, in_d, K, r,
+                                             (int) g_file.moe_adapter_stride(), 0, false, (void*) st),
+                  "M15 rt file moe");
+            cudaStreamSynchronize(st);
+
+            std::vector<float> yp((size_t) T * out_d), yf((size_t) T * out_d);
+            std::vector<float> mp((size_t) T * in_d), mf((size_t) T * in_d);
+            cudaMemcpy(yp.data(), d_yp, yp.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(yf.data(), d_yf, yf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(mp.data(), d_mp, mp.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(mf.data(), d_mf, mf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            float max_d_rt = 0.0f, max_m_rt = 0.0f;
+            for (size_t i = 0; i < yp.size(); ++i) max_d_rt = std::max(max_d_rt, std::fabs(yp[i] - yf[i]));
+            for (size_t i = 0; i < mp.size(); ++i) max_m_rt = std::max(max_m_rt, std::fabs(mp[i] - mf[i]));
+            CHECK(max_d_rt == 0.0f, "M15 GGUF round-trip dense diff %.6e (want 0.000e+00)", max_d_rt);
+            CHECK(max_m_rt == 0.0f, "M15 GGUF round-trip moe diff %.6e (want 0.000e+00)", max_m_rt);
+
+            cudaFree(d_x); cudaFree(d_tmp); cudaFree(d_yp); cudaFree(d_yf);
+            cudaFree(d_mw); cudaFree(d_mp); cudaFree(d_mf); cudaFree(d_mtmp);
+            cudaFree(d_aid); cudaFree(d_mids);
+            g_prog.close();
+            g_file.close();
+            std::error_code rec;
+            std::filesystem::remove(gguf_rt, rec);
         }
     }
 

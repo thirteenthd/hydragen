@@ -144,7 +144,13 @@ class TestM15HighVramAndLora(unittest.TestCase):
 
     def test_m15_files_hygiene_scoped(self) -> None:
         import subprocess
-        cjk_re = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+        cjk_re = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+        forbidden_tokens = tuple("".join(p) for p in (
+            ("ms", "0" + "1"), ("model", "server"), ("baz" + "zite"), ("chung", ".", "lan"),
+            ("thirteen", "th" + "d"), ("Users", "/", "thirt"), ("192", ".", "168", ".", "7", "."),
+            ("/var", "/", "tmp"), ("/", "home", "/"), (":", "80" + "80"), ("C", ":", "\\"),
+        ))
+        host_token_re = re.compile("|".join(re.escape(t) for t in forbidden_tokens), re.IGNORECASE)
         base = "f8df32a1"
         diff = subprocess.check_output(
             ["git", "diff", "-U0", base, "--", *M15_FILES],
@@ -161,10 +167,8 @@ class TestM15HighVramAndLora(unittest.TestCase):
                 added.extend(p.read_text(encoding="utf-8").splitlines())
         text = "\n".join(added)
         self.assertIsNone(cjk_re.search(text), "CJK character found in M15 added lines")
-        win_user = "C:\\" + "Users\\"
-        lin_home = "/ho" + "me/"
-        self.assertNotIn(win_user, text, "hardcoded user path found in M15 added lines")
-        self.assertNotIn(lin_home, text, "hardcoded home path found in M15 added lines")
+        hit = host_token_re.search(text)
+        self.assertIsNone(hit, f"forbidden host/identity token found in M15 added lines: {hit.group(0) if hit else ''}")
 
 
 if __name__ == "__main__":
