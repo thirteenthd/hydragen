@@ -120,6 +120,15 @@ int kv_split_selftest_k8v4(const int32_t* page_table, int64_t n_blocks, int64_t 
 int kv_split_selftest_q8(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
                          const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale,
                          uint16_t* v_scale);
+int kv_split_selftest_q4(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                         const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale,
+                         uint16_t* v_scale);
+int kv_split_selftest_q4_packed(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                                const float* ksrc, const float* vsrc, uint8_t* packed_k, uint8_t* packed_v);
+// The interleaved layout's own size, from the TU that writes it: [m14 kv_split_planes] reads the packed plane with
+// these numbers instead of transcribing the kernel's block, so a layout change fails a pin instead of an offset.
+int kv_q4_block_bytes();
+int64_t kv_q4_packed_row_bytes(int64_t head_dim);
 }  // namespace kernels
 }  // namespace strata
 
@@ -5264,6 +5273,67 @@ static void test_m14_kv_split_planes() {
         return g;
     };
 
+    // Byte-for-byte plane comparison.  The split posture is PRICED on two identity claims: its K plane IS the
+    // shipped INT8 page's K plane, and its V plane IS the K4V4 page's V plane - the same arithmetic written by two
+    // entry points.  If the bytes differ, the two postures are two different quantizations under one name.
+    auto cmp_planes = [&](const char* what, const int8_t* a_codes, const uint16_t* a_scale, int64_t code_bytes,
+                          int64_t scale_groups, const int8_t* b_codes, const uint16_t* b_scale) {
+        int64_t bad_code = 0, bad_scale = 0;
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t i = 0; i < code_bytes; ++i)
+                if (a_codes[r * code_bytes + i] != b_codes[r * code_bytes + i]) ++bad_code;
+            for (int64_t g = 0; g < scale_groups; ++g)
+                if (a_scale[r * scale_groups + g] != b_scale[r * scale_groups + g]) ++bad_scale;
+        }
+        CHECK(bad_code == 0, "%s: %lld code bytes differ between the two writers", what, (long long) bad_code);
+        CHECK(bad_scale == 0, "%s: %lld scale words differ between the two writers", what, (long long) bad_scale);
+        OK("%s: byte-identical over %lld rows (%lld code bytes, %lld scale words)", what, (long long) rows,
+           (long long) (rows * code_bytes), (long long) (rows * scale_groups));
+    };
+    // The interleaved layout against the split planes: the same 32-value groups, the same stored scale, the same
+    // nibbles in the same order (q4_store and q4_split_store take the SAME byte out of q4_group), so the two
+    // decodings answer with the same value for every cell.  What that buys is the shared unpacking: kv_q4.hpp's
+    // contract is that the gather kernels read either layout with the same two masks, so one page must answer the
+    // same way whichever plane it lives in.
+    auto cmp_packed = [&](const char* what, const uint8_t* packed, const int8_t* codes, const uint16_t* scales,
+                          int blk) {
+        const int groups = head_dim / 32;
+        int64_t bad_scale = 0, bad_byte = 0, bad_val = 0, n = 0;
+        double max_gap = 0.0;
+        for (int64_t pos = 0; pos < kM14SplitSteps; ++pos) {
+            const int page = table[pos / kM14SplitPageSize];
+            for (int h = 0; h < kv_heads; ++h) {
+                const int64_t row = ((int64_t) page * kv_heads + h) * kM14SplitPageSize + (pos % kM14SplitPageSize);
+                for (int b = 0; b < groups; ++b) {
+                    const uint8_t* bp = packed + (row * groups + b) * blk;
+                    uint16_t db;
+                    std::memcpy(&db, bp, sizeof db);
+                    const uint16_t sb = scales[row * groups + b];
+                    if (db != sb) ++bad_scale;
+                    const double d = (double) f32_from_f16(db), sd = (double) f32_from_f16(sb);
+                    for (int r = 0; r < 32; ++r) {
+                        const uint8_t pb = bp[2 + (r % 16)];
+                        const uint8_t cb = (uint8_t) codes[row * (head_dim / 2) + b * 16 + (r % 16)];
+                        if (pb != cb) ++bad_byte;
+                        const double pv = (double) ((r < 16 ? (pb & 0x0F) : (pb >> 4)) - 8) * d;
+                        const double cv = (double) ((r < 16 ? (cb & 0x0F) : (cb >> 4)) - 8) * sd;
+                        const double gap = std::fabs(pv - cv);
+                        if (gap > 0.0) ++bad_val;
+                        if (gap > max_gap) max_gap = gap;
+                        ++n;
+                    }
+                }
+            }
+        }
+        CHECK(bad_scale == 0, "%s: %lld group scales differ between the two layouts", what, (long long) bad_scale);
+        CHECK(bad_byte == 0, "%s: %lld code bytes differ between the interleaved blocks and the split plane", what,
+              (long long) bad_byte);
+        CHECK(bad_val == 0, "%s: %lld cells decode to different values in the two layouts (worst gap %.6g)", what,
+              (long long) bad_val, max_gap);
+        OK("%s: %lld cells decode to the same value from the interleaved blocks and from the split planes (worst gap %.6g)",
+           what, (long long) n, max_gap);
+    };
+
     // (d) K8V4: the int8 K plane and the nibble V plane, from kv_append_k8v4_split_steps.
     const int rc = strata::kernels::kv_split_selftest_k8v4(table.data(), kM14SplitBlocks, kM14SplitPageSize,
                                                             kM14SplitSteps, ksrc.data(), vsrc.data(), k_codes.data(),
@@ -5289,6 +5359,56 @@ static void test_m14_kv_split_planes() {
         grade_int8("int8 K plane (one scale per 64 values)", i8_k_codes.data(), i8_k_scale.data(), ksrc);
         grade_int8("int8 V plane (one scale per 64 values)", i8_v_codes.data(), i8_v_scale.data(), vsrc);
     }
+    // (f) K4V4, the full-Hadamard posture: the two nibble planes, from kv_append_q4_split_steps.  Same block, same
+    //     page table, same steps as the k8v4 leg, so the only thing that changes between the two is the K side.  The
+    //     shipped posture rotates K and V with H before it calls this writer (kv_q4.hpp's rotation contract) and the
+    //     writer quantizes what it is handed, so what this leg grades is the writer's arithmetic in whatever basis the
+    //     block is in.  H is orthonormal and its own inverse, so the per-element plane bound holds in the rotated
+    //     basis, and rotating the decoded planes back preserves the error norm rather than shrinking it.
+    std::vector<int8_t> q4_k_codes((size_t) (rows * (head_dim / 2)), 0x5A);
+    std::vector<int8_t> q4_v_codes((size_t) (rows * (head_dim / 2)), 0x5A);
+    std::vector<uint16_t> q4_k_scale((size_t) (rows * (head_dim / 32)), 0xFFFF);
+    std::vector<uint16_t> q4_v_scale((size_t) (rows * (head_dim / 32)), 0xFFFF);
+    const int rc_q4 = strata::kernels::kv_split_selftest_q4(table.data(), kM14SplitBlocks, kM14SplitPageSize,
+                                                             kM14SplitSteps, ksrc.data(), vsrc.data(),
+                                                             q4_k_codes.data(), q4_v_codes.data(), q4_k_scale.data(),
+                                                             q4_v_scale.data());
+    CHECK(rc_q4 == 0, "the q4 split self-test arm failed: cudaError %d", rc_q4);
+    if (rc_q4 == 0) {
+        grade_q4("q4 split K plane (nibble, one scale per 32 values)", q4_k_codes.data(), q4_k_scale.data(), ksrc);
+        grade_q4("q4 split V plane (nibble, one scale per 32 values)", q4_v_codes.data(), q4_v_scale.data(), vsrc);
+    }
+
+    // (g) The same block through the NON-split Q4_0 writer, kv_append_q4_steps.  The block size and the row stride
+    //     come from kv_q4.cu itself, so this reads the layout the kernel wrote rather than a transcription of it.
+    const int blk = strata::kernels::kv_q4_block_bytes();
+    const int64_t packed_row = strata::kernels::kv_q4_packed_row_bytes(head_dim);
+    CHECK(blk > 0 && packed_row == (int64_t) (head_dim / 32) * blk,
+          "the packed Q4_0 row must be head_dim / 32 blocks of %d B (kv_q4.cu answers %d B / %lld B)", blk, blk,
+          (long long) packed_row);
+    if (blk > 0 && packed_row == (int64_t) (head_dim / 32) * blk) {
+        std::vector<uint8_t> pk((size_t) (rows * packed_row), 0x5A);
+        std::vector<uint8_t> pv((size_t) (rows * packed_row), 0x5A);
+        const int rc_pk = strata::kernels::kv_split_selftest_q4_packed(table.data(), kM14SplitBlocks,
+                                                                       kM14SplitPageSize, kM14SplitSteps, ksrc.data(),
+                                                                       vsrc.data(), pk.data(), pv.data());
+        CHECK(rc_pk == 0, "the packed q4 self-test arm failed: cudaError %d", rc_pk);
+        if (rc_pk == 0 && rc_q4 == 0) {
+            cmp_packed("q4 K: interleaved blocks vs the split nibble plane", pk.data(), q4_k_codes.data(),
+                       q4_k_scale.data(), blk);
+            cmp_packed("q4 V: interleaved blocks vs the split nibble plane", pv.data(), q4_v_codes.data(),
+                       q4_v_scale.data(), blk);
+        }
+    }
+
+    // (h) The two byte-identity claims the split page's byte counts are priced on, now measured on one block:
+    //     a K8V4 page's K plane is an INT8 page's K plane, and a K8V4 page's V plane is a K4V4 page's V plane.
+    if (rc == 0 && rc_q8 == 0)
+        cmp_planes("k8v4 K plane vs int8 K plane", k_codes.data(), k_scale.data(), head_dim, head_dim / 64,
+                   i8_k_codes.data(), i8_k_scale.data());
+    if (rc == 0 && rc_q4 == 0)
+        cmp_planes("k8v4 V plane vs q4 split V plane", v_codes.data(), v_scale.data(), head_dim / 2, head_dim / 32,
+                   q4_v_codes.data(), q4_v_scale.data());
     sync_check("m14 kv_split_planes");
 }
 

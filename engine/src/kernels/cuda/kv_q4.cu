@@ -485,12 +485,13 @@ void kv_append_k8v4_split(int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale, u
 //
 // The runner [m14 kv_split_planes] (hydragen_v2_core_test.cpp) calls.  It takes the FP16-exact reference block the
 // TEST built, uploads it with the page table and the step array the test chose, launches ONE shipped append wrapper
-// over it, and copies back the planes that wrapper wrote.  Nothing here quantizes, dequantizes or compares: what is
-// graded is the launched kernel's own arithmetic, against the source the caller handed in, so the reference is the
-// block - not a host mirror of the quantizer.  The `host`/`stage` pools stay null: the arm grades the VRAM plane a
-// permuted page table routes to, which is the layout the posture ships.  Every device buffer gets 64 guard bytes
-// and is painted with 0x5A before the launch, so a row the writer never touched decodes to a wrong value instead of
-// to whatever the allocator returned.
+// over it, and copies back the planes that wrapper wrote: the K8V4 split writer, the INT8 writer, the K4V4 split
+// writer and the packed (non-split) Q4_0 writer, so the same block reaches every posture the page format offers.
+// Nothing here quantizes, dequantizes or compares: what is graded is the launched kernel's own arithmetic, against
+// the source the caller handed in, so the reference is the block - not a host mirror of the quantizer.  The
+// `host`/`stage` pools stay null: the arm grades the VRAM plane a permuted page table routes to, which is the layout
+// the posture ships.  Every device buffer gets 64 guard bytes and is painted with 0x5A before the launch, so a row
+// the writer never touched decodes to a wrong value instead of to whatever the allocator returned.
 //
 // Output buffers are caller-owned and sized from the caller's own shape constants over
 // rows = n_blocks * n_head_kv * page_size: head_dim/2 code bytes + head_dim/32 fp16 scales for a nibble plane,
@@ -500,8 +501,10 @@ void kv_append_k8v4_split(int8_t* k_codes, int8_t* v_codes, uint16_t* k_scale, u
 namespace {
 
 enum SelfTestArm {
-    kSelfTestK8V4 = 1,  // kv_append_k8v4_split_steps: the int8 K plane and the nibble V plane
-    kSelfTestQ8 = 2,    // kv_append_q8_steps: the int8 K and V planes of an INT8 page
+    kSelfTestK8V4 = 1,     // kv_append_k8v4_split_steps: the int8 K plane and the nibble V plane
+    kSelfTestQ8 = 2,       // kv_append_q8_steps: the int8 K and V planes of an INT8 page
+    kSelfTestQ4Split = 3,  // kv_append_q4_split_steps: the nibble K and V planes (K4V4, full Hadamard)
+    kSelfTestQ4Packed = 4, // kv_append_q4_steps: the same Q4_0 codes in the interleaved block_q4_0 layout
 };
 
 /// The geometry the arms run on: the artifact's own KV heads and head_dim, the test's page size.  The step stride is
@@ -538,6 +541,16 @@ int selftest_run(int arm, const int32_t* page_table, int64_t n_blocks, int64_t p
             out_bytes[1] = (size_t) (rows * head_dim);
             out_bytes[2] = (size_t) (rows * (head_dim / KV_Q8_GROUP) * sizeof(uint16_t));
             out_bytes[3] = (size_t) (rows * (head_dim / KV_Q8_GROUP) * sizeof(uint16_t));
+            break;
+        case kSelfTestQ4Split:
+            out_bytes[0] = (size_t) (rows * (head_dim / 2));
+            out_bytes[1] = (size_t) (rows * (head_dim / 2));
+            out_bytes[2] = (size_t) (rows * (head_dim / QK4_0) * sizeof(uint16_t));
+            out_bytes[3] = (size_t) (rows * (head_dim / QK4_0) * sizeof(uint16_t));
+            break;
+        case kSelfTestQ4Packed:
+            out_bytes[4] = (size_t) (rows * (head_dim / QK4_0) * sizeof(block_q4_0));
+            out_bytes[5] = (size_t) (rows * (head_dim / QK4_0) * sizeof(block_q4_0));
             break;
         default:
             return (int) cudaErrorInvalidValue;
@@ -586,6 +599,15 @@ int selftest_run(int arm, const int32_t* page_table, int64_t n_blocks, int64_t p
                                    (uint16_t*) d_out[3], d_table, d_step, kStepCount, d_src[0], d_src[1],
                                    (int) (kv_heads * head_dim), (int) n_steps, s, nullptr, nullptr);
                 break;
+            case kSelfTestQ4Split:
+                kv_append_q4_split_steps((int8_t*) d_out[0], (int8_t*) d_out[1], (uint16_t*) d_out[2],
+                                         (uint16_t*) d_out[3], d_table, d_step, kStepCount, (int) n_steps, d_src[0],
+                                         d_src[1], s, nullptr);
+                break;
+            case kSelfTestQ4Packed:
+                kv_append_q4_steps((uint8_t*) d_out[4], (uint8_t*) d_out[5], d_table, d_step, kStepCount,
+                                   (int) n_steps, d_src[0], d_src[1], s, nullptr);
+                break;
         }
         err = cudaDeviceSynchronize();
     }
@@ -620,6 +642,36 @@ int kv_split_selftest_q8(const int32_t* page_table, int64_t n_blocks, int64_t pa
                          uint16_t* k_scale, uint16_t* v_scale) {
     return selftest_run(kSelfTestQ8, page_table, n_blocks, page_size, n_steps, ksrc, vsrc, k_codes, v_codes,
                         k_scale, v_scale, nullptr, nullptr);
+}
+
+/// The K4V4 arm (the full-Hadamard posture): both planes are nibble planes (head_dim / 2 code bytes +
+/// head_dim / 32 fp16 scales per row), K and V quantized by the same `q4_group` the packed posture uses.
+int kv_split_selftest_q4(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                         const float* ksrc, const float* vsrc, int8_t* k_codes, int8_t* v_codes,
+                         uint16_t* k_scale, uint16_t* v_scale) {
+    return selftest_run(kSelfTestQ4Split, page_table, n_blocks, page_size, n_steps, ksrc, vsrc, k_codes, v_codes,
+                        k_scale, v_scale, nullptr, nullptr);
+}
+
+/// The same source through the NON-split writer: `packed_k`/`packed_v` hold `block_q4_0` blocks
+/// (head_dim / QK4_0 of them per row), the interleaved layout the split planes are compared against.
+int kv_split_selftest_q4_packed(const int32_t* page_table, int64_t n_blocks, int64_t page_size, int64_t n_steps,
+                                const float* ksrc, const float* vsrc, uint8_t* packed_k, uint8_t* packed_v) {
+    return selftest_run(kSelfTestQ4Packed, page_table, n_blocks, page_size, n_steps, ksrc, vsrc, nullptr, nullptr,
+                        nullptr, nullptr, packed_k, packed_v);
+}
+
+/// The interleaved block's size, and the packed row stride, answered by the TU that WRITES the layout.  `q4_store`
+/// strides a row by `sizeof(block_q4_0) * 8` - the 8 is the literal it hard-codes, and `need_256` accepts no head_dim
+/// other than 256, where 8 IS head_dim / QK4_0 blocks.  A caller that transcribed 18 B / 144 B would read the wrong
+/// offset if the block ever changed; a caller that asks reads what the kernel stores.
+int kv_q4_block_bytes() {
+    return (int) sizeof(block_q4_0);
+}
+
+int64_t kv_q4_packed_row_bytes(int64_t head_dim) {
+    if (head_dim <= 0 || head_dim % QK4_0 != 0) return -1;
+    return (head_dim / QK4_0) * (int64_t) sizeof(block_q4_0);
 }
 
 }  // namespace strata::kernels
