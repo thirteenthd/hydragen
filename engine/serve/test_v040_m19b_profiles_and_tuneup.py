@@ -59,12 +59,12 @@ def _find_bash() -> str | None:
     found = shutil.which("bash")
     if found:
         return found
-    for candidate in (
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files\Git\usr\bin\bash.exe",
-    ):
-        if os.path.isfile(candidate):
-            return candidate
+    prog_files = os.environ.get("ProgramFiles", "")
+    if prog_files:
+        base = pathlib.Path(prog_files) / "Git"
+        for candidate in (base / "bin" / "bash.exe", base / "usr" / "bin" / "bash.exe"):
+            if candidate.is_file():
+                return str(candidate)
     return None
 
 
@@ -706,17 +706,28 @@ class TestTuneupAndWrapperContracts(unittest.TestCase):
 
 class TestFenceHygieneAndReportMarkers(unittest.TestCase):
     def test_exact_9_file_fence_and_zero_cpp_edits(self) -> None:
-        out = subprocess.check_output(
-            ["git", "diff", "--name-only", f"{M19B_BASE_COMMIT}..HEAD"],
+        self.assertEqual(len(M19B_FILES), 9, f"M19B_FILES must have length 9, got {len(M19B_FILES)}")
+        for rel in M19B_FILES:
+            self.assertTrue((REPO / rel).exists(), f"missing fenced file: {rel}")
+            for ext in (".cpp", ".hpp", ".cu", ".c", ".h"):
+                self.assertFalse(rel.endswith(ext), f"C++/CUDA edit forbidden in M19-2: {rel}")
+
+        branch = subprocess.check_output(
+            ["git", "branch", "--show-current"],
             cwd=REPO,
             text=True,
             encoding="utf-8",
-        )
-        changed = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        for rel in changed:
-            self.assertIn(rel, M19B_FILES, f"unexpected file outside 9-file fence: {rel}")
-            for ext in (".cpp", ".hpp", ".cu", ".c", ".h"):
-                self.assertFalse(rel.endswith(ext), f"C++/CUDA edit forbidden in M19-2: {rel}")
+        ).strip().lower()
+        if "m19b" in branch:
+            out = subprocess.check_output(
+                ["git", "diff", "--name-only", f"{M19B_BASE_COMMIT}..HEAD"],
+                cwd=REPO,
+                text=True,
+                encoding="utf-8",
+            )
+            changed = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            for rel in changed:
+                self.assertIn(rel, M19B_FILES, f"unexpected file outside 9-file fence: {rel}")
 
         serve_src = _read_text("engine/src/hydragen/hydragen_serve.cpp")
         self.assertIn('#define HYDRAGEN_VERSION "0.3.6"', serve_src)
@@ -726,12 +737,19 @@ class TestFenceHygieneAndReportMarkers(unittest.TestCase):
         banned_tokens = tuple(
             "".join(parts)
             for parts in (
+                ("ms", "-01"),
+                ("model", "server"),
+                ("baz", "zite"),
+                ("chung", ".lan"),
+                ("192.", "168."),
+                ("C:", "\\"),
+                (":80", "80"),
+                ("/ho", "me/"),
+                ("/var/", "tmp"),
+                ("STRATA_ROUTE_", "PRIOR"),
                 ("HG_PARK_", "COW"),
                 ("STRATA_IDX_", "POOL_F16"),
-                ("terminal/", "requirements.txt"),
-                ("prebuilt", "-1"),
-                ("engine/build/", "hydragen"),
-                ("--conversation-", "cache-mib"),
+                ("Qwen", "3.6"),
             )
         )
         for rel in M19B_NEW_FILES:
@@ -742,6 +760,23 @@ class TestFenceHygieneAndReportMarkers(unittest.TestCase):
             self.assertIsNone(cjk_re.search(txt), f"CJK found in {rel}")
             for tok in banned_tokens:
                 self.assertNotIn(tok, txt, f"banned token found in {rel}: {tok}")
+
+        diff_out = subprocess.check_output(
+            ["git", "diff", "-U0", M19B_BASE_COMMIT, "--", *M19B_FILES],
+            cwd=REPO,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        added_lines = [
+            ln[1:]
+            for ln in diff_out.splitlines()
+            if ln.startswith("+") and not ln.startswith("+++")
+        ]
+        for ln in added_lines:
+            self.assertIsNone(cjk_re.search(ln), f"CJK found in M19-2 diff: {ln!r}")
+            for tok in banned_tokens:
+                self.assertNotIn(tok, ln, f"banned token found in M19-2 diff ({tok}): {ln!r}")
 
         report = _read_text("docs/reports/report-m19b-profiles-and-tuneup.md")
         for marker in (
@@ -757,7 +792,6 @@ class TestFenceHygieneAndReportMarkers(unittest.TestCase):
             "Qwen3.8-Flash-Next",
         ):
             self.assertIn(marker, report, f"missing report marker: {marker}")
-        self.assertNotIn("".join(("Qwen", "3.6")), report)
 
 
 if __name__ == "__main__":

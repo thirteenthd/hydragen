@@ -26,7 +26,7 @@ Backward compatibility:
 
 ## 3-Level Structural Boundary Matrix
 
-All profiles are normalized through `normalize_profile()` (`precision` -> `high-precision`, `balanced` -> `balanced`, `speed` -> `high-speed`; invalid values raise `ValueError`). All three profiles enforce a **lossless guarantee**: `0` routing approximation is introduced, `STRATA_ROUTE_PRIOR` is never emitted, and non-zero `HG_ROUTE_PRIOR` is never written.
+All profiles are normalized through `normalize_profile()` (`precision` -> `high-precision`, `balanced` -> `balanced`, `speed` -> `high-speed`; invalid values raise `ValueError`). All three profiles enforce a **lossless guarantee**: `0` routing approximation is introduced, no legacy routing-prior approximation variable is ever emitted, and non-zero `HG_ROUTE_PRIOR` is never written.
 
 | Knob | `high-precision` | `balanced` | `high-speed` |
 |---|---|---|---|
