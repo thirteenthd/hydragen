@@ -414,6 +414,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     }
     n_visits_ = sched_->n_visits();
     visit_phys_.resize((size_t) n_visits_);
+    visit_repeat_.assign((size_t) n_visits_, 0);
     visit_is_qsa_.resize((size_t) n_visits_);
     visit_qsa_ord_.assign((size_t) n_visits_, -1);
     visit_gdn_ord_.assign((size_t) n_visits_, -1);
@@ -424,9 +425,11 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     if (res_owner_) res_svc_.set_visit_weights(phys_visit_count_);
     gdn_norm_w_.clear();
     qsa_knorm_w_.clear();
+    std::vector<int> visit_seen((size_t) n_phys_layers_, 0);
     for (int64_t v = 0; v < n_visits_; ++v) {
         const int64_t phys = sched_->weight_layer(v);
         visit_phys_[(size_t) v] = phys;
+        visit_repeat_[(size_t) v] = visit_seen[(size_t) phys]++;
         const bool is_q = sc::is_qsa_layer(g, phys);
         visit_is_qsa_[(size_t) v] = is_q ? 1 : 0;
         const std::string bp = "blk." + std::to_string(phys) + ".";
@@ -1123,11 +1126,14 @@ void CompositionHook::close() {
     if (ple_norm_snap_) cudaFree(ple_norm_snap_);
     ple_norm_snap_ = nullptr; ple_norm_snap_bytes_ = 0;
     taps_on_ = false; tap_ref_mode_ = 0;
-    tap_layers_.clear(); tap_slot_.clear();
+    tap_layers_.clear(); tap_slot_.clear(); tap_slot_phys_.clear();
     gdn_norm_w_.clear(); qsa_knorm_w_.clear();
     win_spec_ = false; win_spec_streams_.clear();
     free_lora_scratch();
     lora_ = nullptr;
+    free_loop_scratch();
+    loop_adapter_ = nullptr;
+    win_all_bypass_ = false;
     free_window();
     // §336-C2 (3): the residency copy stream and its two events belong to open(), and any batch they were
     // tracking was drained at the top of this function.
@@ -1166,6 +1172,7 @@ void CompositionHook::close() {
     sched_ = nullptr;
     n_visits_ = n_phys_layers_ = 0;
     visit_phys_.clear();
+    visit_repeat_.clear();
     visit_is_qsa_.clear();
     visit_qsa_ord_.clear();
     visit_gdn_ord_.clear();
@@ -1232,6 +1239,76 @@ int32_t CompositionHook::stream_lora(int64_t stream_id) const {
     auto it = sm().find(stream_id);
     if (it == sm().end()) return 0;
     return it->second.lora_id;
+}
+
+void CompositionHook::free_loop_scratch() {
+    if (loop_R_anchor_) { cudaFree(loop_R_anchor_); loop_R_anchor_ = nullptr; }
+    if (loop_R_m0_) { cudaFree(loop_R_m0_); loop_R_m0_ = nullptr; }
+    if (loop_R_mprev_) { cudaFree(loop_R_mprev_); loop_R_mprev_ = nullptr; }
+    if (loop_dn_) { cudaFree(loop_dn_); loop_dn_ = nullptr; }
+    if (loop_tmp_) { cudaFree(loop_tmp_); loop_tmp_ = nullptr; }
+    if (loop_flag_dev_) { cudaFree(loop_flag_dev_); loop_flag_dev_ = nullptr; }
+    if (h_loop_flag_) { cudaFreeHost(h_loop_flag_); h_loop_flag_ = nullptr; }
+    loop_scratch_bytes_ = 0;
+}
+
+bool CompositionHook::loop_skip_visit(int layer) const {
+    return loop_adapter_ != nullptr && loop_adapter_->active() && win_all_bypass_ &&
+           layer >= 0 && layer < (int) visit_repeat_.size() && visit_repeat_[(size_t) layer] >= 1;
+}
+
+bool CompositionHook::set_loop_adapter(const StrataLoopAdapter* adapter, std::string& err) {
+    const bool was_active = (loop_adapter_ != nullptr && loop_adapter_->active());
+    const bool now_active = (adapter != nullptr && adapter->active());
+    if (was_active != now_active || (now_active && adapter != loop_adapter_)) {
+        destroy_graphs();
+        destroy_spec_graphs();
+        destroy_ws_graphs();
+    }
+    free_loop_scratch();
+    loop_adapter_ = nullptr;
+    win_all_bypass_ = false;
+    if (!now_active) return true;
+    if (!open_) {
+        err = "CompositionHook::set_loop_adapter: hook is not open";
+        return false;
+    }
+    const sc::ModelGeometry& g = model_->geometry();
+    if (!g.has_hyper_connections()) {
+        err = "CompositionHook::set_loop_adapter: model has no hyper-connections";
+        return false;
+    }
+    if (adapter->hc_dim() != g.hc_dim()) {
+        err = "CompositionHook::set_loop_adapter: adapter hc_dim mismatch";
+        return false;
+    }
+    if (adapter->n_embd() != g.n_embd()) {
+        err = "CompositionHook::set_loop_adapter: adapter n_embd mismatch";
+        return false;
+    }
+    const int64_t hc_dim = g.hc_dim();
+    const int64_t r_max = std::max<int64_t>(1, std::max(adapter->meta().r_mix, adapter->meta().r_lora));
+    const size_t r_bytes = (size_t) MT_ * (size_t) hc_dim * sizeof(float);
+    const size_t tmp_bytes = (size_t) MT_ * (size_t) r_max * sizeof(float);
+    const size_t flag_bytes = (size_t) MT_ * sizeof(float);
+    if (cudaMalloc((void**) &loop_R_anchor_, r_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &loop_R_m0_, r_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &loop_R_mprev_, r_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &loop_dn_, r_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &loop_tmp_, tmp_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &loop_flag_dev_, flag_bytes) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_loop_flag_, flag_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        free_loop_scratch();
+        loop_adapter_ = nullptr;
+        err = "CompositionHook::set_loop_adapter: failed to allocate per-hook loop scratch";
+        return false;
+    }
+    std::memset(h_loop_flag_, 0, flag_bytes);
+    cudaMemset(loop_flag_dev_, 0, flag_bytes);
+    loop_scratch_bytes_ = (int64_t) (4 * r_bytes + tmp_bytes + flag_bytes + flag_bytes);
+    loop_adapter_ = adapter;
+    return true;
 }
 
 bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, std::string& err) {
@@ -1696,12 +1773,17 @@ bool CompositionHook::enable_taps(const std::vector<int>& layers, std::string& e
         }
     tap_layers_ = layers;
     tap_slot_.assign((size_t) n_visits_, -1);
-    for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
+    tap_slot_phys_.assign((size_t) g.n_layers, -1);
+    for (size_t i = 0; i < tap_layers_.size(); ++i) {
+        tap_slot_[(size_t) tap_layers_[i]] = (int) i;
+        if (tap_layers_[i] >= 0 && tap_layers_[i] < g.n_layers)
+            tap_slot_phys_[(size_t) tap_layers_[i]] = (int) i;
+    }
     // (MT_, n_taps, n_embd) f32: 16 x 5 x 2560 x 4 B = 800 KB at this geometry.  The row stride is n_taps*N so
     // one df2_tap_gr launch fills this layer's slot for every row of the window, exactly as verify.cpp:2488 does.
     tap_bytes_ = (int64_t) MT_ * (int64_t) tap_layers_.size() * g.n_embd * (int64_t) sizeof(float);
     if (cudaMalloc((void**) &tap_dev_, (size_t) tap_bytes_) != cudaSuccess) {
-        tap_dev_ = nullptr; tap_bytes_ = 0; tap_layers_.clear(); tap_slot_.clear();
+        tap_dev_ = nullptr; tap_bytes_ = 0; tap_layers_.clear(); tap_slot_.clear(); tap_slot_phys_.clear();
         err = "enable_taps: the tap capture buffer could not be allocated";
         return false;
     }
@@ -1709,7 +1791,7 @@ bool CompositionHook::enable_taps(const std::vector<int>& layers, std::string& e
     const int64_t tap_hc = g.hc > 0 ? g.hc : 1;
     if (cudaMalloc((void**) &tap_scratch_, (size_t) tap_hc * (size_t) g.n_embd * sizeof(float)) != cudaSuccess) {
         cudaFree(tap_dev_); tap_dev_ = nullptr; tap_scratch_ = nullptr; tap_bytes_ = 0;
-        tap_layers_.clear(); tap_slot_.clear();
+        tap_layers_.clear(); tap_slot_.clear(); tap_slot_phys_.clear();
         err = "enable_taps: the tap reference scratch could not be allocated";
         return false;
     }
@@ -2114,6 +2196,11 @@ int CompositionHook::graph_shape(int t) const {
     mix(ple_open() ? 1ull : 0ull);
     mix(route_prior_ > 0.0f ? 1ull : 0ull);
     mix((lora_ && lora_->active()) ? 1ull : 0ull);
+    if (loop_adapter_ && loop_adapter_->active()) {
+        mix(1ull);
+        mix((uint64_t) loop_adapter_->num_passes());
+        mix(win_all_bypass_ ? 1ull : 0ull);
+    }
     for (int r = 0; r < t; ++r) {
         auto it = sm().find(rows_[(size_t) r].stream_id);
         if (it == sm().end()) return -1;
@@ -2894,6 +2981,11 @@ int CompositionHook::ws_shape(int t) const {
     mix(had_gu_any_ ? 1ull : 0ull);
     mix(basin_graph_host_ ? 1ull : 0ull);
     mix((lora_ && lora_->active()) ? 1ull : 0ull);
+    if (loop_adapter_ && loop_adapter_->active()) {
+        mix(1ull);
+        mix((uint64_t) loop_adapter_->num_passes());
+        mix(win_all_bypass_ ? 1ull : 0ull);
+    }
     return (int) (h & 0x7fffffffull);
 }
 
@@ -2927,6 +3019,11 @@ uint64_t CompositionHook::ws_sig(int t, int c, const std::vector<int64_t>& group
     mix(route_prior_ > 0.0f ? 1ull : 0ull);
     mix(taps_on_ ? 1ull : 0ull);
     mix((lora_ && lora_->active()) ? 1ull : 0ull);
+    if (loop_adapter_ && loop_adapter_->active()) {
+        mix(1ull);
+        mix((uint64_t) loop_adapter_->num_passes());
+        mix(win_all_bypass_ ? 1ull : 0ull);
+    }
     return h | 1ull;
 }
 
@@ -3470,6 +3567,7 @@ bool CompositionHook::ws_patch_key(WsGraphKey& k, const std::vector<int64_t>& gr
 bool CompositionHook::try_run_whole_step(cudaStream_t s, double& ms_out, bool& ran_out, std::string& err) {
     ran_out = false;
     ms_out = 0.0;
+    if (loop_adapter_ && loop_adapter_->active()) return true;
     if (!whole_step_graph_ || !ws_sm_wait_) return true;
     if (!open_ || failed_) { if (failed_) { err = err_; return false; } return true; }
     const int n = (int) rows_.size();
@@ -4172,6 +4270,22 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     // §337 (2), Option A: the graph posture for this window, computed ONCE here.  A per-layer replay then costs a
     // signature compare, not a scan: the edit table was built at capture, and a window whose row identity matches
     // what the graphs already name patches nothing at all.
+    if (loop_adapter_ && loop_adapter_->active() && h_loop_flag_ && loop_flag_dev_) {
+        bool all_bypass = !rows_.empty();
+        for (int t = 0; t < n; ++t) {
+            const float fl = rows_[(size_t) t].loop_flag;
+            h_loop_flag_[t] = fl;
+            if (fl >= 0.0f) all_bypass = false;
+        }
+        win_all_bypass_ = all_bypass;
+        if (cudaMemcpyAsync(loop_flag_dev_, h_loop_flag_, (size_t) n * sizeof(float),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "begin_window: loop flag upload failed";
+            return false;
+        }
+    } else {
+        win_all_bypass_ = false;
+    }
     graph_window_state((int) rows_.size());
     // §344 M4-3A: the spec window's own posture, computed at the same point and only for a window that carries
     // a speculative run.  It reads rows_ exactly as it stands here, so the group map names the same rows the
@@ -4324,6 +4438,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     TeleSpan tele_exec(tele_.on, tele_.ms_exec);   // §328 A1: the block front's host wall (prep + launches)
     (void) table;
     if (failed_) return;
+    if (loop_skip_visit(layer)) return;
     const int n = (int) rows_.size();
     // The window's posture was computed once at its front (graph_window_state), so a replay here is a signature
     // compare against what these graphs' parameters already name: a steady-state window issues ZERO patch calls.
@@ -4610,9 +4725,48 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
         }
         (void) perr_ok;
     }
+    const bool loop_on = (loop_adapter_ != nullptr && loop_adapter_->active());
+    const int loop_pass = (layer >= 0 && layer < (int) visit_repeat_.size()) ? visit_repeat_[(size_t) layer] : 0;
+    if (loop_on) {
+        const StrataLoopMeta& lm = loop_adapter_->meta();
+        const size_t r_bytes = (size_t) n * (size_t) g.hc_dim() * sizeof(float);
+        if (strata_loop_save_anchor_before(lm, (int) phys, loop_pass) && !win_all_bypass_) {
+            if (cudaMemcpyAsync(loop_R_anchor_, R_, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                failed_ = true;
+                err_ = "execute: loop save_anchor_before failed";
+                return;
+            }
+        }
+        if (strata_loop_run_workspace_entry(lm, (int) phys, loop_pass)) {
+            if (cudaMemcpyAsync(R_, loop_R_anchor_, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                failed_ = true;
+                err_ = "execute: loop workspace_entry copy failed";
+                return;
+            }
+        }
+        if (strata_loop_run_cross_pass_mixer(lm, (int) phys, loop_pass)) {
+            if (!loop_adapter_->apply_cross_pass_mixer((int) phys, R_, loop_R_mprev_, loop_dn_, loop_tmp_,
+                                                       n, (void*) s)) {
+                failed_ = true;
+                err_ = "execute: loop cross_pass_mixer failed";
+                return;
+            }
+        }
+    }
+    bool prev_materialized = false;
+    if (loop_on && layer > 0) {
+        if (win_all_bypass_ && (int) phys == loop_adapter_->meta().core_end) {
+            prev_materialized = true;
+        } else {
+            const int prev_phys = (int) visit_phys_[(size_t) layer - 1];
+            const int prev_pass = visit_repeat_[(size_t) layer - 1];
+            prev_materialized = strata_loop_materialize_after(loop_adapter_->meta(), loop_adapter_->num_passes(),
+                                                              prev_phys, prev_pass, true, (int) phys, loop_pass);
+        }
+    }
     // verify.cpp:1590: the PLE block's gr_write already applied layer 0's FFN half into R, so layer 1's first
     // read must not fold it a second time (pending = l > 0 && !cvec().covers(l-1), and the flush covers it).
-    const bool pending = layer > 0 && !(layer == 1 && ple_open());
+    const bool pending = layer > 0 && !(layer == 1 && ple_open()) && !prev_materialized;
     const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // always false here (qcnt_ off)
 
     if (!qsa) {
@@ -4951,6 +5105,14 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
         if (failed_) return;
     }
 
+    if (loop_on && !win_all_bypass_ && loop_adapter_->has_block_lora((int) phys, loop_pass)) {
+        if (!loop_adapter_->apply_block_lora((int) phys, loop_pass, /*is_mlp=*/false, mixed_, bo_,
+                                             loop_flag_dev_, loop_tmp_, n, (void*) s)) {
+            failed_ = true;
+            err_ = "execute: loop attn block LoRA failed";
+            return;
+        }
+    }
     // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared
     // expert's gate row does NOT ride in the router launch (sg_ready stays false, the flag word is 0).
     const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);
@@ -5045,6 +5207,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
 // from a graph.  The event and the fork/join are the same calls in the same order as the 811df2e1 body.
 void CompositionHook::post_publish(int layer, cudaStream_t s) {
     if (failed_) return;
+    if (loop_skip_visit(layer)) return;
     const int n = (int) rows_.size();
     const sc::ModelGeometry& g = model_->geometry();
     const int64_t N = g.n_embd, NFF = g.n_ff_shexp;
@@ -5234,6 +5397,7 @@ void CompositionHook::publish_hit_plan(void* ctx) {
 void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     (void) table;
     if (failed_) return;
+    if (loop_skip_visit(layer)) return;
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) return;   // execute already latched the failure
     const sc::ModelGeometry& g = model_->geometry();
@@ -5477,6 +5641,16 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (lora_ && lora_->active() && lora_->has_moe(phys) && moe_lora_out_dev_) {
         sk::add_inplace(bo_, moe_lora_out_dev_, (int64_t) n * N, (void*) s);
     }
+    const bool loop_on = (loop_adapter_ != nullptr && loop_adapter_->active());
+    const int loop_pass = (layer >= 0 && layer < (int) visit_repeat_.size()) ? visit_repeat_[(size_t) layer] : 0;
+    if (loop_on && !win_all_bypass_ && loop_adapter_->has_block_lora((int) phys, loop_pass)) {
+        if (!loop_adapter_->apply_block_lora((int) phys, loop_pass, /*is_mlp=*/true, mixed_, bo_,
+                                             loop_flag_dev_, loop_tmp_, n, (void*) s)) {
+            failed_ = true;
+            err_ = "fetch: loop mlp block LoRA failed";
+            return;
+        }
+    }
     if (taps_on_) {
         // §342 M4-A: the layer's completed output - R with this FFN half's write folded in, the mean over the hc
         // streams - captured for the drafter, right after the combine and before the last layer's final
@@ -5485,7 +5659,16 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // slot inside that stride.  The reference arm is the fallback the same shipped tap uses where DFlash2 is
         // not linked (verify.cpp:2491-2497): copy the row, gr_write the fold, take the mean.  A tap is a probe -
         // it writes only tap_dev_ and never feeds back into the arithmetic.
-        const int slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
+        int slot = -1;
+        if (loop_on) {
+            if (strata_loop_is_tap_visit(loop_adapter_->meta(), loop_adapter_->num_passes(),
+                                         (int) phys, loop_pass, win_all_bypass_) &&
+                phys < (int64_t) tap_slot_phys_.size()) {
+                slot = tap_slot_phys_[(size_t) phys];
+            }
+        } else {
+            slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
+        }
         if (slot >= 0) {
             const int64_t HC = g.hc, nt = (int64_t) tap_layers_.size();
             if (tap_ref_mode_ != 1) {
@@ -5520,7 +5703,15 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     }
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
-    if (layer == (int) n_visits_ - 1) {
+    bool mat_after = (layer == (int) n_visits_ - 1);
+    if (loop_on) {
+        const bool has_next = (layer + 1 < (int) n_visits_);
+        const int next_phys = has_next ? (int) visit_phys_[(size_t) layer + 1] : -1;
+        const int next_pass = has_next ? visit_repeat_[(size_t) layer + 1] : -1;
+        mat_after = mat_after || strata_loop_materialize_after(loop_adapter_->meta(), loop_adapter_->num_passes(),
+                                                               (int) phys, loop_pass, has_next, next_phys, next_pass);
+    }
+    if (mat_after) {
         if (!g.has_hyper_connections()) {
             sk::add_inplace(R_, bo_, (int64_t) n * N, (void*) s);
         } else {
@@ -5531,6 +5722,38 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                 for (int t = 0; t < n; ++t)
                     sk::gr_write(R_ + (size_t) t * g.hc * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * g.hc,
                                  sk::GrShapes{N, g.hc, g.hc_lr}, R_ + (size_t) t * g.hc * N, (void*) s);
+        }
+    }
+    if (loop_on && !win_all_bypass_) {
+        const StrataLoopMeta& lm = loop_adapter_->meta();
+        const size_t r_bytes = (size_t) n * (size_t) g.hc_dim() * sizeof(float);
+        if (strata_loop_save_anchor_after(lm, (int) phys, loop_pass)) {
+            if (cudaMemcpyAsync(loop_R_anchor_, R_, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                failed_ = true;
+                err_ = "fetch: loop save_anchor_after failed";
+                return;
+            }
+        }
+        if (strata_loop_save_mprev_after(lm, (int) phys, loop_pass)) {
+            if (loop_pass == 0) {
+                if (cudaMemcpyAsync(loop_R_m0_, R_, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                    failed_ = true;
+                    err_ = "fetch: loop save R_m0 failed";
+                    return;
+                }
+            }
+            if (cudaMemcpyAsync(loop_R_mprev_, R_, r_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                failed_ = true;
+                err_ = "fetch: loop save R_mprev failed";
+                return;
+            }
+            if (loop_pass == loop_adapter_->num_passes() - 1) {
+                if (!loop_adapter_->restore_bypass_rows(R_, loop_R_m0_, loop_flag_dev_, n, (void*) s)) {
+                    failed_ = true;
+                    err_ = "fetch: loop restore_bypass_rows failed";
+                    return;
+                }
+            }
         }
     }
     if (qsa) {
