@@ -506,6 +506,7 @@ bool Dflash2Drafter::copy_f32_tensor_to_host(const std::string& name, std::vecto
     return true;
 }
 
+static float* f32at(const uint8_t* blob, const Df2PackIndex& idx, const char* name);
 bool Dflash2Drafter::extract_last_layer_features(int64_t anchor_pos, int32_t anchor_tok,
                                                  LastLayerFeatures& out, std::string& err, int ring) {
     if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
