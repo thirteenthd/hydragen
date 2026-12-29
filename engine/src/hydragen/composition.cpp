@@ -1283,7 +1283,7 @@ bool CompositionHook::set_loop_adapter(const StrataLoopAdapter* adapter, std::st
         err = "CompositionHook::set_loop_adapter: adapter hc_dim mismatch";
         return false;
     }
-    if (adapter->n_embd() != g.n_embd()) {
+    if (adapter->n_embd() != g.n_embd) {
         err = "CompositionHook::set_loop_adapter: adapter n_embd mismatch";
         return false;
     }
