@@ -292,4 +292,44 @@ inline int64_t hg_expert_rerank_law(bool has_offline_profile, bool res_async_on,
     return 1;
 }
 
+// ------------------------------------------------------------------ v0.4.0 M17-D (auto PCIe expert share)
+enum class PcieFracMode : uint8_t { kOff = 0, kFixed = 1, kAuto = 2 };
+struct PcieFracSpec {
+    PcieFracMode mode = PcieFracMode::kOff;
+    double fixed_frac = 0.0;
+    bool cli_numeric_held_off = false;
+    double held_off_cli_val = 0.0;
+};
+
+inline PcieFracSpec hg_resolve_pcie_frac(const std::string& cli_arg, bool levers_on) {
+    const char* env_raw = hg_env("HG_PCIE_FRAC");
+    if (env_raw && *env_raw) {
+        const std::string ev = hg_env_detail::to_lower_ascii(env_raw);
+        if (ev == "auto") return {PcieFracMode::kAuto, 0.0, false, 0.0};
+        if (ev == "0" || ev == "0.0" || ev == "off" || ev == "false" || ev == "no")
+            return {PcieFracMode::kOff, 0.0, false, 0.0};
+        const double f = std::atof(env_raw);
+        if (f > 0.0) return {PcieFracMode::kFixed, std::min(1.0, f), false, 0.0};
+        return {PcieFracMode::kOff, 0.0, false, 0.0};
+    }
+    if (cli_arg.empty()) return {PcieFracMode::kOff, 0.0, false, 0.0};
+    const std::string cv = hg_env_detail::to_lower_ascii(cli_arg.c_str());
+    if (cv == "0" || cv == "0.0" || cv == "off" || cv == "false" || cv == "no")
+        return {PcieFracMode::kOff, 0.0, false, 0.0};
+    if (cv == "auto") return {PcieFracMode::kAuto, 0.0, false, 0.0};
+    const double cf = std::atof(cli_arg.c_str());
+    if (cf <= 0.0) return {PcieFracMode::kOff, 0.0, false, 0.0};
+    if (levers_on) return {PcieFracMode::kFixed, std::min(1.0, cf), false, 0.0};
+    return {PcieFracMode::kOff, 0.0, true, cf};
+}
+
+inline PcieFracSpec hg_resolve_pcie_frac(const std::string& cli_arg) {
+    return hg_resolve_pcie_frac(cli_arg, hg_env("HG_LEVERS") != nullptr);
+}
+
+inline double hg_pcie_auto_max_frac() {
+    const double v = hg_env_f64("HG_PCIE_AUTO_MAX", 0.55);
+    return std::max(0.05, std::min(0.85, v));
+}
+
 }  // namespace hydragen

@@ -164,6 +164,8 @@ public:
         /// share; the arena must be registered (device-addressable) or the pool refuses the share and the layer
         /// runs as before.
         double pcie_frac = 0.0;
+        /// v0.4.0 M17-D: closed-loop concurrency-gated PCIe expert share (--pcie-frac auto).
+        bool pcie_auto = false;
         /// §346 M4-4A (GPU Top-64/argmax sampling): finish_window runs v2k::logits_topk64_rows on the window's
         /// head_logits_ slices and writes each emitting row's exact top-64 (val,id) pairs into mapped pinned
         /// h_topk_val_/h_topk_id_, skipping the ne x 993 KB D2D into c.logits; the sampler reads the 512 B/row
@@ -689,6 +691,12 @@ public:
     bool drain_residency_async(std::string& err);
     bool residency_async_pending() const { return res_svc_p_->async_pending(); }
     void set_active_concurrency(int c_active);
+    void set_external_pcie_busy(bool busy) { ext_pcie_busy_ = busy; }
+    static int32_t compute_auto_pcie_num(int active_c, int window_rows, bool ext_busy,
+                                         bool res_async_pending, double frac_max,
+                                         double& cur_frac, double& pool_share_ewma,
+                                         double last_pool_ms, double last_win_ms,
+                                         bool update_ewma);
     bool export_expert_usage(std::vector<float>& scores_out, uint64_t* total_windows_out = nullptr) const;
     void seed_expert_usage(const std::vector<float>& scores, uint64_t prior_windows = 0);
 
@@ -842,6 +850,13 @@ public:
         int64_t ws_all_hit_layers = 0;
         int64_t ws_miss_layers = 0;
         int64_t ws_active_keys_at_close = 0;
+        /// v0.4.0 M17-D: auto PCIe share telemetry.
+        int64_t pcie_auto_active_windows = 0;
+        int64_t pcie_auto_gated_windows = 0;
+        int32_t pcie_auto_last_num = 0;
+        double pcie_cal_bw_pcie_gbs = 0.0;
+        double pcie_cal_bw_cpu_gbs = 0.0;
+        double pcie_auto_frac_max = 0.0;
     };
     const Stats& stats() const { return st_; }
 
@@ -850,7 +865,7 @@ public:
     /// equal the census line's hit/look exactly: the attribution walks the pool's own plan list, the same list
     /// `pub_entries_` counts, and every row of a window contributes K lookups.  That is what makes the C1-only and
     /// C4-only hit clauses measurable - the engine-wide census has always been a blend of both waves.
-    bool stream_expert_stats(int64_t stream_id, int64_t& hit, int64_t& look) const;
+    bool stream_expert_stats(int64_t stream_id, int64_t& hit, int64_t& look, int64_t* pcie = nullptr) const;
 
     /// §337 (1): the dense `idx_pooled` copy of this stream's sealed indexer blocks is stale.  The hook sets the
     /// flag itself at bind / load_state / a page-table move; the SERVE path calls this after a bulk pass, whose
@@ -1082,6 +1097,7 @@ private:
         // from the pool's own plan list, so a wave's rate is a measurement rather than an inference.
         int64_t exp_hit = 0;
         int64_t exp_look = 0;
+        int64_t exp_pcie = 0;
         /// §337 (1): the dense `idx_pooled` copy of this stream's sealed indexer blocks needs a re-gather.
         /// True from bind (a fresh stream has an empty dense copy), from load_state (the checkpoint blob carries
         /// idx_tail/idx_dead/idx_block_pos but NOT the pooled rows), from a bulk pass, and from update_pages
@@ -1176,6 +1192,7 @@ private:
     std::vector<WindowRow> rows_;                 ///< the window in flight
     std::vector<int64_t> row_ctx_;                ///< window row -> &streams_ entry (stable pointer order)
     std::vector<int32_t> row_hit_win_;            ///< §331d: window row -> resident entries this layer (per-window scratch)
+    std::vector<int32_t> row_pcie_win_;           ///< v0.4.0 M17-D: window row -> PCIe-streamed entries this layer
 
     float* rope_cos_ = nullptr;                   ///< one float64-built RoPE table, shared by all states
     float* rope_sin_ = nullptr;
@@ -1342,6 +1359,15 @@ private:
     uint8_t* pcie_staging_ = nullptr;      ///< mode 2's staging: kPcieStagingBlobs expert blobs (~37 MiB)
     static constexpr int64_t kPcieStagingBlobs = 16;   ///< the pool gates each layer's fetches at staging_cap
     int64_t pcie_staging_cap_ = 0;         ///< what was actually asked for (HG_PCIE_CAP overrides)
+    bool pcie_auto_active_ = false;
+    bool ext_pcie_busy_ = false;
+    int active_c_ = 1;
+    double pcie_frac_max_ = 0.0;
+    double pcie_cur_frac_ = 0.0;
+    double pcie_pool_share_ewma_ = 0.45;
+    double pcie_win_t0_ = 0.0;
+    double pcie_win_pool0_ = 0.0;
+    bool pcie_win_was_active_ = false;
 
     // ---- §336-C2: three more switches, the same law (env_bool default-ON; =0 restores dc5b2a0e byte for
     // byte, rule #4402).  Resolved once in open(); nothing reads the environment per layer.
