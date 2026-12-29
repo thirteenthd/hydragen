@@ -14941,8 +14941,12 @@ static void test_m17a_warmup_and_rerank() {
             ResidencyService svc_h;
             svc_h.open(rcfg, NL, NE);
             auto res_h = make_res_vec();
+            std::vector<int32_t> l0_all_res;
+            for (int32_t e = 0; e < (int32_t) NE; ++e) {
+                if (res_h[(size_t) e] != strata::core::kNotResident) l0_all_res.push_back(e);
+            }
             for (int w = 0; w < 12; ++w) {
-                svc_h.note(0, &l0_res, 1, ResidencyService::Origin::Window);
+                svc_h.note(0, l0_all_res.data(), (int64_t) l0_all_res.size(), ResidencyService::Origin::Window);
                 svc_h.note(0, &l0_cand, 1, ResidencyService::Origin::Window);
                 CHECK(svc_h.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_h, nullptr, err),
                       "M17a(d2) hysteresis window failed: %s", err.c_str());
@@ -14984,6 +14988,9 @@ static void test_m17a_warmup_and_rerank() {
             svc_v.open(rcfg, NL, NE);
             svc_v.set_visit_weights({1, 1, 4, 4});
             auto res_v = make_res_vec();
+            CHECK(res_v[(size_t) (0 * NE + l0_cand)] == strata::core::kNotResident &&
+                  res_v[(size_t) (2 * NE + l2_cand)] == strata::core::kNotResident,
+                  "M17a(d4) candidates must start non-resident");
             for (int i = 0; i < 4; ++i) {
                 svc_v.note(0, &l0_cand, 1, ResidencyService::Origin::Window);
                 svc_v.note(2, &l2_cand, 1, ResidencyService::Origin::Window);
