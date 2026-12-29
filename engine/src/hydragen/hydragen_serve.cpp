@@ -5670,8 +5670,16 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     if (E.spec_sched) E.spec_sched->note_round_result(kd, n_keep - 1, st.ms_window);
     if (E.conf_tuner.enabled() && kd > 0) {
         E.conf_tuner.note_verify(r.df_last_probs, kd, n_keep - 1);
-        const double w1 = E.sp_sched ? E.sp_sched->W_solo()[1] : 0.0;
-        const double w2 = E.sp_sched ? E.sp_sched->W_solo()[2] : 0.0;
+        double w1 = 0.0, w2 = 0.0;
+        if (E.sp_sched) {
+            w1 = E.sp_sched->W_solo()[1];
+            double min_dw = E.sp_sched->W_solo()[2] - w1;
+            for (int t = 3; t <= 6; ++t) {
+                const double wt = E.sp_sched->W_solo()[t];
+                if (wt > w1) min_dw = std::min(min_dw, (wt - w1) / (double) (t - 1));
+            }
+            w2 = w1 + std::max(0.5, min_dw);
+        }
         if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
             const float nc = E.conf_tuner.current_conf();
             E.o.draft_conf = nc;
@@ -6045,7 +6053,7 @@ int run_spec_window_multi(Engine& E) {
         const int k = dk[i];
         const int base = row_of[i];
         r.df_last_kd = k;
-        for (int j = 0; j < 8; ++j) r.df_last_probs[j] = (j < k) ? (float) prob[i][j] : 0.0f;
+        for (int j = 0; j < 8; ++j) r.df_last_probs[j] = (j < k && j < 7) ? (float) prob[i][j] : 0.0f;
         std::vector<int32_t> emitted;
         std::vector<int32_t> greedy_ids;
         emitted.reserve((size_t) k + 1);
@@ -6122,8 +6130,16 @@ int run_spec_window_multi(Engine& E) {
             E.spec_sched->note_round_result(k, n_keep - 1, st.ms_window);
             if (E.conf_tuner.enabled()) {
                 E.conf_tuner.note_verify(r.df_last_probs, k, n_keep - 1);
-                const double w1 = E.sp_sched ? E.sp_sched->W_solo()[1] : 0.0;
-                const double w2 = E.sp_sched ? E.sp_sched->W_solo()[2] : 0.0;
+                double w1 = 0.0, w2 = 0.0;
+                if (E.sp_sched) {
+                    w1 = E.sp_sched->W_solo()[1];
+                    double min_dw = E.sp_sched->W_solo()[2] - w1;
+                    for (int t = 3; t <= 6; ++t) {
+                        const double wt = E.sp_sched->W_solo()[t];
+                        if (wt > w1) min_dw = std::min(min_dw, (wt - w1) / (double) (t - 1));
+                    }
+                    w2 = w1 + std::max(0.5, min_dw);
+                }
                 if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
                     const float nc = E.conf_tuner.current_conf();
                     E.o.draft_conf = nc;
@@ -7808,9 +7824,11 @@ int main(int argc, char** argv) {
     {
         const bool xover_auto = E.pingpong && E.specpilot && E.draft_on &&
                                 hg_specpilot_crossover_auto(o.cli_specpilot_mode == 2);
-        const int xover_max_c = (E.drafter && E.drafter->taps().token_only()) ? 6 : 4;
         const int64_t total_routed = (int64_t) E.rg.n_layers * (int64_t) E.rg.n_expert;
         const bool hi_vram = total_routed > 0 && (E.mc.expert_slots_live() * 100 >= total_routed * 85);
+        const int xover_max_c = (E.drafter && E.drafter->taps().token_only())
+                                    ? (hi_vram ? 6 : 3)
+                                    : (hi_vram ? 4 : 3);
         E.sp_xover.configure(xover_auto, xover_max_c, hi_vram, E.pp_min_t);
     }
     {

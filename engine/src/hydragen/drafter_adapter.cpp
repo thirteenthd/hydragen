@@ -68,13 +68,17 @@ void SpecPilotCrossoverController::configure(bool enabled, int max_c, bool high_
                                                int initial_min_t) {
     enabled_ = enabled;
     max_c_ = std::clamp(max_c, 2, 6);
-    cur_min_t_ = std::max(2, initial_min_t);
     high_vram_ = high_vram_85pct;
-    sp_multi_acc_ewma_ = 1.20;
-    pp_ms_per_row_ewma_ = 0.0;
-    pp_seeded_ = false;
+    cur_min_t_ = std::max(2, initial_min_t);
+    w1_solo_ms_ = 0.0;
     flips_ = 0;
     for (int c = 0; c <= kMaxTrackedC; ++c) {
+        sp_rate_ewma_[c] = 0.0;
+        pp_rate_ewma_[c] = 0.0;
+        sp_acc_ewma_[c] = 0.0;
+        sp_samples_[c] = 0;
+        pp_samples_[c] = 0;
+        flips_at_c_[c] = 0;
         use_pp_for_c_[c] = (c >= cur_min_t_);
         dwell_windows_[c] = 0;
     }
@@ -88,51 +92,71 @@ bool SpecPilotCrossoverController::should_use_pingpong(int active_c) const {
 }
 
 void SpecPilotCrossoverController::note_solo_w1(double w1_ms) {
-    if (w1_ms > 0.5 && !pp_seeded_) {
-        pp_ms_per_row_ewma_ = w1_ms * (high_vram_ ? 0.85 : 0.62);
-        pp_seeded_ = true;
+    if (w1_ms > 0.5) {
+        w1_solo_ms_ = (w1_solo_ms_ > 0.5) ? (0.85 * w1_solo_ms_ + 0.15 * w1_ms) : w1_ms;
     }
 }
 
 void SpecPilotCrossoverController::note_specpilot_multi(int active_c, double accepted_per_stream,
                                                           double w_multi_ms) {
-    if (active_c >= 2) {
-        sp_multi_acc_ewma_ = 0.90 * sp_multi_acc_ewma_ + 0.10 * std::max(0.0, accepted_per_stream);
-        if (!pp_seeded_ && w_multi_ms > 0.5) {
-            pp_ms_per_row_ewma_ = (w_multi_ms / (double) active_c) * (high_vram_ ? 0.90 : 0.72);
-            pp_seeded_ = true;
-        }
+    if (active_c < 2 || active_c > kMaxTrackedC || w_multi_ms <= 0.5) return;
+    const double acc = std::max(0.0, accepted_per_stream);
+    const double inst_rate = (double) active_c * (1.0 + acc) / std::max(0.5, w_multi_ms);
+    if (sp_samples_[active_c] == 0) {
+        sp_rate_ewma_[active_c] = inst_rate;
+        sp_acc_ewma_[active_c] = acc;
+    } else {
+        sp_rate_ewma_[active_c] = 0.85 * sp_rate_ewma_[active_c] + 0.15 * inst_rate;
+        sp_acc_ewma_[active_c] = 0.85 * sp_acc_ewma_[active_c] + 0.15 * acc;
     }
+    ++sp_samples_[active_c];
 }
 
 void SpecPilotCrossoverController::note_pingpong_window(int active_c, double pp_window_ms) {
-    if (active_c >= 2 && pp_window_ms > 0.5) {
-        const double sample = pp_window_ms / (double) active_c;
-        if (!pp_seeded_) {
-            pp_ms_per_row_ewma_ = sample;
-            pp_seeded_ = true;
-        } else {
-            pp_ms_per_row_ewma_ = 0.88 * pp_ms_per_row_ewma_ + 0.12 * sample;
-        }
+    if (active_c < 2 || active_c > kMaxTrackedC || pp_window_ms <= 0.5) return;
+    const double inst_rate = (double) active_c / std::max(0.5, pp_window_ms);
+    if (pp_samples_[active_c] == 0) {
+        pp_rate_ewma_[active_c] = inst_rate;
+    } else {
+        pp_rate_ewma_[active_c] = 0.85 * pp_rate_ewma_[active_c] + 0.15 * inst_rate;
     }
+    ++pp_samples_[active_c];
 }
 
 bool SpecPilotCrossoverController::evaluate(int active_c, double w_multi_est_ms) {
-    if (!enabled_ || active_c < 2 || active_c > max_c_ || !pp_seeded_ || w_multi_est_ms <= 0.5) {
-        return false;
-    }
+    (void) w_multi_est_ms;
+    if (!enabled_ || active_c < 2 || active_c > max_c_) return false;
     ++dwell_windows_[active_c];
-    if (dwell_windows_[active_c] < 16) return false;
-    const double rate_sp = (double) active_c * (1.0 + sp_multi_acc_ewma_) / std::max(1.0, w_multi_est_ms);
-    const double rate_pp = 1.0 / std::max(0.5, pp_ms_per_row_ewma_);
-    if (!use_pp_for_c_[active_c] && rate_pp > 1.06 * rate_sp) {
-        use_pp_for_c_[active_c] = true;
-    } else if (use_pp_for_c_[active_c] && rate_sp > 1.06 * rate_pp) {
-        use_pp_for_c_[active_c] = false;
+    const int need_dwell = std::min(64, 16 << std::min(2, flips_at_c_[active_c]));
+    if (dwell_windows_[active_c] < need_dwell) return false;
+    const double margin = (flips_at_c_[active_c] >= 2) ? 1.20 : 1.08;
+    if (!use_pp_for_c_[active_c]) {
+        if (sp_samples_[active_c] <= 0) return false;
+        const double rate_sp = sp_rate_ewma_[active_c];
+        double rate_pp = 0.0;
+        if (pp_samples_[active_c] > 0) {
+            rate_pp = pp_rate_ewma_[active_c];
+        } else {
+            if (w1_solo_ms_ <= 0.5 || sp_acc_ewma_[active_c] >= 0.35) return false;
+            const double pp_win_prior =
+                w1_solo_ms_ * (high_vram_ ? (0.85 + 0.30 * (double) active_c) : (0.60 + 1.00 * (double) active_c));
+            rate_pp = (double) active_c / std::max(0.5, pp_win_prior);
+        }
+        if (rate_pp > margin * rate_sp) {
+            use_pp_for_c_[active_c] = true;
+        } else {
+            return false;
+        }
     } else {
-        return false;
+        if (pp_samples_[active_c] <= 0 || sp_samples_[active_c] <= 0) return false;
+        if (sp_rate_ewma_[active_c] > margin * pp_rate_ewma_[active_c]) {
+            use_pp_for_c_[active_c] = false;
+        } else {
+            return false;
+        }
     }
     dwell_windows_[active_c] = 0;
+    ++flips_at_c_[active_c];
     ++flips_;
     int next_min = max_c_ + 1;
     for (int c = 2; c <= max_c_; ++c) {
@@ -149,7 +173,7 @@ bool SpecPilotCrossoverController::evaluate(int active_c, double w_multi_est_ms)
 
 void DraftConfAutotuner::configure(bool enabled, float init_conf) {
     enabled_ = enabled;
-    cur_conf_ = enabled ? std::clamp(init_conf, 0.08f, 0.60f) : init_conf;
+    cur_conf_ = enabled ? std::clamp(init_conf, 0.08f, 0.45f) : init_conf;
     verify_windows_ = 0;
     recalibrations_ = 0;
     for (int b = 0; b < kBins; ++b) {
@@ -184,8 +208,8 @@ double DraftConfAutotuner::bin_rate(int b) const {
 
 float DraftConfAutotuner::recalibrate_now(double w1_ms, double w2_ms) {
     const double p_req = (w1_ms > 0.5 && w2_ms > w1_ms)
-                             ? std::clamp((w2_ms - w1_ms) / w1_ms, 0.10, 0.65)
-                             : 0.25;
+                             ? std::clamp((w2_ms - w1_ms) / w2_ms, 0.10, 0.45)
+                             : 0.20;
     double p_mono[kBins] = {};
     for (int b = 0; b < kBins; ++b) {
         const double p_hat = hits_[b] / std::max(1e-6, trials_[b]);
@@ -200,8 +224,8 @@ float DraftConfAutotuner::recalibrate_now(double w1_ms, double w2_ms) {
             break;
         }
     }
-    const float p_star = found ? ((float) best_b / (float) kBins) : 0.60f;
-    cur_conf_ = std::clamp(0.80f * cur_conf_ + 0.20f * p_star, 0.08f, 0.60f);
+    const float p_star = found ? ((float) best_b / (float) kBins) : 0.45f;
+    cur_conf_ = std::clamp(0.80f * cur_conf_ + 0.20f * p_star, 0.08f, 0.45f);
     ++recalibrations_;
     return cur_conf_;
 }

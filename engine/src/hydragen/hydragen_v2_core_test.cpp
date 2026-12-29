@@ -16255,7 +16255,13 @@ static void test_m19a_runtime_autotuners() {
         setenv("HG_COALESCE_DEFER", "auto", 1);
         CHECK(hg_coalesce_defer_auto(), "M19a(a) coalesce_defer_auto=auto");
 
-        CHECK(hg_pool_auto_tasks_min_rows() == 128, "M19a(a) pool_auto_tasks unset -> 128");
+        CHECK(hg_pool_auto_tasks_min_rows() == 32, "M19a(a) pool_auto_tasks unset -> 32");
+        setenv("HG_POOL_AUTO_TASKS", "auto", 1);
+        CHECK(hg_pool_auto_tasks_min_rows() == 32, "M19a(a) pool_auto_tasks=auto -> 32");
+        setenv("HG_POOL_AUTO_TASKS", "1", 1);
+        CHECK(hg_pool_auto_tasks_min_rows() == 32, "M19a(a) pool_auto_tasks=1 -> 32");
+        setenv("HG_POOL_AUTO_TASKS", "on", 1);
+        CHECK(hg_pool_auto_tasks_min_rows() == 32, "M19a(a) pool_auto_tasks=on -> 32");
         setenv("HG_POOL_AUTO_TASKS", "0", 1);
         CHECK(hg_pool_auto_tasks_min_rows() == 0, "M19a(a) pool_auto_tasks=0 -> 0");
         setenv("HG_POOL_AUTO_TASKS", "off", 1);
@@ -16268,51 +16274,95 @@ static void test_m19a_runtime_autotuners() {
 
     // Part (b): Controller 1 (SpecPilotCrossoverController).
     {
+        // 1. Bounds: C=1 always SpecPilot; C=4 always Ping-Pong when max_c=3 (!hi_vram);
+        // C=5 always Ping-Pong when max_c=4.
+        hydragen::SpecPilotCrossoverController cap3;
+        cap3.configure(true, 3, false, 4);
+        CHECK(!cap3.should_use_pingpong(1), "M19a(b) C=1 always SpecPilot");
+        CHECK(!cap3.should_use_pingpong(2), "M19a(b) C=2 starts SpecPilot");
+        CHECK(cap3.should_use_pingpong(4), "M19a(b) C=4 always pingpong when max_c=3");
+
         hydragen::SpecPilotCrossoverController xover;
         xover.configure(true, 4, false, 4);
-        CHECK(!xover.should_use_pingpong(1), "M19a(b) C=1 always SpecPilot");
+        CHECK(!xover.should_use_pingpong(1), "M19a(b) C=1 always SpecPilot (max_c=4)");
         CHECK(xover.should_use_pingpong(5), "M19a(b) C=5 always pingpong for 4-ring neural");
-        CHECK(!xover.should_use_pingpong(2), "M19a(b) C=2 starts SpecPilot");
+        CHECK(!xover.should_use_pingpong(2), "M19a(b) C=2 starts SpecPilot (max_c=4)");
 
+        // 2. Unprobed high-acceptance guard: with w1_solo_ms=20.0 and sp_acc_ewma >= 0.35,
+        // never probes Ping-Pong.
+        hydragen::SpecPilotCrossoverController hi_acc;
+        hi_acc.configure(true, 4, false, 4);
+        hi_acc.note_solo_w1(20.0);
+        for (int w = 0; w < 20; ++w) {
+            hi_acc.note_specpilot_multi(2, 0.50, 70.0);
+            CHECK(!hi_acc.evaluate(2, 70.0), "M19a(b) high-acc guard holds at window %d", w + 1);
+        }
+        CHECK(hi_acc.flips() == 0, "M19a(b) high-acc guard flips==0");
+        CHECK(!hi_acc.should_use_pingpong(2), "M19a(b) high-acc guard stays SpecPilot");
+
+        // 3. Unprobed low-acceptance probe + 16-window dwell.
+        // rate_sp = 2 * 1.10 / 70.0 = 0.0314286
+        // pp_win_prior = 20.0 * (0.60 + 1.00 * 2) = 52.0, rate_pp = 2 / 52.0 = 0.0384615 > 1.08 * rate_sp
         xover.note_solo_w1(20.0);
-        CHECK(std::fabs(xover.pp_ms_per_row_ewma() - 12.4) < 1e-6,
-              "M19a(b) solo seed pp_ms_per_row_ewma=12.4 (got %.4f)", xover.pp_ms_per_row_ewma());
-
         for (int w = 0; w < 15; ++w) {
-            xover.note_specpilot_multi(2, 0.1, 35.0);
-            const bool flipped = xover.evaluate(2, 35.0);
+            xover.note_specpilot_multi(2, 0.10, 70.0);
+            const bool flipped = xover.evaluate(2, 70.0);
             CHECK(!flipped, "M19a(b) dwell guard prevents flip at window %d", w + 1);
         }
         CHECK(xover.flips() == 0, "M19a(b) flips==0 before 16th window");
 
-        xover.note_specpilot_multi(2, 0.1, 35.0);
-        const bool flipped_pp = xover.evaluate(2, 35.0);
+        xover.note_specpilot_multi(2, 0.10, 70.0);
+        const bool flipped_pp = xover.evaluate(2, 70.0);
         CHECK(flipped_pp, "M19a(b) flips to pingpong on 16th window");
         CHECK(xover.should_use_pingpong(2), "M19a(b) C=2 now pingpong");
         CHECK(xover.effective_min_t() == 2, "M19a(b) effective_min_t==2");
         CHECK(xover.flips() == 1, "M19a(b) flips==1");
+        CHECK(xover.flips_at(2) == 1, "M19a(b) flips_at(2)==1");
 
-        for (int w = 0; w < 15; ++w) {
-            xover.note_specpilot_multi(2, 2.5, 35.0);
-            CHECK(!xover.evaluate(2, 35.0), "M19a(b) dwell guard before return flip %d", w + 1);
+        // 4. Exponential dwell backoff (32 windows after 1st flip) + directly measured revert.
+        // pp_rate = 2 / 90.0 = 0.0222222, sp_rate = 0.0314286 > 1.08 * pp_rate
+        for (int w = 0; w < 31; ++w) {
+            xover.note_pingpong_window(2, 90.0);
+            CHECK(!xover.evaluate(2, 70.0), "M19a(b) 32-window dwell guard before return flip %d", w + 1);
         }
-        xover.note_specpilot_multi(2, 2.5, 35.0);
-        const bool flipped_sp = xover.evaluate(2, 35.0);
-        CHECK(flipped_sp, "M19a(b) flips back to SpecPilot on high acceptance");
+        CHECK(xover.flips() == 1, "M19a(b) flips==1 before 32nd revert window");
+        xover.note_pingpong_window(2, 90.0);
+        const bool flipped_sp = xover.evaluate(2, 70.0);
+        CHECK(flipped_sp, "M19a(b) flips back to SpecPilot on 32nd window");
         CHECK(!xover.should_use_pingpong(2), "M19a(b) C=2 back on SpecPilot");
         CHECK(xover.flips() == 2, "M19a(b) flips==2");
+        CHECK(xover.flips_at(2) == 2, "M19a(b) flips_at(2)==2");
 
-        // 6% hysteresis deadband: rate_pp == 1.03 * rate_sp must never flip.
+        // 5. Post-2nd-flip 64-window dwell + 1.20x hysteresis: rate_pp = 1.15 * rate_sp holds.
+        const double sp_rate_c2 = xover.sp_rate_ewma(2);
+        const double pp_win_115 = 2.0 / (1.15 * sp_rate_c2);
+        for (int w = 0; w < 70; ++w) {
+            xover.note_pingpong_window(2, pp_win_115);
+            CHECK(!xover.evaluate(2, 70.0), "M19a(b) 1.20x hysteresis holds at window %d", w + 1);
+        }
+        CHECK(xover.flips() == 2, "M19a(b) post-2nd-flip hysteresis keeps flips==2");
+
+        // 6. Per-C isolation: slow C=2 Ping-Pong does not poison C=3.
+        CHECK(xover.sp_rate_ewma(3) == 0.0, "M19a(b) C=3 sp_rate_ewma isolated");
+        CHECK(xover.pp_rate_ewma(3) == 0.0, "M19a(b) C=3 pp_rate_ewma isolated");
+        xover.note_specpilot_multi(3, 1.00, 60.0);
+        xover.note_pingpong_window(3, 40.0);
+        CHECK(std::fabs(xover.sp_rate_ewma(3) - 0.10) < 1e-6, "M19a(b) C=3 sp_rate_ewma==0.10");
+        CHECK(std::fabs(xover.pp_rate_ewma(3) - 0.075) < 1e-6, "M19a(b) C=3 pp_rate_ewma==0.075");
+        CHECK(xover.sp_rate_ewma(2) < 0.05, "M19a(b) C=2 sp_rate_ewma unaffected by C=3");
+
+        // 7. 8% deadband: rate_pp == 1.04 * rate_sp holds at flips==0.
         hydragen::SpecPilotCrossoverController deadband;
         deadband.configure(true, 4, false, 4);
-        deadband.note_solo_w1(20.0);
-        const double w_est = 2.0 * (1.0 + deadband.sp_multi_acc_ewma()) * deadband.pp_ms_per_row_ewma() * 1.03;
+        deadband.note_specpilot_multi(2, 0.10, 70.0);
+        const double pp_win_104 = 2.0 / (1.04 * deadband.sp_rate_ewma(2));
         for (int w = 0; w < 20; ++w) {
-            CHECK(!deadband.evaluate(2, w_est), "M19a(b) 6%% deadband holds at window %d", w + 1);
+            deadband.note_pingpong_window(2, pp_win_104);
+            CHECK(!deadband.evaluate(2, 70.0), "M19a(b) 8%% deadband holds at window %d", w + 1);
         }
         CHECK(deadband.flips() == 0, "M19a(b) deadband flips==0");
 
-        // Token-only max_c=6 allows C=5..6 control while C=7 returns true.
+        // 8. Token-only max_c=6 allows C=5..6 control while C=7 returns true.
         hydragen::SpecPilotCrossoverController tok;
         tok.configure(true, 6, false, 7);
         CHECK(!tok.should_use_pingpong(5), "M19a(b) token-only C=5 controllable");
@@ -16355,9 +16405,13 @@ static void test_m19a_runtime_autotuners() {
               (long long) up.verify_windows());
         CHECK(up.recalibrations() == 2, "M19a(c) up recalibrations==2 (got %lld)",
               (long long) up.recalibrations());
-        CHECK(up.current_conf() > 0.25f && up.current_conf() <= 0.60f,
-              "M19a(c) up current_conf moves upward in (0.25, 0.60] (got %.4f)",
+        CHECK(up.current_conf() > 0.25f && up.current_conf() <= 0.45f,
+              "M19a(c) up current_conf moves upward in (0.25, 0.45] (got %.4f)",
               (double) up.current_conf());
+        const float extreme_c = up.recalibrate_now(20.0, 200.0);
+        CHECK(extreme_c <= 0.45f,
+              "M19a(c) extreme recalibrate_now(20,200) capped at 0.45 (got %.4f)",
+              (double) extreme_c);
 
         // Drive 48 verify windows: all bins (including bin 1) accept at ~90%, w1=20, w2=24 (p_req=0.20).
         hydragen::DraftConfAutotuner dn;
@@ -16484,6 +16538,13 @@ static void test_m19a_runtime_autotuners() {
         strata::kernels::cpu::ExpertPool pool(4, false, true);
         CHECK(pool.auto_task_min_rows() == 0, "M19a(f) default auto_task_min_rows==0");
         CHECK(pool.compute_phase_tasks_for_test(64) == 15, "M19a(f) default phase_tasks(64)==15");
+
+        pool.set_auto_task_min_rows(32);
+        CHECK(pool.auto_task_min_rows() == 32, "M19a(f) auto_task_min_rows==32");
+        CHECK(pool.compute_phase_tasks_for_test(64) == 2, "M19a(f) scaled32(64)==2");
+        CHECK(pool.compute_phase_tasks_for_test(128) == 4, "M19a(f) scaled32(128)==4");
+        CHECK(pool.compute_phase_tasks_for_test(256) == 8, "M19a(f) scaled32(256)==8");
+        CHECK(pool.compute_phase_tasks_for_test(1024) == 15, "M19a(f) scaled32(1024)==15 capped");
 
         pool.set_auto_task_min_rows(128);
         CHECK(pool.auto_task_min_rows() == 128, "M19a(f) auto_task_min_rows==128");

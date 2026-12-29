@@ -788,8 +788,14 @@ public:
     int max_c() const { return max_c_; }
     int effective_min_t() const { return cur_min_t_; }
     int64_t flips() const { return flips_; }
-    double sp_multi_acc_ewma() const { return sp_multi_acc_ewma_; }
-    double pp_ms_per_row_ewma() const { return pp_ms_per_row_ewma_; }
+    double sp_multi_acc_ewma() const { return sp_samples_[2] > 0 ? sp_acc_ewma_[2] : 1.20; }
+    double pp_ms_per_row_ewma() const {
+        return (pp_samples_[2] > 0 && pp_rate_ewma_[2] > 0.0) ? (1.0 / pp_rate_ewma_[2]) : 0.0;
+    }
+    double sp_rate_ewma(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? sp_rate_ewma_[c] : 0.0; }
+    double pp_rate_ewma(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? pp_rate_ewma_[c] : 0.0; }
+    double sp_acc_ewma(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? sp_acc_ewma_[c] : 0.0; }
+    int flips_at(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? flips_at_c_[c] : 0; }
     bool should_use_pingpong(int active_c) const;
     void note_solo_w1(double w1_ms);
     void note_specpilot_multi(int active_c, double accepted_per_stream, double w_multi_ms);
@@ -802,9 +808,13 @@ private:
     bool high_vram_ = false;
     int cur_min_t_ = 4;
     int64_t flips_ = 0;
-    double sp_multi_acc_ewma_ = 1.20;
-    double pp_ms_per_row_ewma_ = 0.0;
-    bool pp_seeded_ = false;
+    double w1_solo_ms_ = 0.0;
+    double sp_rate_ewma_[kMaxTrackedC + 1] = {};
+    double pp_rate_ewma_[kMaxTrackedC + 1] = {};
+    double sp_acc_ewma_[kMaxTrackedC + 1] = {};
+    int sp_samples_[kMaxTrackedC + 1] = {};
+    int pp_samples_[kMaxTrackedC + 1] = {};
+    int flips_at_c_[kMaxTrackedC + 1] = {};
     bool use_pp_for_c_[kMaxTrackedC + 1] = {};
     int dwell_windows_[kMaxTrackedC + 1] = {};
 };
