@@ -5119,7 +5119,11 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         emit_slot_err(E, r, "begin_window: %s", E.err.c_str()); return false;
     }
     WideBatchExecutor::Stats st;
-    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
+    bool ws_ran = false;
+    if (!E.hook.try_run_whole_step(E.ex.stream(), st.ms_window, ws_ran, E.err)) {
+        emit_slot_err(E, r, "run: %s", E.err.c_str()); return false;
+    }
+    if (!ws_ran && !E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
         emit_slot_err(E, r, "run: %s", E.err.c_str()); return false;
     }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) {
@@ -6116,7 +6120,11 @@ bool run_window(Engine& E) {
     if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) {
         emit_win_err("begin_window: %s", E.err.c_str()); return false;
     }
-    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
+    bool ws_ran = false;
+    if (!E.hook.try_run_whole_step(E.ex.stream(), st.ms_window, ws_ran, E.err)) {
+        emit_win_err("run: %s", E.err.c_str()); return false;
+    }
+    if (!ws_ran && !E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
         emit_win_err("run: %s", E.err.c_str()); return false;
     }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) {
@@ -7134,6 +7142,7 @@ int main(int argc, char** argv) {
         bc.shared_streams = &E.hook.streams_map();
         bc.window_max_t = 4;                 // lane cap: C4 -> 2+2 ... C8 -> 4+4, all inside kGraphMaxT
         bc.residency.enabled = false;        // hook A owns the epoch; hook B only mirrors its view
+        bc.allow_whole_step_graph = false;   // M15: ping-pong lane B allocates 0 B of whole-step buffers
         size_t pf0 = 0, pt0 = 0, pf1 = 0, pt1 = 0;
         cudaMemGetInfo(&pf0, &pt0);
         auto fail_pp = [&]() {
@@ -7743,6 +7752,24 @@ int main(int argc, char** argv) {
                      (long long) hstats.spec_graph_captures, (long long) hstats.spec_graph_replays,
                      (long long) hstats.spec_graph_repatches, (long long) hstats.spec_graph_repatch_failures,
                      (long long) hstats.spec_graph_eager_fallbacks, (long long) hstats.spec_graph_spin_wait_nodes);
+        if (E.hook.whole_step_graph_enabled() || hstats.ws_replays > 0 || hstats.ws_captures > 0) {
+            std::fprintf(stderr, "hydragen serve whole_step: enabled=%d keys=%lld captures=%lld replays=%lld "
+                                 "repatches=%lld repatch_failures=%lld fallbacks=%lld all_hit_layers=%lld "
+                                 "miss_layers=%lld\n",
+                         (int) E.hook.whole_step_graph_enabled(), (long long) E.hook.whole_step_active_keys(),
+                         (long long) hstats.ws_captures, (long long) hstats.ws_replays,
+                         (long long) hstats.ws_repatches, (long long) hstats.ws_repatch_failures,
+                         (long long) hstats.ws_fallbacks, (long long) hstats.ws_all_hit_layers,
+                         (long long) hstats.ws_miss_layers);
+        }
+        if (E.hook.m7a_fast_combine_enabled() || hstats.all_hit_combine_layers > 0 ||
+            hstats.fused_t1_combine_layers > 0) {
+            std::fprintf(stderr, "hydragen serve m7a: enabled=%d all_hit_combine_layers=%lld "
+                                 "fused_t1_combine_layers=%lld\n",
+                         (int) E.hook.m7a_fast_combine_enabled(),
+                         (long long) hstats.all_hit_combine_layers,
+                         (long long) hstats.fused_t1_combine_layers);
+        }
         // §342 M4-A: the speculative-verify census.  Every field here is zero unless a caller asked for taps or
         // put a WindowRow::speculative row in a window, and the serve path does neither - this line is the census
         // evidence for the gate's "zero tap/snap VRAM with SPEC OFF" clause.  `tap_bytes` is 0 until enable_taps

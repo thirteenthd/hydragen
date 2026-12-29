@@ -93,6 +93,14 @@ int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid,
 /// answer is the shipped 4,086 MiB verbatim: the §335-P2B-2 default, byte-identical (Phase B parity).
 int64_t v2_auto_pf_tier_keep_mib(int64_t tier_bytes, int64_t env_mib, bool env_set);
 
+/// v0.4.0 M15 (M7-A fast MoE combine): pure eligibility predicates shared by fetch() and the unit suite.
+/// `m7a_fused_hits_eligible` relaxes the fused_hits floor from n > 1 to n >= 1 (up to T=16) when
+/// `m7a_on` is true; `m7a_all_hit_combine_eligible` selects the direct hit_out_ combine when every
+/// routed row in the layer-window is already resident (pub_entries == n * K).
+bool m7a_fused_hits_eligible(bool m7a_on, bool dec_fast, bool hits_on, int64_t pub_entries,
+                             bool dec_batch_c, int n);
+bool m7a_all_hit_combine_eligible(bool m7a_on, bool fused_hits, int64_t pub_entries, int n, int K);
+
 /// §541 (M9-A ITEM 1, A-GI): the tolerated-probe law, in code.  CUDA records EVERY non-success return in the
 /// calling thread's last-error slot, and a successful call never clears it.  So a probe that deliberately
 /// tolerates a non-success answer - `cudaEventQuery`/`cudaStreamQuery` asked only "is it done yet", and
@@ -233,6 +241,9 @@ public:
         /// M12-A: optional logical-visit -> physical-layer schedule (null = LinearLayerSchedule(g.n_layers)).
         /// Caller owns the pointee for the hook's lifetime when non-null.
         const ILayerSchedule* schedule = nullptr;
+        /// v0.4.0 M15: allow D3 whole-step SM-wait conditional CUDA graph when residency auto-tiering resolves ON.
+        /// Ping-pong lane B sets this false so it allocates 0 B of whole-step buffers even on 24 GB+ GPUs.
+        bool allow_whole_step_graph = true;
     };
 
     CompositionHook() = default;
@@ -319,6 +330,16 @@ public:
     /// After the last layer: the final mix + native head for every row; logits land in per-stream device
     /// buffers (`logits_dev(stream_id)`).
     bool finish_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err);
+
+    /// v0.4.0 M15 (D3 solo 1-thread SM-wait whole-step conditional CUDA graph): attempt to run all n_visits_
+    /// of the current solo (C == 1, !pp) window (T <= 16) as one master conditional graph.  Inert (returns
+    /// true with ran_out=false) when disabled or when the window is ineligible.  Returns false only on a
+    /// real runtime/CUDA/pool failure (setting `err`).
+    bool try_run_whole_step(cudaStream_t s, double& ms_out, bool& ran_out, std::string& err);
+    bool m7a_fast_combine_enabled() const { return m7a_fast_combine_; }
+    bool whole_step_graph_enabled() const { return whole_step_graph_; }
+    bool ws_sm_wait_enabled() const { return ws_sm_wait_; }
+    int64_t whole_step_active_keys() const;
     const float* logits_dev(int64_t stream_id) const;
     /// The window's own row logits: head_logits_ holds one row per window row, in row
     /// order.  logits_dev is the per-stream copy, where the stream's LAST row wins, so a
@@ -806,6 +827,18 @@ public:
         int64_t spec_commit_graph_replays = 0;
         int64_t spec_commit_graph_nodes = 0;
         int64_t spec_commit_graph_spin_wait_nodes = 0;
+        /// v0.4.0 M15 (M7-A fast MoE combine): census counters (all 0 when HG_M7A_FAST_COMBINE resolves OFF).
+        int64_t all_hit_combine_layers = 0;
+        int64_t fused_t1_combine_layers = 0;
+        /// v0.4.0 M15 (D3 solo 1-thread SM-wait whole-step conditional graph): all 0 when disabled.
+        int64_t ws_captures = 0;
+        int64_t ws_replays = 0;
+        int64_t ws_repatches = 0;
+        int64_t ws_repatch_failures = 0;
+        int64_t ws_fallbacks = 0;
+        int64_t ws_all_hit_layers = 0;
+        int64_t ws_miss_layers = 0;
+        int64_t ws_active_keys_at_close = 0;
     };
     const Stats& stats() const { return st_; }
 
@@ -1470,7 +1503,9 @@ private:
 
     /// The block front: layer start through the three D2H publish copies.  Nothing here reads a per-window host
     /// scalar that is not already in a device buffer, which is what makes it capturable.
-    void execute_pre_body(int layer, cudaStream_t s);
+    /// `ids_dst`: when non-null, overrides h_ids_ as the D2H destination of ids_dev_ (used by M15 D3 whole-step
+    /// graph capture so each logical visit writes its own per-visit ids slice).
+    void execute_pre_body(int layer, cudaStream_t s, int32_t* ids_dst = nullptr);
     /// The eager half: the publish event, then the shared expert on its own stream (fork/join unchanged).
     void post_publish(int layer, cudaStream_t s);
     /// Recompute this window's graph posture at the window's front: eligibility, signature, shape.  Cheap
@@ -1499,6 +1534,57 @@ private:
     bool patch_spec_graph_layer(SpecGraphKey& k, GraphLayer& gl, int layer, int t);
     bool launch_spec_graph_layer(int ki, int layer, cudaStream_t s);
     void destroy_spec_graphs();            ///< close() only, before the streams and buffers it names
+
+    // ---- v0.4.0 M15: M7-A fast combine + D3 solo 1-thread SM-wait whole-step conditional graph -----------
+    // Zero worker threads, zero mutexes/CVs, zero driver batch-memop nodes.  Each logical visit executes:
+    //   Segment A (execute_pre_body -> fork shared expert on sh_stream_ -> dev_hit_plan_and_signal ->
+    //              quantize_q8_1_rows -> native_expert_grouped -> join sh_stream_)
+    //   -> cudaGraphCondTypeIf(size=2):
+    //        THEN (has misses): ws_wait_and_reset_cuda -> copy_rows_from_mapped -> combine
+    //        ELSE (all hits):   direct native_moe_combine_multi(hit_out_) (zero wait nodes)
+    //   -> Segment B (optional MoE LoRA add_inplace -> optional df2_tap_gr -> last-visit residual + done fence).
+    static constexpr int kWsGraphMaxT = 16;
+    static constexpr int kWsGraphMaxKeys = 8;
+    struct WsGraphKey {
+        bool valid = false;
+        bool bad = false;
+        bool spec = false;
+        int t = 0;
+        int c = 0;
+        int shape = 0;
+        std::vector<int8_t> group;
+        std::vector<int8_t> spec_flags;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        std::vector<std::vector<GraphNode>> layer_nodes;   ///< [visit] -> dynamic kernel nodes in master
+        uint64_t last_sig = 0;
+    };
+    bool m7a_fast_combine_ = false;
+    bool whole_step_graph_ = false;
+    bool ws_sm_wait_ = false;
+    bool ws_logged_ = false;
+    std::vector<WsGraphKey> ws_keys_;
+    uint64_t* slot_off_dev_ = nullptr;                     ///< device copy of xc.slot_offset(0..full_slots-1)
+    uint32_t* h_ws_doorbell_ = nullptr;                    ///< mapped pinned [n_visits_ + 1] (index V = done)
+    uint32_t* d_ws_doorbell_ = nullptr;                    ///< device alias of h_ws_doorbell_
+    uint32_t* h_ws_reply_ = nullptr;                       ///< mapped pinned [n_visits_ + 1]
+    uint32_t* d_ws_reply_ = nullptr;                       ///< device alias of h_ws_reply_
+    int32_t* h_ws_ids_ = nullptr;                          ///< pinned [n_visits_ * MT_ * K]
+    float* y_miss_dev_ = nullptr;                          ///< device alias of h_ymiss_
+    cudaEvent_t ev_ws_a_ = nullptr, ev_ws_b_ = nullptr;
+    strata::core::ExpertDispatch ws_disp_{};
+    bool ws_failed_ = false;
+    std::string ws_err_;
+    int64_t ws_miss_layers_step_ = 0;
+    double ws_ms_pool_step_ = 0.0;
+    void destroy_ws_graphs();
+    void invalidate_ws_sigs();
+    int ws_shape(int t) const;
+    uint64_t ws_sig(int t, int c, const std::vector<int64_t>& group_streams) const;
+    int ws_find_or_new_key(int t, int c, int shape, const std::vector<int>& row_group);
+    bool ws_dyn_for_layer(int layer, int c, const std::vector<int64_t>& group_streams, std::vector<void*>& dyn) const;
+    bool ws_capture_key(int ki, const std::vector<int64_t>& group_streams, cudaStream_t s);
+    bool ws_patch_key(WsGraphKey& k, const std::vector<int64_t>& group_streams);
     // §336-C2 (2), amended: one chunk of the prompt pass.  With `snap_at` in (0, n) the dc5b2a0e body runs ONCE
     // over all n rows and splits only its three row-sequential ops at the boundary, lifting each layer's durable
     // slice into `snap_host` as it goes.  `bulk_prefill` is the thin wrapper that validates and forwards.
