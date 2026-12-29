@@ -5654,10 +5654,26 @@ bool CompositionHook::commit_residency_async() {
 bool CompositionHook::drain_residency_async(std::string& err) {
     // §367: a borrowing hook has no batch of its own to drain, and draining the owner's here would publish the
     // owner's pending pairs into this hook's private res_.  The owner drains; the borrower refreshes.
-    if (!open_ || !res_owner_ || !res_svc_p_->async_pending()) return true;
-    if (!res_svc_p_->drain_async(model_->experts(), res_, err)) return false;
+    if (!open_ || !res_owner_ || !res_svc_p_ || !model_ || res_.empty()) return true;
+    if (!res_svc_p_->async_pending()) return true;
+    const bool ok = res_svc_p_->drain_async(model_->experts(), res_, err);
     res_dirty_ = true;
-    return true;
+    st_.res_epochs = res_svc_p_->stats().epochs;
+    st_.res_swaps = res_svc_p_->stats().swaps;
+    st_.res_copy_bytes = res_svc_p_->stats().copy_bytes;
+    return ok;
+}
+
+void CompositionHook::set_active_concurrency(int c_active) {
+    if (res_owner_ && res_svc_p_) res_svc_p_->set_active_concurrency(c_active);
+}
+
+bool CompositionHook::export_expert_usage(std::vector<float>& scores_out, uint64_t* total_windows_out) const {
+    return (open_ && res_svc_p_) ? res_svc_p_->export_usage_scores(scores_out, total_windows_out) : false;
+}
+
+void CompositionHook::seed_expert_usage(const std::vector<float>& scores, uint64_t prior_windows) {
+    if (open_ && res_owner_ && res_svc_p_) res_svc_p_->seed_usage_scores(scores, prior_windows);
 }
 
 void CompositionHook::residency_break(int64_t min_swaps) {
