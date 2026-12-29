@@ -14423,11 +14423,11 @@ static void test_m16_chain_corpus_specpilot() {
         double mp[4][7] = {};
         for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) mp[i][m] = 0.85;
         const int av[4] = {8, 8, 8, 8};
-        const int cap[4] = {4, 4, 4, 4};
-        const SpecPilotPlan pm_base = sched.plan_multi(2, mp, av, cap);
+        const int mcap[4] = {4, 4, 4, 4};
+        const SpecPilotPlan pm_base = sched.plan_multi(2, mp, av, mcap);
         const double ms_multi[4] = {4.0, 4.0, 1.0, 1.0};
         sched.set_miss_scale(ms_multi);
-        const SpecPilotPlan pm_hi = sched.plan_multi(2, mp, av, cap);
+        const SpecPilotPlan pm_hi = sched.plan_multi(2, mp, av, mcap);
         CHECK(pm_hi.T < pm_base.T,
               "M16(d) set_miss_scale({4,4,1,1}) did not reduce plan_multi T (%d -> %d)",
               pm_base.T, pm_hi.T);
