@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§442 → §418`)
 
-[Jump to latest (#296)](page-01.md#entry-296) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
 
 ---
@@ -356,5 +356,5 @@ RE-BANK (coordination-verified at origin): tip dc748205 (parent 694ecc7c) touche
 
 ---
 
-[Jump to latest (#296)](page-01.md#entry-296) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

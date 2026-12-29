@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§518 → §494`)
 
-[Jump to latest (#296)](page-01.md#entry-296) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
 
 ---
@@ -315,5 +315,5 @@ RETIRE g365_run.sh chain; board = ONE fresh worker, ONE foreground single-proces
 
 ---
 
-[Jump to latest (#296)](page-01.md#entry-296) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

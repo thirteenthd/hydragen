@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§392 → §368`)
 
-[Jump to latest (#296)](page-01.md#entry-296) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
 
 ---
@@ -397,5 +397,5 @@ COORDINATION NOTE: my Round-2 slug ruling (a) (frozen g352-* slugs) is what crea
 
 ---
 
-[Jump to latest (#296)](page-01.md#entry-296) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
