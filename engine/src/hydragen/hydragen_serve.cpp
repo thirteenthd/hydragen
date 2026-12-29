@@ -733,6 +733,7 @@ struct Slot {
     // and feeds its committed rows through context_from_dev for sp_cool more windows (8) before the ring
     // re-probes a full draft_launch.
     int sp_cool = 0;
+    int sp_zero_streak = 0;
     // §v0.3.3 Stage A 3b: the S2-MoE lossless miss gate's per-slot state (the sp_cool pattern: plain
     // ints, 0 B VRAM, 0 extra GPU sync - it modulates draft length only).  sp_miss_cool counts the
     // windows during which this stream's EXTENSION is suppressed (no fresh draft_launch; the anchor row
@@ -4949,19 +4950,36 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_to
 // draft round is legal only while a single conversation owns the card: a pure single-slot decode window.
 // Anything else - two streams in flight, a stream inside its prompt - runs the standard k=1 window, and the
 // first such window after a drafted run invalidates the ring epoch once, so the next C1 turn starts clean.
+int sp_claim_ring(Engine& E, Slot& r) {
+    int64_t evicted = -1;
+    bool fresh = false;
+    const int ring = E.sp_rings.assign(r.id, E.sp_ring_round, &evicted, &fresh);
+    if (evicted >= 0 && evicted < (int64_t) E.slots.size()) {
+        Slot& er = E.slots[(size_t) evicted];
+        er.df_started = false;
+        er.df_src_row = -1;
+        er.df_src_n = 0;
+        er.df_src_pos = -1;
+    }
+    if (fresh && E.drafter && E.drafter->taps().max_rings > 0) {
+        r.df_started = false;
+    }
+    return ring;
+}
+
 void df_begin(Engine& E, Slot& r, int ring = 0) {
     if (r.df_started || !E.drafter) return;
     r.df_started = true;
     // §345 M4-3B / M11-A1: the ring argument names the pool slot this conversation owns (0 in solo mode;
     // in multi mode, since §v0.3.3 Stage A 3a-c, the E.sp_rings mapper's LRU ring - never the slot id).
     if (E.drafter->begin_turn(r.id, r.toks.data(), r.prompt_tokens, ring)) {
-        if (E.specpilot && ring != 0) ++E.sp_ring_adopts;
+        if (E.specpilot && E.sp_multi) ++E.sp_ring_adopts;
     }
     // v0.3.5 Lane 2 (V2-5): begin_turn adopted the shared prefix or re-seeded the ring, and either way it reset
     // the drafter's copy of the stream's rotary shift (mtp_adapter.cpp:1734/:1758).  The hook is the authority.
     sync_drafter_mrope(E, r);
     r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
-    if (E.specpilot && ring != 0) E.drafter->set_ring_owner(ring, r.id);
+    if (E.specpilot) E.drafter->set_ring_owner(ring, r.id);
 }
 
 // Draft one round for the solo decoding slot via IDrafterAdapter + ISpecScheduler.
@@ -4993,6 +5011,18 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     for (int j = 0; j < 8; ++j) { d[j] = -1; p[j] = 0.0f; }
     int64_t got = 0;
     const double t0 = now_ms();
+    if (!E.df_inflight && E.specpilot && r.sp_cool > 0) {
+        --r.sp_cool;
+        ++E.sp_skips;
+        if (!token_only && r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos >= 0 &&
+            r.df_src_pos + r.df_src_n == pos0 && r.df_src_pos + r.df_src_n <= (int64_t) r.toks.size()) {
+            if (!E.drafter->on_window_context(r.id, (const void*) E.hook.tap_row((size_t) r.df_src_row),
+                                              r.toks.data() + r.df_src_pos, r.df_src_n, r.df_src_pos, derr, 0))
+                std::fprintf(stderr, "v2 draft: solo cooldown feed failed: %s\n", derr.c_str());
+            r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
+        }
+        return 0;
+    }
     if (E.df_inflight) {
         E.df_inflight = false;
         E.df_inflight_slot = -1;
@@ -5041,9 +5071,27 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         row_cap = std::min(row_cap, (int) std::min<int64_t>(8, E.o.max_context - pos0 - 8));
     }
     row_cap = std::max(row_cap, 1);
+    if (E.specpilot && E.sp_sched) {
+        double solo_scale[4] = {1.0, 1.0, 1.0, 1.0};
+        if (E.sp_miss_gate) {
+            const double m = E.drafter->stream_miss_ewma(r.id);
+            solo_scale[0] = hydragen::specpilot_miss_scale(m);
+            if (m > hydragen::kSpecPilotMissThreshold) {
+                row_cap = std::min(row_cap, 3);
+                ++E.sp_miss_gate_windows;
+            }
+        }
+        E.sp_sched->set_miss_scale(solo_scale);
+    }
     const int kd = E.spec_sched->plan_solo(p, nd, row_cap);
     E.spec_sched->note_draft_ms(false, now_ms() - t0);
-    if (kd < 1) return 0;
+    if (kd < 1) {
+        E.drafter->on_commit_rollback(r.id, 0, 0, nullptr, 0, 0, 0);
+        if (E.specpilot && row_cap >= 2) {
+            if (++r.sp_zero_streak >= 2) r.sp_cool = 4;
+        }
+        return 0;
+    }
     for (int j = 0; j < kd; ++j) out[j] = d[j];
     return kd;
 }
@@ -5183,10 +5231,19 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     // (on_commit_rollback is pure CPU bookkeeping with zero GPU sync.)
     if (E.drafter)
         E.drafter->on_commit_rollback(r.id, kd, n_keep - 1, emitted.data(), (int64_t) emitted.size(), pos0 + 1, 0);
+    if (E.specpilot) {
+        if (n_keep <= 1) {
+            if (++r.sp_zero_streak >= 2) r.sp_cool = 4;
+        } else {
+            r.sp_zero_streak = 0;
+            r.sp_cool = 0;
+        }
+    }
     const bool df_ends = r.stop_req ||
         (!r.ignore_eos && std::find(E.eos_ids.begin(), E.eos_ids.end(), emitted.back()) != E.eos_ids.end()) ||
         r.produced + (int64_t) emitted.size() >= r.max_new;
     if (E.draft_on && E.drafter && E.drafter->taps().supports_async_overlap && !df_ends &&
+        (!E.specpilot || r.sp_cool <= 0) &&
         r.produced + (int64_t) emitted.size() + 1 < r.max_new &&
         pos0 + n_keep + 8 < E.o.max_context) {
         std::string derr;
@@ -5344,7 +5401,7 @@ int run_spec_window_multi(Engine& E) {
         // §v0.3.3 Stage A 3a-c: the dynamic ring - the mapper hands this stream the pool ring it holds
         // (or the least-recently-used one), never its slot id.  Idempotent within the round: the Fix B
         // kick below re-asks the same mapper and rides the same ring.
-        const int ring = E.sp_rings.assign(r.id, E.sp_ring_round);
+        const int ring = sp_claim_ring(E, r);
         if (!r.df_started) df_begin(E, r, ring);
         if (r.df_taps_ready) {
             // v0.3.5 Lane 2 (V2-5): same law as in df_draft's prompt-tap feed.
@@ -5368,10 +5425,12 @@ int run_spec_window_multi(Engine& E) {
         } else if (r.sp_cool > 0) {
             --r.sp_cool;
             ++E.sp_skips;
-            if (!token_only && r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos + r.df_src_n == r.pos) {
+            if (!token_only && r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos >= 0 &&
+                r.df_src_pos + r.df_src_n == r.pos && r.df_src_pos + r.df_src_n <= (int64_t) r.toks.size()) {
                 if (!E.drafter->on_window_context(r.id, (const void*) E.hook.tap_row((size_t) r.df_src_row),
-                                                  nullptr, 1, r.df_src_pos, derr, ring))
+                                                  r.toks.data() + r.df_src_pos, r.df_src_n, r.df_src_pos, derr, ring))
                     std::fprintf(stderr, "v2 draft: cooldown feed failed: %s\n", derr.c_str());
+                r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
             }
         } else if (E.sp_miss_gate && r.sp_miss_cool > 0) {
             // §v0.3.3 Stage A 3b: the miss cooldown - this stream's EXTENSION is suppressed for the
@@ -5381,10 +5440,12 @@ int run_spec_window_multi(Engine& E) {
             // it is the older, confidence-ruled mechanism and both suppress the same launch.
             --r.sp_miss_cool;
             ++E.sp_miss_skips;
-            if (!token_only && r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos + r.df_src_n == r.pos) {
+            if (!token_only && r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos >= 0 &&
+                r.df_src_pos + r.df_src_n == r.pos && r.df_src_pos + r.df_src_n <= (int64_t) r.toks.size()) {
                 if (!E.drafter->on_window_context(r.id, (const void*) E.hook.tap_row((size_t) r.df_src_row),
-                                                  nullptr, 1, r.df_src_pos, derr, ring))
+                                                  r.toks.data() + r.df_src_pos, r.df_src_n, r.df_src_pos, derr, ring))
                     std::fprintf(stderr, "v2 draft: miss-cooldown feed failed: %s\n", derr.c_str());
+                r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
             }
         } else if ((token_only || (r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos + r.df_src_n == r.pos)) &&
                    r.pos + 8 < E.o.max_context) {
@@ -5457,10 +5518,18 @@ int run_spec_window_multi(Engine& E) {
             }
         }
         if (gated) ++E.sp_miss_gate_windows;
-        if (E.sp_sched) E.sp_sched->set_miss_scale(dW_scale);
     }
+    if (E.sp_sched) E.sp_sched->set_miss_scale(dW_scale);
     const hydragen::SpecPilotPlan pl = E.spec_sched->plan_multi(C, prob, avail_rows, cap_rows);
-    if (pl.T <= C) return 0;   // every stream disabled (k_i=1): the standard path runs this window
+    if (pl.T <= C) {
+        for (int i = 0; i < C; ++i) {
+            if (avail[i] > 0) {
+                const int r_ring = E.sp_rings.ring_of(act[i]->id);
+                E.drafter->on_commit_rollback(act[i]->id, 0, 0, nullptr, 0, 0, r_ring >= 0 ? r_ring : 0);
+            }
+        }
+        return 0;   // every stream disabled (k_i=1): the standard path runs this window
+    }
     int dk[4];                                                 // drafts per stream = rows - 1
     for (int i = 0; i < C; ++i) dk[i] = pl.k[i] - 1;
     // conc_max recording, exactly as the standard path does, so wave bucketing sees these windows.
@@ -5597,8 +5666,9 @@ int run_spec_window_multi(Engine& E) {
         }
         const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), emitted.back()) != E.eos_ids.end();
         // M11-C: reconcile drafter transcript/commit state BEFORE Fix B overlap draft_launch (pure CPU, 0 sync).
+        const int ring = sp_claim_ring(E, r);
         E.drafter->on_commit_rollback(r.id, k, k >= 1 ? (n_keep - 1) : 0, emitted.data(),
-                                      (int64_t) emitted.size(), pos0 + 1, r.id);
+                                      (int64_t) emitted.size(), pos0 + 1, ring);
         // Overlap the NEXT round for the last continuing stream only (one mapped output buffer): kick it
         // on cs_ before the commit/flush below, exactly as the solo Fix B kick does.  Its taps (this
         // window's rows base..base+n_keep-1) are device-synced above.  §v0.3.3 Stage A 3b: a stream in
@@ -5615,10 +5685,8 @@ int run_spec_window_multi(Engine& E) {
             kin.pos0 = pos0;
             kin.anchor_token = emitted.back();
             kin.max_draft = nd_max;
-            // §v0.3.3 Stage A 3a-c: the same mapper call as this stream's assign in the loop above -
-            // idempotent for a stream that still holds its ring, so the kick rides the ring the round
-            // drafted on (never the slot id).
-            kin.ring = E.sp_rings.assign(r.id, E.sp_ring_round);
+            // v0.3.3 Stage A 3a-c: reuse the ring resolved above (never the slot id).
+            kin.ring = ring;
             kin.device_stream = (void*) E.ex.stream();
             if (E.drafter->draft_launch(r.id, kin, derr)) {
                 ++E.df_launches; ++E.sp_launches;
@@ -5870,7 +5938,7 @@ bool run_window(Engine& E) {
                 ++E.sp_ring_resets;
                 E.sp_rings.reset();   // 3a-c: re-arm every turn - the mapper's holds age out with the flip
                 for (auto& r : E.slots) {
-                    r.df_started = false; r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1; r.sp_cool = 0;
+                    r.df_started = false; r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1; r.sp_cool = 0; r.sp_zero_streak = 0;
                     r.sp_miss_cool = 0;   // §v0.3.3 Stage A 3b: the flip re-arms every draft state
                 }
             }
@@ -6194,7 +6262,7 @@ bool run_window(Engine& E) {
                 // stream, so it rides ring 0 and never enters the mapper.
                 const bool feed = E.sp_multi || sp_one_slot;
                 if (feed) {
-                    const int ring = E.sp_multi ? E.sp_rings.assign(fr.id, E.sp_ring_round) : 0;
+                    const int ring = E.sp_multi ? sp_claim_ring(E, fr) : 0;
                     if (!fr.df_started) df_begin(E, fr, ring);
                     std::vector<int32_t> ftok;
                     ftok.reserve(fj - fi);
@@ -6401,6 +6469,7 @@ bool run_window(Engine& E) {
             if (r.stop_req) { end_slot(E, r, "cancel"); continue; }
             r.toks.push_back(best);
             if (!r.cache_toks.empty()) r.cache_toks.push_back(best);   // v0.3.5 Lane 2 (V2-6): key view length sync
+            if (E.draft_on && E.drafter) E.drafter->on_verified_tokens(r.id, &best, 1, fed + 1);
             // §343 M4-2: this row's tap (row wi of the window just run) is the block input for the next
             // draft, and it is the single committed row since the last draft.  A chunked prompt block
             // overwrites this per emitting row, so it ends on the block's last row - the cell the draft
@@ -6631,6 +6700,7 @@ int main(int argc, char** argv) {
         dcfg.device = 0;
         dcfg.total_vram_mib = (int64_t) (dt0 >> 20);
         dcfg.max_draft = std::min(7, std::max(0, o.spec - 1));
+        dcfg.draft_conf = o.draft_conf;
         dcfg.multi_mode_support = hg_specpilot_on();
         dcfg.native_embed = (void*) &E.mc.embed();
         dcfg.native_head = (const void*) &E.mc.head();
@@ -6658,7 +6728,7 @@ int main(int argc, char** argv) {
         // token-only drafter with unbounded per-stream transcripts still gets the 4-ring default - its
         // ring argument is ignored).  Inert with SpecPilot off: the shipped ring = slot id paths never
         // consult the mapper.
-        E.sp_rings.configure(E.drafter->taps().max_rings > 0 ? (int) E.drafter->taps().max_rings : 4);
+        E.sp_rings.configure(E.drafter->taps().max_rings > 0 ? (int) E.drafter->taps().max_rings : (int) E.slots.size());
         if (E.specpilot) {
             auto sp = std::make_unique<hydragen::SpecPilotScheduler>(E.sp_max_t, o.draft_conf);
             E.sp_sched = sp.get();
@@ -7800,12 +7870,17 @@ int main(int argc, char** argv) {
                      E.df_launches ? E.df_ms / (double) E.df_launches : 0.0);
         std::fprintf(stderr, "hydragen serve draft2: turn_adopts %lld turn_resets %lld ring_invalidations %lld "
                              "ctx_rows %lld graphs %lld wait_nodes %lld multi_slot_spec_windows %lld "
-                             "hybrid_ngram_rounds %lld hybrid_neural_rounds %lld\n",
+                             "hybrid_ngram_rounds %lld hybrid_neural_rounds %lld "
+                             "hybrid_chain_rounds %lld hybrid_chain_proposed %lld hybrid_chain_accepted %lld "
+                             "ngram_corpus_hits %lld ngram_corpus_tokens %lld\n",
                      (long long) dcen.ring_adopts, (long long) dcen.turn_resets,
                      (long long) dcen.ring_invalidations, (long long) dcen.ctx_rows,
                      (long long) dcen.graph_nodes, (long long) dcen.graph_wait_nodes,
                      (long long) E.df_multi_windows,
-                     (long long) dcen.hybrid_ngram_rounds, (long long) dcen.hybrid_neural_rounds);
+                     (long long) dcen.hybrid_ngram_rounds, (long long) dcen.hybrid_neural_rounds,
+                     (long long) dcen.hybrid_chain_rounds, (long long) dcen.hybrid_chain_proposed,
+                     (long long) dcen.hybrid_chain_accepted,
+                     (long long) dcen.ngram_corpus_hits, (long long) dcen.ngram_corpus_tokens);
         {
             static constexpr double kDefSolo[9]  = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
             static constexpr double kDefMulti[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
