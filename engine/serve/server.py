@@ -1863,6 +1863,13 @@ class StrataEngine:
                 else ("Drafting: DFlash2" if _dm == "dflash2"
                       else ("Drafting: Hybrid" if _dm == "hybrid" else f"Drafting: {_dm}"))
             )
+        # M19-L: normalize dual-coda loop adapter INFO fields only when active so inactive surfaces stay identical.
+        if self.info.get("loop_adapter") in (1, "1", True, "true"):
+            self.info["loop_adapter"] = True
+            self.info["loop_passes"] = int(self.info.get("loop_passes") or 2)
+            if self.info.get("loop_coda") is not None:
+                self.info["loop_coda"] = str(self.info["loop_coda"])
+            self.info["loop_direct_t1"] = self.info.get("loop_direct_t1") in (1, "1", True, "true")
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
@@ -2275,6 +2282,12 @@ class StrataEngine:
         lora = sampling.get("lora")
         if isinstance(lora, str) and lora and not any(c.isspace() for c in lora):
             keys += f" lora={lora}"
+        # M19-L: per-request loop_passes override (or effort=off auto-T=1). Absent sends NOTHING.
+        loop_p = sampling.get("_resolved_loop_passes")
+        if loop_p is None:
+            loop_p = sampling.get("loop_passes")
+        if isinstance(loop_p, int) and not isinstance(loop_p, bool) and loop_p >= 1:
+            keys += f" loop_passes={loop_p}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -2856,10 +2869,12 @@ class StrataEngine:
                 rq._strata_preslot = slot
                 rq._strata_co = True
                 total += len(prompt)
-                picked.append((slot, prompt, getattr(rq, "_strata_lora", None)))
-        for slot, prompt, lora_name in picked:
+                picked.append((slot, prompt, getattr(rq, "_strata_lora", None),
+                               getattr(rq, "_strata_loop_passes", None)))
+        for slot, prompt, lora_name, loop_p in picked:
             lkey = f" lora={lora_name}" if lora_name else ""
-            self._send(f"BCO {slot}{lkey} {','.join(str(int(t)) for t in prompt)}")
+            pkey = f" loop_passes={loop_p}" if isinstance(loop_p, int) and not isinstance(loop_p, bool) and loop_p >= 1 else ""
+            self._send(f"BCO {slot}{lkey}{pkey} {','.join(str(int(t)) for t in prompt)}")
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2937,6 +2952,11 @@ class StrataEngine:
         lora_req = (sampling or {}).get("lora")
         if isinstance(lora_req, str) and lora_req and not any(c.isspace() for c in lora_req):
             cancel._strata_lora = lora_req
+        lp_req = (sampling or {}).get("_resolved_loop_passes")
+        if lp_req is None:
+            lp_req = (sampling or {}).get("loop_passes")
+        if isinstance(lp_req, int) and not isinstance(lp_req, bool) and lp_req >= 1:
+            cancel._strata_loop_passes = lp_req
         ok = yield from self._take_control(cancel, len(prompt), new=True,
                                            prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
         if not ok:
@@ -9065,15 +9085,23 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "images": svc.vision is not None, "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": svc.service_name,
-                                 # M6 (§436) 1: the v0.1.0 version cut - the engine's own INFO engine= figure,
-                                 # the manifest version as fallback (older engines report no INFO version).
-                                 "engine": str((getattr(svc.engine, "info", None) or {}).get("engine")
-                                               or (getattr(svc.engine, "info", None) or {}).get("version")
-                                               or "")})
+                _eng_info = getattr(svc.engine, "info", None) or {}
+                _health = {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                           "images": svc.vision is not None, "api_key": bool(svc.api_key),
+                           "image_generation": svc.images is not None,
+                           "loaded": svc.loaded(), "service": svc.service_name,
+                           # M6 (sec. 436) 1: the v0.1.0 version cut - the engine's own INFO engine= figure,
+                           # the manifest version as fallback (older engines report no INFO version).
+                           "engine": str(_eng_info.get("engine")
+                                         or _eng_info.get("version")
+                                         or "")}
+                if _eng_info.get("loop_adapter") is True:
+                    _health["loop_adapter"] = True
+                    _health["loop_passes"] = int(_eng_info.get("loop_passes") or 2)
+                    if _eng_info.get("loop_coda") is not None:
+                        _health["loop_coda"] = str(_eng_info["loop_coda"])
+                    _health["loop_direct_t1"] = bool(_eng_info.get("loop_direct_t1"))
+                self._json(200, _health)
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -9629,9 +9657,16 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            _la, _lp_loaded, _ldt1 = _engine_loop_meta(svc.engine)
+            resolve_request_loop_passes(req, loop_adapter=_la, loaded_passes=_lp_loaded, loop_direct_t1=_ldt1)
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            _resolved_lp = resolve_request_loop_passes(
+                req, loop_adapter=_la, loaded_passes=_lp_loaded, loop_direct_t1=_ldt1, thinking_enabled=thinking
+            )
+            if _resolved_lp is not None:
+                req = {**req, "_resolved_loop_passes": _resolved_lp}
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -9825,6 +9860,11 @@ def make_handler(svc: Service):
                 check_request_sampling(req)                   # the request is also the sampling dict (see below)
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
+            _la, _lp_loaded, _ldt1 = _engine_loop_meta(svc.engine)
+            try:
+                resolve_request_loop_passes(req, loop_adapter=_la, loaded_passes=_lp_loaded, loop_direct_t1=_ldt1)
+            except ValueError as e:
+                raise ResponsesError(str(e), "loop_passes") from None
             svc.load()
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
@@ -9846,6 +9886,11 @@ def make_handler(svc: Service):
                     from None
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
+            _resolved_lp = resolve_request_loop_passes(
+                req, loop_adapter=_la, loaded_passes=_lp_loaded, loop_direct_t1=_ldt1, thinking_enabled=thinking
+            )
+            if _resolved_lp is not None:
+                req = {**req, "_resolved_loop_passes": _resolved_lp}
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
@@ -9875,12 +9920,19 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            _la, _lp_loaded, _ldt1 = _engine_loop_meta(svc.engine)
+            resolve_request_loop_passes(req, loop_adapter=_la, loaded_passes=_lp_loaded, loop_direct_t1=_ldt1)
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
+            _resolved_lp = resolve_request_loop_passes(
+                req, loop_adapter=_la, loaded_passes=_lp_loaded, loop_direct_t1=_ldt1, thinking_enabled=thinking
+            )
+            if _resolved_lp is not None:
+                req = {**req, "_resolved_loop_passes": _resolved_lp}
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
                                       deferred=deferred)
@@ -10622,6 +10674,63 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
         raise
     return sp.SplitEngine(engines["prefill"], engines["decode"], min_tokens=spec["min_prompt_tokens"], work_dir=work,
                           arena_file=arena)
+
+
+def _engine_loop_meta(engine) -> tuple[bool, int, bool]:
+    info = getattr(engine, "info", None) or {}
+    active = bool(info.get("loop_adapter"))
+    loaded = int(info.get("loop_passes") or 1) if active else 1
+    direct_t1 = bool(info.get("loop_direct_t1")) if active else False
+    return active, loaded, direct_t1
+
+
+def resolve_request_loop_passes(
+    req: dict | None,
+    *,
+    loop_adapter: bool,
+    loaded_passes: int,
+    loop_direct_t1: bool,
+    thinking_enabled: bool | None = None,
+) -> int | None:
+    """Resolve per-request ``loop_passes`` for a dual-coda loop adapter.
+
+    Explicit ``req["loop_passes"]`` always wins over ``effort=off`` auto-routing.
+    Raises ``ValueError`` (HTTP 400) for booleans, non-integers, or unsupported values.
+    """
+    data = req if isinstance(req, dict) else {}
+    raw = data.get("loop_passes")
+    if raw is not None:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError("loop_passes must be an integer")
+        allowed = {1, int(loaded_passes)} if loop_adapter else {1}
+        if raw not in allowed:
+            allowed_txt = ", ".join(str(x) for x in sorted(allowed))
+            raise ValueError(f"loop_passes must be one of {allowed_txt} (got {raw})")
+        return raw
+    if loop_adapter and loop_direct_t1:
+        ctk = data.get("chat_template_kwargs")
+        reasoning = data.get("reasoning")
+        thinking = data.get("thinking")
+        effort = str(data.get("reasoning_effort") or "").strip().lower()
+        r_effort = (
+            str(reasoning.get("effort") or "").strip().lower()
+            if isinstance(reasoning, dict) else ""
+        )
+        t_type = (
+            str(thinking.get("type") or "").strip().lower()
+            if isinstance(thinking, dict) else ""
+        )
+        disabled = (
+            thinking_enabled is False
+            or data.get("enable_thinking") is False
+            or (isinstance(ctk, dict) and ctk.get("enable_thinking") is False)
+            or effort in ("none", "off")
+            or r_effort in ("none", "off")
+            or t_type == "disabled"
+        )
+        if disabled:
+            return 1
+    return None
 
 
 def check_request_sampling(req) -> None:
