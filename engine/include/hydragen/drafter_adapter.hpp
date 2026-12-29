@@ -552,9 +552,10 @@ public:
         sp_avail[0] = lim + 1;
         sp_cap[0] = std::max(1, std::min(T_cap, row_cap));
         const double conf_floor = draft_conf_ > 0.0f ? (double) draft_conf_ : 0.0;
+        static constexpr double kSoloNoMissScale[4] = {1.0, 1.0, 1.0, 1.0};
         const SpecPilotPlan pl =
             specpilot_allocate(1, sp_p, sp_avail, sp_cap, W_solo_, T_cap, conf_floor, D_solo_,
-                               miss_scale_, specpilot_dw_floor(W_solo_[1]));
+                               kSoloNoMissScale, specpilot_dw_floor(W_solo_[1]));
         return std::max(0, pl.k[0] - 1);
     }
 

@@ -5071,18 +5071,6 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         row_cap = std::min(row_cap, (int) std::min<int64_t>(8, E.o.max_context - pos0 - 8));
     }
     row_cap = std::max(row_cap, 1);
-    if (E.specpilot && E.sp_sched) {
-        double solo_scale[4] = {1.0, 1.0, 1.0, 1.0};
-        if (E.sp_miss_gate) {
-            const double m = E.drafter->stream_miss_ewma(r.id);
-            solo_scale[0] = hydragen::specpilot_miss_scale(m);
-            if (m > hydragen::kSpecPilotMissThreshold) {
-                row_cap = std::min(row_cap, 3);
-                ++E.sp_miss_gate_windows;
-            }
-        }
-        E.sp_sched->set_miss_scale(solo_scale);
-    }
     const int kd = E.spec_sched->plan_solo(p, nd, row_cap);
     E.spec_sched->note_draft_ms(false, now_ms() - t0);
     if (kd < 1) {

@@ -14418,6 +14418,24 @@ static void test_m16_chain_corpus_specpilot() {
         const float lo_p[5] = {0.10f, 0.08f, 0.05f, 0.04f, 0.03f};
         const int kd_lo = sched.plan_solo(lo_p, 5, 8);
         CHECK(kd_lo == 0, "M16(d) low-conf plan_solo kd=%d (want 0)", kd_lo);
+
+        // Solo C=1 plan_solo must stay immune to miss_scale_, while plan_multi (C>=2) responds to it.
+        double mp[4][7] = {};
+        for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) mp[i][m] = 0.85;
+        const int av[4] = {8, 8, 8, 8};
+        const int cap[4] = {4, 4, 4, 4};
+        const SpecPilotPlan pm_base = sched.plan_multi(2, mp, av, cap);
+        const double ms_multi[4] = {4.0, 4.0, 1.0, 1.0};
+        sched.set_miss_scale(ms_multi);
+        const SpecPilotPlan pm_hi = sched.plan_multi(2, mp, av, cap);
+        CHECK(pm_hi.T < pm_base.T,
+              "M16(d) set_miss_scale({4,4,1,1}) did not reduce plan_multi T (%d -> %d)",
+              pm_base.T, pm_hi.T);
+        const double ms_all[4] = {4.0, 4.0, 4.0, 4.0};
+        sched.set_miss_scale(ms_all);
+        const int kd_hi_after = sched.plan_solo(hi_p, 5, 8);
+        CHECK(kd_hi_after == kd_hi,
+              "M16(d) plan_solo leaked miss_scale_: before=%d after=%d", kd_hi, kd_hi_after);
     }
 
     if (g_failures == f0) OK("M16: tail chaining, 0 B corpus ring, dynamic 4-ring mapper, and SpecPilot cliff fix verified");
