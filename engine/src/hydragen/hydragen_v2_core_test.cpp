@@ -30,6 +30,7 @@
 #include "hydragen/dev_hit_plan.hpp"    // v0.4.0 M15: 1-warp device hit-plan + D3 SM-wait kernels
 #include "hydragen/tap_recorder.hpp"    // v0.4.0 M18-A: async HGTD v1 INT8 tap flight recorder
 #include "hydragen/drafter_trainer.hpp" // v0.4.0 M18-B: DF2P row quantizers, pack merger & micro-trainer
+#include "hydragen/strata_loop_adapter.hpp" // v0.4.1 M19-L: native dual-coda loop adapter contract
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -16574,6 +16575,584 @@ static void test_m19a_runtime_autotuners() {
     if (g_failures == f0) OK("M19a: all 6 zero-recapture runtime auto-tuners and env truth tables verified");
 }
 
+static void test_v041_strata_loop_adapter(int& fail) {
+    std::printf("[v041 strata_loop_adapter]\n");
+    const int f0 = fail;
+
+    constexpr int64_t kNLayers = 8;
+    constexpr int64_t kNEmbd = 16;
+    constexpr int64_t kHc = 2;
+    constexpr int64_t kHcDim = kHc * kNEmbd;  // 32
+    constexpr int kCoreStart = 2;
+    constexpr int kCoreEnd = 5;
+    constexpr int kCodaStart = 5;
+    constexpr int kCodaEnd = 8;
+    constexpr int kRLora = 8;
+    constexpr int kRMix = 4;
+
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        const uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7fffu + lsb;
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        const uint32_t w = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &w, sizeof(f));
+        return f;
+    };
+    auto make_val = [](uint32_t seed, int64_t idx, float scale) -> float {
+        const uint32_t x = seed * 1664525u + static_cast<uint32_t>(idx) * 1013904223u + 37u;
+        const int centered = static_cast<int>((x >> 16) & 0x1ffu) - 256;
+        return static_cast<float>(centered) / 256.0f * scale;
+    };
+
+    struct SynthTensor {
+        std::string name;
+        std::vector<int64_t> shape;
+        std::vector<uint16_t> bf16;
+    };
+
+    // Map from tensor name -> BF16-rounded FP32 values for exact CPU reference parity.
+    std::map<std::string, std::vector<float>> ref_tensors;
+
+    auto write_synth_safetensors = [&](const std::filesystem::path& path,
+                                       const std::string& fmt,
+                                       const std::string& core_range,
+                                       const std::string& coda_range,
+                                       bool record_ref) -> bool {
+        std::vector<SynthTensor> list;
+        auto push_tensor = [&](const std::string& name,
+                               const std::vector<int64_t>& shape,
+                               uint32_t seed,
+                               float scale) {
+            int64_t numel = 1;
+            for (int64_t d : shape) {
+                numel *= d;
+            }
+            SynthTensor t;
+            t.name = name;
+            t.shape = shape;
+            t.bf16.resize(static_cast<size_t>(numel));
+            std::vector<float> fvals(static_cast<size_t>(numel));
+            for (int64_t i = 0; i < numel; ++i) {
+                const uint16_t b = f32_to_bf16(make_val(seed, i, scale));
+                t.bf16[static_cast<size_t>(i)] = b;
+                fvals[static_cast<size_t>(i)] = bf16_to_f32(b);
+            }
+            if (record_ref) {
+                ref_tensors[name] = std::move(fvals);
+            }
+            list.push_back(std::move(t));
+        };
+
+        uint32_t seed_id = 100u;
+        for (int il = kCoreStart; il < kCoreEnd; ++il) {
+            const std::string pfx = "mixers." + std::to_string(il) + ".";
+            push_tensor(pfx + "norm.weight", {kHcDim}, seed_id++, 0.2f);
+            push_tensor(pfx + "gate.weight", {kHcDim}, seed_id++, 0.8f);
+            push_tensor(pfx + "mix_a.weight", {kRMix, kHcDim}, seed_id++, 0.25f);
+            push_tensor(pfx + "mix_b.weight", {kHcDim, kRMix}, seed_id++, 0.25f);
+        }
+        for (int p = 1; p <= 2; ++p) {
+            for (int il = kCoreStart; il < kCoreEnd; ++il) {
+                const std::string pfx =
+                    "core_lora.pass_" + std::to_string(p) + "." + std::to_string(il) + ".";
+                push_tensor(pfx + "attn_a.weight", {kRLora, kNEmbd}, seed_id++, 0.3f);
+                push_tensor(pfx + "attn_b.weight", {kNEmbd, kRLora}, seed_id++, 0.3f);
+                push_tensor(pfx + "mlp_a.weight", {kRLora, kNEmbd}, seed_id++, 0.3f);
+                push_tensor(pfx + "mlp_b.weight", {kNEmbd, kRLora}, seed_id++, 0.3f);
+            }
+        }
+        const char* modes[2] = {"universal", "compact"};
+        for (int m = 0; m < 2; ++m) {
+            for (int il = kCodaStart; il < kCodaEnd; ++il) {
+                const std::string pfx =
+                    std::string("coda_lora.") + modes[m] + "." + std::to_string(il) + ".";
+                push_tensor(pfx + "attn_a.weight", {kRLora, kNEmbd}, seed_id++, 0.3f);
+                push_tensor(pfx + "attn_b.weight", {kNEmbd, kRLora}, seed_id++, 0.3f);
+                push_tensor(pfx + "mlp_a.weight", {kRLora, kNEmbd}, seed_id++, 0.3f);
+                push_tensor(pfx + "mlp_b.weight", {kNEmbd, kRLora}, seed_id++, 0.3f);
+            }
+        }
+        {
+            SynthTensor omega;
+            omega.name = "meta.cd_omega";
+            omega.shape = {kCodaEnd - kCodaStart};
+            const float raw_omega[3] = {-0.25f, 0.5f, 1.5f};
+            omega.bf16.resize(3);
+            std::vector<float> fvals(3);
+            for (int i = 0; i < 3; ++i) {
+                omega.bf16[static_cast<size_t>(i)] = f32_to_bf16(raw_omega[i]);
+                fvals[static_cast<size_t>(i)] = bf16_to_f32(omega.bf16[static_cast<size_t>(i)]);
+            }
+            if (record_ref) {
+                ref_tensors[omega.name] = std::move(fvals);
+            }
+            list.push_back(std::move(omega));
+        }
+
+        std::ostringstream hdr;
+        hdr << "{\"__metadata__\":{\"format\":\"" << fmt
+            << "\",\"core_layers\":\"" << core_range
+            << "\",\"coda_layers\":\"" << coda_range
+            << "\",\"r_lora\":\"" << kRLora
+            << "\",\"r_mix\":\"" << kRMix
+            << "\",\"bypass_effort_off\":\"true\"}";
+        uint64_t offset = 0;
+        for (const SynthTensor& t : list) {
+            const uint64_t nbytes = static_cast<uint64_t>(t.bf16.size()) * sizeof(uint16_t);
+            hdr << ",\"" << t.name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+            for (size_t i = 0; i < t.shape.size(); ++i) {
+                if (i > 0) hdr << ",";
+                hdr << t.shape[i];
+            }
+            hdr << "],\"data_offsets\":[" << offset << "," << (offset + nbytes) << "]}";
+            offset += nbytes;
+        }
+        hdr << "}";
+        const std::string hdr_str = hdr.str();
+        const uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
+        uint8_t len_le[8] = {};
+        for (int i = 0; i < 8; ++i) {
+            len_le[i] = static_cast<uint8_t>((hdr_len >> (i * 8)) & 0xffu);
+        }
+
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(len_le), 8);
+        ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+        for (const SynthTensor& t : list) {
+            ofs.write(reinterpret_cast<const char*>(t.bf16.data()),
+                      static_cast<std::streamsize>(t.bf16.size() * sizeof(uint16_t)));
+        }
+        return ofs.good();
+    };
+
+    const auto stamp = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::filesystem::path valid_path =
+        tmp_dir / ("hg_v041_loop_valid_" + std::to_string(stamp) + ".safetensors");
+    const std::filesystem::path bad_fmt_path =
+        tmp_dir / ("hg_v041_loop_badfmt_" + std::to_string(stamp) + ".safetensors");
+    const std::filesystem::path bad_coda_path =
+        tmp_dir / ("hg_v041_loop_badcoda_" + std::to_string(stamp) + ".safetensors");
+    const std::filesystem::path trunc_path =
+        tmp_dir / ("hg_v041_loop_trunc_" + std::to_string(stamp) + ".safetensors");
+
+    auto cleanup_files = [&]() {
+        std::error_code ec;
+        std::filesystem::remove(valid_path, ec);
+        std::filesystem::remove(bad_fmt_path, ec);
+        std::filesystem::remove(bad_coda_path, ec);
+        std::filesystem::remove(trunc_path, ec);
+    };
+
+    // Part (a): Synthetic safetensors header & schedule round-trip
+    {
+        CHECK(write_synth_safetensors(valid_path, "strata_dual_coda_loop_v1", "2..4", "5..7", true),
+              "v041(a) write valid synthetic safetensors");
+        CHECK(write_synth_safetensors(bad_fmt_path, "wrong_v1", "2..4", "5..7", false),
+              "v041(a) write bad-format synthetic safetensors");
+        CHECK(write_synth_safetensors(bad_coda_path, "strata_dual_coda_loop_v1", "2..4", "6..7", false),
+              "v041(a) write bad-coda synthetic safetensors");
+        {
+            std::ofstream ofs(trunc_path, std::ios::binary | std::ios::trunc);
+            const char junk[12] = {0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, '{', '"', 'a', '"'};
+            ofs.write(junk, sizeof(junk));
+        }
+
+        StrataLoopMeta parsed_meta;
+        std::string parse_err;
+        CHECK(parse_strata_loop_safetensors_header(valid_path.string(), parsed_meta, parse_err),
+              "v041(a) parse valid header: %s", parse_err.c_str());
+        CHECK(parsed_meta.format == "strata_dual_coda_loop_v1", "v041(a) format match");
+        CHECK(parsed_meta.core_start == 2 && parsed_meta.core_end == 5, "v041(a) core [2, 5)");
+        CHECK(parsed_meta.coda_start == 5 && parsed_meta.coda_end == 8, "v041(a) coda [5, 8)");
+        CHECK(parsed_meta.r_lora == 8 && parsed_meta.r_mix == 4, "v041(a) ranks r_lora=8 r_mix=4");
+        CHECK(parsed_meta.bypass_effort_off, "v041(a) bypass_effort_off true");
+        CHECK(parsed_meta.max_passes_in_file == 3, "v041(a) max_passes_in_file == 3");
+
+        StrataLoopMeta bad_meta;
+        CHECK(!parse_strata_loop_safetensors_header(bad_fmt_path.string(), bad_meta, parse_err),
+              "v041(a) reject wrong format");
+        CHECK(!parse_strata_loop_safetensors_header(bad_coda_path.string(), bad_meta, parse_err),
+              "v041(a) reject coda_start != core_end");
+        CHECK(!parse_strata_loop_safetensors_header(trunc_path.string(), bad_meta, parse_err),
+              "v041(a) reject truncated file");
+
+        auto count_visits = [](const ILayerSchedule& sched, int64_t phys) -> int {
+            int cnt = 0;
+            for (int64_t v = 0; v < sched.n_visits(); ++v) {
+                if (sched.weight_layer(v) == phys) {
+                    ++cnt;
+                }
+            }
+            return cnt;
+        };
+
+        auto sched2 = build_strata_loop_schedule(kNLayers, parsed_meta, 2, parse_err);
+        CHECK(sched2 != nullptr && sched2->n_visits() == 11, "v041(a) T=2 n_visits == 11");
+        if (sched2) {
+            for (int64_t l = 0; l < kNLayers; ++l) {
+                const int exp_v = (l >= 2 && l < 5) ? 2 : 1;
+                CHECK(count_visits(*sched2, l) == exp_v, "v041(a) T=2 visit count layer %lld",
+                      static_cast<long long>(l));
+            }
+            CHECK(validate_strata_loop_schedule(*sched2, parsed_meta, 2, parse_err),
+                  "v041(a) validate T=2 ok");
+        }
+
+        auto sched3 = build_strata_loop_schedule(kNLayers, parsed_meta, 3, parse_err);
+        CHECK(sched3 != nullptr && sched3->n_visits() == 14, "v041(a) T=3 n_visits == 14");
+        if (sched3) {
+            for (int64_t l = 0; l < kNLayers; ++l) {
+                const int exp_v = (l >= 2 && l < 5) ? 3 : 1;
+                CHECK(count_visits(*sched3, l) == exp_v, "v041(a) T=3 visit count layer %lld",
+                      static_cast<long long>(l));
+            }
+            CHECK(validate_strata_loop_schedule(*sched3, parsed_meta, 3, parse_err),
+                  "v041(a) validate T=3 ok");
+            CHECK(!validate_strata_loop_schedule(*sched3, parsed_meta, 2, parse_err),
+                  "v041(a) reject T=3 schedule validated against T=2");
+        }
+    }
+
+    // Part (b): Pure control-law truth table
+    {
+        StrataLoopMeta meta25;
+        meta25.core_start = 2;
+        meta25.core_end = 5;
+        meta25.coda_start = 5;
+        meta25.coda_end = 8;
+
+        CHECK(strata_loop_save_anchor_after(meta25, 1, 0), "v041(b) save_anchor_after(1,0)");
+        CHECK(!strata_loop_save_anchor_after(meta25, 2, 0), "v041(b) !save_anchor_after(2,0)");
+        CHECK(!strata_loop_save_anchor_after(meta25, 1, 1), "v041(b) !save_anchor_after(1,1)");
+        CHECK(!strata_loop_save_anchor_before(meta25, 0, 0), "v041(b) !save_anchor_before core_start=2");
+
+        StrataLoopMeta meta03;
+        meta03.core_start = 0;
+        meta03.core_end = 3;
+        meta03.coda_start = 3;
+        meta03.coda_end = 8;
+        CHECK(strata_loop_save_anchor_before(meta03, 0, 0), "v041(b) save_anchor_before core_start=0");
+        CHECK(!strata_loop_save_anchor_before(meta03, 0, 1), "v041(b) !save_anchor_before pass=1");
+        CHECK(!strata_loop_save_anchor_after(meta03, 0, 0), "v041(b) !save_anchor_after core_start=0");
+
+        CHECK(strata_loop_save_mprev_after(meta25, 4, 0), "v041(b) save_mprev_after(4,0)");
+        CHECK(strata_loop_save_mprev_after(meta25, 4, 1), "v041(b) save_mprev_after(4,1)");
+        CHECK(!strata_loop_save_mprev_after(meta25, 3, 0), "v041(b) !save_mprev_after(3,0)");
+
+        CHECK(!strata_loop_run_workspace_entry(meta25, 2, 0), "v041(b) !workspace_entry(2,0)");
+        CHECK(strata_loop_run_workspace_entry(meta25, 2, 1), "v041(b) workspace_entry(2,1)");
+        CHECK(!strata_loop_run_workspace_entry(meta25, 3, 1), "v041(b) !workspace_entry(3,1)");
+
+        CHECK(!strata_loop_run_cross_pass_mixer(meta25, 2, 0), "v041(b) !mixer(2,0)");
+        CHECK(strata_loop_run_cross_pass_mixer(meta25, 2, 1), "v041(b) mixer(2,1)");
+        CHECK(strata_loop_run_cross_pass_mixer(meta25, 4, 2), "v041(b) mixer(4,2)");
+        CHECK(!strata_loop_run_cross_pass_mixer(meta25, 5, 1), "v041(b) !mixer(5,1)");
+
+        // materialize_after across every visit of T=2 and T=3
+        std::string mat_err;
+        for (int np = 2; np <= 3; ++np) {
+            auto sc = build_strata_loop_schedule(kNLayers, meta25, np, mat_err);
+            CHECK(sc != nullptr, "v041(b) schedule build T=%d", np);
+            if (!sc) {
+                continue;
+            }
+            const int64_t nv = sc->n_visits();
+            std::vector<int> seen_cnt(static_cast<size_t>(kNLayers), 0);
+            std::vector<int> v_phys(static_cast<size_t>(nv), 0);
+            std::vector<int> v_pass(static_cast<size_t>(nv), 0);
+            for (int64_t v = 0; v < nv; ++v) {
+                const int p_layer = static_cast<int>(sc->weight_layer(v));
+                v_phys[static_cast<size_t>(v)] = p_layer;
+                v_pass[static_cast<size_t>(v)] = seen_cnt[static_cast<size_t>(p_layer)]++;
+            }
+            for (int64_t v = 0; v < nv; ++v) {
+                const bool has_next = (v + 1 < nv);
+                const int n_phys = has_next ? v_phys[static_cast<size_t>(v + 1)] : -1;
+                const int n_pass = has_next ? v_pass[static_cast<size_t>(v + 1)] : -1;
+                const int cur_phys = v_phys[static_cast<size_t>(v)];
+                const int cur_pass = v_pass[static_cast<size_t>(v)];
+                const bool got = strata_loop_materialize_after(
+                    meta25, np, cur_phys, cur_pass, has_next, n_phys, n_pass);
+                const bool exp_mat = (cur_phys == 1 && cur_pass == 0) ||
+                                     (cur_phys == 4) ||
+                                     (has_next && n_pass >= 1 && n_phys >= 2 && n_phys < 5) ||
+                                     !has_next;
+                CHECK(got == exp_mat, "v041(b) materialize_after T=%d v=%lld phys=%d pass=%d",
+                      np, static_cast<long long>(v), cur_phys, cur_pass);
+            }
+        }
+
+        // tap visit truth table
+        CHECK(!strata_loop_is_tap_visit(meta25, 3, 2, 0, false), "v041(b) tap core pass0 all_bypass=false");
+        CHECK(strata_loop_is_tap_visit(meta25, 3, 2, 2, false), "v041(b) tap core pass2 all_bypass=false");
+        CHECK(strata_loop_is_tap_visit(meta25, 3, 2, 0, true), "v041(b) tap core pass0 all_bypass=true");
+        CHECK(!strata_loop_is_tap_visit(meta25, 3, 2, 2, true), "v041(b) tap core pass2 all_bypass=true");
+        CHECK(strata_loop_is_tap_visit(meta25, 3, 6, 0, false), "v041(b) tap coda pass0");
+
+        // parse_loop_coda_mode
+        LoopCodaMode cm = LoopCodaMode::kUniversal;
+        CHECK(parse_loop_coda_mode("universal", cm) && cm == LoopCodaMode::kUniversal,
+              "v041(b) parse universal");
+        CHECK(parse_loop_coda_mode("COMPACT", cm) && cm == LoopCodaMode::kCompact,
+              "v041(b) parse COMPACT");
+        CHECK(!parse_loop_coda_mode("invalid", cm), "v041(b) reject invalid coda mode");
+    }
+
+    // Part (c): Prefix-seed isolation & unloaded defaults
+    {
+        CHECK(strata_loop_prefix_seed(0ull, 2, LoopCodaMode::kUniversal) == 0ull,
+              "v041(c) zero digest -> zero seed");
+        const uint64_t dig = 0x123456789abcdef0ull;
+        const uint64_t s1 = strata_loop_prefix_seed(dig, 1, LoopCodaMode::kUniversal);
+        const uint64_t s2 = strata_loop_prefix_seed(dig, 2, LoopCodaMode::kUniversal);
+        const uint64_t s3 = strata_loop_prefix_seed(dig, 3, LoopCodaMode::kUniversal);
+        const uint64_t sc = strata_loop_prefix_seed(dig, 2, LoopCodaMode::kCompact);
+        CHECK(s1 != 0ull && s2 != 0ull && s3 != 0ull && sc != 0ull, "v041(c) non-zero seeds");
+        CHECK(s1 != s2 && s2 != s3 && s1 != s3, "v041(c) distinct pass seeds");
+        CHECK(s2 != sc, "v041(c) universal != compact seed");
+        CHECK(s2 == strata_loop_prefix_seed(dig, 2, LoopCodaMode::kUniversal),
+              "v041(c) deterministic seed repeatability");
+
+        StrataLoopAdapter unloaded;
+        CHECK(!unloaded.active(), "v041(c) unloaded active()==false");
+        CHECK(unloaded.prefix_seed(2) == 0ull, "v041(c) unloaded prefix_seed(2)==0");
+        CHECK(!unloaded.has_block_lora(2, 1), "v041(c) unloaded has_block_lora(2,1)==false");
+    }
+
+    // Part (d): Live GPU StrataLoopAdapter::load + exact FP32 CPU reference parity
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+        StrataLoopAdapter adapter;
+        StrataLoopConfig cfg;
+        cfg.path = valid_path.string();
+        cfg.num_passes = 3;
+        cfg.coda = LoopCodaMode::kUniversal;
+        cfg.think_end_id = 248069;
+        cfg.direct_t1 = -1;
+        std::string load_err;
+        CHECK(adapter.load(cfg, kNLayers, kNEmbd, kHc, load_err),
+              "v041(d) adapter.load failed: %s", load_err.c_str());
+        if (adapter.active()) {
+            CHECK(adapter.direct_t1_enabled(), "v041(d) direct_t1_enabled()");
+            CHECK(adapter.device_bytes() > 0, "v041(d) device_bytes() > 0");
+            const auto& om = adapter.cd_omega_host();
+            CHECK(om.size() == 3 &&
+                      std::fabs(om[0] - 0.0f) < 1e-6f &&
+                      std::fabs(om[1] - 0.5f) < 1e-6f &&
+                      std::fabs(om[2] - 1.0f) < 1e-6f,
+                  "v041(d) cd_omega clamped to {0.0, 0.5, 1.0}");
+            CHECK(adapter.prefix_seed(1) != adapter.prefix_seed(3),
+                  "v041(d) loaded prefix_seed(1) != prefix_seed(3)");
+
+            constexpr int kRows = 4;
+            const std::vector<float> h_flags = {0.0f, -1.0f, 1.0f, -1.0f};
+            std::vector<float> h_r(kRows * kHcDim);
+            std::vector<float> h_mprev(kRows * kHcDim);
+            std::vector<float> h_m0(kRows * kHcDim);
+            std::vector<float> h_mixed(kRows * kNEmbd);
+            std::vector<float> h_bo_init(kRows * kNEmbd);
+            for (int i = 0; i < kRows * static_cast<int>(kHcDim); ++i) {
+                h_r[static_cast<size_t>(i)] = make_val(501u, i, 0.7f);
+                h_mprev[static_cast<size_t>(i)] = make_val(502u, i, 0.9f);
+                h_m0[static_cast<size_t>(i)] = make_val(503u, i, 1.1f);
+            }
+            for (int i = 0; i < kRows * static_cast<int>(kNEmbd); ++i) {
+                h_mixed[static_cast<size_t>(i)] = make_val(601u, i, 0.8f);
+                h_bo_init[static_cast<size_t>(i)] = make_val(602u, i, 0.4f);
+            }
+
+            float* d_r = nullptr;
+            float* d_mprev = nullptr;
+            float* d_m0 = nullptr;
+            float* d_dn = nullptr;
+            float* d_tmp = nullptr;
+            float* d_mixed = nullptr;
+            float* d_bo = nullptr;
+            float* d_flags = nullptr;
+            const size_t r_bytes = h_r.size() * sizeof(float);
+            const size_t x_bytes = h_mixed.size() * sizeof(float);
+            const size_t tmp_bytes = static_cast<size_t>(kRows * kRLora) * sizeof(float);
+            const size_t flag_bytes = h_flags.size() * sizeof(float);
+            cudaMalloc(reinterpret_cast<void**>(&d_r), r_bytes);
+            cudaMalloc(reinterpret_cast<void**>(&d_mprev), r_bytes);
+            cudaMalloc(reinterpret_cast<void**>(&d_m0), r_bytes);
+            cudaMalloc(reinterpret_cast<void**>(&d_dn), r_bytes);
+            cudaMalloc(reinterpret_cast<void**>(&d_tmp), tmp_bytes);
+            cudaMalloc(reinterpret_cast<void**>(&d_mixed), x_bytes);
+            cudaMalloc(reinterpret_cast<void**>(&d_bo), x_bytes);
+            cudaMalloc(reinterpret_cast<void**>(&d_flags), flag_bytes);
+
+            cudaMemcpy(d_r, h_r.data(), r_bytes, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_mprev, h_mprev.data(), r_bytes, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_m0, h_m0.data(), r_bytes, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_mixed, h_mixed.data(), x_bytes, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_flags, h_flags.data(), flag_bytes, cudaMemcpyHostToDevice);
+
+            // (1) Cross-pass mixer phys=2
+            CHECK(adapter.apply_cross_pass_mixer(2, d_r, d_mprev, d_dn, d_tmp, kRows, nullptr),
+                  "v041(d1) apply_cross_pass_mixer launch");
+            cudaDeviceSynchronize();
+            std::vector<float> h_r_out(kRows * kHcDim);
+            cudaMemcpy(h_r_out.data(), d_r, r_bytes, cudaMemcpyDeviceToHost);
+
+            const auto& mw_norm = ref_tensors["mixers.2.norm.weight"];
+            const auto& mw_gate = ref_tensors["mixers.2.gate.weight"];
+            const auto& mw_a = ref_tensors["mixers.2.mix_a.weight"];
+            const auto& mw_b = ref_tensors["mixers.2.mix_b.weight"];
+            float max_mix_err = 0.0f;
+            for (int t = 0; t < kRows; ++t) {
+                const int base = t * static_cast<int>(kHcDim);
+                float sum_sq = 0.0f;
+                for (int j = 0; j < static_cast<int>(kHcDim); ++j) {
+                    const float d = h_mprev[static_cast<size_t>(base + j)] -
+                                    h_r[static_cast<size_t>(base + j)];
+                    sum_sq += d * d;
+                }
+                const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(kHcDim) + 1e-6f);
+                std::vector<float> dn(static_cast<size_t>(kHcDim));
+                for (int j = 0; j < static_cast<int>(kHcDim); ++j) {
+                    const float d = h_mprev[static_cast<size_t>(base + j)] -
+                                    h_r[static_cast<size_t>(base + j)];
+                    dn[static_cast<size_t>(j)] = d * inv_rms * (1.0f + mw_norm[static_cast<size_t>(j)]);
+                }
+                std::vector<float> silu_v(kRMix, 0.0f);
+                for (int r = 0; r < kRMix; ++r) {
+                    float acc = 0.0f;
+                    for (int j = 0; j < static_cast<int>(kHcDim); ++j) {
+                        acc += dn[static_cast<size_t>(j)] *
+                               mw_a[static_cast<size_t>(r * static_cast<int>(kHcDim) + j)];
+                    }
+                    silu_v[static_cast<size_t>(r)] = acc / (1.0f + std::exp(-acc));
+                }
+                for (int j = 0; j < static_cast<int>(kHcDim); ++j) {
+                    float acc = 0.0f;
+                    for (int r = 0; r < kRMix; ++r) {
+                        acc += silu_v[static_cast<size_t>(r)] * mw_b[static_cast<size_t>(j * kRMix + r)];
+                    }
+                    const float g_sig = 1.0f / (1.0f + std::exp(-mw_gate[static_cast<size_t>(j)]));
+                    const float exp_v = h_r[static_cast<size_t>(base + j)] + g_sig * acc;
+                    const float diff = std::fabs(h_r_out[static_cast<size_t>(base + j)] - exp_v);
+                    if (diff > max_mix_err) {
+                        max_mix_err = diff;
+                    }
+                }
+            }
+            CHECK(max_mix_err < 1e-4f, "v041(d1) mixer max_abs=%g < 1e-4", max_mix_err);
+
+            auto verify_lora = [&](int phys, int pass, bool is_mlp, bool is_coda,
+                                   float omega_val, const std::string& a_key,
+                                   const std::string& b_key, const char* tag) {
+                cudaMemcpy(d_bo, h_bo_init.data(), x_bytes, cudaMemcpyHostToDevice);
+                CHECK(adapter.apply_block_lora(phys, pass, is_mlp, d_mixed, d_bo, d_flags, d_tmp,
+                                               kRows, nullptr),
+                      "%s apply_block_lora launch", tag);
+                cudaDeviceSynchronize();
+                std::vector<float> h_bo_out(kRows * kNEmbd);
+                cudaMemcpy(h_bo_out.data(), d_bo, x_bytes, cudaMemcpyDeviceToHost);
+
+                const auto& wa = ref_tensors[a_key];
+                const auto& wb = ref_tensors[b_key];
+                float max_err = 0.0f;
+                float max_bypass_delta = 0.0f;
+                for (int t = 0; t < kRows; ++t) {
+                    const int base = t * static_cast<int>(kNEmbd);
+                    const float fl = h_flags[static_cast<size_t>(t)];
+                    float scale = 0.0f;
+                    if (fl >= 0.0f) {
+                        scale = (is_coda && fl > 0.5f) ? (0.25f * omega_val) : 0.25f;
+                    }
+                    std::vector<float> tmp_r(kRLora, 0.0f);
+                    for (int r = 0; r < kRLora; ++r) {
+                        float acc = 0.0f;
+                        for (int j = 0; j < static_cast<int>(kNEmbd); ++j) {
+                            acc += h_mixed[static_cast<size_t>(base + j)] *
+                                   wa[static_cast<size_t>(r * static_cast<int>(kNEmbd) + j)];
+                        }
+                        tmp_r[static_cast<size_t>(r)] = acc;
+                    }
+                    for (int j = 0; j < static_cast<int>(kNEmbd); ++j) {
+                        float acc = 0.0f;
+                        for (int r = 0; r < kRLora; ++r) {
+                            acc += tmp_r[static_cast<size_t>(r)] *
+                                   wb[static_cast<size_t>(j * kRLora + r)];
+                        }
+                        const float exp_v = h_bo_init[static_cast<size_t>(base + j)] + scale * acc;
+                        const float diff = std::fabs(h_bo_out[static_cast<size_t>(base + j)] - exp_v);
+                        if (diff > max_err) {
+                            max_err = diff;
+                        }
+                        if (fl < 0.0f) {
+                            const float bd = std::fabs(h_bo_out[static_cast<size_t>(base + j)] -
+                                                       h_bo_init[static_cast<size_t>(base + j)]);
+                            if (bd > max_bypass_delta) {
+                                max_bypass_delta = bd;
+                            }
+                        }
+                    }
+                }
+                CHECK(max_err < 1e-4f, "%s max_abs=%g < 1e-4", tag, max_err);
+                CHECK(max_bypass_delta == 0.0f, "%s bypass delta=%g == 0", tag, max_bypass_delta);
+            };
+
+            // (2) Core LoRA phys=2 pass=1 attn and mlp
+            verify_lora(2, 1, false, false, 1.0f,
+                        "core_lora.pass_1.2.attn_a.weight", "core_lora.pass_1.2.attn_b.weight",
+                        "v041(d2a)");
+            verify_lora(2, 1, true, false, 1.0f,
+                        "core_lora.pass_1.2.mlp_a.weight", "core_lora.pass_1.2.mlp_b.weight",
+                        "v041(d2b)");
+
+            // (3) Coda LoRA phys=6 pass=0 attn (coda index 1, cd_omega == 0.5f)
+            verify_lora(6, 0, false, true, 0.5f,
+                        "coda_lora.universal.6.attn_a.weight", "coda_lora.universal.6.attn_b.weight",
+                        "v041(d3)");
+
+            // (4) restore_bypass_rows bit-identical check
+            CHECK(adapter.restore_bypass_rows(d_r, d_m0, d_flags, kRows, nullptr),
+                  "v041(d4) restore_bypass_rows launch");
+            cudaDeviceSynchronize();
+            std::vector<float> h_r_restored(kRows * kHcDim);
+            cudaMemcpy(h_r_restored.data(), d_r, r_bytes, cudaMemcpyDeviceToHost);
+            for (int t = 0; t < kRows; ++t) {
+                const size_t base = static_cast<size_t>(t * static_cast<int>(kHcDim));
+                const size_t row_bytes = static_cast<size_t>(kHcDim) * sizeof(float);
+                if (h_flags[static_cast<size_t>(t)] < 0.0f) {
+                    CHECK(std::memcmp(h_r_restored.data() + base, h_m0.data() + base, row_bytes) == 0,
+                          "v041(d4) bypass row %d bit-identical to R_m0", t);
+                } else {
+                    CHECK(std::memcmp(h_r_restored.data() + base, h_r_out.data() + base, row_bytes) == 0,
+                          "v041(d4) active row %d untouched", t);
+                }
+            }
+
+            cudaFree(d_r);
+            cudaFree(d_mprev);
+            cudaFree(d_m0);
+            cudaFree(d_dn);
+            cudaFree(d_tmp);
+            cudaFree(d_mixed);
+            cudaFree(d_bo);
+            cudaFree(d_flags);
+        }
+        adapter.close();
+    } else {
+        std::printf("  skip v041(d): no CUDA device available\n");
+    }
+
+    cleanup_files();
+    if (fail == f0) OK("v041 strata_loop_adapter: header/schedule, control laws, prefix seeds, and GPU parity verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -16654,6 +17233,7 @@ int unit_tests() {
     test_m17b_pcie_and_tuneup();               // v0.4.0 M17-2: auto PCIe share precedence, closed-loop gating, synthetic GPU parity
     test_m18_tap_recorder_and_trainer();       // v0.4.0 M18: HGTD v1 recorder, quantizers/merge, zero-recapture reload_weights
     test_m19a_runtime_autotuners();            // v0.4.0 M19-1: 6 closed-loop runtime auto-tuners & env truth tables
+    test_v041_strata_loop_adapter(g_failures); // v0.4.1 M19-L: dual-coda loop adapter contract & GPU parity
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
