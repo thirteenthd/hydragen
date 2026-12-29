@@ -2479,7 +2479,7 @@ class StrataEngine:
                 decode_ms = float(f[4])
                 active_decode_ms = float(f[5]) if len(f) >= 6 else decode_ms
                 fleet_decode_ms = float(f[6]) if len(f) >= 7 else active_decode_ms
-                drafts = (int(f[7]), int(f[8])) if len(f) >= 9 else None
+                drafts = (int(f[7]), int(f[8])) if (len(f) >= 9 and "=" not in f[7] and "=" not in f[8]) else None
             except ValueError:
                 return
             self.last = {**self.last, "finish": f[3], "decode_ms": decode_ms,
@@ -2489,6 +2489,14 @@ class StrataEngine:
                          "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
             if drafts is not None:            # §v0.3.4 C5: the slot's SpecPilot drafts, as the DONE line carries them
                 self.last.update(drafts_accepted=drafts[0], drafts_offered=drafts[1])
+            for tok in f[5:]:
+                if "=" in tok:
+                    k, _, v = tok.partition("=")
+                    if k in ("hits", "lookups", "offloaded"):
+                        try:
+                            self.last[k] = int(v)
+                        except ValueError:
+                            pass
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
@@ -7549,14 +7557,25 @@ class Service:
                         if st.get("busy") and not timed_out:
                             last = request_stats(segments)          # only this request's own DONEs count
                             started = st.get("started", time.time())
-                            cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
+                            eng_info = getattr(self.engine, "info", {}) or {}
+                            cvec = eng_info.get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")
-                            hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
-                            # #588: the share the GPU read over PCIe (--pcie-frac) or another GPU computed - not in
-                            # the hit rate's lookups, which is the VRAM share of the rest (None: an older engine)
-                            routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
-                            pcie_share = round(last["offloaded"] / routed, 3) \
-                                if last.get("offloaded") is not None and routed else None
+                            look_n = last.get("lookups") or 0
+                            hit_n = last.get("hits") or 0
+                            off_raw = last.get("offloaded")
+                            off_n = off_raw or 0
+                            is_hydragen_lookups = bool(
+                                eng_info.get("kv") == "pages"
+                                or "batch_auto" in eng_info
+                                or (look_n > 0 and (hit_n + off_n) <= look_n and eng_info.get("engine"))
+                            )
+                            # #588: legacy Strata excludes offloaded from lookups; HydraGen counts all routed
+                            # expert evaluations in lookups (lookups == hits + offloaded + ram_misses).
+                            routed = look_n if is_hydragen_lookups else (look_n + off_n)
+                            hit_rate = round(hit_n / look_n, 3) if look_n else None
+                            pcie_share = round(off_n / routed, 3) if (off_raw is not None and routed) else None
+                            ram_n = max(0, routed - hit_n - off_n) if routed else None
+                            ram_share = round(ram_n / routed, 3) if (ram_n is not None and routed) else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
                             self.history.append({
                                 "id": request_id,
@@ -7576,7 +7595,12 @@ class Service:
                                 "bulk_pause_ms": last.get("bulk_pause_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                 if n and (last.get("generated") or 0) >= 2 and last.get("decode_ms") else None,
-                                "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
+                                "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_share": ram_share,
+                                "exp_hits": last.get("hits"),
+                                "exp_lookups": routed if routed else last.get("lookups"),
+                                "exp_offloaded": off_raw,
+                                "exp_ram": ram_n,
+                                "ram_blobs": last.get("ram_blobs"),
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),

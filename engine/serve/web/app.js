@@ -173,6 +173,7 @@ let metricsEpoch = 0;
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
 let metricsHold = null;
 let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps (issue #35)
+let openHitPopoverKey = null;   // keeps the clicked expert-routing popover open across /metrics polling refreshes
 function metricsAgree(live, state) {
   const s = (live && live.state) || "";
   if (state === "unloaded") return s === "unloaded";
@@ -871,19 +872,47 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
                    disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
                    timeout: ["st-badge--queued", "Timeout"]};
-    body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
+    body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r, idx) => {
       const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
       const proj = r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
-      // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
-      const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
-        (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
+      const hitKey = String(r.id != null ? r.id : (r.time != null ? r.time : idx));
+      const isOpen = openHitPopoverKey !== null && openHitPopoverKey === hitKey;
+      let hit = "–";
+      if (r.hit_rate != null) {
+        const lookN = Number(r.exp_lookups || 0);
+        let vramPct, pciePct;
+        if (lookN > 0) {
+          vramPct = (100 * Number(r.exp_hits || 0)) / lookN;
+          pciePct = (100 * Number(r.exp_offloaded || 0)) / lookN;
+        } else {
+          vramPct = Number(r.hit_rate || 0) * 100;
+          pciePct = Number(r.pcie_share || 0) * 100;
+        }
+        const vramTxt = vramPct.toFixed(1);
+        const pcieTxt = pciePct.toFixed(1);
+        const ramTxt = Math.max(0, 100 - Number(vramTxt) - Number(pcieTxt)).toFixed(1);
+        const expHits = Number(r.exp_hits || 0);
+        const expOff = Number(r.exp_offloaded || 0);
+        const expRam = Math.max(0, lookN - expHits - expOff);
+        hit = `<span class="hit-cell${isOpen ? " is-open" : ""}" data-hit-key="${esc(hitKey)}">` +
+          `<span class="hit-val">${(r.hit_rate * 100).toFixed(1)}%</span>` +
+          `<button type="button" class="hit-info-btn" aria-label="Expert routing breakdown" aria-expanded="${isOpen ? "true" : "false"}">${icon("info", "st-icon st-icon--sm")}</button>` +
+          `<div class="hit-popover" role="tooltip">` +
+            `<div class="hit-pop-title">Expert routing</div>` +
+            `<div class="hit-pop-row"><span>VRAM hit</span><span>${vramTxt}%</span></div>` +
+            `<div class="hit-pop-row"><span>PCIe miss</span><span>${pcieTxt}%</span></div>` +
+            `<div class="hit-pop-row"><span>RAM miss</span><span>${ramTxt}%</span></div>` +
+            (lookN > 0 ? `<div class="hit-pop-sub">${fmt(expHits)} / ${fmt(expOff)} / ${fmt(expRam)} of ${fmt(lookN)} routed</div>` : "") +
+          `</div>` +
+        `</span>`;
+      }
       // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
       const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
       const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
       return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
         <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
-        <td class="num">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
+        <td class="num hit-td">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
     }).join("");
   }
   const all = $("req-all");
@@ -956,9 +985,31 @@ function renderAbout(eng, hw, st, totals) {
     ["Model name", eng.model, true],
   ]);
 }
+function syncHitPopovers() {
+  document.querySelectorAll(".hit-cell").forEach((cell) => {
+    const open = openHitPopoverKey !== null && cell.dataset.hitKey === openHitPopoverKey;
+    cell.classList.toggle("is-open", open);
+    const btn = cell.querySelector(".hit-info-btn");
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+}
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-copy]");
   if (b) copyText(b.dataset.copy, b);
+  const infoBtn = e.target.closest(".hit-info-btn");
+  if (infoBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    const cell = infoBtn.closest(".hit-cell");
+    const key = cell ? cell.dataset.hitKey : null;
+    openHitPopoverKey = (key !== null && openHitPopoverKey === key) ? null : key;
+    syncHitPopovers();
+    return;
+  }
+  if (openHitPopoverKey !== null && !e.target.closest(".hit-cell")) {
+    openHitPopoverKey = null;
+    syncHitPopovers();
+  }
 });
 $("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics) render(lastMetrics); });
 
@@ -1903,7 +1954,12 @@ $("s-apply").onclick = async () => {
 $("sampling-btn").onclick = () => openDrawer(true);
 $("drawer-close").onclick = () => openDrawer(false);
 $("scrim").onclick = () => openDrawer(false);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("drawer").dataset.open === "true") openDrawer(false); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (openHitPopoverKey !== null) { openHitPopoverKey = null; syncHitPopovers(); }
+    if ($("drawer").dataset.open === "true") openDrawer(false);
+  }
+});
 
 // ------------------------------------------------------------------ language (serve/web/i18n.js)
 // The user's own choice, kept in this browser: English until they pick another. /?lang=de shows one for this visit only.
