@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -119,7 +120,12 @@ inline double hg_env_f64(const char* name, double def) {
 
 // §351: the 2-lane graphed ping-pong. ON by default since the M6 cut; min window width 4 (never splits C=1..3).
 inline bool hg_pingpong_on() { return hg_env_bool("HG_PINGPONG", true); }
-inline long long hg_pingpong_min_t() { return hg_env_i64("HG_PINGPONG_MIN_T", 4); }
+inline long long hg_pingpong_min_t() {
+    const char* v = hg_env("HG_PINGPONG_MIN_T");
+    if (!v || !*v) return 4;
+    if (hg_env_detail::to_lower_ascii(v) == "auto") return 4;
+    return (long long) std::atoll(v);
+}
 
 // §347: coalesced multi-slot prefill. The figure is the request count a wave may lead (server.py's
 // COALESCE_PREFILL and the engine's defer gate read the same key); 4 is the posture every §347-§353 board
@@ -360,5 +366,95 @@ inline int hg_tap_capture_stride(int active_c) {
 }
 
 inline bool hg_watch_draft_model_on() { return hg_env_bool("HG_WATCH_DRAFT_MODEL", false); }
+
+// ------------------------------------------------------------------ v0.4.0 M19-1 (adaptive auto controllers)
+inline bool hg_specpilot_crossover_auto(bool cli_specpilot_auto = false) {
+    const char* pp = hg_env("HG_PINGPONG_MIN_T");
+    if (pp && *pp) return hg_env_detail::to_lower_ascii(pp) == "auto";
+    if (cli_specpilot_auto) return true;
+    const char* sp = hg_env("HG_SPECPILOT");
+    return sp && hg_env_detail::to_lower_ascii(sp) == "auto";
+}
+
+inline bool hg_draft_conf_auto(bool cli_auto = false) {
+    const char* raw = hg_env("HG_DRAFT_CONF");
+    if (raw && *raw) return hg_env_detail::to_lower_ascii(raw) == "auto";
+    return cli_auto;
+}
+
+inline bool hg_hybrid_chain_conf_auto() {
+    const char* raw = hg_env("HG_HYBRID_CHAIN_CONF");
+    if (!raw || !*raw) return true;
+    return hg_env_detail::to_lower_ascii(raw) == "auto";
+}
+
+inline bool hg_res_cadence_auto(bool cli_auto = false) {
+    const char* raw = hg_env("HG_RES_CADENCE");
+    if (raw && *raw) {
+        const std::string v = hg_env_detail::to_lower_ascii(raw);
+        if (v == "auto" || v == "1" || v == "on" || v == "true" || v == "yes") return true;
+        if (v == "0" || v == "off" || v == "false" || v == "no") return false;
+    }
+    const char* ep = hg_env("HG_RES_EPOCH");
+    if (ep && *ep && hg_env_detail::to_lower_ascii(ep) == "auto") return true;
+    const char* sw = hg_env("HG_RES_SWAPS");
+    if (sw && *sw && hg_env_detail::to_lower_ascii(sw) == "auto") return true;
+    return cli_auto;
+}
+
+inline bool hg_prefix_tokens_auto(bool cli_auto = false) {
+    const char* raw = hg_env("HG_PREFIX_TOKENS");
+    if (raw && *raw) return hg_env_detail::to_lower_ascii(raw) == "auto";
+    return cli_auto;
+}
+
+inline bool hg_qasplit_smin_auto() {
+    const char* raw = hg_env("HG_QASPLIT_SMIN");
+    return raw && hg_env_detail::to_lower_ascii(raw) == "auto";
+}
+
+inline bool hg_coalesce_defer_auto() {
+    const char* raw = hg_env("HG_COALESCE_DEFER");
+    return raw && hg_env_detail::to_lower_ascii(raw) == "auto";
+}
+
+inline int hg_pool_auto_tasks_min_rows() {
+    const char* raw = hg_env("HG_POOL_AUTO_TASKS");
+    if (!raw || !*raw) return 128;
+    const std::string v = hg_env_detail::to_lower_ascii(raw);
+    if (v == "0" || v == "off" || v == "false" || v == "no") return 0;
+    if (v == "auto" || v == "1" || v == "on" || v == "true" || v == "yes") return 128;
+    const long long n = std::atoll(raw);
+    if (n <= 0) return 0;
+    return static_cast<int>(std::max<long long>(16, std::min<long long>(4096, n)));
+}
+
+inline int64_t v2_compute_auto_prefix_tokens(int64_t kv_free_bytes, int64_t kv_bytes_per_tok,
+                                             int active_c, int64_t live_expert_slots,
+                                             int64_t alloc_expert_slots, int64_t free_vram_mib,
+                                             int64_t reserve_mib) {
+    const int64_t bpt = std::max<int64_t>(1, kv_bytes_per_tok);
+    const int64_t half_kv_toks = (std::max<int64_t>(0, kv_free_bytes) / (2 * bpt)) & ~63LL;
+    if (active_c <= 2 && live_expert_slots >= alloc_expert_slots && free_vram_mib >= reserve_mib + 384) {
+        return std::max<int64_t>(65536LL, std::min<int64_t>(131072LL, half_kv_toks));
+    }
+    if (active_c >= 4 || live_expert_slots < alloc_expert_slots || free_vram_mib < reserve_mib + 192) {
+        return std::max<int64_t>(16384LL, std::min<int64_t>(49152LL, half_kv_toks));
+    }
+    return 65536LL;
+}
+
+inline double v2_compute_auto_qasplit_smin(double ewma_tpot_ms, double sla_ms = 40.0) {
+    const double sla = std::max(1.0, sla_ms);
+    if (ewma_tpot_ms <= 0.5 * sla) return 0.12;
+    const double v = 0.12 + 0.33 * (ewma_tpot_ms - 0.5 * sla) / (0.5 * sla);
+    return std::max(0.12, std::min(0.45, v));
+}
+
+inline int64_t v2_compute_auto_coalesce_defer_ms(double inter_arrival_ewma_ms) {
+    if (inter_arrival_ewma_ms > 120.0) return 0;
+    const int64_t ms = (int64_t) std::llround(25.0 * (120.0 - inter_arrival_ewma_ms) / 90.0);
+    return std::max<int64_t>(4LL, std::min<int64_t>(25LL, ms));
+}
 
 }  // namespace hydragen
