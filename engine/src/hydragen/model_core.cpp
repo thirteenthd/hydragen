@@ -14,6 +14,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -421,7 +424,10 @@ bool ModelCore::fill_expert_tier(std::string& err) {
     // regrown slots held nothing, so decode streamed them from RAM (measured 329e: refill 0.0 ms, C4 keep
     // 24.4 tok/s against the control's 25.5, prime keep 26.3 against 34.2).  admit() only hands out free
     // slots, so a tier already at its ceiling still takes the same no-op exit as before.
-    if (cache_.resident() >= cache_.slots()) return true;   // already filled
+    if (cache_.resident() >= cache_.slots()) {
+        warmup_done_ = true;
+        return true;   // already filled
+    }
     const auto& lay = strata::kernels::cpu::expert_layout();
     // The arena is one mmap of the pack (open_expert_tier sized the tier to fit its RAM); touch the ranking in
     // blocks so the page cache has the blobs before each copy.  Without this the fill crawls at fault speed.
@@ -476,6 +482,184 @@ bool ModelCore::fill_expert_tier(std::string& err) {
     // between a BGEN and its BADM - non-protocol bytes on the protocol pipe.
     std::fprintf(stderr, "expert tier fill: %lld slots claimed, %lld MiB of blobs, live %lld\n",
                  (long long) filled, (long long) (bytes >> 20), (long long) cache_.resident());
+    warmup_done_ = true;
+    return true;
+}
+
+bool ModelCore::seed_ranking_from_usage(const std::vector<float>& scores, std::string& err) {
+    if (!loaded_) {
+        err = "ModelCore::seed_ranking_from_usage: the model is not loaded";
+        return false;
+    }
+    const int64_t expected = g_.n_layers * g_.n_expert;
+    if (g_.n_layers <= 0 || g_.n_expert <= 0 || (int64_t) scores.size() != expected) {
+        err = "ModelCore::seed_ranking_from_usage: score count mismatch (got " +
+              std::to_string(scores.size()) + ", expected " + std::to_string(expected) + ")";
+        return false;
+    }
+    std::vector<std::vector<std::pair<float, int32_t>>> by_layer((size_t) g_.n_layers);
+    size_t max_len = 0;
+    size_t total = 0;
+    for (int64_t l = 0; l < g_.n_layers; ++l) {
+        auto& bucket = by_layer[(size_t) l];
+        const size_t base = (size_t) (l * g_.n_expert);
+        for (int64_t e = 0; e < g_.n_expert; ++e) {
+            const float s = scores[base + (size_t) e];
+            if (std::isfinite(s) && s > 0.0f) {
+                bucket.emplace_back(s, (int32_t) e);
+            }
+        }
+        std::sort(bucket.begin(), bucket.end(),
+                  [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                      if (a.first != b.first) return a.first > b.first;
+                      return a.second < b.second;
+                  });
+        if (bucket.size() > max_len) max_len = bucket.size();
+        total += bucket.size();
+    }
+    ranked_.clear();
+    ranked_.reserve(total);
+    for (size_t rank = 0; rank < max_len; ++rank) {
+        for (int64_t l = 0; l < g_.n_layers; ++l) {
+            const auto& bucket = by_layer[(size_t) l];
+            if (rank < bucket.size()) {
+                ranked_.emplace_back((int32_t) l, bucket[rank].second);
+            }
+        }
+    }
+    profile_slots_ = (int64_t) ranked_.size();
+    return true;
+}
+
+void ModelCore::begin_async_warmup() {
+    warmup_order_.clear();
+    if (g_.n_layers > 0 && !ranked_.empty()) {
+        std::vector<std::vector<std::pair<int32_t, int32_t>>> by_layer((size_t) g_.n_layers);
+        size_t max_len = 0;
+        for (const auto& pr : ranked_) {
+            if (pr.first >= 0 && pr.first < g_.n_layers) {
+                auto& bucket = by_layer[(size_t) pr.first];
+                bucket.push_back(pr);
+                if (bucket.size() > max_len) max_len = bucket.size();
+            }
+        }
+        warmup_order_.reserve(ranked_.size());
+        for (size_t rank = 0; rank < max_len; ++rank) {
+            for (int64_t l = 0; l < g_.n_layers; ++l) {
+                const auto& bucket = by_layer[(size_t) l];
+                if (rank < bucket.size()) {
+                    warmup_order_.push_back(bucket[rank]);
+                }
+            }
+        }
+    }
+    warmup_cursor_ = 0;
+    warmup_verified_ = false;
+    warmup_wrapped_ = false;
+    warmup_filled_slots_ = 0;
+    warmup_filled_bytes_ = 0;
+    warmup_last_resident_ = cache_.valid() ? cache_.resident() : 0;
+    warmup_ms_ = 0.0;
+    warmup_done_ = (!loaded_ || !cache_.valid() || warmup_order_.empty() ||
+                    (cache_.slots() > 0 && cache_.resident() >= cache_.slots()));
+}
+
+bool ModelCore::warmup_complete() const {
+    return warmup_done_ || !cache_.valid() ||
+           (cache_.slots() > 0 && cache_.resident() >= cache_.slots());
+}
+
+bool ModelCore::warmup_expert_tier_slice(int64_t max_slots,
+                                         std::vector<std::pair<int32_t, int32_t>>* newly_seated,
+                                         std::string& err) {
+    if (newly_seated != nullptr) newly_seated->clear();
+    if (warmup_complete() || max_slots <= 0 || cache_.slots() <= 0) return true;
+    if (src_ == nullptr) {
+        err = "ModelCore::warmup_expert_tier_slice: expert source is not open";
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t cur_res = cache_.resident();
+    if (cur_res < warmup_last_resident_) {
+        warmup_cursor_ = 0;
+        warmup_wrapped_ = false;
+    }
+
+    struct AdmittedItem {
+        int32_t layer;
+        int32_t expert;
+        int32_t slot;
+    };
+    const size_t n_order = warmup_order_.size();
+    std::vector<AdmittedItem> admitted;
+    admitted.reserve((size_t) std::min<int64_t>(max_slots, (int64_t) n_order));
+    std::vector<std::pair<int32_t, int32_t>> advise_block;
+    advise_block.reserve(admitted.capacity());
+
+    size_t pass_scanned = 0;
+    while ((int64_t) admitted.size() < max_slots) {
+        if (warmup_cursor_ >= n_order) {
+            if (cache_.resident() < cache_.slots() && !warmup_wrapped_) {
+                warmup_wrapped_ = true;
+                warmup_cursor_ = 0;
+            } else {
+                if (admitted.empty()) warmup_done_ = true;
+                break;
+            }
+        }
+        const auto& pr = warmup_order_[warmup_cursor_++];
+        ++pass_scanned;
+        if (cache_.slot_of(pr.first, pr.second) != strata::core::kNotResident) continue;
+        const int32_t slot = cache_.admit(pr.first, pr.second);
+        if (slot == strata::core::kNotResident) continue;
+        admitted.push_back({pr.first, pr.second, slot});
+        advise_block.push_back(pr);
+        if (cache_.resident() >= cache_.slots()) break;
+        if (warmup_wrapped_ && admitted.empty() && pass_scanned >= n_order) {
+            warmup_done_ = true;
+            break;
+        }
+    }
+
+    if (!advise_block.empty()) {
+        src_->advise_pairs(advise_block.data(), (int64_t) advise_block.size());
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    for (const auto& item : admitted) {
+        const int64_t nb = (int64_t) lay.blob_bytes(item.layer);
+        const uint8_t* b = src_->blob_stable(item.layer, item.expert);
+        if (b == nullptr) {
+            err = "ModelCore::warmup_expert_tier_slice: the source has no blob for (" +
+                  std::to_string(item.layer) + ", " + std::to_string(item.expert) + ")";
+            return false;
+        }
+        if (!cache_.fill_slot_blocking(item.slot, b, err, nb)) {
+            err = "ModelCore::warmup_expert_tier_slice: " + err;
+            return false;
+        }
+        if (!warmup_verified_) {
+            std::string verr;
+            if (!cache_.verify_slot(item.slot, b, verr, nb)) {
+                err = "ModelCore::warmup_expert_tier_slice: verify_slot failed for (" +
+                      std::to_string(item.layer) + ", " + std::to_string(item.expert) + "): " + verr;
+                return false;
+            }
+            warmup_verified_ = true;
+        }
+        if (newly_seated != nullptr) {
+            newly_seated->emplace_back(item.layer, item.expert);
+        }
+        warmup_filled_bytes_ += nb;
+        ++warmup_filled_slots_;
+    }
+
+    warmup_last_resident_ = cache_.resident();
+    if (cache_.resident() >= cache_.slots()) {
+        warmup_done_ = true;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    warmup_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
     return true;
 }
 
@@ -668,6 +852,15 @@ void ModelCore::close() {
     fixed_bytes_ = 0;
     adapter_.reset();
     rg_ = RuntimeGeometry{};
+    warmup_order_.clear();
+    warmup_cursor_ = 0;
+    warmup_done_ = false;
+    warmup_verified_ = false;
+    warmup_wrapped_ = false;
+    warmup_filled_slots_ = 0;
+    warmup_filled_bytes_ = 0;
+    warmup_last_resident_ = 0;
+    warmup_ms_ = 0.0;
     loaded_ = false;
 }
 
