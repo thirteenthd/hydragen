@@ -120,7 +120,21 @@ int main(int argc, char** argv) {
     }
 
     if (!ple_gguf_path.empty()) {
-        cfg.gguf_shards.push_back(ple_gguf_path);
+        auto norm_path = [](const std::string& p) -> std::string {
+            std::error_code ec;
+            auto c = std::filesystem::weakly_canonical(std::filesystem::path(p), ec);
+            if (ec) c = std::filesystem::path(p).lexically_normal();
+            return c.string();
+        };
+        const std::string ple_norm = norm_path(ple_gguf_path);
+        bool dup = false;
+        for (const auto& existing : cfg.gguf_shards) {
+            if (norm_path(existing) == ple_norm) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) cfg.gguf_shards.push_back(ple_gguf_path);
     }
 
     hydragen::DrafterTrainResult res;

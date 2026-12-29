@@ -121,6 +121,9 @@ public:
     /// Copy an f32 tensor from the live device pack blob to host memory.
     bool copy_f32_tensor_to_host(const std::string& name, std::vector<float>& out, std::string& err) const;
 
+    /// Copy raw tensor bytes from the live device pack blob to host memory.
+    bool copy_tensor_bytes_to_host(const std::string& name, std::vector<uint8_t>& out, std::string& err) const;
+
     /// M18-B: last-layer activations captured synchronously for DrafterTrainer step-0 parity and
     /// low-rank fine-tuning.
     struct LastLayerFeatures {

@@ -16136,6 +16136,26 @@ static void test_m18_tap_recorder_and_trainer() {
             } else {
                 CHECK(false, "M18(d) norm.weight size %zu != %d", nw.size(), kN);
             }
+
+            hydragen::Dflash2Drafter fresh_merged;
+            CHECK(fresh_merged.load(merged_p.string(), 0, err),
+                  "M18(d) load fresh merged DF2P: %s", err.c_str());
+            if (fresh_merged.loaded()) {
+                const char* check_names[] = {
+                    "layers.0.mlp.down_proj.weight",
+                    "layers.0.self_attn.o_proj.weight",
+                    "fc.weight",
+                    "candidate_selector.predecessor_codebook"
+                };
+                for (const char* tname : check_names) {
+                    std::vector<uint8_t> a, b;
+                    const bool ok_a = drafter.copy_tensor_bytes_to_host(tname, a, err);
+                    const bool ok_b = fresh_merged.copy_tensor_bytes_to_host(tname, b, err);
+                    CHECK(ok_a && ok_b && a == b && !a.empty(),
+                          "M18(d) byte-exact reload parity for %s (ok_a=%d ok_b=%d size_a=%zu size_b=%zu)",
+                          tname, (int) ok_a, (int) ok_b, a.size(), b.size());
+                }
+            }
         }
     }
 
