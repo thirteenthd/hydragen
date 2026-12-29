@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -352,6 +353,275 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     }
     if (!make_streams(err)) return false;
     return alloc(err);
+}
+
+bool Dflash2Drafter::reload_weights(const std::string& path, std::string& err) {
+    if (!loaded()) { err = "dflash2 drafter: reload_weights requires a loaded drafter"; return false; }
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) { err = "dflash2 drafter: cannot open " + path; return false; }
+    struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+
+    uint32_t hdr[3] = {};
+    if (std::fread(hdr, 4, 3, f) != 3) {
+        err = "dflash2 drafter: " + path + " is too short for a DF2P header";
+        return false;
+    }
+    if (hdr[2] > (64u << 20)) {
+        err = "dflash2 drafter: the pack index is absurdly large";
+        return false;
+    }
+    std::vector<uint8_t> index(12u + (size_t) hdr[2]);
+    std::memcpy(index.data(), hdr, 12);
+    if (std::fread(index.data() + 12, 1, hdr[2], f) != hdr[2]) {
+        err = "dflash2 drafter: the pack index is cut short";
+        return false;
+    }
+    Df2PackIndex new_idx;
+    if (!df2_parse_index(index.data(), index.size(), new_idx, err)) return false;
+
+    if (new_idx.N != idx_.N || new_idx.L != idx_.L || new_idx.NH != idx_.NH || new_idx.NKV != idx_.NKV ||
+        new_idx.HD != idx_.HD || new_idx.I != idx_.I || new_idx.window != idx_.window ||
+        new_idx.group != idx_.group || new_idx.rank != idx_.rank || new_idx.mask_token != idx_.mask_token ||
+        new_idx.conv_kernel != idx_.conv_kernel || new_idx.block != idx_.block ||
+        new_idx.dyn_stride != idx_.dyn_stride || new_idx.dyn_half != idx_.dyn_half ||
+        new_idx.vocab != idx_.vocab || new_idx.taps != idx_.taps) {
+        err = "dflash2 drafter: reload_weights geometry mismatch with loaded pack";
+        return false;
+    }
+    if (new_idx.tensors.size() != idx_.tensors.size() || new_idx.data_bytes != idx_.data_bytes) {
+        err = "dflash2 drafter: reload_weights tensor table size mismatch with loaded pack";
+        return false;
+    }
+    for (size_t k = 0; k < idx_.tensors.size(); ++k) {
+        const auto& a = idx_.tensors[k];
+        const auto& b = new_idx.tensors[k];
+        if (a.name != b.name || a.dtype != b.dtype || a.rows != b.rows || a.cols != b.cols ||
+            a.off != b.off || a.bytes != b.bytes) {
+            err = "dflash2 drafter: reload_weights tensor mismatch at entry " + std::to_string(k) +
+                  " (" + a.name + " vs " + b.name + ")";
+            return false;
+        }
+    }
+
+    const int64_t data_off = 12LL + (int64_t) hdr[2];
+#if defined(_WIN32)
+    if (_fseeki64(f, 0, SEEK_END) != 0) { err = "dflash2 drafter: seek failed on " + path; return false; }
+    const int64_t file_size = _ftelli64(f);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) { err = "dflash2 drafter: seek failed on " + path; return false; }
+    const int64_t file_size = (int64_t) ftello(f);
+#endif
+    if (file_size < 0 || (uint64_t) file_size < (uint64_t) data_off + new_idx.data_bytes) {
+        err = "dflash2 drafter: reload_weights file is shorter than declared data blob";
+        return false;
+    }
+
+    uint64_t max_bytes = 0;
+    for (const auto& t : new_idx.tensors) max_bytes = std::max(max_bytes, t.bytes);
+
+    const OnDevice on_device(device_);
+    if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2 drafter: reload_weights drain cs_: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (cs2_ && cudaStreamSynchronize(cs2_) != cudaSuccess) {
+        err = std::string("dflash2 drafter: reload_weights drain cs2_: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+
+    std::vector<uint8_t> hbuf(max_bytes);
+    uint8_t* tmp = nullptr;
+    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) {
+        err = "dflash2 drafter: reload_weights scratch allocation failed";
+        return false;
+    }
+    struct TmpFree { uint8_t* p; ~TmpFree() { if (p) cudaFree(p); } } tmp_free{tmp};
+
+    for (const auto& t : new_idx.tensors) {
+#if defined(_WIN32)
+        if (_fseeki64(f, data_off + (long long) t.off, SEEK_SET) != 0) {
+#else
+        if (fseeko(f, (off_t) (data_off + (int64_t) t.off), SEEK_SET) != 0) {
+#endif
+            err = "dflash2 drafter: reload_weights seek failed for " + t.name;
+            return false;
+        }
+        if (std::fread(hbuf.data(), 1, t.bytes, f) != t.bytes) {
+            err = "dflash2 drafter: reload_weights short read for " + t.name;
+            return false;
+        }
+        if (t.dtype == "q8_0") {
+            if (cudaMemcpyAsync(tmp, hbuf.data(), t.bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                err = "dflash2 drafter: reload_weights upload failed for " + t.name;
+                return false;
+            }
+            sk::df2_q8_tile(tmp, blob_ + t.off,
+                            blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols,
+                            (int) t.cols, t.rows * t.cols / 32, cs_);
+        } else if (t.dtype == "q4_0" && t.name.find("_codebook") == std::string::npos) {
+            if (cudaMemcpyAsync(tmp, hbuf.data(), t.bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                err = "dflash2 drafter: reload_weights upload failed for " + t.name;
+                return false;
+            }
+            sk::df2_q4_tile(tmp, blob_ + t.off,
+                            blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2,
+                            (int) t.cols, t.rows * t.cols / 32, cs_);
+        } else {
+            if (cudaMemcpyAsync(blob_ + t.off, hbuf.data(), t.bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                err = "dflash2 drafter: reload_weights upload failed for " + t.name;
+                return false;
+            }
+        }
+    }
+
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2 drafter: reload_weights sync failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+
+    for (int r = 0; r < kRings; ++r) {
+        ++rings_[r].epoch;
+        rings_[r].have_ctx = 0;
+        rings_[r].toks.clear();
+    }
+    ++reloads;
+    return true;
+}
+
+bool Dflash2Drafter::copy_f32_tensor_to_host(const std::string& name, std::vector<float>& out,
+                                             std::string& err) const {
+    if (!loaded()) { err = "dflash2 drafter: pack not loaded"; return false; }
+    const auto* t = idx_.find(name);
+    if (!t) { err = "dflash2 drafter: tensor not found: " + name; return false; }
+    if (t->dtype != "f32" || (t->bytes % sizeof(float)) != 0) {
+        err = "dflash2 drafter: tensor " + name + " is not f32";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    out.resize((size_t) (t->bytes / sizeof(float)));
+    if (cudaMemcpy(out.data(), blob_ + t->off, t->bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "dflash2 drafter: copy_f32_tensor_to_host failed for " + name;
+        return false;
+    }
+    return true;
+}
+
+bool Dflash2Drafter::extract_last_layer_features(int64_t anchor_pos, int32_t anchor_tok,
+                                                 LastLayerFeatures& out, std::string& err, int ring) {
+    if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
+    if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
+    if (anchor_pos < 0) { err = "dflash2 drafter: anchor_pos out of range"; return false; }
+
+    const OnDevice on_device(device_);
+    const RingGeom g = geom_for(ring);
+    const int B = kRows, N = idx_.N, NH = idx_.NH, NKV = idx_.NKV, I = idx_.I;
+    const int attn_in = NH * idx_.HD;
+    const int dyn_stride = idx_.dyn_stride, dyn_half = idx_.dyn_half;
+
+    for (int i = 0; i < 8; ++i) {
+        h_meta_[8 + i] = (int32_t) (anchor_pos + i);
+    }
+    h_meta_[16] = anchor_tok;
+    h_meta_[17] = (int32_t) anchor_pos;
+    h_meta_[18] = rings_[ring].epoch;
+    h_meta_[24] = anchor_tok;
+    for (int i = 1; i < 8; ++i) h_meta_[24 + i] = idx_.mask_token;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    sk::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+
+    out.h_final_base.assign((size_t) B * (size_t) N, 0.0f);
+    out.fn_ref.assign((size_t) kDrafts * (size_t) N, 0.0f);
+    out.swiglu_act.assign((size_t) B * (size_t) I, 0.0f);
+    out.attn_act.assign((size_t) B * (size_t) attn_in, 0.0f);
+    out.dyn_m_half.assign((size_t) B * (size_t) dyn_half, 0.0f);
+    out.dyn_a_half.assign((size_t) B * (size_t) dyn_half, 0.0f);
+
+    std::vector<int8_t> h_xqp((size_t) B * (size_t) attn_in);
+    std::vector<float> h_xdp((size_t) B * (size_t) (attn_in / 32));
+    std::vector<float> h_gate((size_t) B * (size_t) I);
+    std::vector<float> h_up((size_t) B * (size_t) I);
+    std::vector<float> h_dyn_a((size_t) B * (size_t) dyn_stride);
+    std::vector<float> h_dyn_m((size_t) B * (size_t) dyn_stride);
+
+    try {
+        fork_ = false;
+        sk::df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs_);
+        embed_(d_meta_ + 24, B, h_, cs_);
+        sk::df2_rms_quant(h_, f32at(blob_, idx_, "layers.0.input_layernorm.weight"), xn_, B, N, idx_.eps, xqp_, xdp_, cs_);
+        for (int l = 0; l < idx_.L; ++l) {
+            const bool is_last = (l + 1 == idx_.L);
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const float* base_a = f32at(blob_, idx_, (p + "attention_conv.base_kernel").c_str());
+            const std::string ap = p + "attention_conv.kernel_projection.weight";
+            const std::string qp = p + "self_attn.q_proj.weight", kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
+            gemm({ap.c_str()}, {dyn_}, B, cs_, xqp_, xdp_);
+            if (is_last) {
+                cudaMemcpyAsync(h_dyn_a.data(), dyn_, h_dyn_a.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+            }
+            sk::df2_conv_quant(xn_, dyn_, dyn_stride, base_a, B, N, idx_.group, xqp_, xdp_, cs_);
+            gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, cs_, xqp_, xdp_);
+            sk::df2_norm_rope_qk(q_, k_, f32at(blob_, idx_, (p + "self_attn.q_norm.weight").c_str()),
+                                 f32at(blob_, idx_, (p + "self_attn.k_norm.weight").c_str()), rt_blk_, qn_, kblk_,
+                                 B, NH, NKV, idx_.eps, cs_);
+            sk::df2_attention(qn_, kbase(l, g), vbase(l, g), kblk_, v_, d_meta_ + 17, g.slots, g.window, part_, xqp_, xdp_, cs_, tagbase(g), d_meta_ + 18);
+            if (is_last) {
+                cudaMemcpyAsync(h_xqp.data(), xqp_, h_xqp.size(), cudaMemcpyDeviceToHost, cs_);
+                cudaMemcpyAsync(h_xdp.data(), xdp_, h_xdp.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+            }
+            gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs_, xqp_, xdp_);
+            sk::df2_conv_rms_quant(o_, dyn_ + dyn_half, dyn_stride, base_a + 2 * N, h_,
+                                   f32at(blob_, idx_, (p + "post_attention_layernorm.weight").c_str()), xn_,
+                                   B, N, idx_.group, idx_.eps, xqp_, xdp_, cs_);
+            const float* base_m = f32at(blob_, idx_, (p + "mlp_conv.base_kernel").c_str());
+            const std::string mp = p + "mlp_conv.kernel_projection.weight";
+            const std::string gp = p + "mlp.gate_proj.weight", up = p + "mlp.up_proj.weight";
+            gemm({mp.c_str()}, {dyn_}, B, cs_, xqp_, xdp_);
+            if (is_last) {
+                cudaMemcpyAsync(h_dyn_m.data(), dyn_, h_dyn_m.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+            }
+            sk::df2_conv_quant(xn_, dyn_, dyn_stride, base_m, B, N, idx_.group, xqp_, xdp_, cs_);
+            gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs_, xqp_, xdp_);
+            if (is_last) {
+                cudaMemcpyAsync(h_gate.data(), gate_, h_gate.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+                cudaMemcpyAsync(h_up.data(), up_, h_up.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+            }
+            sk::df2_swiglu_quant(gate_, up_, B, I, xqp_, xdp_, cs_);
+            gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs_, xqp_, xdp_);
+            const std::string next_gamma = l + 1 < idx_.L ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
+            sk::df2_conv_rms_quant(mlp_, dyn_ + dyn_half, dyn_stride, base_m + 2 * N, h_, f32at(blob_, idx_, next_gamma.c_str()),
+                                   l + 1 < idx_.L ? xn_ : fn_, B, N, idx_.group, idx_.eps, xqp_, xdp_, cs_);
+            if (is_last) {
+                cudaMemcpyAsync(out.h_final_base.data(), h_, out.h_final_base.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+                cudaMemcpyAsync(out.fn_ref.data(), fn_ + N, out.fn_ref.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+            }
+        }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = std::string("dflash2 drafter: extract_last_layer_features sync failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+
+    const int nb = attn_in / 32;
+    for (int b = 0; b < B; ++b) {
+        const size_t row_off = (size_t) b * (size_t) attn_in;
+        const size_t blk_off = (size_t) b * (size_t) nb;
+        for (int c = 0; c < attn_in; ++c) {
+            out.attn_act[row_off + (size_t) c] = (float) h_xqp[row_off + (size_t) c] * h_xdp[blk_off + (size_t) (c / 32)];
+        }
+        const size_t d_src = (size_t) b * (size_t) dyn_stride + (size_t) dyn_half;
+        const size_t d_dst = (size_t) b * (size_t) dyn_half;
+        std::memcpy(out.dyn_a_half.data() + d_dst, h_dyn_a.data() + d_src, (size_t) dyn_half * sizeof(float));
+        std::memcpy(out.dyn_m_half.data() + d_dst, h_dyn_m.data() + d_src, (size_t) dyn_half * sizeof(float));
+    }
+    const size_t bi = (size_t) B * (size_t) I;
+    for (size_t k = 0; k < bi; ++k) {
+        const float gval = h_gate[k];
+        out.swiglu_act[k] = (gval / (1.0f + std::exp(-gval))) * h_up[k];
+    }
+    return true;
 }
 
 bool Dflash2Drafter::make_streams(std::string& err) {

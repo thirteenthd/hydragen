@@ -509,6 +509,18 @@ SpecCensus HybridDrafterAdapter::census() const {
     return c;
 }
 
+bool HybridDrafterAdapter::reload_weights(const std::string& path, std::string& err) {
+    if (!neural_active_ || !neural_) {
+        err = "hybrid drafter: no active neural drafter for reload_weights";
+        return false;
+    }
+    return neural_->reload_weights(path, err);
+}
+
+int64_t HybridDrafterAdapter::reload_count() const {
+    return (neural_active_ && neural_) ? neural_->reload_count() : 0;
+}
+
 // §v0.3.3 Stage B 4b: the MTP residency facts ride the active neural member - the MTP adapter answers
 // with its resolved residency; dflash2 and the not-present default answer with the defaulted struct,
 // so every non-MTP pairing keeps the pre-4b census surface.

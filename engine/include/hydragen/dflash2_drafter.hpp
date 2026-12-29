@@ -110,6 +110,33 @@ public:
     /// stay in raw block order), upload, allocate the drafter's buffers, create its streams.
     bool load(const std::string& path, int device, std::string& err);
 
+    /// M18-B: hot-reload weights from an identically-shaped DF2P pack in place with 0 B persistent
+    /// VRAM delta and zero CUDA graph recaptures.
+    bool reload_weights(const std::string& path, std::string& err);
+
+    /// Read-only accessors for DrafterTrainer.
+    const Df2PackIndex& pack_index() const { return idx_; }
+    int device_ordinal() const { return device_; }
+
+    /// Copy an f32 tensor from the live device pack blob to host memory.
+    bool copy_f32_tensor_to_host(const std::string& name, std::vector<float>& out, std::string& err) const;
+
+    /// M18-B: last-layer activations captured synchronously for DrafterTrainer step-0 parity and
+    /// low-rank fine-tuning.
+    struct LastLayerFeatures {
+        std::vector<float> h_final_base;   // [kRows * N] final h_ after layer L-1 conv_rms_quant
+        std::vector<float> fn_ref;         // [kDrafts * N] exact fn_ + N output from Dflash2Drafter
+        std::vector<float> swiglu_act;     // [kRows * I] exact silu(gate_) * up_ feeding layers.{L-1}.mlp.down_proj
+        std::vector<float> attn_act;       // [kRows * NH * HD] exact dequantized (xqp_, xdp_) feeding layers.{L-1}.self_attn.o_proj
+        std::vector<float> dyn_m_half;     // [kRows * dyn_half] MLP residual conv dynamic terms
+        std::vector<float> dyn_a_half;     // [kRows * dyn_half] Attn residual conv dynamic terms
+    };
+
+    /// Run the exact record_block layer loop synchronously on cs_ (assuming context rows 0..anchor_pos-1
+    /// were already fed via context_from_host) and extract layer L-1 features and final outputs.
+    bool extract_last_layer_features(int64_t anchor_pos, int32_t anchor_tok,
+                                     LastLayerFeatures& out, std::string& err, int ring = 0);
+
     /// Bind the TARGET's own embedding table and output head (the default: 0 MiB of duplicate head).
     /// The head must be resident on the drafter's device (the v2 serve's NativeHead always is).
     bool bind_native(strata::core::NativeEmbed& embed, const strata::core::NativeHead& head, int64_t n_vocab, std::string& err);
@@ -210,6 +237,8 @@ public:
     int64_t turn_adopts = 0, turn_resets = 0, ring_invalidations = 0;
     // §345: the mode-switch census (a switch bumps every ring once).
     int64_t mode_switches = 0;
+    // M18-B: hot-reload counter.
+    int64_t reloads = 0;
 
 private:
     bool alloc(std::string& err);
