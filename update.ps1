@@ -75,7 +75,13 @@ function Invoke-TuneupOfferIfNeeded {
   [string[]]$docArgs = @()
   $docArgs += $PyPrefix
   $docArgs += @($cfgScript, "--check-env", "--config", $CfgPath)
-  $docOut = & $PyExe @docArgs
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $docOut = & $PyExe @docArgs
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
   $warnCount = 0
   if ($docOut) {
     try {
