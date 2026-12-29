@@ -1,9 +1,29 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§592 → §568`)
+> Entries on this page: **25** (`#296 → §569`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#296)](page-01.md#entry-296) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-296 label=#296 -->
+<a id="entry-296"></a>
+## Â§593 â€” HYDRAGEN v0.4.0 M17-1 INSTANT-BOOT SLICED WARMUP, PERSISTED HGUS v1 EXPERT-USAGE SELF-PROFILING, AND CONCURRENCY EXPERT RERANKING,
+
+CERTIFIED ON DUAL-PLATFORM GPUS WITH 8/8 GATE 2 BIT-EXACT PARITY
+
+M17-1 landed as --no-ff merge of feat/v040-m17a-warmup-and-rerank onto main from d0da9c5c: 11 files inside the campaign fence (2 new files: engine/serve/test_v040_m17a_warmup_rerank.py and docs/reports/report-m17a-warmup-and-rerank.md). Frozen code tip 06c84cb6 carries the exact C++ sources certified on both platforms (the trailing commit on the campaign branch updates only the report and its CERTIFIED marker in the Python test). HYDRAGEN_VERSION stays 0.3.6 with no git tag cut, STRATA_ROUTE_PRIOR remains 0.0 lossless by default, and Gate 2 stays 100% untouched.
+
+M17-A (instant-boot sliced warmup and persisted HGUS v1 expert-usage.bin self-profiling). hg_async_warmup_mode in hg_env.hpp enables background sliced warmup by default on ranked, non-hybrid live boots with HG_RES_ASYNC=1 and STRATA_ROUTE_PRIOR=0.0 while keeping kHybrid and Gate 2 on synchronous pre-READY fill. ModelCore adds seed_ranking_from_usage, round-robin begin_async_warmup, and live-slot-bounded ExpertCache::assign_slot warmup_expert_tier_slice (verifying the first warmed slot via verify_slot, rewinding cleanly on mid-warmup tier shrinks, and staying race-free against v2 vram guard partial VMM shrinks and concurrent ResidencyService seating). ResidencyService adds atomic 48-byte HGUS v1 save_usage_file / load_usage_file (FNV-1a model fingerprint + payload checksum, Windows remove+rename fallback, zero-sighting no-clobber guard, and per-layer max<=8.0 seed_usage_scores normalization), backed by a passive 384-window slow_ewma_ accumulator (plus 0.05 Origin::Bulk prompt weight) under both adapt_law == 1 and adapt_law == 2. hydragen_serve wires --expert-usage / HG_EXPERT_USAGE_PATH (defaulting to <park_dir>/expert-usage.bin when StateIO is on), zero-sleep background warmup pumping, periodic/QUIT usage checkpointing, and live C_active concurrency reporting.
+
+M17-B (concurrency reranking matrix and plan_global full-tier fast-exit). ResidencyService adds two-timescale concurrency-aware reranking (adapt_law == 2, opt-in via HG_EXPERT_RERANK=twoscale or HG_RES_ADAPT_LAW=2) and a full-tier plan_global fast-exit (free_by_room.empty() + cache.resident() < live_slots guard, plus combined bulk+window cold seating for unprofiled Direct-GGUF boots). Pre-registered 12 GB GPU A/B testing across C=1 domain-shift, C=4 homogeneous, and C=8 heterogeneous traffic measured sync = 0.0 ms across all runs under HG_RES_ASYNC=1, proving cadence-1 adapt_law == 1 beats static law 0 at every concurrency (+14.4% at C=1, +7.9% at C=4, +10.0% and +8.99 pp hit at C=8) while law 2's C-scaled damping traded critical-path hit rate (-1.60 to -6.93 pp) to save already-hidden background PCIe bytes (-27% to -57% copy_mb). Accordingly HG_EXPERT_RERANK=auto resolves to adapt_law == 1 (with passive 384-window slow_ewma_ persistence), while HG_EXPERT_RERANK=twoscale remains opt-in for bandwidth-constrained or synchronous hosts.
+
+Phase 2b dual-platform certification at 06c84cb6. Windows x64 W1-Rel (T=16, sm_86, 24 GB GPU): hydragen_serve.exe (50,051,072 B, md5 53f03490d6fbd74988657d830b75a424) and hydragen_v2_core_test.exe (51,172,352 B, md5 1834bca70f84253d33580996bc51f0b1) passed --unit with 0 failures including [m17a warmup_and_rerank] (env truth tables, atomic HGUS round-trip and rejection checks, sliced warmup parity and partial-VMM-shrink assign_slot guard, 384-window C=8 vs C=1 decay, hysteresis anti-thrash, M12-A visit weighting, and 200-window adapt_law == 1 slow_ewma_ persistence). Linux x64 Release (T=16, sm_86, 12 GB GPU): hydragen_serve (59,210,536 B, md5 f7e4750550c269c175bac56873b4c796) and hydragen_v2_core_test (60,933,016 B, md5 2eb736e92a511eaf70d26eccae69078e) passed 2x HG_RES_ASYNC=0 --unit (0 failures, BYTE_IDENTICAL), --mtp-pool-latch, ctest -L cpu -j 8 (162/162), Gate 1 vs d0da9c5c (RC=0, 282 registered, exact {cuda_spill_guard, ple_parity}), and Gate 2 (8/8 PASS, exact Â§462 banks 8c14097c925655ef pinned / 5994c3dc0af604fc unpinned, clearing=0, leaks=0).
+
+Stage 2.2 live 12 GB GPU receipts (STRATA_ROUTE_PRIOR=0.0, 0 leaks, 0 plan_rejects, 0 verify mismatches). Leg A (Flash-Next 4,272 slots = 7,113 MiB): idle async warmup cut warm-cache spawn->READY by 1,258.3 ms and seated 4,272/4,272 slots in 321.2 ms; 0 ms immediate post-READY request survived mid-warmup v2 vram guard shrink (4,272 -> 4,188) with 0 slice errors, HG_RES_VERIFY=2 8/8 0 MISMATCH, decide_ms=6.3 ms, and 100% bit-exact greedy hash a324f98e527f5d4a. Leg B (unprofiled Direct-GGUF Qwen3.6-35B-A3B, --tier-mib 2560, no --expert-profile): Cold Boot 1 saved expert-usage.bin (41,008 B, 293 windows); Warm Boot 2 loaded seeded_ranking=1, async-warmed 1,360/1,360 slots in 111.9 ms, and lifted Turn-1 VRAM hit rate 45.63% -> 62.67% (+17.04 pp), wall speed 51.82 -> 58.58 tok/s (+13.05%), decode speed 71.83 -> 76.81 tok/s (+6.93%), p99 TPOT 18.84 -> 15.54 ms (-17.5%), and cut Turn-1 swaps 2,675 -> 1,672 (-37.5%). Leg C (Flash-Next 16.4% residency): plan_global fast-exit cut full-tier decide_ms by -76.6% (144.0 -> 33.7 ms) on C=1 law 1 (50.43 dec tok/s, 67.96% hit), -84.3% (865.6 -> 135.8 ms) on C=1 law 2, -53.0% (84.9 -> 39.9 ms) on C=8 law 1 (477.57 dec tok/s, 47.89% hit), and -77.2% (285.0 -> 64.9 ms) on C=8 law 2 (443.74 dec tok/s, 40.96% hit, -52.0% copy_mb). Offline Python suites (M17-1 7/7, M16 7/7, M15 8/8, M14 20/20, M13 13/13) all pass on main. Next sub-stage is M17-2 (M17-D + M17-E).
+
+<!-- entry:end -->
 
 ---
 
@@ -319,15 +339,5 @@ HALT & PARK: (1) Sent urgent STOP (msg_ea6938fdd4d9) to bot:Tester to halt the m
 
 ---
 
-<!-- entry:start id=entry-568 label=§568 -->
-<a id="entry-568"></a>
-## §568 — M9-C CLOSED AS HONEST NEGATIVE & ARCHIVED + v0.2.0 RELEASE CUT STARTED (Architect ruling msg_454a8780c91a)
-
-M9-C CLOSEOUT: feat/m9c-cond-graph-v020-375 tip 1d5fb11a pushed to origin/exp/m9c-cond-graph; archive bundle C:/DevOps/HydraGen-archive/568-prune/m9c-lane-568.bundle (33,852 B); feat/m9c-cond-graph-v020-375 deleted origin+local and m9c worktree removed; main untouched at 9db1b16f (zero dead lever code on main); doc/designs/v020-throughput-roadmap.md §2 updated with M9-C Closed Negative + 0.69 ms (3.6 pct) Amdahl law + post-v0.2.0 v0.2.1 decode-polish heads-up (D1 bulk_close refill, D2 entropy tier-rebalance/pool locality, D3 S1+S2 under HG_RES_ASYNC=0). v0.2.0 RELEASE CUT: branch feat/v020-release-cut cut from main @ 9db1b16f in worktree v020; bumping HYDRAGEN_VERSION 0.1.1 -> 0.2.0 (engine/CMakeLists.txt:38, hydragen_serve.cpp:5302, hydragen_v2_core_test.cpp:1204; STRATA_VERSION untouched) + refreshing docs/TUNING.md and docs/ARCHITECTURE.md for v0.2.0 shipped defaults, followed by Windows W1-Rel + serve/terminal parity and ms01 T=16 RC build + G1 + G2 -> bot:Tester 4K-128K benchmark board -> HOLD for final release review before --no-ff merge & annotated v0.2.0 tag. Counter 417.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#296)](page-01.md#entry-296) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
