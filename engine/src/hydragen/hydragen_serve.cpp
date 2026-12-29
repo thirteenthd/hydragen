@@ -217,6 +217,11 @@ struct Options {
     // key.  OFF by default: the shipped pure-text posture (GEN / BGEN / BCO) is byte-identical, and a GENI or
     // BGENI line is refused with a single ERR line instead of being guessed at.
     bool vision = false;
+    // v0.4.0 M14 (§590): --kv <name>, the quantized KV page posture.  --kv has been listed in takes_value() since
+    // before this lane existed and its value was consumed and dropped into `ignored` below: this is the field that
+    // finally carries it.  EMPTY means "the operator named nothing", which resolve_kv_format() answers with the
+    // shipped INT8 page - never with a guess at a quantized one.
+    std::string kv;
     std::vector<std::string> ignored;
 };
 
@@ -228,6 +233,36 @@ struct Options {
 // themselves, and the disk spill stays gated on --park / HG_PARK_DISK.
 bool state_io_env_on() {
     return hg_state_io_on();
+}
+
+// v0.4.0 M14 (§590): one KV page format NAME -> the enum, or a refusal that lists the accepted names.  The name table
+// is the adapter's own (arch_adapter.hpp's parse_kv_format: int8|k8v8|q8_0|q8, k8v4|hybrid, q4|q4_0|k4v4,
+// case-insensitive), so serve adds no dialect of its own.  A name the engine cannot carve is NEVER answered with the
+// shipped INT8 page: a caller that believed it was running a 4-bit page and got an 8-bit one would read every KV byte
+// of the receipt wrong, so the boot stops here instead.  parse_kv_format lowercases for itself.
+bool parse_kv_format_name(const std::string& name, KvFormat& out, std::string& err) {
+    if (parse_kv_format(name, out)) return true;                 // parse_kv_format lowercases for itself
+    err = "--kv / HG_KV_FORMAT '" + name + "' is not a KV page format; accepted: int8|k8v8|q8_0|q8 (the shipped "
+          "8-bit K and V planes), k8v4|hybrid (8-bit K with 4-bit V), q4|q4_0|k4v4 (4-bit K and V)";
+    return false;
+}
+
+// v0.4.0 M14 (§590): the quantized KV page posture, resolved ONCE at boot.  Precedence is `--kv` > HG_KV_FORMAT >
+// int8 - the same CLI-over-env-over-shipped-default law --pool-affinity / --threads / --loop-schedule use - and the
+// name table is the adapter's own (arch_adapter.hpp's parse_kv_format: int8|k8v8|q8_0|q8, k8v4|hybrid,
+// q4|q4_0|k4v4, case-insensitive).  An unknown name is a start-up refusal that lists the accepted names: a serve
+// process never answers a format it cannot carve with the shipped one, because a caller that believed it was running
+// a 4-bit page and got an 8-bit page would read every KV byte of the receipt wrong.  The adapter side is the same
+// law: a 4-arg kv_page_spec for a format an adapter has no arm for refuses (arch_adapter.hpp:393-397), and both
+// quantized adapters refuse a head_dim other than 256 rather than returning a page the kernels cannot address.
+bool resolve_kv_format(const Options& o, KvFormat& out, std::string& err) {
+    std::string name = o.kv;
+    if (name.empty()) {
+        const char* ev = hg_env("HG_KV_FORMAT");
+        if (ev && *ev) name = ev;
+    }
+    if (name.empty()) { out = KvFormat::kInt8; return true; }   // the shipped page: no flag, no env
+    return parse_kv_format_name(name, out, err);
 }
 
 bool takes_value(const std::string& f) {
@@ -275,6 +310,18 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             i += 1;
         }
         else if (a == "--expert-cache") { if (!take("--expert-cache")) return false; i += 1; }   // the tier is sized in MiB here
+        // v0.4.0 M14 (§590): --kv <name>, the quantized KV page posture.  The flag was already listed in
+        // takes_value() and fell through to the ignored-flag branch, which consumed its value and printed "not
+        // implemented by the v2 core".  It is implemented now, and an unknown name is refused HERE, at the same place
+        // and with the same exit code as every other malformed flag value, so a bad --kv never reaches the model load.
+        // The HG_KV_FORMAT fallback and the default live in resolve_kv_format(), next to this function.
+        else if (a == "--kv") {
+            if (!take("--kv")) return false;
+            KvFormat kf;
+            if (!parse_kv_format_name(v, kf, err)) return false;   // the accepted-name refusal, verbatim
+            o.kv = v;                                              // the name the boot echo prints
+            i += 1;
+        }
         else if (a == "--hits") o.hits = true;
         else if (a == "--no-hits") o.hits = false;
         else if (a == "--tier-mib") { if (!take("--tier-mib")) return false; o.tier_mib = atoll(v.c_str()); i += 1; }
@@ -818,6 +865,12 @@ struct Engine {
     std::unique_ptr<hydragen::IDrafterAdapter> drafter;
     std::unique_ptr<hydragen::ISpecScheduler> spec_sched;
     hydragen::SpecPilotScheduler* sp_sched = nullptr;
+    // v0.4.0 M14 (§590): the quantized KV page posture this engine's pools, hooks and kernels run in (resolve_kv_format
+    // in main() sets it: --kv > HG_KV_FORMAT > int8).  kInt8 is the shipped page and the value every pre-M14 receipt
+    // ran; a split posture changes the page geometry the pool is carved from and the append/attention kernels every
+    // window launches, and it is refused against a drafter below.
+    KvFormat kv_format = KvFormat::kInt8;
+    std::string kv_name;                 // the name that resolved, for the boot echo (empty = the default posture)
     bool draft_on = false, draft_vocab_head = false;
     int k_draft_max = 5;
     bool draft_multi = false;          // latched once a TRUE multi-slot window is seen (ring invalidated once)
@@ -1131,9 +1184,13 @@ bool claim_page(Engine& E, Slot& r) {
 
 // M12-A + M12-B: prefix-cache root seed (0ull for identity linear schedule with no active LoRA / visit overrides,
 // preserving exact shipped Hash64PageKeys; distinct non-zero digest for looped schedules or active LoRAs).
+// v0.4.0 M14 Lane 2b adds the KvFormat term: a quantized page seals under its own format seed, and at kInt8 that term
+// is 0ull, so the shipped seed is returned verbatim.
 uint64_t slot_prefix_seed(const Engine& E, const Slot& r) {
     const uint64_t lseed = E.lora_on ? E.lora.prefix_seed(r.lora_id) : 0ull;
-    return combine_prefix_seed(E.schedule_seed, lseed);
+    const uint64_t base = combine_prefix_seed(E.schedule_seed, lseed);
+    const uint64_t fseed = kv_format_prefix_seed(E.kv_format);
+    return fseed == 0ull ? base : combine_prefix_seed(base, fseed);
 }
 
 void seal_pages(Engine& E, Slot& r, int64_t logical) {
@@ -6490,6 +6547,19 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // v0.4.0 M14 (§590): the KV page posture is resolved here, BEFORE the model load, the drafter opens and the pool
+    // is carved, so a format the boot cannot run costs no VRAM and leaves no half-open engine.  A bad `--kv` name
+    // never got this far (parse_args refused it); this is the HG_KV_FORMAT refusal, and nothing falls back to int8
+    // silently.
+    if (!resolve_kv_format(o, E.kv_format, E.err)) {
+        std::fprintf(stderr, "ERR %s\n", E.err.c_str());
+        return 2;
+    }
+    E.kv_name = !o.kv.empty() ? o.kv : std::string();
+    if (E.kv_name.empty()) {
+        const char* ev = hg_env("HG_KV_FORMAT");
+        if (ev && *ev) E.kv_name = ev;
+    }
     if (!E.mc.open(mc, E.err)) { std::fprintf(stderr, "ERR model load: %s\n", E.err.c_str()); return 3; }
     E.rg = E.mc.runtime_geometry();
     const IModelArchAdapter* arch_adapter = E.mc.adapter();
@@ -6630,11 +6700,27 @@ int main(int argc, char** argv) {
     schedule_kv_gdn_counts(*E.schedule, [&](int64_t p) { return strata::core::is_qsa_layer(E.mc.geometry(), p); },
                            n_qsa_visits, n_gdn_visits);
     {
-        KvPageSpec kv_spec = arch_adapter->kv_page_spec(E.rg, 64, E.err);
+        // v0.4.0 M14 (§590): the 4-arg form, with the resolved format.  With the default posture this is the SAME
+        // call the shipped boot made (the 3-arg overload is what a pre-M14 boot ran, and a kInt8 spec is what every
+        // shipped page was carved from), so the INT8 geometry, the arena strides and every downstream hash stay
+        // exactly as they were.  A quantized name goes to the adapter, and an adapter that has no arm for it refuses
+        // (arch_adapter.hpp:393-397) rather than handing back an INT8 page under a 4-bit name.
+        KvPageSpec kv_spec = arch_adapter->kv_page_spec(E.rg, 64, E.kv_format, E.err);
         if (!E.err.empty()) { std::fprintf(stderr, "ERR kv_page_spec: %s\n", E.err.c_str()); return 3; }
         kv_spec.n_kv_layers = n_qsa_visits;
         E.geo = KvPageGeometry::from_spec(kv_spec, E.err);
         if (!E.err.empty()) { std::fprintf(stderr, "ERR kv_page_geometry: %s\n", E.err.c_str()); return 3; }
+        // The posture echo, in the same shape as the loop-schedule line above: what page the pools were carved from,
+        // printed BEFORE the pool opens so a board can be read off the boot log.  It always prints, including the
+        // shipped int8 page, because a receipt that does not name its KV format is not a receipt.
+        std::fprintf(stderr, "hydragen serve kv-format: requested=%s kv_format=%s page_tokens=%lld page_bytes=%lld "
+                             "bytes_per_token=%lld pages_per_chunk=%lld comp_ppc=%lld,%lld,%lld,%lld\n",
+                     E.kv_name.empty() ? "(default)" : E.kv_name.c_str(),
+                     kv_format_name(E.geo.kv_format), (long long) E.geo.page_tokens, (long long) E.geo.page_bytes,
+                     (long long) E.geo.bytes_per_token_all_layers(), (long long) E.geo.pages_per_chunk,
+                     (long long) E.geo.comp_ppc[kCompK], (long long) E.geo.comp_ppc[kCompV],
+                     (long long) E.geo.comp_ppc[kCompKS], (long long) E.geo.comp_ppc[kCompVS]);
+        std::fflush(stderr);
     }
     E.n_qsa = E.geo.n_qsa_layers;
     size_t free_b = 0, total_b = 0;
@@ -6765,6 +6851,12 @@ int main(int argc, char** argv) {
     // byte-identical transcripts at ON (the §344 SPEC_GRAPH precedent); =0 cleanly reverts to the shipped
     // full-row D2D + pageable D2H + CPU sample_row path in the same binary.
     hc.gpu_topk = env_bool("HG_GPU_TOPK", true);
+    // v0.4.0 M14 (§590): the KV page posture the window path's pools, append writers and attention dispatch run in.
+    // It is the SAME value the pools were carved from (E.kv_format -> E.geo.kv_format above), and bind_stream refuses a
+    // hook whose format disagrees with the pool's geometry, so a hook can never read a page with the wrong kernel.
+    // kInt8 - what every pre-M14 boot set implicitly - keeps the shipped posture: bind_stream then sets st.kv_int8 and
+    // nothing else, exactly as before.  Hook B (the ping-pong borrower) copies hc, so it inherits the page.
+    hc.kv_format = E.kv_format;
     hc.ple_gguf = E.rg.has_ple ? o.ple_gguf : std::string();
     hc.native_gguf = o.native_gguf;
     hc.schedule = E.schedule.get();

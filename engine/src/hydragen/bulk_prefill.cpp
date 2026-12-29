@@ -2736,7 +2736,20 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     auto attn_pools = [this](const sc::QsaState& st, const StreamCtx& c, int64_t qsa_i) {
         sk::QsaAttnPools q{};
         q.page_table = st.page_table;
-        if (st.kv_hybrid) { q.k_q = st.k_q; q.k_scale = st.k_scale; q.v_q4 = st.v_q4; }
+        // v0.4.0 M14 (§590): the SPLIT postures are keyed on the pool's own page format, exactly as the window path's
+        // lambda does (composition.cpp's attn_pools), because the geometry the pages were carved from is what decides
+        // what these four arenas hold.  A split posture fills k_q/v_q + k_scale/v_scale at the format's strides and
+        // names the layout with kv_q4_split (2 = K8V4, 3 = K4V4), which the prompt dispatch maps to its KV_MODE 6 / 5
+        // instantiations (qsa_prompt_attn.cu:96 and the batch dispatch); the packed arms below stay reachable exactly
+        // as they were for a pool that is not a split one.  basin_pools and v2_stage_basin_layer_qsa need no new arm
+        // at all: they move geo_.comp_stride bytes per page verbatim (§590's layout law), so a spilled split page is
+        // staged and restored byte for byte with no format-aware code here.
+        const KvFormat fmt = kv_->geometry().kv_format;
+        if (fmt == KvFormat::kK8V4 || fmt == KvFormat::kQ4) {
+            q.k_q = st.k_q; q.v_q = st.v_q; q.k_scale = st.k_scale; q.v_scale = st.v_scale;
+            q.kv_q4_split = fmt == KvFormat::kK8V4 ? 2 : 3;
+        }
+        else if (st.kv_hybrid) { q.k_q = st.k_q; q.k_scale = st.k_scale; q.v_q4 = st.v_q4; }
         else if (st.kv_q4) { q.k_q4 = st.k_q4; q.v_q4 = st.v_q4; }
         else if (st.kv_int8) { q.k_q = st.k_q; q.v_q = st.v_q; q.k_scale = st.k_scale; q.v_scale = st.v_scale; }
         else { q.k_pool = st.k_pool; q.v_pool = st.v_pool; }
@@ -3290,10 +3303,30 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
             for (PfSeg& sg : segs) {
                 sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
-                sk::kv_append_q8_steps(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
-                                       p.step + sg.off * sk::kStepCount, sk::kStepCount,
-                                       p.kcur + (size_t) sg.off * NKV * HD, p.vcur + (size_t) sg.off * NKV * HD,
-                                       (int) (NKV * HD), (int) sg.n, sh_, (void*) s, &sx.host);
+                if (kv_->geometry().kv_format == KvFormat::kK8V4 || kv_->geometry().kv_format == KvFormat::kQ4) {
+                    // v0.4.0 M14 (§590): the split batched append, the same dispatch the window path runs.  The
+                    // rotation that put these rows in the posture's basis already ran above (:3298-3303 - K4V4
+                    // rotates K and V, K8V4 rotates V only, kv_q4.hpp:81-84's contract), and the batched split
+                    // writers are graph-capturable the way kv_append_q8_steps is: position and page come from device
+                    // memory, the VRAM page is written only when the page table names one.  No host mirror: st.host is
+                    // bound empty (composition.cpp's bind_stream) and KV streaming is refused for any kv_mode != 0
+                    // (:2986), so there is no host copy of a split page to keep in step here.
+                    if (kv_->geometry().kv_format == KvFormat::kK8V4)
+                        sk::kv_append_k8v4_split_steps(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                                       p.step + sg.off * sk::kStepCount, sk::kStepCount, (int) sg.n,
+                                                       p.kcur + (size_t) sg.off * NKV * HD,
+                                                       p.vcur + (size_t) sg.off * NKV * HD, sh_, (void*) s);
+                    else
+                        sk::kv_append_q4_split_steps(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                                     p.step + sg.off * sk::kStepCount, sk::kStepCount, (int) sg.n,
+                                                     p.kcur + (size_t) sg.off * NKV * HD,
+                                                     p.vcur + (size_t) sg.off * NKV * HD, sh_, (void*) s);
+                } else {
+                    sk::kv_append_q8_steps(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                           p.step + sg.off * sk::kStepCount, sk::kStepCount,
+                                           p.kcur + (size_t) sg.off * NKV * HD, p.vcur + (size_t) sg.off * NKV * HD,
+                                           (int) (NKV * HD), (int) sg.n, sh_, (void*) s, &sx.host);
+                }
             }
             if (pf_dbg_) { tend(&t_q1, "q1"); cudaEventRecord(p.te0, s); }
             if (has_idx) {
@@ -3402,7 +3435,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 }
             }
             if (pf_dbg_) pf_ck("q5 attn");
-            if (sx0.kv_rot) sk::fwht256_inplace_cuda(p.attn, n * NH, (void*) s);
+            // v0.4.0 M14 (§590): the same inverse-Hadamard gap, fixed the same way as the window path (see
+            // composition.cpp's execute QSA tail).  The bulk pass already rotated V for the hybrid posture at :3301
+            // and applied the inverse only under kv_rot, which is right for K4V4 and wrong for a lane that sets
+            // kv_hybrid without kv_rot - the K8V4 posture.  kv_q4.hpp:81-84's contract is the law: K8V4 stores
+            // ROTATED V, so "the caller only rotates the output back (st.kv_rot || st.kv_hybrid)".  kInt8 sets
+            // neither flag and stays out of both terms exactly as it did.
+            if (sx0.kv_rot || sx0.kv_hybrid) sk::fwht256_inplace_cuda(p.attn, n * NH, (void*) s);
             sk::native_qsa_gate_apply(p.attn, p.qfull, p.attn32, (int) (n * NH), (int) HD, (void*) s);
             quant_in(p.attn32, (int) (NH * HD), (int) n);
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;

@@ -93,13 +93,23 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // KV_MODE 4 (Q4_0 K and V, `--kv q4_0`): mode 1 with a scale per 32 values - each q4_0 block's codes enter as exact
 // int8 (code - 8) and its fp16 scale is applied in FP32, as mode 1's are; the caller rotates q and un-rotates the
 // output (kv_q4.hpp).
+// KV_MODE 5 and 6 (M14 §590, the pool's SPLIT planes: `QsaAttnPools::kv_q4_split` 3 is mode 5, 2 is mode 6): the
+// same 4-bit values as mode 4, read out of the pool's code and scale planes instead of ggml's packed 18-byte blocks
+// - two values per byte in `k_q`/`v_q`, one fp16 scale per 32 values in `k_scale`/`v_scale`, with the same nibble
+// law as block_q4_0.  Mode 5 (split K4V4) is mode 4 with the two loads swapped, so the shared-memory footprint and
+// everything downstream of the gather is mode 4's.  Mode 6 (split K8V4) keeps mode 1's INT8 K and puts mode 4's
+// nibble V in the V row: NG is 8 for V's sake, so K's per-64 scale is written into the two 32-value groups it
+// covers.  The rotation the caller owes is the one for the posture, not for where the bytes live: mode 5 rotates q
+// like mode 4, mode 6 like mode 3.
 template <int KV_MODE, bool PF = false>
 struct Smem {
     using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
-    using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
+    using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5 || KV_MODE == 6, int8_t,
+                                            __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
-    static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
-    static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
+    static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5 || KV_MODE == 6) ? HD + 16 : HD + 8;
+    static constexpr int NG = (KV_MODE == 4 || KV_MODE == 5 || KV_MODE == 6) ? HD / QK4_0
+                                                                            : 4;   // groups per row (q4: 8 of 32)
     __half qh[16][QS];
     __half ql[16][QS];
     // int8 K/V (mode 1): K is read only by the scores and V only by p.v, so they share one buffer - V is stored over K
@@ -235,27 +245,46 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             S.row[t] = r;
         }
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
-        // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
+        // gather the chunk's K and V rows (16-byte pieces; mode 3's V as q4_0 blocks dequantized to fp16, mode 6's as
+        // the exact int8 nibble codes)
         // and their scales
-        if constexpr (KV_MODE == 4) {
+        if constexpr (KV_MODE == 4 || KV_MODE == 5) {
             // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
             // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
-            // one), its fp16 scale goes to ks/vs
+            // one), its fp16 scale goes to ks/vs.  Mode 5 is the same 4-bit posture read out of the pool's SPLIT
+            // planes (§590): the 16 code bytes at row*(head_dim/2) + block*16 - a 128-byte row stride, so every piece
+            // is a 16-byte aligned load - and the fp16 scale at row*(head_dim/32) + block.
             constexpr int BLKS = HD / QK4_0;
-            constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
             for (int i = t; i < 2 * CH * BLKS; i += THREADS) {
                 const int kv = i / (CH * BLKS), rem = i % (CH * BLKS), c = rem / BLKS, b = rem % BLKS;
                 const long long r = S.row[c];
                 uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
                 float d = 0.0f;
                 if (r >= 0) {
-                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
-                    d = __half2float(__ushort_as_half(__ldg(&blk->d)));
-                    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs);
                     uint32_t w[4];
+                    if constexpr (KV_MODE == 4) {
+                        constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+                        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
+                        d = __half2float(__ushort_as_half(__ldg(&blk->d)));
+                        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        w[j] = (uint32_t) __ldg(q16 + 2 * j) | ((uint32_t) __ldg(q16 + 2 * j + 1) << 16);
+                        for (int j = 0; j < 4; ++j)
+                            w[j] = (uint32_t) __ldg(q16 + 2 * j) | ((uint32_t) __ldg(q16 + 2 * j + 1) << 16);
+                    } else {   // §590: the split planes.  A spilled cell reads the host mirror, as mode 1's does.
+                        const long long rv = HOST ? (r & ~kHostRowBit) : r;   // the tag never appears when !HOST
+                        const int8_t* codes = kv == 0 ? p.k_q : p.v_q;
+                        const uint16_t* scales = kv == 0 ? p.k_scale : p.v_scale;
+                        if (HOST && (r & kHostRowBit)) {
+                            codes = kv == 0 ? p.host_k_q : p.host_v_q;
+                            scales = kv == 0 ? p.host_k_scale : p.host_v_scale;
+                        }
+                        const uint4 piece = __ldg(reinterpret_cast<const uint4*>(codes + rv * (HD / 2)) + b);
+                        w[0] = piece.x;
+                        w[1] = piece.y;
+                        w[2] = piece.z;
+                        w[3] = piece.w;
+                        d = __half2float(__ushort_as_half(__ldg(scales + rv * (HD / QK4_0) + b)));
+                    }
                     // per byte: the low nibble minus 8 is element j, the high one minus 8 element j + 16
                     lo = make_uint4(__vsub4(w[0] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(w[1] & 0x0F0F0F0Fu, 0x08080808u),
                                     __vsub4(w[2] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(w[3] & 0x0F0F0F0Fu, 0x08080808u));
@@ -284,7 +313,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                             kx = __ldg(reinterpret_cast<const uint4*>(p.host_k_q + rv * HD) + pc);
                         else
                             kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + rv * HD) + pc);
-                    } else   // modes 1 and 3: the K side is INT8
+                    } else   // modes 1, 3 and 6: the K side is INT8
                         kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + rv * HD) + pc);
                 }
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.k[c][0]) + pc * 16) = kx;
@@ -308,6 +337,30 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                         }
                     }
                 }
+            } else if constexpr (KV_MODE == 6) {   // §590 split K8V4: V is the nibble plane - 32 exact int8 codes
+                // per 16-byte piece with a scale per 32 values, which is mode 4's V posture read out of `v_q` and
+                // `v_scale` instead of ggml's packed blocks.  A spilled cell reads the host mirror.
+                constexpr int BLKS = HD / QK4_0;
+                for (int i = t; i < CH * BLKS; i += THREADS) {
+                    const int c = i / BLKS, b = i % BLKS;
+                    const long long r = S.row[c];
+                    uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
+                    if (r >= 0) {
+                        const long long rv = HOST ? (r & ~kHostRowBit) : r;
+                        const int8_t* codes = (HOST && (r & kHostRowBit)) ? p.host_v_q : p.v_q;
+                        const uint4 piece = __ldg(reinterpret_cast<const uint4*>(codes + rv * (HD / 2)) + b);
+                        const uint32_t w[4] = {piece.x, piece.y, piece.z, piece.w};
+                        lo = make_uint4(__vsub4(w[0] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(w[1] & 0x0F0F0F0Fu, 0x08080808u),
+                                        __vsub4(w[2] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(w[3] & 0x0F0F0F0Fu, 0x08080808u));
+                        hi = make_uint4(__vsub4((w[0] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                        __vsub4((w[1] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                        __vsub4((w[2] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                        __vsub4((w[3] >> 4) & 0x0F0F0F0Fu, 0x08080808u));
+                    }
+                    int8_t* dst = &S.kv.v[c][b * QK4_0];
+                    reinterpret_cast<uint4*>(dst)[0] = lo;
+                    reinterpret_cast<uint4*>(dst)[1] = hi;
+                }
             } else {
                 constexpr int VPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::VElem) / 16;   // per V row
                 for (int i = t; i < CH * VPIECES; i += THREADS) {
@@ -327,13 +380,25 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.v[c][0]) + pc * 16) = vx;
                 }
             }
-            for (int i = t; i < CH * 4; i += THREADS) {
-                const int c = i / 4, g = i % 4;
+            constexpr int NGC = Smem<KV_MODE>::NG;   // 4 groups of 64 dims, or 8 of 32 (modes 4..6)
+            for (int i = t; i < CH * NGC; i += THREADS) {
+                const int c = i / NGC, g = i % NGC;
                 const long long r = S.row[c];
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {
                     const long long rv = HOST ? (r & ~kHostRowBit) : r;
-                    if constexpr (KV_MODE == 1) {
+                    if constexpr (KV_MODE == 6) {   // §590 split K8V4: K is INT8 with one scale per 64 dims, V is the
+                        // nibble plane with one per 32.  NG is 8 for V's sake, so K's scale goes into both groups it
+                        // covers - the same value, added over two half-length chains instead of one.
+                        const int kg = g / (NGC / 4);
+                        if (HOST && (r & kHostRowBit)) {
+                            a = __half2float(__ushort_as_half(p.host_k_scale[rv * (HD / KV_Q8_GROUP) + kg]));
+                            b = __half2float(__ushort_as_half(p.host_v_scale[rv * (HD / QK4_0) + g]));
+                        } else {
+                            a = __half2float(__ushort_as_half(p.k_scale[rv * (HD / KV_Q8_GROUP) + kg]));
+                            b = __half2float(__ushort_as_half(p.v_scale[rv * (HD / QK4_0) + g]));
+                        }
+                    } else if constexpr (KV_MODE == 1) {
                         if (HOST && (r & kHostRowBit)) {   // §353 M2-B BasinKV: the spilled cells
                             a = __half2float(__ushort_as_half(p.host_k_scale[rv * (HD / KV_Q8_GROUP) + g]));
                             b = __half2float(__ushort_as_half(p.host_v_scale[rv * (HD / KV_Q8_GROUP) + g]));
@@ -375,7 +440,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    if constexpr (KV_MODE != 0) {   // modes 1 and 3: the K side is INT8 codes
+                    if constexpr (KV_MODE != 0) {   // modes 1..6: the K side is INT8 codes
                         b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]));
                         b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]));
                     } else {
@@ -484,7 +549,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const int j = gi * JPG + jj;
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    if constexpr (KV_MODE == 1 || KV_MODE == 4) {
+                    if constexpr (KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5 || KV_MODE == 6) {
                         const uint32_t x0 = (uint8_t) S.kv.v[cA][d] | ((uint32_t) (uint8_t) S.kv.v[cA + 1][d] << 8);
                         const uint32_t x1 = (uint8_t) S.kv.v[cB][d] | ((uint32_t) (uint8_t) S.kv.v[cB + 1][d] << 8);
                         b[0] = i8x2_to_h2(x0);
@@ -2481,7 +2546,10 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     return false;
 #else
     if (n_q <= 0) return true;
+    // §590: this kernel reads INT8 codes out of `k_q`/`v_q` with a scale per 64.  A NAMED split posture holds two
+    // values per byte there, so it is refused rather than misread.
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+        pools.kv_q4_split != 0 ||
         pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
         pools.k_q4 != nullptr || pools.v_q4 != nullptr)
         return false;
@@ -2552,8 +2620,11 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
                                  void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
-    if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+    // §590: `kv_q4_split` names a SPLIT-plane posture - the same four pointers, holding two values a byte instead of
+    // one.  The WMMA kernel reads INT8 codes, so a named split posture is refused here, not run as int8.
+    if (pools.kv_q4_split == 0 && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr &&
+        pools.v_scale != nullptr && pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD &&
+        s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
 #else
@@ -2600,8 +2671,9 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     // the tensor-core kernels are compiled out on AMD (its major version is not a CUDA sm); RDNA4 has its own int8-KV
     // matrix-core kernel, opt-in (STRATA_HIP_WMMA=1); everything else keeps the old kernel
     (void) turing; (void) volta;
-    if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+    if (pools.kv_q4_split == 0 && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr &&
+        pools.v_scale != nullptr && pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD &&
+        s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
     return false;
@@ -2612,6 +2684,32 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         (!dense && cap <= 0) || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+    // §590 M14: the two SPLIT-plane postures are NAMED (`QsaAttnPools::kv_q4_split`: 2 = K8V4, 3 = K4V4).  Their four
+    // planes are the same four pointers the shipped INT8 posture uses - `k_q`/`v_q` hold two values per byte,
+    // `k_scale`/`v_scale` one fp16 per 32 values - so the pointer-nullness selection below cannot tell a split posture
+    // from the int8 one and this arm has to come first.  It serves them from the v1 tensor-core family, including
+    // the BasinKV HOST instantiation (prompt_attn_kernel mode 6 for K8V4, mode 5 for K4V4, sm_75+): a spill copies
+    // the four component arenas verbatim, so a posture carries the host mirror exactly when it spilled.  What it
+    // refuses: a posture value that is neither 2 nor 3; a posture missing one of its four planes; one mixed with
+    // the packed `k_q4`/`v_q4` pair; and Volta - the m8n8k4 kernel has no split instantiation, and its INT8 modes
+    // would read nibbles as bytes.  The cp.async v2/v3 kernels are INT8-only as well, so no split call reaches them.
+    if (pools.kv_q4_split != 0) {
+        const bool planes = pools.k_q && pools.v_q && pools.k_scale && pools.v_scale;
+        if ((pools.kv_q4_split != 2 && pools.kv_q4_split != 3) || !planes || pools.k_q4 || pools.v_q4 || volta)
+            return false;
+        const bool basin = pools.host_k_q && pools.host_v_q && pools.host_k_scale && pools.host_v_scale;
+#define STRATA_PA_SPLIT(HOSTF, GG_, DENSE_, ROWS_)                                                      \
+    (pools.kv_q4_split == 2 ? launch<6, false, HOSTF, GG_, DENSE_>(q, pools, ROWS_, steps, cap, s, attn, n_q, st) \
+                            : launch<5, false, HOSTF, GG_, DENSE_>(q, pools, ROWS_, steps, cap, s, attn, n_q, st))
+        if (g_ratio == 8 && dense)
+            return basin ? STRATA_PA_SPLIT(true, 8, true, nullptr) : STRATA_PA_SPLIT(false, 8, true, nullptr);
+        if (g_ratio == 8)
+            return basin ? STRATA_PA_SPLIT(true, 8, false, ids) : STRATA_PA_SPLIT(false, 8, false, ids);
+        if (dense)
+            return basin ? STRATA_PA_SPLIT(true, G, true, nullptr) : STRATA_PA_SPLIT(false, G, true, nullptr);
+        return basin ? STRATA_PA_SPLIT(true, G, false, ids) : STRATA_PA_SPLIT(false, G, false, ids);
+#undef STRATA_PA_SPLIT
+    }
     // M10-B1/B2 multi-G (G=8) and dense causal GQA (ids==nullptr): route through the tensor-core v1 family
     // (sm_75+, BasinKV HOST=true capable).  Shipped Flash-Next (G=12, sparse) falls through untouched below.
     if (g_ratio != G || dense) {

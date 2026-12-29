@@ -77,6 +77,36 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
     }
 }
+// M14 (§590): the SPLIT-plane nibble load - the same 4-bit values as load8_q4, but read out of the pool's code
+// plane (`codes`, head_dim/2 bytes per row) with its own scale plane (`scales`, one fp16 per 32 values) instead of
+// out of the packed block_q4_0.  The nibble law is identical - element j in the low nibble of byte j, element
+// j + 16 in the high one - so the unpacking below is load8_q4's arithmetic with the 18-byte block's `d` taken
+// from the scale plane.  d0 is always a multiple of 8, so one 8-byte load covers it: the group is d0 / 32, the
+// byte offset inside the group is (d0 % 32) % 16, and the half-group the values ride in is the low or high nibble.
+__device__ __forceinline__ void load8_q4_split(const int8_t* codes, const uint16_t* scales, long long row, int d0,
+                                               float* out) {
+    const int b = d0 / QK4_0, rem = d0 % QK4_0;
+    const uint2 raw = *reinterpret_cast<const uint2*>(codes + row * (HD / 2) + b * (QK4_0 / 2) + (rem % 16));
+    const uint8_t* by = reinterpret_cast<const uint8_t*>(&raw);
+    const float d = __half2float(__ushort_as_half(scales[row * (HD / QK4_0) + b]));
+    if (rem < 16) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) out[k] = (float) ((int) (by[k] & 0x0F) - 8) * d;
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) out[k] = (float) ((int) (by[k] >> 4) - 8) * d;
+    }
+}
+// One element `d` of a SPLIT nibble plane (the V loop's own dimension index).  The scalar form of the load above:
+// one byte, one scale, the same -8 bias.  Works against the VRAM plane or the host arena's, whichever is passed.
+__device__ __forceinline__ float v1_q4_split(const int8_t* codes, const uint16_t* scales, long long row, int d) {
+    const int b = d / QK4_0, rem = d % QK4_0;
+    const float sc = __half2float(__ushort_as_half(scales[row * (HD / QK4_0) + b]));
+    const int j = rem < 16 ? rem : rem - 16;
+    const uint8_t byte = (uint8_t) codes[row * (HD / 2) + b * (QK4_0 / 2) + j];
+    const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+    return (float) nibble * sc;
+}
 template <int KV_MODE>
 __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
@@ -85,6 +115,11 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
         // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
         if (value) load8_q4(p, value, row, d0, out);
+        else load8_q8(p, value, row, d0, out);
+    } else if constexpr (KV_MODE == 4)   // split K4V4: both planes are nibbles (kv_q4.hpp's split writers)
+        load8_q4_split(value ? p.v_q : p.k_q, value ? p.v_scale : p.k_scale, row, d0, out);
+    else if constexpr (KV_MODE == 5) {   // split K8V4: K stays INT8 with a scale per 64, V is the nibble plane
+        if (value) load8_q4_split(p.v_q, p.v_scale, row, d0, out);
         else load8_q8(p, value, row, d0, out);
     } else load8_q4(p, value, row, d0, out);
 }
@@ -103,15 +138,33 @@ __device__ __forceinline__ void load8_q8_host(const QsaAttnPools& p, bool value,
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
 }
+// M14 (§590): the split planes' host twin.  The host arena is the verbatim spill of one component's arena, so a
+// spilled page's nibble plane and scale plane have exactly the layout the VRAM planes have, and `row` is the row
+// the caller decoded from the host slot (see load8_q8_host).
+__device__ __forceinline__ void load8_q4_split_host(const QsaAttnPools& p, bool value, long long row, int d0,
+                                                    float* out) {
+    load8_q4_split(value ? p.host_v_q : p.host_k_q, value ? p.host_v_scale : p.host_k_scale, row, d0, out);
+}
 // The §372 host dispatcher: a spilled cell reads the host arena, every other cell reads the VRAM pool.
-// Only ever instantiated with KV_MODE 1 (the v2 pool format, and the only format BasinKV spills); the other
-// modes fall through to the unchanged load8 so a host instantiation of another mode still compiles.
+// The shipped v1 pool format (KV_MODE 1) and the two split postures (4, 5) are the formats BasinKV spills; the
+// other modes fall through to the unchanged load8 so a host instantiation of another mode still compiles.
 template <int KV_MODE>
 __device__ __forceinline__ void load8_host(const QsaAttnPools& p, bool host_row, bool value, long long row,
                                            int d0, float* out) {
     if constexpr (KV_MODE == 1) {
         if (host_row) load8_q8_host(p, value, row, d0, out);
         else load8_q8(p, value, row, d0, out);
+    } else if constexpr (KV_MODE == 4) {
+        if (host_row) load8_q4_split_host(p, value, row, d0, out);
+        else load8_q4_split(value ? p.v_q : p.k_q, value ? p.v_scale : p.k_scale, row, d0, out);
+    } else if constexpr (KV_MODE == 5) {
+        if (value) {
+            if (host_row) load8_q4_split_host(p, true, row, d0, out);
+            else load8_q4_split(p.v_q, p.v_scale, row, d0, out);
+        } else {
+            if (host_row) load8_q8_host(p, false, row, d0, out);
+            else load8_q8(p, false, row, d0, out);
+        }
     } else load8<KV_MODE>(p, value, row, d0, out);
 }
 
@@ -383,7 +436,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
                 const float sc = __half2float(__ushort_as_half(p.v_scale[rv * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
                 v = (float) p.v_q[rv * HD + t] * sc;
             }
-        } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
+        } else if constexpr (KV_MODE == 2 || KV_MODE == 3) {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
@@ -393,6 +446,8 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             const uint8_t byte = blk->qs[j];
             const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
             v = (float) nibble * d;
+        } else {   // modes 4 and 5 (§590): V is the split nibble plane, one fp16 scale per 32 values
+            v = ch ? v1_q4_split(p.host_v_q, p.host_v_scale, rv, t) : v1_q4_split(p.v_q, p.v_scale, rv, t);
         }
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
@@ -642,7 +697,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     } else if constexpr (KV_MODE == 1) {
         const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
         return (float) p.v_q[row * HD + d] * sc;
-    } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
+    } else if constexpr (KV_MODE == 2 || KV_MODE == 3) {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
         const int rem = d % QK4_0;
@@ -652,6 +707,8 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
         const uint8_t byte = blk->qs[j];
         const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
         return (float) nibble * dd;
+    } else {   // modes 4 and 5 (§590): V is the split nibble plane
+        return v1_q4_split(p.v_q, p.v_scale, row, d);
     }
 }
 
@@ -1024,9 +1081,31 @@ bool lane_cell_attn() {
     return on;
 }
 
-// 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V
+// 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 split K4V4, 5 split K8V4 (§590).  The two split postures CANNOT
+// be derived from pointer nullness: a nibble plane lives in k_q/v_q exactly where the int8 codes live, with the
+// scales in k_scale/v_scale exactly where the int8 scales live.  So a caller that wants one names it in
+// `kv_q4_split` - 2 = split K8V4, 3 = split K4V4, the pairing QsaAttnPools documents and the prompt dispatch uses;
+// this file's mode numbers differ from the prompt file's because 2 and 3 are its packed postures already.  With the
+// field 0 - every call that exists today - the mode is derived as it always was.
 int attn_kv_mode(const QsaAttnPools& p) {
+    if (p.kv_q4_split == 2) return 5;   // split K8V4: int8 K, nibble V
+    if (p.kv_q4_split == 3) return 4;   // split K4V4: nibbles on both sides
     return p.k_q4 != nullptr ? 2 : (p.k_q != nullptr && p.v_q4 != nullptr ? 3 : (p.k_q != nullptr ? 1 : 0));
+}
+
+// A split posture IS four planes: a missing code or scale plane is a wiring error the entry points refuse, the
+// same way "incomplete KV pools" is refused below.  A posture value that is neither 0, 2 nor 3 is refused too.
+bool split_posture_complete(const QsaAttnPools& p) {
+    if (p.kv_q4_split == 0) return true;
+    if (p.kv_q4_split != 2 && p.kv_q4_split != 3) return false;
+    return p.k_q != nullptr && p.v_q != nullptr && p.k_scale != nullptr && p.v_scale != nullptr;
+}
+
+// A BasinKV (host-read) instantiation of a split posture needs the host mirror of all four planes; the shipped
+// int8 posture's host path is the four host_* fields too, so the test is the same shape as the shipped one.
+bool split_host_posture_complete(const QsaAttnPools& p) {
+    return p.host_k_q != nullptr && p.host_v_q != nullptr && p.host_k_scale != nullptr &&
+           p.host_v_scale != nullptr;
 }
 
 // STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
@@ -1054,8 +1133,7 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
 // kernel where it is built (the parity harness: never the environment).
 void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                          int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, cudaStream_t st, int kernel) {
-    const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
-                        : (pools.k_q != nullptr ? 1 : 0));
+    const int kv_mode = attn_kv_mode(pools);
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     // per query: [acc: n_chunks*n_head*HD][m: n_chunks*n_head][l: n_chunks*n_head], all offsets from one stride
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -1075,6 +1153,20 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         attn_chunk_kernel<1, false, false, false, true><<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
             n_chunks, (int) cap, stride);
+        return;
+    }
+    // §590: the same law for the two split postures - spilled pages mean the HOST instantiation, and the named
+    // arms below have no host instantiation.  All four host planes must be set: the spill copies four component
+    // arenas, so a split posture that spilled has all four.
+    if ((kv_mode == 4 || kv_mode == 5) && split_host_posture_complete(pools)) {
+        if (kv_mode == 4)
+            attn_chunk_kernel<4, false, false, false, true><<<grid, THREADS, 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
+                n_chunks, (int) cap, stride);
+        else
+            attn_chunk_kernel<5, false, false, false, true><<<grid, THREADS, 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
+                n_chunks, (int) cap, stride);
         return;
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
@@ -1098,7 +1190,9 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #endif
 #define STRATA_ATTN_LC(M) attn_chunk_kernel<M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (lane_cell) {
-        if (kv_mode == 3) STRATA_ATTN_LC(3);
+        if (kv_mode == 5) STRATA_ATTN_LC(5);
+        else if (kv_mode == 4) STRATA_ATTN_LC(4);
+        else if (kv_mode == 3) STRATA_ATTN_LC(3);
         else if (kv_mode == 2) STRATA_ATTN_LC(2);
         else if (kv_mode == 1) STRATA_ATTN_LC(1);
         else STRATA_ATTN_LC(0);
@@ -1140,7 +1234,15 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                                                           scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
 #endif
-    if (kv_mode == 3)
+    if (kv_mode == 5)
+        STRATA_ATTN_CHUNK_SEL(5, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                                (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                                n_chunks, (int) cap, stride);
+    else if (kv_mode == 4)
+        STRATA_ATTN_CHUNK_SEL(4, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                                (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                                n_chunks, (int) cap, stride);
+    else if (kv_mode == 3)
         STRATA_ATTN_CHUNK_SEL(3, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                 n_chunks, (int) cap, stride);
@@ -1278,7 +1380,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_multi_g_kernel(const float
                     const float sc = __half2float(__ushort_as_half(p.v_scale[rv * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
                     v = (float) p.v_q[rv * HD + t] * sc;
                 }
-            } else {
+            } else if constexpr (KV_MODE == 2 || KV_MODE == 3) {   // packed Q4_0 V (kv_q4.hpp)
                 constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
                 const int b = t / QK4_0;
                 const int rem = t % QK4_0;
@@ -1288,6 +1390,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_multi_g_kernel(const float
                 const uint8_t byte = blk->qs[j];
                 const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
                 v = (float) nibble * d;
+            } else {   // modes 4 and 5 (§590): V is the split nibble plane, one fp16 scale per 32 values
+                v = ch ? v1_q4_split(p.host_v_q, p.host_v_scale, rv, t) : v1_q4_split(p.v_q, p.v_scale, rv, t);
             }
 #pragma unroll
             for (int h = 0; h < GG; ++h) acc_c[h] = fmaf(sp[h][c], v, acc_c[h]);
@@ -1339,8 +1443,7 @@ __global__ void __launch_bounds__(HD) attn_merge_multi_g_kernel(const float* __r
 template <int GG, bool DENSE>
 void launch_multi_g_decode(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, cudaStream_t st) {
-    const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
-                        : (pools.k_q != nullptr ? 1 : 0));
+    const int kv_mode = attn_kv_mode(pools);
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
     float* part_acc = scratch;
@@ -1348,28 +1451,30 @@ void launch_multi_g_decode(const float* q, const QsaAttnPools& pools, const int3
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    const bool host = kv_mode == 1 && pools.host_k_q && pools.host_v_q && pools.host_k_scale && pools.host_v_scale;
+    // A spilled stream runs the HOST instantiation (the same law as launch_chunks_batch): the four host planes are
+    // the spill's verbatim copy of the four component arenas, so a posture has them exactly when it spilled.
+    const bool host = (kv_mode == 1 || kv_mode == 4 || kv_mode == 5) && split_host_posture_complete(pools);
+#define STRATA_MG(MODE, HOSTFLAG) attn_chunk_multi_g_kernel<GG, MODE, HOSTFLAG, DENSE><<<grid, THREADS, 0, st>>>(      \
+    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks,              \
+    (int) cap, stride)
     if (host) {
-        attn_chunk_multi_g_kernel<GG, 1, true, DENSE><<<grid, THREADS, 0, st>>>(
-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
-            n_chunks, (int) cap, stride);
+        if (kv_mode == 4) STRATA_MG(4, true);
+        else if (kv_mode == 5) STRATA_MG(5, true);
+        else STRATA_MG(1, true);
+    } else if (kv_mode == 4) {
+        STRATA_MG(4, false);
+    } else if (kv_mode == 5) {
+        STRATA_MG(5, false);
     } else if (kv_mode == 1) {
-        attn_chunk_multi_g_kernel<GG, 1, false, DENSE><<<grid, THREADS, 0, st>>>(
-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
-            n_chunks, (int) cap, stride);
+        STRATA_MG(1, false);
     } else if (kv_mode == 0) {
-        attn_chunk_multi_g_kernel<GG, 0, false, DENSE><<<grid, THREADS, 0, st>>>(
-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
-            n_chunks, (int) cap, stride);
+        STRATA_MG(0, false);
     } else if (kv_mode == 2) {
-        attn_chunk_multi_g_kernel<GG, 2, false, DENSE><<<grid, THREADS, 0, st>>>(
-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
-            n_chunks, (int) cap, stride);
+        STRATA_MG(2, false);
     } else {
-        attn_chunk_multi_g_kernel<GG, 3, false, DENSE><<<grid, THREADS, 0, st>>>(
-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
-            n_chunks, (int) cap, stride);
+        STRATA_MG(3, false);
     }
+#undef STRATA_MG
     attn_merge_multi_g_kernel<GG><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
         part_acc, part_m, part_l, n_chunks, attn, stride);
 }
@@ -1384,6 +1489,10 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || (g_ratio != G && g_ratio != 8) || s.n_head != g_ratio * s.n_head_kv ||
         cap <= 0 || !scratch || !steps || !pools.page_table || n_q > 65535) {
         std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
+        std::exit(1);
+    }
+    if (!split_posture_complete(pools)) {   // §590: a named split posture IS four planes
+        std::fprintf(stderr, "qsa_decode_attn_batch: incomplete split KV pools\n");
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
@@ -1419,6 +1528,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
             std::exit(1);
         }
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
+        if (!split_posture_complete(pools.p[z])) return false;   // §590: a named split posture IS four planes
     }
     const bool lane_cell = lane_cell_attn();
     // only where qsa_decode_attn_batch runs attn_chunk_kernel; its other variants keep the per-query calls
@@ -1441,12 +1551,16 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_ATTN_SLOTS(M, LC) attn_chunk_slots_kernel<M, LC><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (lane_cell) {
-        if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
+        if (kv_mode == 5) STRATA_ATTN_SLOTS(5, true);
+        else if (kv_mode == 4) STRATA_ATTN_SLOTS(4, true);
+        else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
         else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, true);
         else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, true);
         else STRATA_ATTN_SLOTS(0, true);
     } else {
-        if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
+        if (kv_mode == 5) STRATA_ATTN_SLOTS(5, false);
+        else if (kv_mode == 4) STRATA_ATTN_SLOTS(4, false);
+        else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
         else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, false);
         else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, false);
         else STRATA_ATTN_SLOTS(0, false);
@@ -1471,8 +1585,11 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         std::fprintf(stderr, "qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
-                        : (pools.k_q != nullptr ? 1 : 0));
+    const int kv_mode = attn_kv_mode(pools);
+    if (!split_posture_complete(pools)) {   // §590: a named split posture IS four planes
+        std::fprintf(stderr, "qsa_decode_attn_batch_rows: incomplete split KV pools\n");
+        std::exit(1);
+    }
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
     float* part_acc = scratch;
@@ -1500,7 +1617,9 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     }
 #define STRATA_ATTN_ROWS(M) attn_chunk_rows_kernel<M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
-    if (kv_mode == 3) STRATA_ATTN_ROWS(3);
+    if (kv_mode == 5) STRATA_ATTN_ROWS(5);
+    else if (kv_mode == 4) STRATA_ATTN_ROWS(4);
+    else if (kv_mode == 3) STRATA_ATTN_ROWS(3);
     else if (kv_mode == 2) STRATA_ATTN_ROWS(2);
     else if (kv_mode == 1) STRATA_ATTN_ROWS(1);
     else STRATA_ATTN_ROWS(0);
@@ -1526,9 +1645,8 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
-                        : (pools.k_q != nullptr ? 1 : 0));
-    if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
+    const int kv_mode = attn_kv_mode(pools);   // §590: modes 4 and 5 are the split postures, named not inferred
+    if (kv_mode >= 4 ? !split_posture_complete(pools) : kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
                      : (kv_mode == 2 ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
                                                                      : (!pools.k_pool || !pools.v_pool)))) {
         std::fprintf(stderr, "qsa_decode_attn: incomplete KV pools\n");
@@ -1547,7 +1665,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                                                           scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else
 #endif
-    if (kv_mode == 3)
+    if (kv_mode == 5)
+        STRATA_ATTN_CHUNK(5)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+    else if (kv_mode == 4)
+        STRATA_ATTN_CHUNK(4)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+    else if (kv_mode == 3)
         STRATA_ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 2)

@@ -23,9 +23,14 @@ namespace strata::kernels {
 struct QsaAttnPools {
     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8
     const uint16_t* v_pool = nullptr;
-    const int8_t* k_q = nullptr;        ///< int8 codes, same layout
+    // M14 (§590): the four KV planes carry TWO layouts, chosen by `kv_q4_split` below.  With it 0 they are the
+    // shipped ones (int8 codes, one fp16 scale per 64 values).  With it 2 (split K8V4) the K pair stays the shipped
+    // int8 pair and the V pair is the nibble plane with a scale per 32 values.  With it 3 (split K4V4) `k_q`/`v_q`
+    // hold 4-bit NIBBLES - head_dim/2 bytes per row, element j in the low nibble of byte j and j + 16 in the high
+    // one - and `k_scale`/`v_scale` one fp16 per 32 values (head_dim/32 entries per row).
+    const int8_t* k_q = nullptr;        ///< int8 codes, same layout; 4-bit nibbles when `kv_q4_split` is 2 or 3
     const int8_t* v_q = nullptr;
-    const uint16_t* k_scale = nullptr;  ///< fp16 [page][kv_head][page_size][head_dim / 64]
+    const uint16_t* k_scale = nullptr;  ///< fp16 [page][kv_head][page_size][head_dim / 64]; / 32 when split
     const uint16_t* v_scale = nullptr;
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
@@ -44,6 +49,16 @@ struct QsaAttnPools {
     // separately).  serve passes nullptr, and a null counter costs the shipped kernels nothing - the increment
     // lives only in the HOST=true instantiation's page <= -2 branch.
     unsigned long long* host_reads = nullptr;
+    // M14 (§590): the SPLIT-PLANE 4-bit postures.  0 (every shipped call) means the pointers above mean what they
+    // always meant, and the kernel mode is derived from which of them are null exactly as before.  A non-zero
+    // value names the posture directly, because no pointer-nullness test can tell a nibble plane from an int8 one:
+    //   2 = split K8V4 - K int8 with a scale per 64 values, V nibbles with one per 32
+    //   3 = split K4V4 - both K and V are nibble planes with one fp16 scale per 32 values
+    // Which kernel mode each file maps them to is written in that file: the decode and prompt kernels number their
+    // modes differently, and both already use 2 and 3 for the PACKED block_q4_0 postures.
+    // A non-zero posture requires k_q, v_q, k_scale and v_scale (and, for a spilled/BasinKV call, the four
+    // host_* fields) to be set; the entry points that take it refuse an incomplete one.
+    uint8_t kv_q4_split = 0;
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
