@@ -65,6 +65,7 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "hydragen/basin_kv.hpp"      // §353 M2-B BasinKV (the host arenas a wired hook spills into)
+#include "hydragen/dev_hit_plan.hpp"  // v0.4.0 M15: 1-warp device hit-plan + D3 SM-wait conditional signal kernels
 #include "hydragen/pf_ffn.hpp"        // M12-B: v2ffn::shared_gate_scale for split shared-expert LoRA
 #include "hydragen/v2_kernels.hpp"
 
@@ -76,7 +77,13 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <unordered_set>
 #include <vector>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace hydragen {
 
@@ -90,6 +97,16 @@ bool parse_pool_affinity(const std::string& s, sk::cpu::PoolAffinity& out) {
     if (s == "p-cores" || s == "pcores") { out = sk::cpu::PoolAffinity::PCores; return true; }
     if (s == "all") { out = sk::cpu::PoolAffinity::All; return true; }
     return false;
+}
+
+bool m7a_fused_hits_eligible(bool m7a_on, bool dec_fast, bool hits_on, int64_t pub_entries,
+                             bool dec_batch_c, int n) {
+    if (!dec_fast || !hits_on || pub_entries <= 0 || !dec_batch_c) return false;
+    return m7a_on ? (n >= 1 && n <= 16) : (n > 1 && n <= 8);
+}
+
+bool m7a_all_hit_combine_eligible(bool m7a_on, bool fused_hits, int64_t pub_entries, int n, int K) {
+    return m7a_on && fused_hits && n >= 1 && K > 0 && pub_entries == (int64_t) n * (int64_t) K;
 }
 
 /// §449 (M6-Win4): the owning pool's worker count (declared composition.hpp; the unit suite grades the
@@ -256,6 +273,23 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     set_spec_graph_locked();
     std::fprintf(stderr, "hydragen v2 composition: 344 switch - SPEC_GRAPH %d "
                          "(0 = the eager spec verify of 342)\n", (int) spec_graph_);
+    // v0.4.0 M15: auto-tier high-VRAM fastpaths (>= 85% routed experts resident in VRAM).
+    // Print zero extra boot log lines when both resolve false (12 GB Flash-Next boot stderr stays byte-identical).
+    {
+        const int64_t vram_slots = model.expert_slots_live();
+        const auto& rg = model.runtime_geometry();
+        const int64_t total_routed = (int64_t) rg.n_layers * (int64_t) rg.n_expert;
+        m7a_fast_combine_ = v2_resolve_high_vram_fastpath(vram_slots, total_routed, hg_m7a_fast_combine_mode());
+        ws_sm_wait_ = cfg_.allow_whole_step_graph &&
+                      v2_resolve_high_vram_fastpath(vram_slots, total_routed, hg_ws_sm_wait_mode());
+        whole_step_graph_ = ws_sm_wait_;
+        if (m7a_fast_combine_ || ws_sm_wait_) {
+            std::fprintf(stderr, "hydragen v2 composition: M15 high-VRAM fastpath - M7A_FAST_COMBINE %d "
+                                 "WS_SM_WAIT %d (slots %lld/%lld)\n",
+                         (int) m7a_fast_combine_, (int) ws_sm_wait_,
+                         (long long) vram_slots, (long long) total_routed);
+        }
+    }
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
@@ -502,6 +536,21 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         disp_.cache_slot_off = xc.slot_offsets();
         disp_.cache_blob = (int64_t) sk::cpu::expert_layout().max_blob;
         disp_.plan = &sink_;
+        if (whole_step_graph_) {
+            const int64_t ns = xc.full_slots();
+            if (ns > 0) {
+                std::vector<uint64_t> soff((size_t) ns);
+                for (int64_t si = 0; si < ns; ++si) soff[(size_t) si] = xc.slot_offset(si);
+                if (cudaMalloc((void**) &slot_off_dev_, (size_t) ns * sizeof(uint64_t)) != cudaSuccess ||
+                    cudaMemcpy(slot_off_dev_, soff.data(), (size_t) ns * sizeof(uint64_t),
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "CompositionHook: M15 slot_off_dev allocation failed"; close(); return false;
+                }
+            }
+            ws_disp_ = disp_;
+            ws_disp_.plan = nullptr;       // pure CPU miss dispatch: zero CUDA calls
+            ws_disp_.pcie_num = 0;
+        }
         /// §328f (PCIe expert streaming on the decode path).  The v2 window asked the pool for a plan and got one,
         /// but never told it what SHARE of the misses may come over PCIe: `pcie_num` stayed 0, so
         /// `pcie_ok` was false at expert_source.cpp:5058, `m` was 0, and 100% of the misses went to the CPU pool -
@@ -726,10 +775,9 @@ bool CompositionHook::alloc_window(std::string& err) {
     }
     const int32_t one = 1;
     cudaMemcpy(one_dev_, &one, 4, cudaMemcpyHostToDevice);
-    // §331f: the route prior's device residency mirror.  Allocated ONLY when the prior is on, so an arm with
-    // STRATA_ROUTE_PRIOR unset moves neither the VRAM budget nor the launch sequence by a byte.  48 x 512 int32
-    // = 96 KiB, plus the same pinned on the host for a non-stalling upload.
-    if (route_prior_ > 0.0f && !res_.empty()) {
+    // §331f / M15: the device residency mirror.  Allocated ONLY when route_prior_ > 0 OR whole_step_graph_ is ON.
+    // With both OFF, VRAM footprint moves by 0 bytes.
+    if ((route_prior_ > 0.0f || whole_step_graph_) && !res_.empty()) {
         if (!alloc((void**) &res_dev_, (size_t) g.n_layers * (size_t) g.n_expert, 4, "res_dev")) return false;
         if (!host_pin((void**) &h_res_dev_, res_.size() * sizeof(int32_t), "h_res_dev", err)) return false;
         res_dirty_ = true;
@@ -742,6 +790,23 @@ bool CompositionHook::alloc_window(std::string& err) {
         !host_pin((void**) &h_w_, (size_t) MT_ * K * 4, "h_w", err) ||
         !host_pin((void**) &h_ymiss_, (size_t) MT_ * K * N * 4, "h_ymiss", err) ||
         (has_ple && !host_pin((void**) &ple_emb_rows_, (size_t) MT_ * N * 4, "ple_emb_rows", err))) return false;
+    // v0.4.0 M15 (D3): mapped-pinned doorbell/reply cells ((n_visits_ + 1) * 4 B so index V is the step-done flag)
+    // + per-visit pinned ids (n_visits_ * MT_ * K * 4 B).  Allocated ONLY when whole_step_graph_ is ON (0 B off).
+    if (whole_step_graph_ && !res_.empty()) {
+        const size_t flag_bytes = (size_t) (n_visits_ + 1) * sizeof(uint32_t);
+        if (cudaHostAlloc((void**) &h_ws_doorbell_, flag_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_ws_reply_, flag_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &d_ws_doorbell_, h_ws_doorbell_, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &d_ws_reply_, h_ws_reply_, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &y_miss_dev_, h_ymiss_, 0) != cudaSuccess ||
+            !host_pin((void**) &h_ws_ids_, (size_t) n_visits_ * (size_t) MT_ * (size_t) K * sizeof(int32_t), "h_ws_ids", err) ||
+            cudaEventCreate(&ev_ws_a_) != cudaSuccess || cudaEventCreate(&ev_ws_b_) != cudaSuccess) {
+            err = "CompositionHook: M15 whole-step host/event staging failed";
+            return false;
+        }
+        std::memset(h_ws_doorbell_, 0, flag_bytes);
+        std::memset(h_ws_reply_, 0, flag_bytes);
+    }
     // §346 M4-4A: the GPU Top-64 scratch + mapped pinned output, ONLY with the lever on.  Device scratch is
     // MT_ x 32 x 64 pairs (256 KiB at MT_=16); the output is MT_ x 64 val/id pairs (8 KiB), written by the
     // stage-2 kernel straight into host-addressable pinned memory.
@@ -818,14 +883,22 @@ void CompositionHook::free_window() {
     topk_scratch_id_ = nullptr;
     void* hs[] = { (void*) h_tok_, (void*) h_step_, (void*) h_pos_, (void*) h_x_, (void*) h_ids_, (void*) h_w_,
                    (void*) h_ymiss_, (void*) h_res_dev_, (void*) ple_emb_rows_,
-                   (void*) h_topk_val_, (void*) h_topk_id_ };
+                   (void*) h_topk_val_, (void*) h_topk_id_,
+                   (void*) h_ws_doorbell_, (void*) h_ws_reply_, (void*) h_ws_ids_ };
     for (void* p : hs) if (p) cudaFreeHost(p);
     h_tok_ = h_step_ = h_pos_ = h_ids_ = nullptr;
     h_x_ = h_w_ = h_ymiss_ = nullptr;
     ple_emb_rows_ = nullptr;
     h_topk_val_ = nullptr;
     h_topk_id_ = nullptr;
+    h_ws_doorbell_ = h_ws_reply_ = nullptr;
+    d_ws_doorbell_ = d_ws_reply_ = nullptr;
+    h_ws_ids_ = nullptr;
+    y_miss_dev_ = nullptr;
     h_res_dev_ = nullptr; res_dev_ = nullptr;
+    if (slot_off_dev_) { cudaFree(slot_off_dev_); slot_off_dev_ = nullptr; }
+    if (ev_ws_a_) { cudaEventDestroy(ev_ws_a_); ev_ws_a_ = nullptr; }
+    if (ev_ws_b_) { cudaEventDestroy(ev_ws_b_); ev_ws_b_ = nullptr; }
     if (ev_pub_) { cudaEventDestroy(ev_pub_); ev_pub_ = nullptr; }
     if (plan_dev_) cudaFree(plan_dev_);
     if (hit_out_) cudaFree(hit_out_);
@@ -899,6 +972,7 @@ void CompositionHook::close() {
     // §344 M4-3A: same law for the spec-window graphs - their edit tables name this hook's window buffers and
     // the streams' state slices, so they go before both.
     destroy_spec_graphs();
+    destroy_ws_graphs();
     basin_graph_host_ = false;   // §385: the graphs are gone, so the next open starts HOST=false and re-upgrades
     bulk_free_buffers();
     tier_released_ = false;
@@ -980,6 +1054,7 @@ bool CompositionHook::set_lora_adapter(const ILoraAdapter* adapter, std::string&
     if (was_active != now_active || (now_active && adapter != lora_)) {
         destroy_graphs();
         destroy_spec_graphs();
+        destroy_ws_graphs();
     }
     free_lora_scratch();
     lora_ = adapter;
@@ -988,7 +1063,7 @@ bool CompositionHook::set_lora_adapter(const ILoraAdapter* adapter, std::string&
     const int64_t rmax = std::max<int64_t>(1, adapter->max_rank());
     const int64_t id_elems = std::max<int64_t>(1, n_visits_) * (int64_t) MT_;
     const size_t id_bytes = (size_t) id_elems * sizeof(int32_t);
-    const size_t tmp_bytes = (size_t) MT_ * (size_t) rmax * sizeof(float);
+    const size_t tmp_bytes = 3 * (size_t) MT_ * (size_t) rmax * sizeof(float);
     const size_t moe_tmp_bytes = (size_t) MT_ * (size_t) std::max<int64_t>(1, topk_) * (size_t) rmax * sizeof(float);
     const size_t moe_out_bytes = (size_t) MT_ * (size_t) g.n_embd * sizeof(float);
     if (cudaHostAlloc((void**) &h_row_lora_, id_bytes, cudaHostAllocDefault) != cudaSuccess ||
@@ -1828,6 +1903,7 @@ void CompositionHook::destroy_graphs() {
 void CompositionHook::invalidate_graph_sigs() {
     for (int t = 1; t <= kGraphMaxT; ++t)
         for (GraphLayer& gl : graph_[t].layer) gl.last_sig = 0;
+    invalidate_ws_sigs();
 }
 
 bool CompositionHook::graph_eligible(int t) const {
@@ -2631,6 +2707,852 @@ void CompositionHook::destroy_spec_graphs() {
     win_group_stream_.clear();
 }
 
+// ============================================================================ v0.4.0 M15 (D3)
+// Solo 1-thread SM-wait whole-step conditional CUDA graph (HG_WS_SM_WAIT, auto ON when >= 85% resident).
+// Zero worker threads, zero mutexes/CVs, zero driver batch-memop nodes.
+
+namespace {
+inline void ws_cpu_pause() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#endif
+}
+}  // namespace
+
+int64_t CompositionHook::whole_step_active_keys() const {
+    int64_t n = 0;
+    for (const WsGraphKey& k : ws_keys_) if (k.valid) ++n;
+    return n;
+}
+
+void CompositionHook::destroy_ws_graphs() {
+    st_.ws_active_keys_at_close = whole_step_active_keys();
+    for (WsGraphKey& k : ws_keys_) {
+        if (k.exec) { cudaGraphExecDestroy(k.exec); k.exec = nullptr; }
+        if (k.graph) { cudaGraphDestroy(k.graph); k.graph = nullptr; }
+        k.layer_nodes.clear();
+        k.valid = false;
+    }
+    ws_keys_.clear();
+}
+
+void CompositionHook::invalidate_ws_sigs() {
+    for (WsGraphKey& k : ws_keys_) k.last_sig = 0;
+}
+
+int CompositionHook::ws_shape(int t) const {
+    const int base = graph_shape(t);
+    if (base < 0) return -1;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) {
+        for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xffull; h *= 1099511628211ull; }
+    };
+    mix((uint64_t) base);
+    mix(taps_on_ ? 1ull : 0ull);
+    mix((uint64_t) tap_layers_.size());
+    mix((uint64_t) tap_ref_mode_);
+    mix(dec_fast_ ? 1ull : 0ull);
+    mix(had_gu_any_ ? 1ull : 0ull);
+    mix(basin_graph_host_ ? 1ull : 0ull);
+    mix((lora_ && lora_->active()) ? 1ull : 0ull);
+    return (int) (h & 0x7fffffffull);
+}
+
+uint64_t CompositionHook::ws_sig(int t, int c, const std::vector<int64_t>& group_streams) const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) {
+        for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xffull; h *= 1099511628211ull; }
+    };
+    mix((uint64_t) t);
+    mix((uint64_t) c);
+    for (int g = 0; g < c; ++g) {
+        const int64_t sid = group_streams[(size_t) g];
+        auto it = sm().find(sid);
+        if (it == sm().end()) return 0;
+        mix((uint64_t) sid);
+        const StreamCtx& ctx = it->second;
+        mix((uint64_t) (uintptr_t) ctx.ple.hist);
+        mix((uint64_t) (uintptr_t) ctx.gdn_state_f32);
+        mix((uint64_t) (uintptr_t) ctx.gdn_state_bf16);
+        mix((uint64_t) (uintptr_t) ctx.handle.gdn_state);
+        mix((uint64_t) (uintptr_t) ctx.handle.gdn_conv);
+        for (const auto& qs : ctx.qsa) {
+            mix((uint64_t) (uintptr_t) qs.page_table);
+            mix((uint64_t) (uintptr_t) qs.idx_tail);
+            mix((uint64_t) (uintptr_t) qs.idx_dead);
+            mix((uint64_t) (uintptr_t) qs.idx_pooled);
+            mix((uint64_t) (uintptr_t) qs.idx_block_pos);
+            mix((uint64_t) qs.max_cells);
+        }
+    }
+    mix(route_prior_ > 0.0f ? 1ull : 0ull);
+    mix(taps_on_ ? 1ull : 0ull);
+    mix((lora_ && lora_->active()) ? 1ull : 0ull);
+    return h | 1ull;
+}
+
+int CompositionHook::ws_find_or_new_key(int t, int c, int shape, const std::vector<int>& row_group) {
+    for (size_t i = 0; i < ws_keys_.size(); ++i) {
+        const WsGraphKey& k = ws_keys_[i];
+        if (k.spec != win_spec_ || k.t != t || k.c != c || k.shape != shape) continue;
+        bool same = true;
+        for (int r = 0; r < t && same; ++r) {
+            if (k.group[(size_t) r] != (int8_t) row_group[(size_t) r]) same = false;
+            if (k.spec_flags[(size_t) r] != (int8_t) (rows_[(size_t) r].speculative ? 1 : 0)) same = false;
+        }
+        if (same) return (int) i;
+    }
+    if ((int) ws_keys_.size() >= kWsGraphMaxKeys) return -1;
+    WsGraphKey k;
+    k.spec = win_spec_;
+    k.t = t;
+    k.c = c;
+    k.shape = shape;
+    k.group.resize((size_t) t);
+    k.spec_flags.resize((size_t) t);
+    for (int r = 0; r < t; ++r) {
+        k.group[(size_t) r] = (int8_t) row_group[(size_t) r];
+        k.spec_flags[(size_t) r] = (int8_t) (rows_[(size_t) r].speculative ? 1 : 0);
+    }
+    k.layer_nodes.resize((size_t) n_visits_);
+    ws_keys_.push_back(std::move(k));
+    return (int) ws_keys_.size() - 1;
+}
+
+bool CompositionHook::ws_dyn_for_layer(int layer, int c, const std::vector<int64_t>& group_streams,
+                                       std::vector<void*>& dyn) const {
+    if (c != 1 || (int) group_streams.size() != c) return false;
+    dyn.assign((size_t) c * kDynSlots, nullptr);
+    auto it = sm().find(group_streams[0]);
+    if (it == sm().end()) return false;
+    void* s_[kDynSlots];
+    dyn_slots(dyn_for(layer, it->second), s_);
+    for (int slot = 0; slot < kDynSlots; ++slot)
+        dyn[(size_t) slot] = s_[slot];
+    return true;
+}
+
+bool CompositionHook::ws_capture_key(int ki, const std::vector<int64_t>& group_streams, cudaStream_t s) {
+#if (!defined(__linux__) && !defined(_WIN32)) || !defined(CUDART_VERSION) || CUDART_VERSION < 12040
+    (void) ki; (void) group_streams; (void) s;
+    return false;
+#else
+    if (!ws_sm_wait_ || !cgdrv().ok()) return false;
+    if (ki < 0 || ki >= (int) ws_keys_.size()) return false;
+    WsGraphKey& k = ws_keys_[(size_t) ki];
+    const sc::ModelGeometry& g = model_->geometry();
+    const int V = (int) n_visits_;
+    const int n = k.t;
+    const int64_t N = g.n_embd, NFF_EXP = g.n_ff, NFF_SH = g.n_ff_shexp, K = topk_, NE = g.n_expert, HC = g.hc;
+    if (V <= 0) return false;
+
+    cudaGraph_t master = nullptr;
+    if (cudaGraphCreate(&master, 0) != cudaSuccess || !master) {
+        (void) cudaGetLastError();
+        err_ = "ws_capture: cudaGraphCreate failed";
+        return false;
+    }
+    auto drop = [&]() {
+        if (master) { cudaGraphDestroy(master); master = nullptr; }
+        for (auto& v : k.layer_nodes) v.clear();
+    };
+    k.layer_nodes.assign((size_t) V, {});
+
+    std::unordered_set<cudaGraphNode_t> seen_nodes;
+    std::vector<cudaGraphNode_t> prev_deps;
+
+    const auto& lay = sk::cpu::expert_layout();
+    const uint64_t cache_base_addr = (uint64_t) (uintptr_t) model_->experts().device_slot(0);
+    static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
+    static const bool no_multi_gr = env_on("STRATA_NO_MULTI_GR", false);
+    const bool fused_hits = m7a_fused_hits_eligible(m7a_fast_combine_, dec_fast_, true, 1, dec_batch_c, n) &&
+                            sk::native_moe_combine_enabled() &&
+                            sk::native_moe_combine_hits_supported(parts_dev_, shared_, bo_, N, K, n);
+    int32_t* cnt = plan_dev_;
+    int32_t* gs = plan_dev_ + 4;
+    int32_t* dst = plan_dev_ + 4 + (sink_.cap + 1);
+    int32_t* tok = dst + sink_.cap;
+    unsigned long long* gp = (unsigned long long*) (plan_dev_ + ptr_off_);
+
+    auto get_stream_deps = [&](std::vector<cudaGraphNode_t>& out) -> bool {
+        out.clear();
+        cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+        const cudaGraphNode_t* deps = nullptr;
+        size_t ndep = 0;
+#if CUDART_VERSION >= 13000
+        if (cudaStreamGetCaptureInfo(s, &cst, nullptr, nullptr, &deps, nullptr, &ndep) != cudaSuccess) return false;
+#else
+        if (cudaStreamGetCaptureInfo_v2(s, &cst, nullptr, nullptr, &deps, &ndep) != cudaSuccess) return false;
+#endif
+        if (deps && ndep > 0) out.assign(deps, deps + ndep);
+        return true;
+    };
+
+    for (int l = 0; l < V; ++l) {
+        const int64_t phys = visit_phys_[(size_t) l];
+        const std::string tag = "ws_capture T=" + std::to_string(n) + " visit " + std::to_string(l) +
+                                " (phys " + std::to_string(phys) + ")";
+        const std::string bp = "blk." + std::to_string(phys) + ".";
+        const sc::WeightRef* wgi = model_->weights().find((bp + "ffn_gate_inp_shexp.weight").c_str());
+        const sc::WeightRef* wsg = model_->weights().find((bp + "ffn_gate_shexp.weight").c_str());
+        const sc::WeightRef* wsu = model_->weights().find((bp + "ffn_up_shexp.weight").c_str());
+        const sc::WeightRef* wsd = model_->weights().find((bp + "ffn_down_shexp.weight").c_str());
+        if (!wgi || !wsg || !wsu || !wsd || !wsg->native_data || !wsu->native_data || !wsd->native_data) {
+            drop(); err_ = tag + ": shared expert native weights missing"; return false;
+        }
+        sk::NativeSharedWeights nsw;
+        nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
+        nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
+        nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+        nsw.q8_1 = xq_;
+
+        const auto& fmt = lay.fmt[(size_t) phys];
+        sk::NativeExpertLayout exp_L = sk::native_expert_layout(fmt.gu_type, fmt.d_type, N, NFF_EXP);
+        if (fmt.had_d) { exp_L.had_block = fmt.had_block; exp_L.d_signs = had_sh_; }
+
+        cudaGraphConditionalHandle cond_h = 0;
+        if (cudaGraphConditionalHandleCreate(&cond_h, master, 0, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            drop(); err_ = tag + ": conditional handle create failed"; return false;
+        }
+
+        const cudaError_t beg_a = cudaStreamBeginCaptureToGraph(
+            s, master, prev_deps.empty() ? nullptr : prev_deps.data(), nullptr, prev_deps.size(),
+            cudaStreamCaptureModeThreadLocal);
+        if (beg_a != cudaSuccess) {
+            (void) cudaGetLastError();
+            drop(); err_ = tag + ": begin capture SegA failed (" + cudaGetErrorString(beg_a) + ")"; return false;
+        }
+        bool seg_a_ok = true;
+        std::string seg_a_err;
+        execute_pre_body(l, s, h_ws_ids_ + (size_t) l * (size_t) MT_ * (size_t) K);
+        if (failed_) {
+            seg_a_ok = false;
+            seg_a_err = err_;
+        } else {
+            try {
+                // D3: fork shared expert onto sh_stream_ so it runs concurrently on spare SMs alongside
+                // dev_hit_plan_and_signal + quantize_q8_1_rows + native_expert_grouped.
+                if (cudaEventRecord(ev_sh_fork_, s) != cudaSuccess ||
+                    cudaStreamWaitEvent(sh_stream_, ev_sh_fork_, 0) != cudaSuccess) {
+                    throw std::runtime_error("ev_sh_fork failed");
+                }
+                const bool has_sh_lora = (lora_ && lora_->active() && lora_->has_shared_expert(phys) &&
+                                          win_lora_ids_dev_ && lora_sh_tmp_dev_);
+                if (has_sh_lora) {
+                    static const bool fused_swiglu_q81 = [] {
+                        const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
+                        return v == nullptr || std::atoi(v) != 0;
+                    }();
+                    const int32_t* row_lora_v = win_lora_ids_dev_ + (size_t) l * (size_t) MT_;
+                    const int stride = (int) lora_->dense_adapter_stride();
+                    const bool fused_lora = hg_lora_fused_on();
+                    sk::native_quantize_q8_1(mixed_, xq_, (int) N, n, (void*) sh_stream_);
+                    sk::native_mmvq(wsg->native_type, wsg->native_data, xq_, sh_gate_, (int) N, (int) NFF_SH, n, (void*) sh_stream_);
+                    sk::native_mmvq(wsu->native_type, wsu->native_data, xq_, sh_up_, (int) N, (int) NFF_SH, n, (void*) sh_stream_);
+                    lora_k::LoraDenseTarget sh_tgts[2];
+                    int sh_nt = 0;
+                    if (lora_->has_dense(phys, LoraTarget::kShGate))
+                        sh_tgts[sh_nt++] = { sh_gate_, (int) NFF_SH, (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kShGate) };
+                    if (lora_->has_dense(phys, LoraTarget::kShUp))
+                        sh_tgts[sh_nt++] = { sh_up_, (int) NFF_SH, (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kShUp) };
+                    if (sh_nt > 0 && !lora_k::dense_multi_add_f32(mixed_, lora_sh_tmp_dev_, lora_->dense_descs_dev(),
+                                                                  row_lora_v, n, (int) N, lora_->max_rank(), stride,
+                                                                  sh_tgts, sh_nt, (void*) sh_stream_, fused_lora)) {
+                        throw std::runtime_error("shared gate/up LoRA failed");
+                    }
+                    if (fused_swiglu_q81) {
+                        sk::native_swiglu_quantize_q8_1(sh_gate_, sh_up_, xq_, (int) NFF_SH, n, (void*) sh_stream_);
+                        if (lora_->has_dense(phys, LoraTarget::kShDown)) {
+                            if (!lora_k::swiglu_pair_f32(sh_gate_, sh_up_, sh_gate_, n, (int) NFF_SH, (void*) sh_stream_))
+                                throw std::runtime_error("shared swiglu failed");
+                        }
+                    } else {
+                        if (!lora_k::swiglu_pair_f32(sh_gate_, sh_up_, sh_gate_, n, (int) NFF_SH, (void*) sh_stream_))
+                            throw std::runtime_error("shared swiglu failed");
+                        sk::native_quantize_q8_1(sh_gate_, xq_, (int) NFF_SH, n, (void*) sh_stream_);
+                    }
+                    sk::native_mmvq(wsd->native_type, wsd->native_data, xq_, shared_, (int) NFF_SH, (int) N, n, (void*) sh_stream_);
+                    if (lora_->has_dense(phys, LoraTarget::kShDown)) {
+                        const int toff = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kShDown);
+                        if (!lora_k::dense_add_f32(sh_gate_, shared_, lora_sh_tmp_dev_, lora_->dense_descs_dev(),
+                                                   row_lora_v, n, (int) NFF_SH, (int) N, lora_->max_rank(),
+                                                   stride, toff, (void*) sh_stream_, fused_lora))
+                            throw std::runtime_error("shared down LoRA failed");
+                    }
+                    if (n > 1)
+                        sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wgi->data, sh_g_, 1, N, 1, n, (void*) sh_stream_);
+                    else
+                        sk::bf16_gemv_fp32_mmvf(mixed_, (const uint16_t*) wgi->data, sh_g_, (int) N, 1, (void*) sh_stream_);
+                    if (!lora_k::sigmoid_scale_rows_f32(shared_, sh_g_, n, (int) N, (void*) sh_stream_))
+                        throw std::runtime_error("shared sigmoid scale failed");
+                } else {
+                    sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data,
+                                            sh_gate_, sh_up_, sh_g_, shared_, N, NFF_SH, (void*) sh_stream_, nullptr, 0);
+                }
+                if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) {
+                    throw std::runtime_error("ev_sh_join record failed");
+                }
+                DevHitPlanParams dhp{};
+                dhp.ids_dev = ids_dev_;
+                dhp.res_layer_dev = res_dev_ + (size_t) phys * (size_t) NE;
+                dhp.cache_base_addr = cache_base_addr;
+                dhp.slot_off_dev = slot_off_dev_;
+                dhp.n_tok = n;
+                dhp.K = (int) K;
+                dhp.n_expert = (int) NE;
+                dhp.cap = (int) sink_.cap;
+                dhp.plan_dev = plan_dev_;
+                dhp.ptr_off = (int) ptr_off_;
+                dhp.all_hit_flag_dev = nullptr;
+                dhp.stream = (void*) s;
+                if (!build_dev_hit_plan_and_signal_cuda(dhp, (uint64_t) cond_h, d_ws_doorbell_ + l, nullptr)) {
+                    seg_a_ok = false;
+                    seg_a_err = tag + ": build_dev_hit_plan_and_signal_cuda unavailable";
+                } else {
+                    const float* xsrc = mixed_;
+                    if (fmt.had_gu && had_gu_any_) {
+                        sk::hadamard_rows(mixed_, nat_xr_win_, n, N, fmt.had_block, had_sx_, s);
+                        xsrc = nat_xr_win_;
+                    }
+                    sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
+                    sk::native_expert_grouped(exp_L, gp, gs, cnt, dst, tok, sink_.cap, sink_.cap,
+                                              nat_xq_win_, hit_scratch_, hit_out_, (void*) s, 0);
+                    if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
+                        throw std::runtime_error("ev_sh_join wait failed");
+                    }
+                }
+            } catch (const std::exception& e) {
+                seg_a_ok = false;
+                seg_a_err = tag + ": " + e.what();
+            }
+        }
+        std::vector<cudaGraphNode_t> seg_a_deps;
+        if (seg_a_ok && !get_stream_deps(seg_a_deps)) {
+            seg_a_ok = false;
+            seg_a_err = tag + ": get_stream_deps failed";
+        }
+        cudaGraph_t cap_out = nullptr;
+        const cudaError_t end_a = cudaStreamEndCapture(s, &cap_out);
+        if (!seg_a_ok) {
+            drop(); err_ = seg_a_err; return false;
+        }
+        if (end_a != cudaSuccess || cap_out != master) {
+            (void) cudaGetLastError();
+            drop(); err_ = tag + ": end capture SegA failed (" + cudaGetErrorString(end_a) + ")";
+            failed_ = true;
+            return false;
+        }
+
+        size_t nn = 0;
+        if (cudaGraphGetNodes(master, nullptr, &nn) != cudaSuccess) {
+            drop(); err_ = tag + ": cudaGraphGetNodes failed"; return false;
+        }
+        std::vector<cudaGraphNode_t> all_nodes(nn);
+        if (nn && cudaGraphGetNodes(master, all_nodes.data(), &nn) != cudaSuccess) {
+            drop(); err_ = tag + ": cudaGraphGetNodes read failed"; return false;
+        }
+        std::vector<void*> dyn;
+        if (!ws_dyn_for_layer(l, k.c, group_streams, dyn)) {
+            drop(); err_ = tag + ": distinct-stream dyn table unusable"; return false;
+        }
+        for (size_t a = 0; a < dyn.size(); ++a) {
+            const int slot = (int) (a % (size_t) kDynSlots);
+            if (dyn_slot_is_value(slot)) {
+                if ((uintptr_t) dyn[a] >= 0x100000ull) { drop(); err_ = tag + ": value slot looks like addr"; return false; }
+                continue;
+            }
+            if (!dyn[a]) continue;
+            if ((uintptr_t) dyn[a] < 0x100000ull) { drop(); err_ = tag + ": ptr slot < 0x100000"; return false; }
+        }
+        for (cudaGraphNode_t nd : all_nodes) {
+            if (!seen_nodes.insert(nd).second) continue;
+            cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+            if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess || ty != cudaGraphNodeTypeKernel) continue;
+            CUDA_KERNEL_NODE_PARAMS np{};
+            if (cgdrv().get((CUgraphNode) nd, &np) != CUDA_SUCCESS) { drop(); err_ = tag + ": node params unreadable"; return false; }
+            if (np.extra) { drop(); err_ = tag + ": node uses extra[]"; return false; }
+            GraphNode cn;
+            cn.node = nd;
+            cn.func = (void*) np.func;
+            cn.gx = np.gridDimX; cn.gy = np.gridDimY; cn.gz = np.gridDimZ;
+            cn.bx = np.blockDimX; cn.by = np.blockDimY; cn.bz = np.blockDimZ; cn.shm = np.sharedMemBytes;
+            for (size_t pi = 0;; ++pi) {
+                size_t poff = 0, psz = 0;
+                if (cgdrv().info((CUfunction) np.func, pi, &poff, &psz) != CUDA_SUCCESS) break;
+                (void) poff;
+                if (!np.kernelParams || !np.kernelParams[pi]) { drop(); err_ = tag + ": param storage missing"; return false; }
+                std::vector<char> buf(psz);
+                std::memcpy(buf.data(), np.kernelParams[pi], psz);
+                for (size_t off = 0; off + 8 <= psz; off += 8) {
+                    void* v = nullptr;
+                    std::memcpy(&v, buf.data() + off, 8);
+                    if (!v) continue;
+                    for (size_t di = 0; di < dyn.size(); ++di) {
+                        if (!dyn[di]) continue;
+                        if (dyn_slot_is_value((int) (di % (size_t) kDynSlots))) {
+                            if (psz != 8 || (uintptr_t) dyn[di] >= 0x100000ull) continue;
+                        }
+                        if (v == dyn[di]) {
+                            GraphNode::Edit ed;
+                            ed.param = (int) pi; ed.off = off; ed.slot = (int) di;
+                            cn.edit.push_back(ed);
+                            break;
+                        }
+                    }
+                }
+                cn.arg.push_back(std::move(buf));
+            }
+            if (cn.edit.empty()) continue;
+            for (auto& buf : cn.arg) cn.argp.push_back(buf.data());
+            k.layer_nodes[(size_t) l].push_back(std::move(cn));
+        }
+
+        // D3: conditional node depends directly on seg_a_deps (zero top-level wait node).
+        // 1-thread SM wait-and-reset executes strictly inside THEN (miss branch); ELSE has zero wait nodes.
+        cudaGraphNodeParams cnp{};
+        cnp.type = cudaGraphNodeTypeConditional;
+        cnp.conditional.handle = cond_h;
+        cnp.conditional.type = cudaGraphCondTypeIf;
+        cnp.conditional.size = 2;
+        cudaGraphNode_t cond_node = nullptr;
+#if CUDART_VERSION >= 13000
+        const cudaError_t crc = cudaGraphAddNode(
+            &cond_node, master, seg_a_deps.empty() ? nullptr : seg_a_deps.data(), nullptr, seg_a_deps.size(), &cnp);
+#else
+        const cudaError_t crc = cudaGraphAddNode(
+            &cond_node, master, seg_a_deps.empty() ? nullptr : seg_a_deps.data(), seg_a_deps.size(), &cnp);
+#endif
+        if (crc != cudaSuccess || !cond_node || !cnp.conditional.phGraph_out[0] || !cnp.conditional.phGraph_out[1]) {
+            (void) cudaGetLastError();
+            drop(); err_ = tag + ": cudaGraphAddNode(Conditional size=2) failed (" + cudaGetErrorString(crc) + ")";
+            return false;
+        }
+        seen_nodes.insert(cond_node);
+
+        // THEN branch (cond != 0: has misses -> ws_wait_and_reset_cuda -> copy_rows_from_mapped -> combine).
+        {
+            cudaGraph_t then_g = cnp.conditional.phGraph_out[0];
+            const cudaError_t beg_t = cudaStreamBeginCaptureToGraph(
+                s, then_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal);
+            if (beg_t != cudaSuccess) {
+                (void) cudaGetLastError();
+                drop(); err_ = tag + ": begin capture THEN failed"; return false;
+            }
+            bool ok_t = true;
+            std::string err_t;
+            try {
+                ws_wait_and_reset_cuda(d_ws_reply_ + l, (void*) s);
+                sk::copy_rows_from_mapped(parts_dev_, y_miss_dev_, (int64_t) n * K, N, dst, cnt + 1, (void*) s);
+                if (fused_hits) {
+                    sk::native_moe_combine_multi_hits_added(parts_dev_, hit_out_, dst, cnt + 1, w_dev_, shared_,
+                                                            bo_, N, K, n, (void*) s);
+                } else {
+                    sk::moe_hit_add(parts_dev_, hit_out_, dst, cnt + 1, sink_.cap, N, (void*) s);
+                    if (dec_batch_c && n > 1 && sk::native_moe_combine_enabled())
+                        sk::native_moe_combine_multi(parts_dev_, w_dev_, shared_, bo_, N, K, n, (void*) s);
+                    else
+                        for (int r = 0; r < n; ++r)
+                            sk::native_moe_combine(parts_dev_ + (size_t) r * K * N, w_dev_ + r * K,
+                                                   shared_ + (size_t) r * N, bo_ + (size_t) r * N, N, K, (void*) s);
+                }
+            } catch (const std::exception& e) { ok_t = false; err_t = e.what(); }
+            cudaGraph_t out_t = nullptr;
+            const cudaError_t end_t = cudaStreamEndCapture(s, &out_t);
+            if (!ok_t || end_t != cudaSuccess || out_t != then_g) {
+                (void) cudaGetLastError();
+                drop(); err_ = tag + ": capture THEN failed" + (err_t.empty() ? "" : (": " + err_t));
+                if (end_t != cudaSuccess) failed_ = true;
+                return false;
+            }
+        }
+
+        // ELSE branch (cond == 0: all-hit -> zero wait nodes, direct native_moe_combine_multi(hit_out_)).
+        {
+            cudaGraph_t else_g = cnp.conditional.phGraph_out[1];
+            const cudaError_t beg_e = cudaStreamBeginCaptureToGraph(
+                s, else_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal);
+            if (beg_e != cudaSuccess) {
+                (void) cudaGetLastError();
+                drop(); err_ = tag + ": begin capture ELSE failed"; return false;
+            }
+            bool ok_e = true;
+            std::string err_e;
+            try {
+                if (sk::native_moe_combine_enabled())
+                    sk::native_moe_combine_multi(hit_out_, w_dev_, shared_, bo_, N, K, n, (void*) s);
+                else
+                    for (int r = 0; r < n; ++r)
+                        sk::native_moe_combine(hit_out_ + (size_t) r * K * N, w_dev_ + r * K,
+                                               shared_ + (size_t) r * N, bo_ + (size_t) r * N, N, K, (void*) s);
+            } catch (const std::exception& e) { ok_e = false; err_e = e.what(); }
+            cudaGraph_t out_e = nullptr;
+            const cudaError_t end_e = cudaStreamEndCapture(s, &out_e);
+            if (!ok_e || end_e != cudaSuccess || out_e != else_g) {
+                (void) cudaGetLastError();
+                drop(); err_ = tag + ": capture ELSE failed" + (err_e.empty() ? "" : (": " + err_e));
+                if (end_e != cudaSuccess) failed_ = true;
+                return false;
+            }
+        }
+
+        // Segment B: optional MoE LoRA accumulation + optional DFlash2 tap + last-visit residual + done signal.
+        const bool has_moe_lora = (lora_ && lora_->active() && lora_->has_moe(phys) && moe_lora_out_dev_ != nullptr);
+        const int tap_s = (taps_on_ && l < (int) tap_slot_.size()) ? tap_slot_[(size_t) l] : -1;
+        const bool need_seg_b = has_moe_lora || (tap_s >= 0) || (l == V - 1);
+        if (need_seg_b) {
+            const cudaError_t beg_b = cudaStreamBeginCaptureToGraph(
+                s, master, &cond_node, nullptr, 1, cudaStreamCaptureModeThreadLocal);
+            if (beg_b != cudaSuccess) {
+                (void) cudaGetLastError();
+                drop(); err_ = tag + ": begin capture SegB failed"; return false;
+            }
+            bool ok_b = true;
+            std::string err_b;
+            try {
+                if (has_moe_lora) {
+                    sk::add_inplace(bo_, moe_lora_out_dev_, (int64_t) n * N, (void*) s);
+                }
+                if (tap_s >= 0) {
+                    const int64_t nt = (int64_t) tap_layers_.size();
+                    sk::df2_tap_gr(R_, HC * N, bo_, N, inj2_, HC, tap_dev_ + (size_t) tap_s * N, nt * N,
+                                   n, N, (int) HC, (void*) s);
+                }
+                if (l == V - 1) {
+                    if (!g.has_hyper_connections()) {
+                        sk::add_inplace(R_, bo_, (int64_t) n * N, (void*) s);
+                    } else if (dec_batch_c && !no_multi_gr) {
+                        sk::gr_write_multi(R_, bo_, inj2_, sk::GrShapes{N, g.hc, g.hc_lr}, R_, n, (void*) s);
+                    } else {
+                        for (int r = 0; r < n; ++r)
+                            sk::gr_write(R_ + (size_t) r * HC * N, bo_ + (size_t) r * N, inj2_ + (size_t) r * HC,
+                                         sk::GrShapes{N, g.hc, g.hc_lr}, R_ + (size_t) r * HC * N, (void*) s);
+                    }
+                    ws_signal_done_cuda(d_ws_doorbell_ + V, (void*) s);
+                }
+            } catch (const std::exception& e) { ok_b = false; err_b = e.what(); }
+            if (ok_b && !get_stream_deps(prev_deps)) { ok_b = false; err_b = "get_stream_deps SegB"; }
+            cudaGraph_t out_b = nullptr;
+            const cudaError_t end_b = cudaStreamEndCapture(s, &out_b);
+            if (!ok_b || end_b != cudaSuccess || out_b != master) {
+                (void) cudaGetLastError();
+                drop(); err_ = tag + ": capture SegB failed" + (err_b.empty() ? "" : (": " + err_b));
+                if (end_b != cudaSuccess) failed_ = true;
+                return false;
+            }
+            size_t nb = 0;
+            if (cudaGraphGetNodes(master, nullptr, &nb) == cudaSuccess && nb > 0) {
+                std::vector<cudaGraphNode_t> bnodes(nb);
+                if (cudaGraphGetNodes(master, bnodes.data(), &nb) == cudaSuccess)
+                    for (cudaGraphNode_t nd : bnodes) seen_nodes.insert(nd);
+            }
+        } else {
+            prev_deps.assign(1, cond_node);
+        }
+    }
+
+    const cudaError_t irc = cudaGraphInstantiate(&k.exec, master, 0ULL);
+    if (irc != cudaSuccess || !k.exec) {
+        (void) cudaGetLastError();
+        drop();
+        err_ = "ws_capture T=" + std::to_string(n) + ": cudaGraphInstantiate failed (" + cudaGetErrorString(irc) + ")";
+        return false;
+    }
+    k.graph = master;
+    k.valid = true;
+    k.last_sig = 0;
+    ++st_.ws_captures;
+    return true;
+#endif
+}
+
+bool CompositionHook::ws_patch_key(WsGraphKey& k, const std::vector<int64_t>& group_streams) {
+#if !defined(__linux__) && !defined(_WIN32)
+    (void) k; (void) group_streams;
+    return false;
+#else
+    const int V = (int) n_visits_;
+    if ((int) k.layer_nodes.size() != V) return false;
+    std::vector<void*> dyn;
+    bool moved_any = false;
+    for (int l = 0; l < V; ++l) {
+        auto& nodes = k.layer_nodes[(size_t) l];
+        if (nodes.empty()) continue;
+        if (!ws_dyn_for_layer(l, k.c, group_streams, dyn)) {
+            ++st_.ws_repatch_failures;
+            return false;
+        }
+        const size_t nslots = dyn.size();
+        for (GraphNode& cn : nodes) {
+            bool moved = false;
+            for (const auto& ed : cn.edit) {
+                if (ed.param < 0 || (size_t) ed.param >= cn.arg.size() || ed.off + 8 > cn.arg[(size_t) ed.param].size() ||
+                    ed.slot < 0 || (size_t) ed.slot >= nslots) {
+                    ++st_.ws_repatch_failures;
+                    return false;
+                }
+                void* cur = nullptr;
+                std::memcpy(&cur, cn.arg[(size_t) ed.param].data() + ed.off, 8);
+                void* want = dyn[(size_t) ed.slot];
+                if (dyn_slot_is_value(ed.slot % kDynSlots)) {
+                    if ((uintptr_t) want == 0 || (uintptr_t) want >= 0x100000ull) {
+                        ++st_.ws_repatch_failures;
+                        return false;
+                    }
+                } else {
+                    if (!want && cur) { ++st_.ws_repatch_failures; return false; }
+                    if (want && (uintptr_t) want < 0x100000ull) { ++st_.ws_repatch_failures; return false; }
+                }
+                if (cur == want) continue;
+                std::memcpy(cn.arg[(size_t) ed.param].data() + ed.off, &want, 8);
+                moved = true;
+            }
+            if (!moved) continue;
+            CUDA_KERNEL_NODE_PARAMS np{};
+            np.func = (CUfunction) cn.func;
+            np.gridDimX = cn.gx; np.gridDimY = cn.gy; np.gridDimZ = cn.gz;
+            np.blockDimX = cn.bx; np.blockDimY = cn.by; np.blockDimZ = cn.bz;
+            np.sharedMemBytes = cn.shm;
+            np.kernelParams = cn.argp.data();
+            np.extra = nullptr;
+            if (cgdrv().set((CUgraphExec) k.exec, (CUgraphNode) cn.node, &np) != CUDA_SUCCESS) {
+                (void) cudaGetLastError();
+                ++st_.ws_repatch_failures;
+                return false;
+            }
+            moved_any = true;
+        }
+    }
+    if (moved_any) ++st_.ws_repatches;
+    return true;
+#endif
+}
+
+bool CompositionHook::try_run_whole_step(cudaStream_t s, double& ms_out, bool& ran_out, std::string& err) {
+    ran_out = false;
+    ms_out = 0.0;
+    if (!whole_step_graph_ || !ws_sm_wait_) return true;
+    if (!open_ || failed_) { if (failed_) { err = err_; return false; } return true; }
+    const int n = (int) rows_.size();
+    const int max_t = std::min<int>((int) MT_, kWsGraphMaxT);
+    if (n < 1 || n > max_t) return true;
+    if (!dec_graph_ || !idx_lazy_gather_ || !dec_fast_) return true;
+    if (!cfg_.use_hits || res_.empty() || disp_.pcie_num > 0) return true;
+    if (!res_dev_ || !slot_off_dev_ || !d_ws_doorbell_ || !d_ws_reply_ || !h_ws_ids_ || !y_miss_dev_) return true;
+    const sc::ModelGeometry& g = model_->geometry();
+    if (taps_on_ && (!g.has_hyper_connections() || tap_ref_mode_ != 0)) return true;
+#if (!defined(__linux__) && !defined(_WIN32)) || !defined(CUDART_VERSION) || CUDART_VERSION < 12040
+    (void) s;
+    return true;
+#else
+    if (!cgdrv().ok()) return true;
+
+    std::vector<int> row_group((size_t) n, 0);
+    std::vector<int64_t> group_streams;
+    for (int r = 0; r < n; ++r) {
+        const int64_t sid = rows_[(size_t) r].stream_id;
+        if (sm().find(sid) == sm().end()) return true;
+        int gi = -1;
+        for (size_t q = 0; q < group_streams.size(); ++q)
+            if (group_streams[q] == sid) { gi = (int) q; break; }
+        if (gi < 0) { gi = (int) group_streams.size(); group_streams.push_back(sid); }
+        row_group[(size_t) r] = gi;
+    }
+    const int c = (int) group_streams.size();
+    if (c != 1) return true;   // D3: strictly solo C=1 (!pingpong) only
+    if (!win_spec_ && n != 1) return true;
+    if (win_spec_ && (!spec_graph_ || c > kSpecGraphMaxC)) return true;
+
+    const int sh = ws_shape(n);
+    const uint64_t sig = ws_sig(n, c, group_streams);
+    if (sh < 0 || sig == 0) return true;
+
+    const int ki = ws_find_or_new_key(n, c, sh, row_group);
+    if (ki < 0) { ++st_.ws_fallbacks; return true; }
+    WsGraphKey& k = ws_keys_[(size_t) ki];
+    if (k.bad) { ++st_.ws_fallbacks; return true; }
+
+    if (!k.valid) {
+        if (!ws_capture_key(ki, group_streams, s)) {
+            k.bad = true;
+            if (!ws_logged_) {
+                ws_logged_ = true;
+                std::fprintf(stderr, "hydragen v2 whole_step_graph: capture failed T=%d: %s (fallback to shipped path)\n",
+                             n, err_.c_str());
+            }
+            if (failed_) { err = err_; return false; }
+            if (hg_query_take(cudaStreamQuery(s)) == cudaErrorStreamCaptureInvalidated) {
+                failed_ = true;
+                err_ = "whole_step_graph capture invalidated the stream";
+                err = err_;
+                return false;
+            }
+            err_.clear();
+            ++st_.ws_fallbacks;
+            return true;
+        }
+    }
+
+    if (k.last_sig != sig) {
+        if (!ws_patch_key(k, group_streams)) {
+            k.bad = true;
+            ++st_.ws_fallbacks;
+            return true;
+        }
+        k.last_sig = sig;
+    }
+
+    const int V = (int) n_visits_;
+    const int64_t K = topk_, NE = g.n_expert;
+    const bool invariant_pool = (win_spec_ && !cfg_.gdn_bf16) || cfg_.spec_invariant_pool;
+
+    std::memset(h_ws_doorbell_, 0, (size_t) (V + 1) * sizeof(uint32_t));
+    std::memset(h_ws_reply_, 0, (size_t) (V + 1) * sizeof(uint32_t));
+    ws_disp_.host_res = res_.data();
+    ws_failed_ = false;
+    ws_err_.clear();
+    ws_miss_layers_step_ = 0;
+    ws_ms_pool_step_ = 0.0;
+
+    if (cudaEventRecord(ev_ws_a_, s) != cudaSuccess ||
+        cudaGraphLaunch(k.exec, s) != cudaSuccess) {
+        const cudaError_t e = cudaGetLastError();
+        failed_ = true;
+        err_ = std::string("whole_step_graph launch failed: ") + cudaGetErrorString(e);
+        err = err_;
+        return false;
+    }
+    if (g.has_indexer() && sh_.idx_block > 0) {
+        for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+            for (int r = 0; r < n; ++r) {
+                if (rows_[(size_t) r].speculative) continue;
+                if ((rows_[(size_t) r].pos + 1) % sh_.idx_block != 0) continue;
+                StreamCtx& ctx = sm().at(rows_[(size_t) r].stream_id);
+                if (!scatter_indexer(ctx, qi, rows_[(size_t) r].pos, s)) {
+                    failed_ = true;
+                    err_ = "whole_step_graph: scatter_indexer failed";
+                    err = err_;
+                    return false;
+                }
+            }
+        }
+    }
+    if (cudaEventRecord(ev_ws_b_, s) != cudaSuccess) {
+        const cudaError_t e = cudaGetLastError();
+        failed_ = true;
+        err_ = std::string("whole_step_graph ev_ws_b failed: ") + cudaGetErrorString(e);
+        err = err_;
+        return false;
+    }
+    (void) hg_query_take(cudaStreamQuery(s));   // flush command buffer immediately
+
+    const volatile uint32_t* db_ro = (const volatile uint32_t*) h_ws_doorbell_;
+    volatile uint32_t* db_rw = (volatile uint32_t*) h_ws_doorbell_;
+    volatile uint32_t* rep_rw = (volatile uint32_t*) h_ws_reply_;
+    int next_l = 0;
+    int idle_spins = 0;
+    for (;;) {
+        int hit_l = -1;
+        for (int l = next_l; l < V; ++l) {
+            if (db_ro[l] != 0u) { hit_l = l; break; }
+        }
+        if (hit_l >= 0) {
+            idle_spins = 0;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            db_rw[hit_l] = 0u;
+            const int64_t phys = visit_phys_[(size_t) hit_l];
+            const auto tp0 = std::chrono::steady_clock::now();
+            ws_disp_.layers = (int) phys;
+            ws_disp_.failed = false;
+            ws_disp_.fail = nullptr;
+            sc::expert_pool_dispatch_multi(
+                ws_disp_, h_x_, h_ws_ids_ + (size_t) hit_l * (size_t) MT_ * (size_t) K, n, (int) K, h_ymiss_,
+                invariant_pool ? sk::cpu::NativeArithmetic::WindowInvariant : sk::cpu::NativeArithmetic::Default);
+            ws_ms_pool_step_ += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tp0).count();
+            if (ws_disp_.fail != nullptr && !ws_failed_) {
+                ws_failed_ = true;
+                ws_err_ = "whole_step visit " + std::to_string(hit_l) + " (phys " + std::to_string(phys) +
+                          "): expert pool: " + ws_disp_.fail;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            rep_rw[hit_l] = 1u;
+            ++ws_miss_layers_step_;
+            next_l = hit_l + 1;
+            continue;
+        }
+        if (db_ro[V] != 0u) break;
+        ws_cpu_pause();
+        if (++idle_spins > 200000) {
+            idle_spins = 0;
+            const cudaError_t sq = hg_query_take(cudaStreamQuery(s));
+            if (sq != cudaErrorNotReady) break;
+        }
+    }
+    if (cudaStreamSynchronize(s) != cudaSuccess) {
+        const cudaError_t e = cudaGetLastError();
+        failed_ = true;
+        err_ = std::string("whole_step_graph sync failed: ") + cudaGetErrorString(e);
+        err = err_;
+        return false;
+    }
+
+    if (ws_failed_) {
+        failed_ = true;
+        err_ = ws_err_;
+        err = err_;
+        return false;
+    }
+
+    float ms = 0.0f;
+    if (hg_query_take(cudaEventElapsedTime(&ms, ev_ws_a_, ev_ws_b_)) == cudaSuccess) ms_out = (double) ms;
+
+    for (int l = 0; l < V; ++l) {
+        const int64_t phys = visit_phys_[(size_t) l];
+        const int32_t* ids_l = h_ws_ids_ + (size_t) l * (size_t) MT_ * (size_t) K;
+        res_svc_p_->note((int) phys, ids_l, n * K, ResidencyService::Origin::Window);
+        int l_hits = 0;
+        const size_t lbase = (size_t) phys * (size_t) NE;
+        for (int i = 0; i < n * (int) K; ++i) {
+            const int32_t e = ids_l[i];
+            if (e >= 0 && e < (int32_t) NE && res_[lbase + (size_t) e] >= 0) {
+                ++l_hits;
+                if ((int) row_ctx_.size() == n) {
+                    auto it = sm().find(row_ctx_[(size_t) (i / (int) K)]);
+                    if (it != sm().end()) ++it->second.exp_hit;
+                }
+            }
+        }
+        if ((int) row_ctx_.size() == n) {
+            for (int r = 0; r < n; ++r) {
+                auto it = sm().find(row_ctx_[(size_t) r]);
+                if (it != sm().end()) it->second.exp_look += K;
+            }
+        }
+        const int l_misses = n * (int) K - l_hits;
+        st_.hit_entries += l_hits;
+        st_.miss_entries += l_misses;
+        if (l_hits > 0) ++st_.hit_layers;
+        if (l_misses == 0) ++st_.ws_all_hit_layers; else ++st_.ws_miss_layers;
+        if (tele_.on && phys < kTeleMaxLayers) {
+            tele_.layer_hit[phys] += l_hits;
+            tele_.layer_miss[phys] += l_misses;
+            tele_.hit_since_restore += l_hits;
+            tele_.look_since_restore += n * K;
+        }
+    }
+    st_.routed_entries += (int64_t) V * (int64_t) n * K;
+    st_.pool_calls += ws_miss_layers_step_ * n;
+    st_.ms_pool += ws_ms_pool_step_;
+    if (taps_on_) st_.tap_launches += (int64_t) tap_layers_.size();
+    ++st_.ws_replays;
+    ran_out = true;
+    return true;
+#endif
+}
+
 
 /// §331d: read one stream's own tier counters.  bind_stream builds a fresh StreamCtx and refuses a double bind, and
 /// unbind_stream erases it, so these are per-request by construction - the caller reads them before unbinding.
@@ -3062,7 +3984,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     // stream that only decoded since its last gather is not dirty and gathers nothing.  With the switch off this
     // block does nothing and gather_indexer stays at its per-layer site in execute_pre_body.
     if (idx_lazy_gather_) {
-        if (route_prior_ > 0.0f && res_dirty_ && res_dev_ != nullptr && !sync_res_dev(s, err)) {
+        if ((route_prior_ > 0.0f || whole_step_graph_) && res_dirty_ && res_dev_ != nullptr && !sync_res_dev(s, err)) {
             err = "begin_window: the residency mirror upload failed";
             return false;
         }
@@ -3101,6 +4023,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     if (basin_ != nullptr && basin_->on() && basin_->ever_spilled() && !basin_graph_host_) {
         destroy_graphs();
         destroy_spec_graphs();
+        destroy_ws_graphs();
         basin_graph_host_ = true;
     }
     // §337 (2), Option A: the graph posture for this window, computed ONCE here.  A per-layer replay then costs a
@@ -3317,7 +4240,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
 
 // The same map, from host memory: the CPU expert pool's own inputs live in pinned staging, not on the device.
 
-void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
+void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_dst) {
     if (failed_) return;
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) { failed_ = true; err_ = "execute: the window is empty or wider than the buffers"; return; }
@@ -3344,7 +4267,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         const int target_off = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
         if (!lora_k::dense_add_f32(x, y, lora_tmp_dev_, lora_->dense_descs_dev(), row_lora_v,
                                    n, in_dim, out_dim, lora_->max_rank(),
-                                   (int) lora_->dense_adapter_stride(), target_off, (void*) s)) {
+                                   (int) lora_->dense_adapter_stride(), target_off, (void*) s,
+                                   hg_lora_fused_on())) {
             failed_ = true;
             err_ = "execute: dense LoRA launch failed at visit " + std::to_string(layer);
         }
@@ -3548,8 +4472,25 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         float* beta = beta_L_ + (size_t) gdn_i * MT_ * HV;
         const StreamStateBytes& sb = states_->bytes();
         if (!q8_attn) quant_in(mixed_, (int) N);
-        mm(wqkv, qkv, (int) N, (int) C);
-        apply_dense_lora(LoraTarget::kAttnQkv, mixed_, qkv, (int) N, (int) C);
+        const bool gdn_lora_qkv = lora_active && lora_->has_dense(phys, LoraTarget::kAttnQkv);
+        const bool gdn_lora_gate = lora_active && lora_->has_dense(phys, LoraTarget::kAttnGate);
+        const bool gdn_lora_batch = gdn_lora_qkv || gdn_lora_gate;
+        if (gdn_lora_batch) {
+            mm(wqkv, qkv, (int) N, (int) C);
+            mm(wg, z_, (int) N, (int) ZV);
+            lora_k::LoraDenseTarget tgts[2];
+            int nt = 0;
+            if (gdn_lora_qkv) tgts[nt++] = { qkv, (int) C, (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kAttnQkv) };
+            if (gdn_lora_gate) tgts[nt++] = { z_, (int) ZV, (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kAttnGate) };
+            if (!lora_k::dense_multi_add_f32(mixed_, lora_tmp_dev_, lora_->dense_descs_dev(), row_lora_v,
+                                              n, (int) N, lora_->max_rank(), (int) lora_->dense_adapter_stride(),
+                                              tgts, nt, (void*) s, hg_lora_fused_on())) {
+                failed_ = true;
+                err_ = "execute: GDN multi-target LoRA launch failed at visit " + std::to_string(layer);
+            }
+        } else {
+            mm(wqkv, qkv, (int) N, (int) C);
+        }
         if (failed_) return;
         // The conv: contiguous rows may be proposals for the same slot (the Verifier's batch_rec_ loop); in v2
         // every row is its own slot, so each row advances its own conv history and commits it.
@@ -3573,10 +4514,12 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         sk::gdn_ab_multi(mixed_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                          (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, (void*) s);
-        mm(wg, z_, (int) N, (int) ZV);
-        // M12-B Catch #4: apply attn_gate LoRA BEFORE z_spec_ D2D snapshot so commit_speculative replays LoRA z_.
-        apply_dense_lora(LoraTarget::kAttnGate, mixed_, z_, (int) N, (int) ZV);
-        if (failed_) return;
+        if (!gdn_lora_batch) {
+            mm(wg, z_, (int) N, (int) ZV);
+            // M12-B Catch #4: apply attn_gate LoRA BEFORE z_spec_ D2D snapshot so commit_speculative replays LoRA z_.
+            apply_dense_lora(LoraTarget::kAttnGate, mixed_, z_, (int) N, (int) ZV);
+            if (failed_) return;
+        }
         if (win_spec_ && z_spec_) {
             // §342 M4-A: z_ names this layer's projection only until the next layer overwrites it, and the
             // commit runs after the window.  One D2D copy per GDN layer of a SPEC window; nothing otherwise.
@@ -3677,10 +4620,29 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                     sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wik->data, idx_raw + (size_t) t * ID,
                                             (int) N, (int) ID, (void*) s);
         }
-        mm(wk, kcur_, (int) N, (int) (NKV * HD));
-        apply_dense_lora(LoraTarget::kAttnK, mixed_, kcur_, (int) N, (int) (NKV * HD));
-        mm(wv, vcur_, (int) N, (int) (NKV * HD));
-        apply_dense_lora(LoraTarget::kAttnV, mixed_, vcur_, (int) N, (int) (NKV * HD));
+        const bool qsa_lora_k = lora_active && lora_->has_dense(phys, LoraTarget::kAttnK);
+        const bool qsa_lora_v = lora_active && lora_->has_dense(phys, LoraTarget::kAttnV);
+        const bool qsa_lora_q = lora_active && lora_->has_dense(phys, LoraTarget::kAttnQ);
+        const bool qsa_lora_batch = qsa_lora_k || qsa_lora_v || qsa_lora_q;
+        if (qsa_lora_batch) {
+            mm(wk, kcur_, (int) N, (int) (NKV * HD));
+            mm(wv, vcur_, (int) N, (int) (NKV * HD));
+            mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
+            lora_k::LoraDenseTarget tgts[3];
+            int nt = 0;
+            if (qsa_lora_k) tgts[nt++] = { kcur_, (int) (NKV * HD), (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kAttnK) };
+            if (qsa_lora_v) tgts[nt++] = { vcur_, (int) (NKV * HD), (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kAttnV) };
+            if (qsa_lora_q) tgts[nt++] = { qfull_, (int) (NH * 2 * HD), (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kAttnQ) };
+            if (!lora_k::dense_multi_add_f32(mixed_, lora_tmp_dev_, lora_->dense_descs_dev(), row_lora_v,
+                                              n, (int) N, lora_->max_rank(), (int) lora_->dense_adapter_stride(),
+                                              tgts, nt, (void*) s, hg_lora_fused_on())) {
+                failed_ = true;
+                err_ = "execute: QSA multi-target LoRA launch failed at visit " + std::to_string(layer);
+            }
+        } else {
+            mm(wk, kcur_, (int) N, (int) (NKV * HD));
+            mm(wv, vcur_, (int) N, (int) (NKV * HD));
+        }
         if (failed_) return;
         if (qb) norm_rope(kcur_, wkn, (int) (n * NKV), (int) HD, pos_k);
         else for (int t = 0; t < n; ++t)
@@ -3692,9 +4654,10 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             sk::fwht256_inplace_cuda(vcur_, (int64_t) n * NKV, (void*) s);
         }
         // The queries: the projection, the q|gate split, norm + RoPE, the rotation.
-        mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
-        apply_dense_lora(LoraTarget::kAttnQ, mixed_, qfull_, (int) N, (int) (NH * 2 * HD));
-        if (failed_) return;
+        if (!qsa_lora_batch) {
+            mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
+            if (failed_) return;
+        }
         if (qb) {
             if (fuse_nr)
                 sk::native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,
@@ -3909,7 +4872,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     // expert below.  (The shipped doorbell's pinned publish is the same three spans; the rings/plan machinery
     // behind it feeds the GPU grouped launch, which the parity path does not run.)
     if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaMemcpyAsync(h_ids_, ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(ids_dst ? ids_dst : h_ids_, ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess) {
         failed_ = true; err_ = "execute: the publish staging failed"; return;
     }
@@ -3982,20 +4945,29 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
             }();
             const int32_t* row_lora_v = win_lora_ids_dev_ + (size_t) layer * (size_t) MT_;
             const int stride = (int) lora_->dense_adapter_stride();
+            const bool fused_lora = hg_lora_fused_on();
             auto sh_lora = [&](LoraTarget tgt, const float* x, float* y, int in_d, int out_d) -> bool {
                 if (!lora_->has_dense(phys, tgt)) return true;
                 const int toff = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
                 return lora_k::dense_add_f32(x, y, lora_sh_tmp_dev_, lora_->dense_descs_dev(), row_lora_v,
-                                             n, in_d, out_d, lora_->max_rank(), stride, toff, (void*) sh_stream_);
+                                             n, in_d, out_d, lora_->max_rank(), stride, toff, (void*) sh_stream_,
+                                             fused_lora);
             };
             sk::native_quantize_q8_1(mixed_, xq_, (int) N, n, (void*) sh_stream_);
             sk::native_mmvq(wsg->native_type, wsg->native_data, xq_, sh_gate_, (int) N, (int) NFF, n, (void*) sh_stream_);
-            if (!sh_lora(LoraTarget::kShGate, mixed_, sh_gate_, (int) N, (int) NFF)) {
-                failed_ = true; err_ = "post_publish: shared gate LoRA failed"; return;
-            }
             sk::native_mmvq(wsu->native_type, wsu->native_data, xq_, sh_up_, (int) N, (int) NFF, n, (void*) sh_stream_);
-            if (!sh_lora(LoraTarget::kShUp, mixed_, sh_up_, (int) N, (int) NFF)) {
-                failed_ = true; err_ = "post_publish: shared up LoRA failed"; return;
+            {
+                lora_k::LoraDenseTarget sh_tgts[2];
+                int sh_nt = 0;
+                if (lora_->has_dense(phys, LoraTarget::kShGate))
+                    sh_tgts[sh_nt++] = { sh_gate_, (int) NFF, (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kShGate) };
+                if (lora_->has_dense(phys, LoraTarget::kShUp))
+                    sh_tgts[sh_nt++] = { sh_up_, (int) NFF, (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) LoraTarget::kShUp) };
+                if (sh_nt > 0 && !lora_k::dense_multi_add_f32(mixed_, lora_sh_tmp_dev_, lora_->dense_descs_dev(),
+                                                              row_lora_v, n, (int) N, lora_->max_rank(), stride,
+                                                              sh_tgts, sh_nt, (void*) sh_stream_, fused_lora)) {
+                    failed_ = true; err_ = "post_publish: shared gate/up LoRA failed"; return;
+                }
             }
             if (fused_swiglu_q81) {
                 sk::native_swiglu_quantize_q8_1(sh_gate_, sh_up_, xq_, (int) NFF, n, (void*) sh_stream_);
@@ -4250,9 +5222,12 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // part it reads is parts + hits, bitwise what the add-then-combine pair produced.  It takes the k = 10 vec4
     // shape only, so the support probe decides, and everything else runs the 10e9ab46 pair exactly.
     static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
-    const bool fused_hits = dec_fast_ && hits_on && pub_entries_ > 0 && dec_batch_c && n > 1 && n <= 8 &&
+    const bool fused_hits = m7a_fused_hits_eligible(m7a_fast_combine_, dec_fast_, hits_on, pub_entries_,
+                                                    dec_batch_c, n) &&
                             sk::native_moe_combine_enabled() &&
                             sk::native_moe_combine_hits_supported(parts_dev_, shared_, bo_, N, K, (int) n);
+    const bool all_hit_combine = m7a_all_hit_combine_eligible(m7a_fast_combine_, fused_hits,
+                                                              pub_entries_, n, (int) K);
     {   // §328 A1: the parts upload - the mapped copy, the hit add, and the wait on the hit kernel's end event.
         TeleSpan tele_up(tele_.on, tele_.ms_upload);
         // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
@@ -4267,7 +5242,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // publish_hit_plan copied it on THIS stream before its launches - so the row list is stream-ordered
         // ahead of this kernel.  No publish this layer (pub_entries_ == 0) means no resident row this layer, so
         // the plain full copy has nothing to zero and stays exactly as it was.
-        if (hits_on && pub_entries_ > 0 && dec_fast_)
+        if (all_hit_combine) {
+            // M7-A: every routed row is already in hit_out_ on this stream; skip mapped PCIe copy completely.
+        } else if (hits_on && pub_entries_ > 0 && dec_fast_)
             sk::copy_rows_from_mapped(parts_dev_, y_dev, (int64_t) n * K, N,
                                       plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1, (void*) s);
         else
@@ -4311,7 +5288,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
-    if (fused_hits)
+    if (fused_hits && n == 1) ++st_.fused_t1_combine_layers;
+    if (all_hit_combine) ++st_.all_hit_combine_layers;
+    if (all_hit_combine)
+        sk::native_moe_combine_multi(hit_out_, w_dev_, shared_, bo_, N, K, (int) n, (void*) s);
+    else if (fused_hits)
         sk::native_moe_combine_multi_hits_added(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1),
                                                 plan_dev_ + 1, w_dev_, shared_, bo_, N, K, (int) n, (void*) s);
     else if (dec_batch_c && n > 1 && sk::native_moe_combine_enabled())
@@ -4532,7 +5513,10 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                                            &model_->expert_ranking());
         if (!ok) { failed_ = true; err_ = err; return false; }
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads
+    if (route_prior_ > 0.0f || whole_step_graph_) {
+        const bool res_mutated = (res_svc_p_->stats().swaps != st_.res_swaps);
+        if (route_prior_ > 0.0f || res_mutated) res_dirty_ = true;
+    }
     st_.res_epochs = res_svc_p_->stats().epochs;
     st_.res_swaps = res_svc_p_->stats().swaps;
     st_.res_copy_bytes = res_svc_p_->stats().copy_bytes;
