@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§420 → §396`)
+> Entries on this page: **25** (`§421 → §397`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-421 label=§421 -->
+<a id="entry-421"></a>
+## §421 — M5-B (§356) DISCRIMINATOR VERDICT
+
+engine NOT token-deterministic run-to-run on the §350 pp2x2 workload - BOARDED to Architect (options: trace-pinned routing / statistical rollouts / kill-and-bank / determinism-source stage); config-only swap-race discriminator authorized meanwhile
+
+FRESH-PROCESS DISCRIMINATOR at a2c1ec1e (verbatim): --m5b-replay-only loaded 72 windows/138,240 entries, replayed from fresh post-bulk-prefill state: stream0 mismatch 40 first_window 33 (cap 1870 rep 4757), stream1 60 fw 13 (579/25), stream2 3 fw 60 (17/16), stream3 61 fw 10 (506/440), aggregate 'tokens 292 mismatch 164 mismatched_windows 164 -> MISMATCH'. CROSS-RUN SIGNAL (decisive): in-process capture->replay mismatch moved 166/292 (core_test 1f114bff) -> 145/292 (de45b08c) where the only binary delta is the m5b_load_trace whitespace fix, NOT on that code path - a deterministic engine reproduces the identical mismatch count. RECONCILIATION with prior byte-identity evidence: §355 G2 banks reproduced byte-identically and G3 was 32/32 0.000e+00, but those workloads had residency quiescent; this one runs adapt_law=1 async H2D swaps racing decode. Source NOT isolated (swap-race vs GPU expert-accumulation atomics vs prefill KV drift) - Architect call. WHY IT BINDS THE KILL BAR: oracle premise requires replay to follow the captured ground-truth trajectory; if routing re-decides per run, oracle hints predict experts the run never routes to and the upper-bound claim collapses (throughput ratios alone survive as §412-style variance).
+BOARDED (question msg to Architect, thread e518): options (1) TRACE-PINNED ROUTING - probe forces router decisions from trace (route override inside composition.cpp, authorized set), identical expert sequence across arms, hints 100 pct accurate by construction, Gate 2 re-anchored to mechanism bindings + integrity clauses; (2) statistical independent rollouts (voids upper-bound semantics per Coordination analysis); (3) KILL Phase-1 unmeasurable, bank, advance to M6; (4) determinism-source stage (scope creep unless (1) chosen). Coordination lean: (1) if feasible in-set, else (3). CONFIG-ONLY DISCRIMINATOR authorized (same frozen binary, no md5 change): same workload with residency adaptation disabled (adapt_law=0 / max_swaps_per_epoch=0 via existing CLI knobs only) - EXACT => swap-race-driven (controllable, favors (1)); MISMATCH similar magnitude => inherent source, favors (3). Worker HOLD otherwise. Gate 1 PASS at a2c1ec1e stands; serve identity stands; rig boot 42ceeb65, lock free. Counter 271.
+
+<!-- entry:end -->
 
 ---
 
@@ -335,22 +348,5 @@ ARM GO issued: G2 (buildctl comparator at 5afb601e then parity: pinned 8c14097c9
 
 ---
 
-<!-- entry:start id=entry-396 label=§396 -->
-<a id="entry-396"></a>
-## §396 — Stage M2-C (§355) PRE-REGISTRATION CONTRACT banked verbatim (Owner GO e512 via Architect, pre-ARM)
-
-Betelgeuse profile-ranked hybrid pinned-hot + mmap-cold host expert tier; branch feat/m2c-hybrid-host-tier-355 from hydragen-v2 @ 5afb601e; 8-file authorized set, ZERO expert_source.cpp/kernels/prefill/server.py/sycl; opt-in HYDRAGEN_V2_HOST_EXPERT_MODE arena|hybrid|mmap default arena; Gates 1-4 with strict zero-fail merge pre-authorization
-
-BRANCH/WORKER: feat/m2c-hybrid-host-tier-355 cut from origin/hydragen-v2 @ 5afb601e (T1 certified tip; Gate 1 now uses tools/gate1_run.sh). Top-level Orca worker (parentWorktreeId null, hermes local qwen3.8-flash-next-iq3_s xhigh, never bazzite/opencode2), worktree C:/DevOps/HydraGen/m2c, rig dirs /var/tmp/hydragen-m2c + /var/tmp/m2c-logs + /var/tmp/opt355. Bank-then-arm + R1 quiesce + ~/g9/bench.lock + settle rails + Option 2 comparator identity anchor apply.
-AUTHORIZED SET (8 max): model_core.hpp/.cpp, residency_service.hpp/.cpp, bulk_prefill.cpp (only if bounce-ring/blob_stable guard needed for !src.pinned() on FileExpertSource in gguf_mode), hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, docs/reports/report-m2c.md. HARD STOP + board Architect for scope ruling if a genuine FileExpertSource bug surfaces (engine/src/core/expert_source.cpp is ZERO-edit); zero edits to engine/src/kernels/*, engine/src/prefill/*, engine/serve/server.py, engine/sycl/*.
-PREMISES (source-verified on 5afb601e by Architect): FileExpertSource (expert_source.hpp:745-815, .cpp:3574) already implements MADV_RANDOM read-only mmap (experts.bin AND in-place GGUF shards via set_gguf(); ms01 iq3_xxs packs use gguf_mode) + profile-ranked bounded pinned-hot complement pin_cache_complement(...headroom_bytes, budget_bytes, &ranked_) + telemetry (resident_bytes, complement_pinned, ram_reads, file_reads, file_read_bytes, gguf_mode). ResidencyService (:131,:485,:537,:543,:573) already calls only virtual ExpertSource methods and stages !src.pinned() through pinned staging before cudaMemcpyAsync. bulk_prefill.cpp (:2001,:2013,:2727-:2798) already routes unpinned blobs through lazy pinned bounce ring pf_pinring_/h_run. composition.cpp:301 disp_.src already ExpertSource*. ONLY ModelCore (model_core.hpp:56,:96) + ResidencyService signatures (residency_service.hpp:236,:247,:292) hardcode ArenaExpertSource.
-SPEC: (1) polymorphic ExpertSource& in ModelCore + ResidencyService::epoch_window_end/epoch_window_end_async/verify_recheckpoint; enum HostExpertMode {kArena,kHybrid,kMmap} default kArena = 100 pct shipped; host_expert_pin_bytes=0 (0=kResidentWhatFits), host_expert_headroom_bytes=8 GiB; unique_ptr arena_src_/file_src_ + ExpertSource* src_; open(): kArena unchanged, kHybrid/kMmap open FileExpertSource (set_gguf(cfg.native_shards[0]), open(pack_dir,...) = 0 B anonymous pinned RAM at open); pin_host_expert_tier(err) immediately after fill_expert_tier() (cache.fills()==cache.resident() required by pin_cache_complement at expert_source.cpp:3583): kArena/kMmap no-op, kHybrid calls pin_cache_complement(cache_,err,true,{},-1,headroom,pin_bytes>0?pin_bytes:kResidentWhatFits,ranked_.empty()?nullptr:&ranked_); HostExpertCensus accessor. (2) serve env knobs default OFF: HYDRAGEN_V2_HOST_EXPERT_MODE arena|hybrid|mmap (unknown value = loud boot reject), _PIN_MIB (0=auto), _HEADROOM_MIB (8192); boot posture line + unconditional exit census line v2 serve host_experts: mode= pin_budget_mib= pinned_mib= complement_pinned= gguf_mode= ram_reads= file_reads= file_read_mib= peak_rss_mib= (VmHWM from /proc/self/status). (3) core_test unit [m2c host_experts] + Gate 3 probe --m2c-host-tier-probe on IQ3_XXS 40 GiB pack tier 6314: g3.1 hybrid 16,384 MiB vs arena 32/32 tokens max_abs_diff==0.000e+00 ram_reads>0 file_reads>0 pinned_mib<=16,448 peak_rss_mib<=26,000 (vs ~44,000 arena) 0 leaks 0 mismatch; g3.2 pure mmap pinned_mib==0 file_reads>0 (exercises bounce ring + unpinned staging in gguf_mode) 0 leaks; g3.3 64 decode windows hybrid 16,384 MiB adapt_law=1 RES_ASYNC=1 mismatch==0 plan_rejects==0 leaks==0 pinned_mib<=16,448.
-GATES: G1 fast diff-triggered tools/gate1_run.sh --base-ref 5afb601e (~2.1 min; M2-C touches no kernels/prefill): rc=0, partition green, failing set exact {ple_parity, cuda_spill_guard}, hydragen_v2_core_unit incl [m2c host_experts] PASS, nm clean 0 legacy symbols both binaries + libhydragen_v2_core.a. G2 shipped-OFF byte-identity parity vs comparator BUILT AT 5afb601e (Option 2 functional+purity anchor, 355-strings==0): unset candidate pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1; CAND carries one mode=arena census line, CTL none. G3 core probe g3.1/g3.2/g3.3 zero clause failures. G4 opt298 paired board armA-ctl arena (full 40 GiB pinned) vs armB-hybrid PIN_MIB=24576 (24 GiB cap, strictly inside <=32 GiB Windows WDDM pin envelope, ~9.7 GiB cold tail in mmap so both tiers genuinely exercised); posture IQ3_XXS TIER_MIB=6394 PINGPONG=1 COALESCE=1 STATE_IO=0 BASINKV=0 waves 1,4 (same as §351/§353). armB binding clauses: mode=hybrid complement_pinned=1 pinned_mib<=24,640 ram_reads>0 file_reads>0; peak_rss_mib<=31,000 (>=12 GiB saved vs ~44 GiB arena) host swap delta<=16 MiB; integrity canary 5/5 cross_leaks 0 verify_mismatch 0 leaks 0 eager_fallbacks 0 repatch_failures 0 spin_wait_nodes 0 refused 0 fill 1.00; throughput >=95 pct of ctl per v007 design doc: PRIME>=0.95*ctl and >=1,900 tok/s, C1 dec>=0.95*ctl, C4 dec>=0.95*ctl, C4 fleet>=0.95*ctl, C4 wall<=1.05*ctl.
-MERGE PRE-AUTH: strict zero-FAIL Gates 1-4 -> --no-ff merge into hydragen-v2 with report-m2c.md, prune branch, ff-sync ms01 ~/hydragen-sync180, bank closure ledger, release worker. Any gate failure or scope need -> HARD STOP + board Architect. Counter 246.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

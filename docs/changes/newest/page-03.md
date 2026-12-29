@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§546 → §522`)
+> Entries on this page: **25** (`§547 → §523`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-547 label=§547 -->
+<a id="entry-547"></a>
+## §547 — M9-A LIVE BOARD COMPLETE ZERO PERF WINNERS, escalation msg_515290007da7 (frozen afb2e7254ed5126701498120a84f5fef @ 9bd88794 md5 stable all 15 legs; la
+
+ne tip 94f18e55 docs-only 187-line Phase-3 report coord-verified; rig idle): PERF1 shipped-async: q0 8492.0 ms/1973.9 tps PRIME; q1a PF_CHUNK_OPT 8481.0/1976.5 wash +0.3 s 2K-standalone cost; q1b STRETCH=8192 9267.0/1808.8 MEASURED REGRESSION TTFT +9.1 pct prefill -8.4 pct needles 12/12; q2 GDN_FUSE 8469.0/1979.4 = -0.27 pct TTFT +0.28 pct tps under +0.5 bar; q3 TTFT_OPT 8488.0/1974.8 -0.05 pct WASH warm turn2 7570 tok 1.7 s flood conc8 errs [] C4 82.60/80.42/75.97 VRAM 11715. PARITY1 async=0 greedy 4x8192 MAXNEW=32: seven legs ALL identical sha ecf23bde38df9086eb6d3f1d4b098ecec6a4044272bb226ae762936d1efb564f, z1a/z1b/z2/z3 vs z0 PASS, self-repro z0==z0b z1b==z1bb PASS, WARM-TURN ADOPTION z0 vs z3 PASS turn2 sha 7ef6bfbb72940a2e83df364d12130e69574665c1203c3bcfa091d9873203fef6 = A-P3 corruption scenario byte-matches baseline. COMBO1 C4 medians: w0 control 81.59 (spread 78.20-85.99), w1 GDN+TTFT 78.27, w2 all-three 85.87 - all inside control rep spread, no combination claim supportable; 128K BasinKV every boot needles to 123,083 tok. SAFETY all-zero on 15 legs incl clearing+400 lines residency=ON; amended A-GI clause met, probe-leg breadcrumb disclosed literally. COORD LEAN boarded: (1) ship correctness set D0+D7+A-GI producer fix+hg_query_take sweep+ITEM 1c six-site consume+unit arms (fix shipped defects, measured neutral); (2) close 4 perf levers default-OFF + bank C4 rep-spread law (combination claims must exceed control rep-to-rep spread, 7.8 pct here); (3) follow-up entry w/ line-level correction (refills :158/:255, shrinks :662/:663, failures :354/:756 tier-live-0 hit 43.55-49.33 pct, 0 shrinks in G2 legs) + unconfirmed static: bulk_prefill :951/:996/:1065 return false on fill failure, tier_borrowed_ cleared only at :1006 success path -> failed refill leaves it set; (4) worker harness self-fixes disclosed (stale server.py wrapper held port 8181 lost 726 s -> pre-boot port-free check; mid-board combo1+w0 = harness not engine). Worker holding, nothing merged. Counter 396.
+
+<!-- entry:end -->
 
 ---
 
@@ -285,20 +295,5 @@ M8 PRE-REG (pre-registered before any arm; nothing dispatches until Architect GO
 
 ---
 
-<!-- entry:start id=entry-522 label=§522 -->
-<a id="entry-522"></a>
-## §522 — M7-C CLOSED
-
-live ms01 C=8 burst bar BOTH LEGS PASS (leg1 0.00 pct 503 88/88 ok; leg2 --max-queue 0: 202/224 429 admission_full, 0 pct 503; leg2b flood+sanity: engine alive, 2/2 probes 200 'Mars'/'still here'); MERGE CHAIN EXECUTED per pre-auth: main 62252446 -> 664e667f --no-ff, ms01 ~/hydragen-sync180 ff-synced via bundle relay, branch bundled+pruned, Cards 2-4 re-pointed to hydragen_serve.cpp (9 refs)
-
-LIVE ARMS (ctx_ca4498c151b9, evidence /var/tmp/m7-logs/live6/, binary 04482a70 md5-verified before/after each leg, boot ea653ca2, clamp read-only, lock released 10:19:44Z, rig idle): LEG 1 latch ON --max-queue unset: 0.00 pct 503, banner 'hydragen serve: ... posture batch_auto=0' live 0 old-name lines, 0 OOM (word-boundary grep), 0 leaks (GPU back to 9 MiB, host 61.9 GB), 0 null rows, engine alive RSS 51.31 GB (expert tier warming), census in_flight 0..8 serving [4]. LEG 2 --max-queue 0: 90.18 pct structured 429 {code: admission_full}, 0 pct 503, 0 OOM/null. LEG 2b 300 s flood: 87.95 pct 429, engine alive post-flood, sanity 200 x2.
-LATCH-NOT-FIRED FINDING (disclosed, NOT a bar failure): engine_full latch fired 0 times in all live legs - with --max-queue unset the SERVER queue absorbs C=8 overflow so the engine never emits ERR OVERLOADED; 503-storm bar met as absolute (0 pct under sustained C=8 + flood); latch branch proven by unit tests only (7 tests). Live proof of the engine-driven branch would need an engine-side refusal (interactive-SLA guard / VRAM floor) via HG_*/flag override the card forbade. Worker deferred the supplemental-arm question to Architect.
-DISCLOSED DEVIATIONS (worker): frozen g34-m7 arm config carries parallel=4 -> server translates to --batch 4 (banner batch_auto=0), config unchanged; HG_M7A_FAST_COMBINE/HG_DEV_HIT_PLAN pins dropped for legs (shipped defaults per card); tree synced by git archive de11d7d6 while binary built from 5b733e71 TU - VALID because de11d7d6..5b733e71 touches only hydragen_serve.cpp (C++) and W1-Rel proved byte-identical binaries; Python identical across de11d7d6/5b733e71/9e105ece.
-MERGE CHAIN (coord, per msg_120dfdb36869 pre-auth): --no-ff merge feat/m7c-queue-v020-365 (tip d913698b) into main = 664e667f pushed; ms01 ~/hydragen-sync180 ff-synced to 664e667f via bundle relay (no GitHub creds on ms01; bundle v0.1.1..main scp'd, fetch relay/main, merge --ff-only); branch bundled C:/DevOps/HydraGen-archive/522-prune/m7c-lane-522.bundle then deleted from origin + local; worktrees m7c + main-merge removed; roadmap Cards 2-4 hydragen_v2_serve.cpp -> hydragen_serve.cpp (9 refs, byte-level, M7-C card title left historical). m9s certified binary tree untouched. Counter 371.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 11 of 12)
 
-> Entries on this page: **25** (`§381 → §357`)
+> Entries on this page: **25** (`§382 → §358`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-382 label=§382 -->
+<a id="entry-382"></a>
+## 382. §351 Round-2 Gate 4 pre-registration (Architect ruling, VERBATIM): fresh paired g351r2-* board on UNCHANGED d8b6e4f0 / e4903460 / 9c52d462 bytes; Arm B decode bar re-anchored to measured 83 pct-hit GPU-bandwidth physics; Arm C/D engagement clauses re-specified to engine census fields; merge PRE-AUTHORIZED on strict zero-fail Round-2 PASS
+
+PHYSICS VERIFICATION (Architect, verified in /var/tmp/opt351/logs/strata-g351-{ctl,pp,pp-scale,pp-draft}-fix.log): Arm B hit 83.03 pct expert residency (ctl 82.50). At 83 pct hit rate, T=4 ctl runs 44.76 ms/window (pool 23.48 ms) while 2xT=2 pp runs 39.17 ms/window (hookA pool 11.50 + hookB pool 11.26 = 22.76 ms, pub_wait 5.73 ms/lane) = +14.3 pct pure window speedup. Unlike the §350 probe (58 pct hit, pool 50.5 ms >> GPU), at 83 pct serving hit rate 2x dense-weight GPU bandwidth (~30-34 ms) becomes the physical ceiling rather than CPU pool, translating to +9.1 pct C4 dec (73.9 -> 80.6), -9.2 s C4 wall (117.7 -> 108.5), +5.9 tok/s C4 fleet (69.6 -> 75.5, first >=75.0 in the campaign). At C=8, where pool >> GPU again, ping-pong jumped +22.6 pct (50.5 -> 61.9 tok/s). RULING: do NOT waive FAIL 1 post-arm, do NOT kill the verified win; fresh pre-registered round.
+
+ROUND-2 GATE TABLE (binding; Gates 1, 2, 3 STAND verbatim on unchanged d8b6e4f0 / serve e4903460 / core_test 9c52d462 - no re-run): fresh paired board, slugs g351r2-ctl, g351r2-pp, g351r2-pp-scale, g351r2-pp-draft (all four arms fresh so Arm A/B stay paired in one session). Arm B (g351r2-pp) decode bar re-anchored pre-arm: C4_dec >= max(79.0, 1.07 * ArmA_C4_dec); C4_fleet >= max(75.0, ArmA_C4_fleet + 3.5) UNCHANGED; C4_wall <= min(109.5, ArmA_C4_wall - 5.0) UNCHANGED; PRIME >= max(1980.0, 0.985 * ArmA_PRIME) and C1_dec >= ArmA_C1_dec - 1.5 UNCHANGED; all Arm B mechanism/integrity clauses UNCHANGED (on=1, windows >= 500, hookb_vram_mib <= 30.0, graph_b_spin == 0, graph_b_repatch_fail == 0, plan_rejects == 0, leaks == 0, NaN == 0, starts == 1, canary 5/5, fills == 1.00, mismatch == 0). Arm C (g351r2-pp-scale) engagement clause REPLACES the unsatisfiable T=6 tele proxy: binding v2 serve pingpong on=1, windows >= 1000, rows_a > 0, rows_b > 0, graph_b_captures >= 2 (multiple distinct lane-B split widths captured and replayed), graph_b_spin == 0, graph_b_repatch_fail == 0, plus all §378 clauses (fill == 1.00 all 5 waves, cross_leaks == 0, mismatch == 0, 0 OOM, starts == 1, plan_rejects == 0, leaks == 0); per-wave tok/s and own_canary_t4 report-only. Arm D (g351r2-pp-draft) draft-engagement clause REPLACES the SpecPilot-only solo_spec_win: binding v2 serve draft spec_windows > 0 AND rounds > 0, v2 serve pingpong on=1 AND windows > 0, starts == 1, canary 5/5, fills == 1.00, mismatch == 0, leaks == 0, NaN == 0, plan_rejects == 0; performance report-only.
+
+STAGE & MERGE SEQUENCE: (1) worker clones the Round-2 scorer with exactly the three verbatim edits, disclosing before/after scorer md5s, and validates READ-ONLY against the Round-1 logs first - the amended scorer must show 0 FAILs on the Round-1 logs before Round 2 arms (fail-loud proof of the amendments); (2) Round-2 pre-registration + updated scorer md5s banked on dev BEFORE launching g351r2-*; (3) fresh paired board under the R1 quiesce gate, boot-id breaker, 260 W clamp; (4) PRE-AUTHORIZED MERGE ON STRICT ZERO-FAIL ROUND-2 PASS: merge feat/m5a2-pingpong-serve-351 --no-ff into hydragen-v2 carrying the Round-1 3-FAIL disclosure, the 83 pct-hit physics derivation, the Round-2 clean scoreboard and docs/reports/report-m5a2.md; prune BOTH feat/m5a2-pingpong-serve-351 and exp/m5a-pingpong-probe-350 (local + origin); ff-sync ms01 ~/hydragen-sync180; close ledger on dev; release worker; hand back merged hash + final scoreboard. Hard stop and board on any Round-2 binding FAIL. counter 340.
+
+<!-- entry:end -->
 
 ---
 
@@ -403,21 +417,5 @@ counter 316.
 
 ---
 
-<!-- entry:start id=entry-357 label=§357 -->
-<a id="entry-357"></a>
-## 357. 349 S3 clone v2 supersedes 356 md5s (tele cross-check implemented); gate4a C6/C8 scope clarified, defect boarded
-
-WORKER SELF-CORRECTION (disclosed, adopted): clone v2 m3c_clauses_s3.py md5 e0ca37424b349f2bcc2b2ab34f3f8a09 (from armed be5ed239, 251 -> 338 lines, still exactly four hunks; only removed lines are the two strict fill emits). The tele cross-check is now IMPLEMENTED not merely described: a short HTTP 200 with completion_tokens N and prompt_tokens P is excused only when ALL FOUR hold - .boot guard line present; its done: N tokens (length, cancel=False) line within the next 3 boot lines with N under max_tokens; paired-N multiset exactly equals the short-row multiset (1-to-1, no unused guard, no unexcused short row); engine log carries prompt P produced N+2 finish cancel for that same request. Keying written into the clone header. Rescore v2 clauses-m3c-board2-s3.txt md5 360dfa16922aec026364fec55c5de168, 52 clause lines, 0 failing, RC=0; calib fill line reads PASS with tele matched per short row [True]. SUPERSEDED: 4cc766a5 (clone v1) and 604728d0 (rescore v1) from 356 - both verified replaced on disk by coordination md5sum. Gate 3 closure under S3 stands on v2.
-
-SCOPE CLARIFICATION (worker, correct): the S3 fill carve-out reaches ONLY the three closed-loop synthetic random-word flood arms named in the fe3260b7 letter (g349r2-p3-calib, g349r2-p3-q429, g349-auto-flood). The gate4a wave-C6/C8 clauses are rig-bench wave clauses reading fill/errs from the bench .out and stay byte-identical in the clone. My 356-adjacent sentence conflating them is corrected here.
-
-SEPARATE SCORER DEFECT (boarded to Architect, not applied): gate4a wave-C6/C8 excuses errs by counting ERR OVERLOADED in the engine log, and that text never reaches the engine log (grep -c OVERLOADED = 0 in both r2 arm logs). Proposed one-line defect fix, clone with own md5 chain, census-based: count refusals from refused_bulk + refused_vram instead of the log grep; not a bar move - the clause still requires every err to be a structured refusal, it reads the authoritative census instead of a location where the text provably never appears (same class as the ratified O/ vs O/logs/ path fix). Decision: Gate 4 launched as armed with the clause byte-identical; if C6/C8 shows errs > 0 with fill under 1.00 the clause FAILs on the technicality, worker hard-stops and boards with census numbers; if the Architect ratifies the census fix first it lands as a separate clone before the affected arm re-runs.
-
-GATE 4 LIVE: m3c_gate4_r1.sh started 22:59:09Z under R1 (pre-gate4 quiesce clear procs=0 gpu_used=9MiB gpu_util=0pct host_avail_kb=61971384 settling 20s), ramwatch already running pid 4071, boot id unchanged, slugs g349-coal / g349-auto-scale / g349-auto-flood. counter 315.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)

@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§445 → §421`)
+> Entries on this page: **25** (`§446 → §422`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-446 label=§446 -->
+<a id="entry-446"></a>
+## §446 — OWNER GO (e559) + §360 CONTRACT BANKED PRE-DISPATCH
+
+Stage M6-Win3 = 24 GB+ Demand-Aware Tier-Keep Auto-Sizing + Hybrid P-Core Pool Affinity on feat/m6-v010-release-357 @ e5e90501 (offline, zero ms01; worker builds + unit tests only, Architect runs live RTX 3090 --unit + re-benchmark)
+
+CONTEXT (Architect live M6-Win2 re-benchmark @ e5e90501 on 24 GB RTX 3090 + i7-14700K 8P+12E): (1) bulk_prefill.cpp:537 hardcodes default HG_PF_TIER_KEEP_MIB=4086 (tuned for 12 GB ms01 6,394 MiB tier); on 24 GB (16,299 MiB tier) bulk_prefill borrows 12,213 MiB (6,064 slots!) paying 497-630 ms refill even for a 768-row chunk needing 709 MiB (1,594 MiB free), and discards ~7,876 MiB warm expert slots on 7,168-row PRIME chunks (need 4,337 MiB). (2) composition.cpp:307 constructs new sk::cpu::ExpertPool(cfg.pool_threads) with default PoolAffinity::All although strata/kernels/cpu/pool.hpp:199-200 already supports PoolAffinity (All/Auto/PCores) with built-in hybrid topology detection (pool.cpp:337,517,798: non-hybrid CPUs e.g. ms01 Ryzen - Auto/PCores/All 100 pct identical; hybrid i7-14700K - Auto/PCores restrict workers to p_cores-1 physical P-cores, eliminating E-core straggler barriers).
+GOVERNANCE: branch feat/m6-v010-release-357 @ e5e90501 (worktree C:/DevOps/HydraGen/m6 clean = origin verified); ZERO merges into hydragen-v2 (stays af06395f). SAFETY LAWS NON-NEGOTIABLE: OFFLINE zero-ms01; LOCAL-GPU/STRATA-:8080 untouched, worker MUST NOT launch serve against a model or run GPU tests (Architect owns live --unit + re-bench); 12 GB / NON-HYBRID LINUX PARITY INVARIANT (CRITICAL FOR PHASE B): on 12 GB cards (tier_bytes <= 8192 MiB, ms01 6,394 MiB) unset HG_PF_TIER_KEEP_MIB MUST still resolve 4086 MiB byte-identically; explicit HG_PF_TIER_KEEP_MIB (or legacy HYDRAGEN_V2_/STRATA_ alias via hg_env) ALWAYS wins verbatim (0, 1200, 4086 - preserves Gate 2 pinned parity 1200 and full-release 0); on non-hybrid CPUs (!topo.is_hybrid, ms01 Ryzen 9 7950X) PoolAffinity::Auto takes the exact same branch as All (pool.cpp:337,517).
+AUTHORIZED FILE SET (ONLY 6): engine/include/hydragen/composition.hpp; engine/src/hydragen/composition.cpp; engine/src/hydragen/bulk_prefill.cpp; engine/src/hydragen/hydragen_v2_serve.cpp; engine/src/hydragen/hydragen_v2_core_test.cpp; docs/reports/report-m6-windows.md. FORBIDDEN: all production CUDA/SYCL kernels, engine/src/kernels/cpu/pool.cpp (its PoolAffinity support is USED not edited), expert_source.*, vram_pool.*, paged_kv.*, state_io.*, basin_kv.*, server.py, drafting.py.
+REQUIRED CHANGES: (a) v2_auto_pf_tier_keep_mib(tier_bytes, env_mib, env_set) pure helper: env_set -> env_mib verbatim; else tier_bytes > (8192ll<<20) -> tier_bytes>>20 (pf_borrow_ path min(xc.bytes()-pf_need_bytes_, keep_ask_mib<<20) then keeps xc.bytes()-pf_need_bytes_ = borrow ONLY exact pass footprint; §329 release path naturally clamps keep_bytes to room = free+tier-pf_need-512 MiB rounded to segments); else -> 4086 verbatim. At bulk_prefill.cpp:537 use hg_env('HG_PF_TIER_KEEP_MIB') (legacy fallback + one-time deprecation warning consistent) and compute keep_ask_mib = helper(tier_bytes, keep_raw?atoll:0, keep_raw!=nullptr&&keep_raw[0]!='\0'), tier_bytes = (model_&&model_->experts().valid())?model_->experts().bytes():0; log auto vs env. ALSO :571 tier_borrowed path: when xc.bytes()-pf_need_bytes_ leaves keep_slots < xc.slots(), borrow_expert_tail(keep_slots) borrows only xc.slots()-keep_slots (~360 slots for 768-row, ~2,200 for 7,168-row, vs 6,064); verify slots_within + borrow_expert_tail handle keep_slots near xc.slots() without off-by-one refusal (if avail = xc.bytes()-xc.slot_offset(keep_slots) < pf_need_bytes_ from slot rounding, step keep_slots down 1 at a time until avail >= pf_need_bytes_, never spuriously falling to VMM release path). (b) PoolAffinity wiring: CompositionHook::Config gets sk::cpu::PoolAffinity pool_affinity = Auto + parse_pool_affinity helper ('auto', 'p-cores'/'pcores', 'all'); composition.cpp:307 passes cfg_.pool_affinity to new sk::cpu::ExpertPool(cfg.pool_threads, pin=true, host_works=true, cfg_.pool_affinity) when owns_pool_, one startup log line 'hydragen v2 pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)'; hydragen_v2_serve.cpp adds --pool-affinity to takes_value()/parse_args() (auto|p-cores|pcores|all, clean error on unknown), precedence CLI > env HG_POOL_AFFINITY (hg_env_str) > default auto; pass o.pool_affinity into owning hook A Config (hook B borrows pool_). (c) core_test --unit tests: v2_auto_pf_tier_keep_mib 6394 unset->4086, 8192 unset->4086, 16299 unset->16299, env_set=true 0/1200/4086 on both tiers -> verbatim; parse_pool_affinity 4 valid strings succeed + invalid fails clean. (d) report-m6-windows.md M6-Win3 packet.
+GATES (worker local, offline, ZERO GPU load): W1-Rel clean MSVC 14.44 + CUDA 13.5 Release+AVX2 build in build-m6-win-rel (-G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON -DSTRATA_WERROR=OFF -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES=86) targets hydragen_v2_serve + hydragen_v2_core_test: 0 errors, 0 warnings across engine/src/hydragen/ TUs (log grep), zero strata_engine (dumpbin). W2-Parity-Audit diff audit: (i) 12 GB tier-keep 100 pct unchanged (4086), (ii) explicit HG_PF_TIER_KEEP_MIB overrides always win verbatim, (iii) non-hybrid CPU pool topology 100 pct unchanged, (iv) zero forbidden files touched. Push to origin, worker released cleanly, hand off commit SHA + exe SHA256s in build-m6-win-rel to Architect for live RTX 3090 --unit + apples-to-apples re-benchmark. Counter 296.
+
+<!-- entry:end -->
 
 ---
 
@@ -356,18 +372,5 @@ EXECUTION: implement (a)-(b), push, rebuild, re-bank core_test + harness md5s, f
 
 ---
 
-<!-- entry:start id=entry-421 label=§421 -->
-<a id="entry-421"></a>
-## §421 — M5-B (§356) DISCRIMINATOR VERDICT
-
-engine NOT token-deterministic run-to-run on the §350 pp2x2 workload - BOARDED to Architect (options: trace-pinned routing / statistical rollouts / kill-and-bank / determinism-source stage); config-only swap-race discriminator authorized meanwhile
-
-FRESH-PROCESS DISCRIMINATOR at a2c1ec1e (verbatim): --m5b-replay-only loaded 72 windows/138,240 entries, replayed from fresh post-bulk-prefill state: stream0 mismatch 40 first_window 33 (cap 1870 rep 4757), stream1 60 fw 13 (579/25), stream2 3 fw 60 (17/16), stream3 61 fw 10 (506/440), aggregate 'tokens 292 mismatch 164 mismatched_windows 164 -> MISMATCH'. CROSS-RUN SIGNAL (decisive): in-process capture->replay mismatch moved 166/292 (core_test 1f114bff) -> 145/292 (de45b08c) where the only binary delta is the m5b_load_trace whitespace fix, NOT on that code path - a deterministic engine reproduces the identical mismatch count. RECONCILIATION with prior byte-identity evidence: §355 G2 banks reproduced byte-identically and G3 was 32/32 0.000e+00, but those workloads had residency quiescent; this one runs adapt_law=1 async H2D swaps racing decode. Source NOT isolated (swap-race vs GPU expert-accumulation atomics vs prefill KV drift) - Architect call. WHY IT BINDS THE KILL BAR: oracle premise requires replay to follow the captured ground-truth trajectory; if routing re-decides per run, oracle hints predict experts the run never routes to and the upper-bound claim collapses (throughput ratios alone survive as §412-style variance).
-BOARDED (question msg to Architect, thread e518): options (1) TRACE-PINNED ROUTING - probe forces router decisions from trace (route override inside composition.cpp, authorized set), identical expert sequence across arms, hints 100 pct accurate by construction, Gate 2 re-anchored to mechanism bindings + integrity clauses; (2) statistical independent rollouts (voids upper-bound semantics per Coordination analysis); (3) KILL Phase-1 unmeasurable, bank, advance to M6; (4) determinism-source stage (scope creep unless (1) chosen). Coordination lean: (1) if feasible in-set, else (3). CONFIG-ONLY DISCRIMINATOR authorized (same frozen binary, no md5 change): same workload with residency adaptation disabled (adapt_law=0 / max_swaps_per_epoch=0 via existing CLI knobs only) - EXACT => swap-race-driven (controllable, favors (1)); MISMATCH similar magnitude => inherent source, favors (3). Worker HOLD otherwise. Gate 1 PASS at a2c1ec1e stands; serve identity stands; rig boot 42ceeb65, lock free. Counter 271.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

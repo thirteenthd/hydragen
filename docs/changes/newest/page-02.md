@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§571 → §547`)
+> Entries on this page: **25** (`§572 → §548`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-572 label=§572 -->
+<a id="entry-572"></a>
+## §572 — v0.2.1 (F1-F5) POST-BENCHMARK FIXES SPEC BANKED ON dev/campaign-ledger (Architect handoff msg_4c3c7f0cfe73, zero disruption to active 128k v0.2.0 bench on ms01 or feat/v020-release-cut @ dd5560d7)
+
+Added doc/designs/v021-post-bench-fixes.md scheduling v0.2.1 immediately after v0.2.0 tags and ahead of v0.3.0: F1 hydragen_serve.cpp:4705 BGEN DONE field 8 hardcoded 0 -> r.adopted_cells (fixes fake 0 pct C>=4 cache_hit_rate and phantom 6,500 tok/s prefill_tok_s); F2 server.py:8623 top-level context_length in /v1/models + bench/agentic client.py:103 meta.n_ctx fallback (fixes ctx=None -> fixed-128k 42.9 pct HTTP 400 overflow & 0.19 tok/s cliff); F3 hydragen_serve.cpp:2401 / server.py:7157 pure active decode ms vs mid-decode bulk_prefill pause ms + fleet vs per-stream decode_tok_s in /metrics; F4 auto-scale --prefix-cache-entries (>= batch_slots = 16+) under --batch auto + audit C=4 pure-decode inversion (tpot_p50=62-106 ms vs C=8 41.5 ms); F5 profile & optimize >24K BasinKV BulkPrefillPass pure-prefill step-down (1,699 -> 1,164 tok/s) and 64k warm-turn TTFT doubling (1.83 -> 3.64 s). Watchlist armed: when bot:Tester delivers the final 4K-128K v020-rc report, any additional pure prefill_tok_s, decode_tok_s, or tpot_p50/p95 stage dips across the remaining 128k C=2..16 & growth cells will be flagged and folded into v0.2.1 F1-F5. Counter 421.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ ship CORRECTNESS-ONLY set to main, zero dead lever code on main; full lane archi
 
 ---
 
-<!-- entry:start id=entry-547 label=§547 -->
-<a id="entry-547"></a>
-## §547 — M9-A LIVE BOARD COMPLETE ZERO PERF WINNERS, escalation msg_515290007da7 (frozen afb2e7254ed5126701498120a84f5fef @ 9bd88794 md5 stable all 15 legs; la
-
-ne tip 94f18e55 docs-only 187-line Phase-3 report coord-verified; rig idle): PERF1 shipped-async: q0 8492.0 ms/1973.9 tps PRIME; q1a PF_CHUNK_OPT 8481.0/1976.5 wash +0.3 s 2K-standalone cost; q1b STRETCH=8192 9267.0/1808.8 MEASURED REGRESSION TTFT +9.1 pct prefill -8.4 pct needles 12/12; q2 GDN_FUSE 8469.0/1979.4 = -0.27 pct TTFT +0.28 pct tps under +0.5 bar; q3 TTFT_OPT 8488.0/1974.8 -0.05 pct WASH warm turn2 7570 tok 1.7 s flood conc8 errs [] C4 82.60/80.42/75.97 VRAM 11715. PARITY1 async=0 greedy 4x8192 MAXNEW=32: seven legs ALL identical sha ecf23bde38df9086eb6d3f1d4b098ecec6a4044272bb226ae762936d1efb564f, z1a/z1b/z2/z3 vs z0 PASS, self-repro z0==z0b z1b==z1bb PASS, WARM-TURN ADOPTION z0 vs z3 PASS turn2 sha 7ef6bfbb72940a2e83df364d12130e69574665c1203c3bcfa091d9873203fef6 = A-P3 corruption scenario byte-matches baseline. COMBO1 C4 medians: w0 control 81.59 (spread 78.20-85.99), w1 GDN+TTFT 78.27, w2 all-three 85.87 - all inside control rep spread, no combination claim supportable; 128K BasinKV every boot needles to 123,083 tok. SAFETY all-zero on 15 legs incl clearing+400 lines residency=ON; amended A-GI clause met, probe-leg breadcrumb disclosed literally. COORD LEAN boarded: (1) ship correctness set D0+D7+A-GI producer fix+hg_query_take sweep+ITEM 1c six-site consume+unit arms (fix shipped defects, measured neutral); (2) close 4 perf levers default-OFF + bank C4 rep-spread law (combination claims must exceed control rep-to-rep spread, 7.8 pct here); (3) follow-up entry w/ line-level correction (refills :158/:255, shrinks :662/:663, failures :354/:756 tier-live-0 hit 43.55-49.33 pct, 0 shrinks in G2 legs) + unconfirmed static: bulk_prefill :951/:996/:1065 return false on fill failure, tier_borrowed_ cleared only at :1006 success path -> failed refill leaves it set; (4) worker harness self-fixes disclosed (stale server.py wrapper held port 8181 lost 726 s -> pre-boot port-free check; mid-board combo1+w0 = harness not engine). Worker holding, nothing merged. Counter 396.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

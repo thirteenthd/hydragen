@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **24** (`§573 → §596`)
+> Entries on this page: **25** (`§573 → §597`)
 
-[Jump to latest (§596)](../newest/page-01.md#entry-596) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -351,5 +351,21 @@ Stage 2.2 live 12 GB GPU certification on Qwen3.8-Flash-Next-IQ3_XXS (STRATA_ROU
 
 ---
 
-[Jump to latest (§596)](../newest/page-01.md#entry-596) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-597 label=§597 -->
+<a id="entry-597"></a>
+## §597 — HYDRAGEN v0.4.0 M19-2 3-LEVEL STRUCTURAL TUNING PROFILES, CAPABILITY-GATED CONFIGURE ENGINE, AND STRICT TWO-TRACK TUNEUP UX, CERTIFIED ACROSS WINDOWS AND LINUX WITH 3-PROFILE LIVE BOOT SMOKE
+
+M19-2 landed as --no-ff merge 304737b2 of feat/v040-m19b-structural-profiles-and-os-tuneup (9cd1c3c8) onto main from ff891aff: 9 files inside the campaign fence (+1,925 / -51; 7 modified: engine/tools/configure.py, tuneup.sh, tuneup.ps1, install.sh, install.ps1, update.sh, update.ps1; 2 added: engine/serve/test_v040_m19b_profiles_and_tuneup.py, docs/reports/report-m19b-profiles-and-tuneup.md; 0 C++/CUDA files modified). Certified code tip 5a64fc7f carries the exact scripts verified on both platforms (9cd1c3c8 is docs-only report re-pin with 0 code bytes changed). HYDRAGEN_VERSION stays 0.3.6 with no git tag cut yet (M19-2 completes all 6 feature stages ahead of the v0.4.0 release cut).
+
+3-level structural profile engine in engine/tools/configure.py. Adds VALID_PROFILES, PROFILE_ALIASES, normalize_profile() (high-precision / precision, balanced, high-speed / speed), detect_lock_mem_ok(), _resolve_profile_vram_mib(), deduplicating in-place CLI flag rewriters (_set_flag_value, _remove_flag_if_value), CLI flags --profile, --cpu-threads, and --lock-mem-ok (auto|1|0), and exact sort_keys=True idempotency (changed == False on repeat apply), while preserving 100% backward compatibility when profile=None. All 3 profiles enforce a lossless guarantee (zero routing approximation): high-precision sets --kv int8, --gdn-state bf16, conservative --vram-reserve-mib, --draft-conf 0.25 (when drafter active), and strips auto runtime flags/env; balanced sets --kv k8v4 (< 20 GB VRAM) or int8 (>= 20 GB), --gdn-state bf16, --vram-reserve-mib 640 on < 20 GB non-display-Windows, --drafter hybrid (unless --drafter none), --draft-conf/--specpilot/--pcie-frac/--residency-epoch/--prefix-cache-tokens auto, HG_QASPLIT_SMIN=auto, HG_COALESCE_DEFER=auto, and HG_POOL_AUTO_TASKS=auto iff cpu_threads >= 24; high-speed sets --kv q4, --spec 6 (unless --drafter none), --vram-reserve-mib 512 (1024 on display-active Windows), and unlocks direct-DMA arena when ram_mib >= shard_mib + 12288 and lock_mem_ok is true. Linux lock_mem_ok=False safely gates HG_HOST_EXPERT_MODE=mmap across all 3 profiles, and explicit --host-expert-mode / --specpilot / --no-specpilot overrides retain precedence.
+
+Strict two-track tuneup.{sh,ps1} and installer/updater forwarding. tuneup.sh (pure LF, mode 100755) and tuneup.ps1 (PowerShell 5.1 AST clean, ErrorActionPreference=Continue guards) strictly separate unprivileged Track 1 user-space profile tuning ([1/2/3/S], --profile, --engine-only, --dry-run non-mutation) from privileged Track 2 OS tuning ([A/M/S], --os-only, --os-tuneup auto|print|skip, --print-os-commands printing exact copy-pasteable sudo / elevated PowerShell commands with 0 elevation and 0 mutations), and run post-OS capability refresh strictly in user-space (never inside sudo or -ElevatedChild). install.{sh,ps1} and update.{sh,ps1} add validated --profile / --os-tuneup (-Profile / -OsTuneup) flags, preserve all existing env/doctor/re-exec/final-line pins, and route interactive [Y/n] acceptance into two-track tuneup without forcing --yes / -Yes.
+
+Stage 2.1 and Stage 2.2 certification at 5a64fc7f. All 16/16 offline Python suites (199 tests total, including test_v040_m19b_profiles_and_tuneup.py 15/15, test_v040_m17b_pcie_and_tuneup.py 8/8, test_v034_configure_env_doctor.py 53/53, test_v034_installer_env_contract.py 5/5, test_hydragen_install_update_v022.py 10/10, and test_v040_m19a_runtime_autotuners.py 6/6), bash -n across all 3 shell scripts, and PowerShell 5.1 AST parsing across all 3 PS1 scripts pass with 0 failures and 0 hygiene hits. Live Stage 2.2 Leg A read-only previews exited 0 with 0 elevation and byte-identical configs on Windows (-PrintOsCommands: 1 warning windows_power_plan, -Check RC=2) and Linux (--print-os-commands: 4 warnings swap/cpufreq/systemd_user_memlock/nvme_apst, --check RC=2). Live Stage 2.2 Leg B 3-profile temporary-config boot smoke on 12 GB Qwen3.8-Flash-Next-IQ3_XXS using certified hydragen_serve (ff891aff, md5 62d2839475ad2bdd5156e84d47afe7ae) confirmed automatic lock_mem_ok=False -> mmap capability gating and 24-thread HG_POOL_AUTO_TASKS=auto arming, 0 ignored CLI flags, 32/32 greedy tokens, and 0 leaks across all 3 profiles: high-precision (int8 13,440 B/tok, reserve 1536, 3,600 expert_slots, 0 autotune lines), balanced (k8v4 10,560 B/tok, reserve 640, 4,128 expert_slots, autotune active), and high-speed (q4 7,680 B/tok, --spec 6, reserve 512, 4,224 expert_slots, autotune active). Ready for the v0.4.0 release cut.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
