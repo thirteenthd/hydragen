@@ -404,3 +404,104 @@ section keep the numbers as they were measured at their own HEAD.
 - The consumers listed above (`core/layer.cpp`, `core/mtp.cpp`, `core/verify.cpp`, `prefill/prefill.cpp`, the parity
   harnesses, the SYCL mirrors) each need their own decision about the split posture before it can become anything but
   the v2-core path's opt-in.
+
+## Stage 2.2 - GPU certification on the 12 GB card (2026-12-29, at `1e003a75`)
+
+Harness (kept outside the repo, in the phase-2 run root): `m14_cert.py` boots this build's `hydragen_serve` with the
+live production serve config inherited verbatim - between arms only `--kv`, `--drafter` and the binary change, and
+every arm's `--park` is redirected to a scratch directory under the run root so no arm can write the production park.
+`m14_matrix.sh` serialises the arms under the bench lock and aborts on the first non-zero arm; `m14_compare.py`
+prints the tables below; `m14_park3.py` runs the park cycle. Pass A ran nine arms (`int8` / `k8v4` / `q4` x
+prod-posture / `none` / `ngram`), pass B the three prod-posture arms with perf legs only, on the shipped gguf at the
+certified geometry, 12,288 MiB card.
+
+**Every arm booted and exited 0 (9/9 in pass A, 3/3 in each perf pass) and the needle leg recalled 4/4 planted codes
+at `pt=16345` in all nine.** The geometry each boot reports:
+
+| `--kv` | `page_bytes` | `bytes_per_token` | `pages_per_chunk` | `comp_ppc` | `hot_tok` | `spill_after` |
+|---|---|---|---|---|---|---|
+| `int8` | 71,680 | 13,440 | 64 | 64,64,2048,2048 | 16,384 | 24,576 |
+| `k8v4` | 45,056 | 8,448 | 64 | 64,64,2048,2048 | 20,800 | 31,168 |
+| `q4`   | 36,864 | 6,912 | 64 | 64,64,2048,2048 | 28,672 | 43,008 |
+
+At the same 2,048 MiB host tier that is +27% and +75% of per-stream working set, which is the M14 capacity claim.
+Boot headroom does not move (11,461-11,531 MiB used after load in every format): the weights set it, not the KV pool.
+
+**Greedy equivalence** (`temp=0`, 64 tokens, three fixed prompts, reply-text sha256, first 16 hex):
+
+| arm | prompt 0 | prompt 1 | prompt 2 |
+|---|---|---|---|
+| `int8` prod | `dc31e2c2b436e005` | `29cb2d03ce8dda79` | `86270ae1e951c86b` |
+| `int8` none | `61a03364e6e0bd35` | `29cb2d03ce8dda79` | `86270ae1e951c86b` |
+| `int8` ngram | `61a03364e6e0bd35` | `29cb2d03ce8dda79` | `86270ae1e951c86b` |
+| `k8v4` prod | `dc31e2c2b436e005` | `29cb2d03ce8dda79` | `1585b43f3851e62c` |
+| `k8v4` none | `dc31e2c2b436e005` | `29cb2d03ce8dda79` | `1585b43f3851e62c` |
+| `k8v4` ngram | `dc31e2c2b436e005` | `29cb2d03ce8dda79` | `1d5a1c63abfba66b` |
+| `q4` prod | `dc31e2c2b436e005` | `29cb2d03ce8dda79` | `86270ae1e951c86b` |
+| `q4` none | `dc31e2c2b436e005` | `29cb2d03ce8dda79` | `928f5f4370004275` |
+| `q4` ngram | `dc31e2c2b436e005` | `29cb2d03ce8dda79` | `c6ce604896950a34` |
+
+Prompt 1 is byte-identical in all nine arms. Prompt 2 is byte-identical across all three `int8` arms, flips between
+`ngram` and `none` under `k8v4`, and is different in all three `q4` arms. Prompt 0 splits the other way: `int8` with
+`none`/`ngram` answers differently from every other arm, including `int8` prod. Against the `int8` prod arm, `q4`
+prod differs on 0 of 3 and `k8v4` prod on 1 of 3. So a quantized page under a drafter runs and recalls, but it is not
+greedy-byte-equivalent to the undrafted stream at 4 bits on every probe.
+
+**Logit agreement** (four dumps per arm, taken at the prompt-completion step; KL over the union of the two top-16
+supports, which is a proxy - serve emits no per-token logprob lines, `--logits-out` is not implemented on the v2
+path, and `HG_LOGIT_TOPK` fires only at that step, so no per-decoding-step trace exists to diff):
+
+| pair | chosen-agree | max abs dlogit | KL max / mean |
+|---|---|---|---|
+| `int8` ngram vs `int8` none | 4/4 | 0.30524 | 0.01232 / 0.00430 |
+| `k8v4` prod vs `int8` prod | 4/4 | 0.64607 | 0.11126 / 0.04421 |
+| `k8v4` ngram vs `k8v4` none | 4/4 | 0.55511 | 0.07918 / 0.02428 |
+| `q4` prod vs `int8` prod | 4/4 | 0.76896 | 0.00972 / 0.00663 |
+| `q4` ngram vs `q4` none | 4/4 | 0.34309 | 0.06793 / 0.02365 |
+
+The chosen id agrees at every dumped point in every pair, so the greedy divergence above appears later in the stream,
+not at the dumped decision.
+
+**Throughput** (prod posture, cold 16K prefill, medians over three perf passes, `n=3` each):
+
+| metric | `int8` | `k8v4` | `q4` |
+|---|---|---|---|
+| c1 solo ttft s | not measured (see below) | 8.63 | 8.56 |
+| c1 solo tok/s | not measured (see below) | 49.20 | 51.37 |
+| c2 ttft max s | 18.32 | 19.05 | 18.79 |
+| c2 tok/s sum | 47.58 | 45.78 | 45.57 |
+| c4 ttft max s | 30.44 | 32.98 | 31.56 |
+| c4 tok/s sum | 60.27 | 77.34 | 61.35 |
+
+Throughput is flat across the three formats inside the run-to-run spread; the M14 gain at this card size is capacity
+(`hot_tok` / `spill_after` above), not speed. One measured anomaly: the solo c1 leg under `int8` returned an empty
+completion (`out_chars=0`, one chunk, 6.43 s wall at `prompt_tokens=16453`) in 3/3 reps, with no refusal, eviction or
+out-of-memory line in that boot's log, while the same leg under `k8v4` and `q4` completed in 3/3. The needle leg at
+`pt=16345` did recall 4/4 under `int8`, so this is not the context ceiling; the cause is not established.
+
+**Gates at `1e003a75`**: `GATE1 RC=0` (pass A rc=8, pass B rc=8, and the gate's own verdict line is `failing set
+exactly {cuda_spill_guard ple_parity}`), `GATE2 PASS (8/8)`. `cuda_spill_guard` is inherited, not introduced:
+`origin/main`'s own `engine/src/kernels/cuda/qsa_decode_attn.cu`, compiled with the identical nvcc command line into
+a scratch object, already reports `attn_chunk_multi_g_kernel` at `sm_86 STACK 64` for the THREADS=8 arms and
+`STACK 96` for THREADS=12 - 15 not-allowed violations from that one TU - and that kernel appears in neither
+`ALLOWED` nor `engine/tools/cuda_spill_baseline.json`. This build's object reports 27 not-allowed violations from the
+same kernel because the two split postures add template arms, at the same per-instance stack sizes. Closing the
+coverage gap (an `ALLOWED` entry carrying these measured numbers, or a kernel change that removes the spill) is a
+separate decision from this merge.
+
+**Windows**: release build at `1e003a75`; the unit binary ran eight legs, seven at `80 ok / PASS`, one leg at
+`FAIL (1 failures)` naming `hydragen_v2_core_test.cpp:9057` (GGUF LoRA round-trip, `max_abs=1.750825e+00`) - a path
+M14 does not touch, and the re-run leg passed with 0 failures. Linux static suites: 13 and 20 tests, OK, exit 0.
+
+**Park cycle** (`m14_park3.py`: one park directory, three boots, 20,480-token contexts, four concurrent cold streams
+to force a spill). The write side is measured: boots parked 14,160 and 16,848 pages (1,221.7 and 912.0 MiB written)
+and the tree survived a clean shutdown at 14,164 and 16,852 files. The read side is not: across all three boots the
+census reports `restores_host=0 restores_disk=0 checksum_fails=0` and no `SIO RESTORE FAIL` line, so a repeated
+identical 20,480-token context never read a parked page back and the foreign-format quarantine branch at
+`engine/src/hydragen/state_io_service.cpp:1727-1746` was never reached. The cross-format isolation claim still rests
+on the offline `v0.3.6 stateio_budgets_and_eviction` unit test, not on this run.
+
+**Not certified by this pass**: split append against an FP16 reference (no such check exists in the tree -
+`kv_q4.cu` has no self-test entry and the nearest pattern is the `kv_append_step` self-test at `qsa.cu:771`);
+full-vocabulary KL; the 35B shape; greedy byte-equivalence of a drafter over a 4-bit page (measured not equivalent on
+prompt 2 under both `k8v4` and `q4`).
