@@ -72,6 +72,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -231,6 +232,10 @@ struct Options {
     int64_t tap_capture_shard_mib = 0;   // --tap-capture-shard <mib> (0 -> env default)
     int tap_capture_stride = 0;          // --tap-capture-stride <n|auto> (0 -> auto)
     bool watch_draft_model = false;      // --watch-draft-model (OR'd with env)
+    int cli_specpilot_mode = -1;         // v0.4.0 M19: --specpilot [auto|on|off] (-1=unset, 0=off, 1=on, 2=auto)
+    bool draft_conf_auto = false;        // v0.4.0 M19: --draft-conf auto
+    bool res_cadence_auto = false;       // v0.4.0 M19: --residency-epoch/swaps auto
+    bool prefix_tokens_auto = false;     // v0.4.0 M19: --prefix-cache-tokens auto
     std::vector<std::string> ignored;
 };
 
@@ -369,7 +374,29 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--draft-model" || a == "--dflash2-gguf") { if (!take(a.c_str())) return false; o.draft_model = v; i += 1; }
         else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") { if (!take(a.c_str())) return false; o.draft_vocab = v; i += 1; }
         else if (a == "--spec") { if (!take("--spec")) return false; o.spec = atoi(v.c_str()); i += 1; }
-        else if (a == "--draft-conf") { if (!take("--draft-conf")) return false; o.draft_conf = (float) atof(v.c_str()); i += 1; }
+        else if (a == "--draft-conf") {
+            if (!take("--draft-conf")) return false;
+            std::string lv = v;
+            for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            if (lv == "auto") { o.draft_conf_auto = true; o.draft_conf = 0.25f; }
+            else { o.draft_conf_auto = false; o.draft_conf = (float) atof(v.c_str()); }
+            i += 1;
+        }
+        else if (a == "--specpilot") {
+            if (!v.empty() && v.rfind("--", 0) != 0) {
+                std::string lv = v;
+                for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+                if (lv == "auto") { o.cli_specpilot_mode = 2; i += 1; }
+                else if (lv == "on" || lv == "1" || lv == "true") { o.cli_specpilot_mode = 1; i += 1; }
+                else if (lv == "off" || lv == "0" || lv == "false") { o.cli_specpilot_mode = 0; i += 1; }
+                else {
+                    err = "--specpilot wants auto|on|off|1|0, got '" + v + "'";
+                    return false;
+                }
+            } else {
+                o.cli_specpilot_mode = 1;
+            }
+        }
         else if (a == "--record-draft-taps") { if (!take("--record-draft-taps")) return false; o.record_draft_taps = v; i += 1; }
         else if (a == "--tap-capture-budget") { if (!take("--tap-capture-budget")) return false; o.tap_capture_budget_mib = atoll(v.c_str()); i += 1; }
         else if (a == "--tap-capture-shard") { if (!take("--tap-capture-shard")) return false; o.tap_capture_shard_mib = atoll(v.c_str()); i += 1; }
@@ -381,8 +408,22 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             i += 1;
         }
         else if (a == "--watch-draft-model") o.watch_draft_model = true;
-        else if (a == "--residency-epoch") { if (!take("--residency-epoch")) return false; o.res_epoch = atoll(v.c_str()); i += 1; }
-        else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
+        else if (a == "--residency-epoch") {
+            if (!take("--residency-epoch")) return false;
+            std::string lv = v;
+            for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            if (lv == "auto") { o.res_cadence_auto = true; o.res_epoch = 32; }
+            else { o.res_epoch = atoll(v.c_str()); }
+            i += 1;
+        }
+        else if (a == "--residency-swaps") {
+            if (!take("--residency-swaps")) return false;
+            std::string lv = v;
+            for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            if (lv == "auto") { o.res_cadence_auto = true; o.res_swaps = 384; }
+            else { o.res_swaps = atoll(v.c_str()); }
+            i += 1;
+        }
         // §328f: the decode path's PCIe expert share, and the tier's unequal per-layer split.  Both opt-in; with
         // them absent the v2 core runs the geometry and the miss path it ran before.
         else if (a == "--pcie-frac") { if (!take("--pcie-frac")) return false; o.pcie_frac_arg = v; o.pcie_frac = atof(v.c_str()); i += 1; }
@@ -410,7 +451,10 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (a == "--prefix-cache-tokens") {
             if (!take("--prefix-cache-tokens")) return false;
-            o.prefix_cache_tokens = atoll(v.c_str());
+            std::string lv = v;
+            for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            if (lv == "auto") { o.prefix_tokens_auto = true; o.prefix_cache_tokens = 65536; }
+            else { o.prefix_tokens_auto = false; o.prefix_cache_tokens = atoll(v.c_str()); }
             i += 1;
         }
         else if (a == "--prefix-cache-depth") {
@@ -751,6 +795,8 @@ struct Slot {
     int64_t df_taps_first = 0, df_taps_rows = 0;
     bool df_taps_ready = false;
     int64_t df_offered = 0, df_taken = 0;   // per-request draft fields for DONE
+    float df_last_probs[8] = {};            // v0.4.0 M19: last proposed draft probabilities
+    int df_last_kd = 0;                     // v0.4.0 M19: last proposed draft count
     uint64_t tap_uid = 0;                   // v0.4.0 M18-C: monotonic per-turn capture ID
     bool tap_record_turn = false;           // v0.4.0 M18-C: stride-selected turn capture flag
     // §345 M4-3B: SpecPilot per-slot state.  sp_cool is the selective-draft cooldown: a draft round whose
@@ -1117,6 +1163,15 @@ struct Engine {
     uint64_t boot_loaded_usage_windows = 0;
     double last_usage_save_ms = 0.0;
     int64_t last_usage_save_window = 0;
+    // v0.4.0 M19: live autotuning controllers (all default OFF for Gate 2 invariance).
+    hydragen::SpecPilotCrossoverController sp_xover;
+    hydragen::DraftConfAutotuner conf_tuner;
+    bool prefix_tokens_auto = false;
+    bool il_smin_auto = false;
+    bool co_defer_auto = false;
+    double co_last_arrival_ms = 0.0;
+    double co_inter_arrival_ewma_ms = 200.0;
+    int64_t co_defer_auto_ms = 0;
 };
 
 // v0.3.2 U5: throttled zero-sync live runtime census helpers (defined below prefix_touch_owner).
@@ -3547,6 +3602,18 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
                 pp_refresh_b(E);   // §351 refresh point (c): grow-back moved the owner's residency map
             }
         }
+    if (E.prefix_tokens_auto) {
+        size_t pf = 0, pt = 0;
+        if (cudaMemGetInfo(&pf, &pt) == cudaSuccess) {
+            const int64_t kv_free_bytes = E.pool.free_chunks() * E.pool.chunk_bytes();
+            int active_c = 0;
+            for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_c;
+            E.o.prefix_cache_tokens = hydragen::v2_compute_auto_prefix_tokens(
+                kv_free_bytes, E.geo.bytes_per_token_all_layers(), active_c,
+                E.mc.expert_slots_live(), E.mc.expert_slots_allocated(),
+                (int64_t) (pf >> 20), E.o.reserve_mib);
+        }
+    }
     if (announce) {
         E.live_census_dirty = true;
         const double iv = live_census_interval_ms();
@@ -4052,6 +4119,15 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         ++E.co_bco_cmds;
     }
     ++E.requests;
+    if (E.co_defer_auto) {
+        const double now = now_ms();
+        if (E.co_last_arrival_ms > 0.0) {
+            const double dt = std::max(0.0, now - E.co_last_arrival_ms);
+            E.co_inter_arrival_ewma_ms = 0.80 * E.co_inter_arrival_ewma_ms + 0.20 * dt;
+        }
+        E.co_last_arrival_ms = now;
+        E.co_defer_auto_ms = hydragen::v2_compute_auto_coalesce_defer_ms(E.co_inter_arrival_ewma_ms);
+    }
     (void) rng;
     return true;
 }
@@ -4668,7 +4744,11 @@ bool co_defer_on() {
     return on;
 }
 bool co_deferred(const Engine& E, const Slot& r) {
-    if (!co_defer_on()) return false;
+    if (E.co_defer_auto) {
+        if (E.co_defer_auto_ms <= 0) return false;
+    } else if (!co_defer_on()) {
+        return false;
+    }
     if (r.pos >= r.prompt_tokens || r.prompt_tokens - r.pos <= 256) return false;
     if (r.pos % E.geo.page_tokens != 0 || !r.cur.empty()) return false;  // not a bulk candidate anyway
     // §347 round 5 (A2, ledger 7499feaf): the defer decision is WAVE-LEVEL.  Round 4's per-slot predicate
@@ -4680,7 +4760,7 @@ bool co_deferred(const Engine& E, const Slot& r) {
     // early return is gone: a staged slot is a bulk-ready slot like any other, and holding it separately
     // is exactly the split this fix removes.
     const int64_t budget = env_i64("HG_COALESCE_DEFER_TOKS", 32);
-    const int64_t ms = env_i64("HG_COALESCE_DEFER_MS", 1500);
+    const int64_t ms = E.co_defer_auto ? E.co_defer_auto_ms : env_i64("HG_COALESCE_DEFER_MS", 1500);
     bool any_near_done = false, all_within = true;
     for (const auto& p : E.slots) {
         if (!p.active) continue;
@@ -5285,6 +5365,8 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         }
         return 0;
     }
+    r.df_last_kd = kd;
+    for (int j = 0; j < 8; ++j) r.df_last_probs[j] = (j < kd) ? p[j] : 0.0f;
     for (int j = 0; j < kd; ++j) out[j] = d[j];
     return kd;
 }
@@ -5586,6 +5668,18 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     r.df_offered += kd;
     r.df_taken += n_keep - 1;
     if (E.spec_sched) E.spec_sched->note_round_result(kd, n_keep - 1, st.ms_window);
+    if (E.conf_tuner.enabled() && kd > 0) {
+        E.conf_tuner.note_verify(r.df_last_probs, kd, n_keep - 1);
+        const double w1 = E.sp_sched ? E.sp_sched->W_solo()[1] : 0.0;
+        const double w2 = E.sp_sched ? E.sp_sched->W_solo()[2] : 0.0;
+        if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
+            const float nc = E.conf_tuner.current_conf();
+            E.o.draft_conf = nc;
+            if (E.drafter) E.drafter->set_draft_conf(nc);
+            if (E.spec_sched) E.spec_sched->set_min_conf(nc);
+        }
+    }
+    if (E.sp_xover.enabled() && E.sp_sched) E.sp_xover.note_solo_w1(E.sp_sched->W_solo()[1]);
     r.pos = pos0 + n_keep;
     r.df_src_row = 0; r.df_src_n = n_keep; r.df_src_pos = pos0;
     // Emit, in order, exactly the k=1 protocol: T/BT per token, the EOS/length/cancel ends, the parity
@@ -5943,12 +6037,15 @@ int run_spec_window_multi(Engine& E) {
     // §346 M4-4A: the GPU Top-64 posture of the parity instrument - the first row's pairs, when the lever is on.
     const bool gtopk = E.hook.gpu_topk_enabled();
     float first_val[64]; int32_t first_id[64];
+    int win_acc = 0;
     for (int oi = 0; oi < C; ++oi) {
         const int i = pl.order[oi];
         Slot& r = *act[i];
         const int64_t pos0 = r.pos;
         const int k = dk[i];
         const int base = row_of[i];
+        r.df_last_kd = k;
+        for (int j = 0; j < 8; ++j) r.df_last_probs[j] = (j < k) ? (float) prob[i][j] : 0.0f;
         std::vector<int32_t> emitted;
         std::vector<int32_t> greedy_ids;
         emitted.reserve((size_t) k + 1);
@@ -6023,7 +6120,19 @@ int run_spec_window_multi(Engine& E) {
             r.df_offered += k; r.df_taken += n_keep - 1;
             ++E.sp_multi_rounds; E.sp_multi_proposed += k; E.sp_multi_accepted += n_keep;
             E.spec_sched->note_round_result(k, n_keep - 1, st.ms_window);
+            if (E.conf_tuner.enabled()) {
+                E.conf_tuner.note_verify(r.df_last_probs, k, n_keep - 1);
+                const double w1 = E.sp_sched ? E.sp_sched->W_solo()[1] : 0.0;
+                const double w2 = E.sp_sched ? E.sp_sched->W_solo()[2] : 0.0;
+                if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
+                    const float nc = E.conf_tuner.current_conf();
+                    E.o.draft_conf = nc;
+                    if (E.drafter) E.drafter->set_draft_conf(nc);
+                    if (E.spec_sched) E.spec_sched->set_min_conf(nc);
+                }
+            }
         }
+        win_acc += (k >= 1) ? (n_keep - 1) : 0;
         r.pos = pos0 + n_keep;
         r.df_src_row = base; r.df_src_n = n_keep; r.df_src_pos = pos0;
         // Emit, in order, exactly the k=1 protocol.
@@ -6051,6 +6160,15 @@ int run_spec_window_multi(Engine& E) {
             r.toks.push_back(best);
             if (!r.cache_toks.empty()) r.cache_toks.push_back(best);   // v0.3.5 Lane 2 (V2-6): key view length sync
         }
+    }
+    if (E.sp_xover.enabled() && C > 0) {
+        const double acc_per_stream = (double) win_acc / (double) C;
+        E.sp_xover.note_specpilot_multi(C, acc_per_stream, st.ms_window);
+        const double w_multi_est = E.sp_sched ? E.sp_sched->W_multi()[std::min<int>((int) wrows.size(), 8)] : st.ms_window;
+        const int prev_min_t = E.pp_min_t;
+        E.sp_xover.evaluate(C, w_multi_est);
+        if (E.sp_xover.effective_min_t() != prev_min_t)
+            E.pp_min_t = E.sp_xover.effective_min_t();
     }
     return 1;
 }
@@ -6250,7 +6368,8 @@ bool run_window(Engine& E) {
             // stream a ring in the pool regardless of its slot id, so the old slot-id guard (any active
             // slot at or past max_rings -> no multi mode) is discharged by construction and no longer
             // gates the flip or the engage.
-            const bool want_multi = (n_act >= 2 && n_act <= sp_max_c);
+            const bool xover_pp = E.sp_xover.enabled() && n_act >= 2 && E.sp_xover.should_use_pingpong(n_act);
+            const bool want_multi = E.sp_xover.enabled() ? (n_act >= 2 && !xover_pp) : (n_act >= 2 && n_act <= sp_max_c);
             if (want_multi != E.sp_multi) {
                 if (E.df_inflight) {
                     int32_t d[8]; float p[8]; std::string derr;
@@ -6270,7 +6389,7 @@ bool run_window(Engine& E) {
                     r.sp_miss_cool = 0;   // §v0.3.3 Stage A 3b: the flip re-arms every draft state
                 }
             }
-            if (n_act >= 2 && n_act <= sp_max_c && pure_decode) {
+            if (want_multi && pure_decode) {
                 const int ran = run_spec_window_multi(E);
                 if (ran < 0) {
                     Slot* err_slot = nullptr;
@@ -6479,7 +6598,10 @@ bool run_window(Engine& E) {
             for (int b = a + 1; b < n; ++b)
                 if (wrows[a].stream_id == wrows[b].stream_id) { distinct = false; break; }
         }
-        if (pure && distinct && n > sp_max_c &&
+        const bool xover_allows_pp = E.sp_xover.enabled()
+            ? E.sp_xover.should_use_pingpong(n)
+            : (n > sp_max_c);
+        if (pure && distinct && xover_allows_pp &&
             CompositionHook::pingpong_engageable(n, E.pp_min_t, E.hook_b.window_cap())) {
             int a_i = 0, b_i = 0;
             CompositionHook::pingpong_split(n, a_i, b_i);
@@ -6510,6 +6632,16 @@ bool run_window(Engine& E) {
         if (!run_window_pingpong(E, wrows, nA, st.ms_window)) {
             emit_win_err("pingpong: %s", E.err.empty() ? "window failed" : E.err.c_str());
             return false;
+        }
+        if (E.sp_xover.enabled()) {
+            const int pp_c = (int) wrows.size();
+            E.sp_xover.note_pingpong_window(pp_c, st.ms_window);
+            const int t_est = std::min(8, std::max(pp_c, pp_c + (int) std::llround((double) pp_c * std::max(0.0, E.sp_xover.sp_multi_acc_ewma()))));
+            const double w_multi_est = E.sp_sched ? E.sp_sched->W_multi()[t_est] : st.ms_window;
+            const int prev_min_t = E.pp_min_t;
+            E.sp_xover.evaluate(pp_c, w_multi_est);
+            if (E.sp_xover.effective_min_t() != prev_min_t)
+                E.pp_min_t = E.sp_xover.effective_min_t();
         }
     } else {
     StepBatch batch; batch.rows = srows;
@@ -6549,6 +6681,13 @@ bool run_window(Engine& E) {
                 if (r.active && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) ++n_cls;
             E.spec_sched->note_window(n_cls, (int) wrows.size(), st.ms_window);
             sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
+            if (!pp && E.sp_xover.enabled() && (int) wrows.size() >= 2) {
+                E.sp_xover.note_specpilot_multi((int) wrows.size(), 0.0, st.ms_window);
+                const int prev_min_t = E.pp_min_t;
+                E.sp_xover.evaluate((int) wrows.size(), st.ms_window);
+                if (E.sp_xover.effective_min_t() != prev_min_t)
+                    E.pp_min_t = E.sp_xover.effective_min_t();
+            }
         }
     }
     if (E.draft_on && E.drafter && !wrows.empty()) {
@@ -7042,7 +7181,9 @@ int main(int argc, char** argv) {
         dcfg.total_vram_mib = (int64_t) (dt0 >> 20);
         dcfg.max_draft = std::min(7, std::max(0, o.spec - 1));
         dcfg.draft_conf = o.draft_conf;
-        dcfg.multi_mode_support = hg_specpilot_on();
+        dcfg.multi_mode_support = (o.cli_specpilot_mode == 2 || o.cli_specpilot_mode == 1)
+            ? true
+            : ((o.cli_specpilot_mode == 0) ? false : hg_specpilot_on());
         dcfg.native_embed = (void*) &E.mc.embed();
         dcfg.native_head = (const void*) &E.mc.head();
         dcfg.allow_neural_fallback = allow_neural_fallback;
@@ -7078,6 +7219,8 @@ int main(int argc, char** argv) {
             E.sp_sched = nullptr;
             E.spec_sched = std::make_unique<hydragen::StaticKSpecScheduler>(E.k_draft_max, o.draft_conf);
         }
+        const bool conf_auto = E.draft_on && hg_draft_conf_auto(o.draft_conf_auto);
+        E.conf_tuner.configure(conf_auto, o.draft_conf);
         const hydragen::SpecCensus dcen = E.drafter->census();
         E.draft_vocab_head = dcen.vocab_head_active;
         std::fprintf(stderr, "hydragen serve draft: %s layers=%d hidden=%lld vram=%lld MiB head=%s "
@@ -7337,6 +7480,7 @@ int main(int argc, char** argv) {
     hc.residency.enabled = o.hits && o.residency;
     hc.residency.epoch_windows = o.res_epoch;
     hc.residency.max_swaps_per_epoch = o.res_swaps;
+    hc.res_auto_cadence = hg_res_cadence_auto(o.res_cadence_auto);
     // §328 A2: the tier answers window traffic only (a bulk pass runs with the tier released), so the epoch
     // ranks by the window histogram.  HG_RES_COMBINED_RANK=1 restores the §308 single histogram.
     hc.residency.window_ranking = !hg_env("HG_RES_COMBINED_RANK");
@@ -7658,6 +7802,17 @@ int main(int argc, char** argv) {
     // below are the live ones.
     E.il_on = hg_env_bool("HG_PREFILL_INTERLEAVE", true);
     E.il_smin = hg_env_f64("HG_QASPLIT_SMIN", 0.25);
+    E.il_smin_auto = hg_qasplit_smin_auto(); if (E.il_smin_auto) E.il_smin = 0.25;
+    E.prefix_tokens_auto = hg_prefix_tokens_auto(o.prefix_tokens_auto);
+    E.co_defer_auto = hg_coalesce_defer_auto();
+    {
+        const bool xover_auto = E.pingpong && E.specpilot && E.draft_on &&
+                                hg_specpilot_crossover_auto(o.cli_specpilot_mode == 2);
+        const int xover_max_c = (E.drafter && E.drafter->taps().token_only()) ? 6 : 4;
+        const int64_t total_routed = (int64_t) E.rg.n_layers * (int64_t) E.rg.n_expert;
+        const bool hi_vram = total_routed > 0 && (E.mc.expert_slots_live() * 100 >= total_routed * 85);
+        E.sp_xover.configure(xover_auto, xover_max_c, hi_vram, E.pp_min_t);
+    }
     {
         const int64_t il_env_slice = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0);
         const auto& il_geo = E.mc.runtime_geometry();
@@ -8040,6 +8195,10 @@ int main(int argc, char** argv) {
                         const int64_t rb = b->prompt_tokens - b->pos;
                         return ra != rb ? ra < rb : a->id < b->id;
                     });
+                    if (E.il_smin_auto) {
+                        const double tpot_ms = E.il_ewma_dec_ms / (double) std::max(1, n_active_decoders);
+                        E.il_smin = hydragen::v2_compute_auto_qasplit_smin(tpot_ms, 40.0);
+                    }
                     if (v2_qasplit_should_decode(n_active_decoders, (int) pend.size(),
                                                  E.il_ewma_dec_ms, E.il_ewma_pre_ms,
                                                  E.il_smin, E.il_bulk_last)) {
@@ -8459,6 +8618,24 @@ int main(int argc, char** argv) {
                      (long long) E.il_slices, (long long) E.il_slice_rows,
                      E.il_ewma_dec_ms, E.il_ewma_pre_ms, E.il_slice_ms_sum, E.il_decode_ms_sum);
         std::fflush(stderr);
+    }
+    {
+        const auto& rst = E.hook.residency_stats();
+        if (E.sp_xover.enabled() || E.conf_tuner.enabled() || E.prefix_tokens_auto ||
+            E.il_smin_auto || E.co_defer_auto || rst.cadence_bursts > 0 || rst.cadence_quiets > 0) {
+            std::fprintf(stderr, "hydragen serve autotune: xover=%d min_t=%d flips=%lld conf_auto=%d conf=%.3f recals=%lld "
+                                 "cad_bursts=%lld cad_quiets=%lld prefix_auto=%d prefix_tok=%lld smin_auto=%d smin=%.3f "
+                                 "defer_auto=%d defer_ms=%lld\n",
+                         (int) E.sp_xover.enabled(), E.sp_xover.effective_min_t(),
+                         (long long) E.sp_xover.flips(),
+                         (int) E.conf_tuner.enabled(), (double) E.conf_tuner.current_conf(),
+                         (long long) E.conf_tuner.recalibrations(),
+                         (long long) rst.cadence_bursts, (long long) rst.cadence_quiets,
+                         (int) E.prefix_tokens_auto, (long long) E.o.prefix_cache_tokens,
+                         (int) E.il_smin_auto, E.il_smin,
+                         (int) E.co_defer_auto, (long long) E.co_defer_auto_ms);
+            std::fflush(stderr);
+        }
     }
     const auto& bs = E.hook.bulk_stats();
     if (bs.chunks > 0) {
