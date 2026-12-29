@@ -134,7 +134,7 @@ class TestM17AWarmupAndRerank(unittest.TestCase):
             "M17-A",
             "M17-B",
             "HGUS",
-            "PENDING",
+            "CERTIFIED",
             "Stage 2.1",
             "Stage 2.2",
         ):
