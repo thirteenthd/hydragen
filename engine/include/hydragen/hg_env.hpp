@@ -23,6 +23,7 @@
 // bulk_prefill.cpp's pf_env_i64) keep their exact rule by calling hg_env() and resolving locally.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -200,5 +201,41 @@ inline bool hg_commit_graph_on() {
     if (const char* v = hg_env("HG_M8_COMMIT_GRAPH")) return v[0] != '0';
     return true;
 }
+
+// ------------------------------------------------------------------ v0.4.0 M15 (residency auto-tiering & env law)
+/// v0.4.0 M15: hardware-capability auto-tiering for high-VRAM MoE residency (>= 85% of routed experts
+/// resident in VRAM at boot).  `env_val` accepts:
+///   - "1" / "true" / "on"   -> force ON (used for 12 GB forced-ON bit-exactness gates)
+///   - "0" / "false" / "off" -> force OFF (kill switch / A/B baseline)
+///   - "" / "auto" (default) -> ON iff total_routed_experts > 0 &&
+///                              vram_expert_slots * 100 >= 85 * total_routed_experts.
+/// Keeps < 85% hosts (e.g. 12 GB Flash-Next at 16.4%) 100% untouched (0 B extra VRAM, 0 log/launch diff).
+inline bool v2_resolve_high_vram_fastpath(int64_t vram_expert_slots,
+                                          int64_t total_routed_experts,
+                                          const std::string& env_val) {
+    if (!env_val.empty() && env_val != "auto" && env_val != "AUTO") {
+        if (env_val == "0" || env_val == "false" || env_val == "FALSE" ||
+            env_val == "off" || env_val == "OFF") return false;
+        return true;
+    }
+    if (total_routed_experts <= 0 || vram_expert_slots <= 0) return false;
+    return (vram_expert_slots * 100) >= (85 * total_routed_experts);
+}
+
+// M7-A fast MoE combine mode: "auto" (default), "1"/"true"/"on", or "0"/"false"/"off".
+inline std::string hg_m7a_fast_combine_mode() { return hg_env_str("HG_M7A_FAST_COMBINE", "auto"); }
+
+// Whole-step SM-wait mode: HG_WS_SM_WAIT takes precedence; falls back to legacy HG_M9D_WS_SM_WAIT when
+// unset or empty; defaults to "auto".
+inline std::string hg_ws_sm_wait_mode() {
+    const char* v = hg_env("HG_WS_SM_WAIT");
+    if (v && *v) return std::string(v);
+    const char* legacy = hg_env("HG_M9D_WS_SM_WAIT");
+    if (legacy && *legacy) return std::string(legacy);
+    return "auto";
+}
+
+// Fused LoRA path toggle. Default ON; HG_LORA_FUSED=0 selects the 2-stage LoRA path for A/B testing.
+inline bool hg_lora_fused_on() { return hg_env_bool("HG_LORA_FUSED", true); }
 
 }  // namespace hydragen
