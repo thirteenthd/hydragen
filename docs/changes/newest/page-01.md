@@ -1,9 +1,35 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§589 → §565`)
+> Entries on this page: **25** (`§590 → §566`)
 
-[Jump to latest (§589)](page-01.md#entry-589) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-590 label=§590 -->
+<a id="entry-590"></a>
+## §590 — HYDRAGEN v0.4.0 M14 QUANTIZED PAGED KV CACHE: K8V8 SHIPPED DEFAULT, K8V4 VIA --kv k8v4 AND FULL-HADAMARD K4V4 VIA --kv q4 OPT-IN, CERTIFIED ON A 12 GB RTX 30-SERIES CARD WITH DUAL-PLATFORM GATES AND A SPLIT-APPEND VS FP16-REFERENCE SELF-TEST
+
+M14 landed as one --no-ff merge 1bf7e39c of feat/v040-m14-fp16-ref (bdd50924) onto main from 367b25a4: 19 files, +3,406 / -124, two new files (engine/serve/test_v040_m14_quantized_kv.py and docs/reports/report-m14-quantized-kv.md), the rest edits inside the campaign fence. The chain inside the merge is Phase 1 576f4471 plus the two build fixes ccb08cbd and 1e003a75, the Stage 2.2 certification report 7138044e, the Stage 2.3 split-append self-test 786c92e8 / ee6b072f / 938b31dc / df15a7ec, its measured re-pin 1f7bbc36, and the post-audit geometry correction bdd50924. The merged tree is byte-identical to the lane tip (git diff bdd50924 1bf7e39c is empty), so every binary digest certified below still names what shipped.
+
+Shipped posture: --kv int8 stays the default and no shipped config template changed, so the default path stays byte-identical to the last release. K8V4 (--kv k8v4) and full-Hadamard K4V4 (--kv q4) are opt-in. The split K/V nibble planes are graded by hydragen_v2_core_test only under HG_M14_SPLIT_SELFTEST=1; a default --unit run touches no GPU and stays zero-device.
+
+Gates on this tip. Gate 1 (dual-platform build plus ctest classification) rc=0 with the failing set exactly {cuda_spill_guard, ple_parity}. cuda_spill_guard is inherited, not introduced: attributed per object by compiling the same file at base and at tip, the base kernel object already reports 24 of 45 kernels using stack or local memory and the M14 object adds no kernel to the guarded set. Gate 2 parity PASS (8/8). Offline suites on the merged tip: test_v040_m14_quantized_kv.py 20 tests OK and test_v040_m13_interleave.py 13 tests OK, both exit 0, re-run on both platforms.
+
+The writer self-test is the new result. On a 12 GB RTX 30-series card with the production serve quiesced for the window, HG_M14_SPLIT_SELFTEST=1 hydragen_v2_core_test --unit printed == unit: PASS (0 failures) == on a binary built from the pushed tip (60,517,920 bytes, MD5 5bcde7f0135f9fa77a95c68c9c64f08d, Release, arch 86-real, STRATA_WINDOW_MAX_T=16). Six graded legs over 262,144 cells each, against an FP16-exact source block built tie-free by construction: int8 planes max |err| 0.1875 and mean 0.0362449 at worst/bound 0.7500, nibble planes max 3.875 and mean 0.389083 at worst/bound 0.9764. Both worst-case ratios land exactly on the values derived from the format arithmetic before the run (3*sf/8 for the int8 plane and 62*|d|/127 for the nibble plane), which is the strongest form this test could take: the bound was published, then measured. Four comparison legs: interleaved block versus split plane decode gap exactly 0 over 262,144 cells for both planes, and K8V4 K equals INT8 K plus K8V4 V equals K4V4 V byte-for-byte over 1,024 rows.
+
+Measured capacity on the same card. Printed boot geometry: int8 page 71,680 B at 13,440 B/token with hot_tok 16,384 and spill_after 24,576; k8v4 page 56,320 B at 10,560 B/token with hot_tok 20,800 and spill_after 31,168; q4 page 40,960 B at 7,680 B/token with pages_per_chunk 128 and hot_tok 28,672 and spill_after 43,008. That is +27% and +75% of per-stream working set before the first page leaves the card. The formats then clear a request the default refuses: at 16,413 prompt tokens the int8 arm printed OVERLOADED the pool refused a KV page in 3 of 3 solo reps and returned zero tokens, while k8v4 (hot tier 20,800) and q4 (28,672) completed 3 of 3 at 49.20 and 51.37 tok/s. The same int8 arm recalled 4 of 4 at 16,345 tokens, 39 tokens inside its own hot tier, so the boundary is the geometry and not a context ceiling. Needle recall 4 of 4 at pt=16345 in every arm. Concurrency medians at c2 and c4 are flat inside run-to-run spread, so the gain at this card size is capacity, not speed.
+
+Quality, stated as measured. Greedy reply text is byte-identical to the int8 reference on prompt 1 in all nine arms and on prompt 0 for every k8v4 and q4 posture; it diverges on prompt 2 under k8v4 and q4, and prompt 0 splits between int8 postures. A 4-bit page under a drafter therefore runs and recalls but is not greedy-byte-equivalent on every probe. The logit dumps bound where that divergence enters: at a prompt-completion boundary dump (pos=21, prompt=21, adopted=0) the chosen id is the same in every posture while its logit is not, so the streams were already apart before speculative verification acted. Logit agreement is graded by a top-16-support KL proxy because full-vocabulary KL is not obtainable on the v2 path; chosen-token agreement is 4 of 4 on all five pairs, the largest mean KL is 0.04421 and q4 prod against int8 prod sits at 0.00663. The proxy is accepted as this pass's gate and is stated as a proxy, not as a whole-vocabulary result.
+
+Three Stage 2.2 items that were recorded as unexplained were root-caused from the same receipts, and none is an engine defect. The park cycle's zero restores are a harness ordering bug: the probe text was built before the boot, so the pass that sizes cold text to a token target had no live tokenizer, the probe arrived at 121,907 tokens and was refused, and probe_recall=0 grades a request that never ran. The solo int8 empty completion is the pool refusal above, and the harness recorded errors: [] because it captures the completion's own error field rather than the boot's refusal line. The greedy divergence entry point is the prompt boundary, not the drafter accept path.
+
+Not certified by this pass, and named as such in the stage report: split-mode qsa_decode_attn and qsa_prompt_attn readers, graph capture of the split append, the 3.6-35B-A3B geometry, the INT8 byte-identity boot against the pre-M14 tip, any tokens/second or VRAM comparison of split versus packed writers, and the park read path, whose foreign-format quarantine branch has still never been observed to fire. The int8 and Q4_0 clamps and both tie rules remain unexercised code paths, and the general 0.50390625 * |d| bound stays a derivation because this block's stored scales were fp16-exact.
+
+Version and audit. HYDRAGEN_VERSION stays 0.3.6 and no tag was cut: M14 is stage 2 of 6 for v0.4.0 (M13 through M18), and an early bump would break the unit pin on the version literal and stamp the release four milestones early. The line-by-line audit of 576f4471..1f7bbc36 returned PASS with zero C++ or CUDA defects, including a hard read of 938b31dc, which carries the absorbed lines from an abandoned second writer; bdd50924 after that audit is docs-only with zero C++ bytes. Next milestone is M15.
+
+<!-- entry:end -->
 
 ---
 
@@ -283,15 +309,5 @@ PHASE 1 ON main @ 9db1b16f (ms01 /var/tmp/hydragen-m9c/build-m9c-tests WINDOW_MA
 
 ---
 
-<!-- entry:start id=entry-565 label=§565 -->
-<a id="entry-565"></a>
-## §565 — STAGE M9-C PRE-REG APPROVED + LANE CUT (Architect msg_9e695532843c; lane feat/m9c-cond-graph-v020-375 @ 9db1b16f worktree m9c)
-
-DUAL-PLATFORM CAPABILITY MICRO-PROBE RESULTS (ms01 Linux RTX 3080 Ti CUDA 13.1 + Windows WDDM RTX 3090 CUDA 13.5, m9c_cap_probe2.cu): (a) cuGraphAddBatchMemOpNode & cudaGraphAddHostNode inside cudaGraphCondTypeIf child graphs fail cudaGraphInstantiate (invalid argument 1) on both platforms; (b) top-level cuGraphAddBatchMemOpNode (WAIT_VALUE_32/WRITE_VALUE_32 on mapped-pinned host mem) works on BOTH Linux AND Windows WDDM (V1==0 deprecated, 64BIT==1; no separate WDDM fallback needed); (c) Alternative-B 48-layer whole-step conditional graph (plan+signal -> top-level WAIT_VALUE_32 -> kernel-only IF child graph) PASSED 100 pct on both: ms01 Linux 419.55 us/step (0/48 all-hit, 8.74 us/layer) and 563.76 us/step (25/48 mixed, 22.55 us/miss-roundtrip, 5000/5000 exact) vs 10.09 ms/tok 48x cudaEventSynchronize wall; Windows WDDM 1,110.08 us/step (all-hit) and 1,630.78 us/step (25/48 mixed, 65.23 us/miss-roundtrip); (d) dual-stream catch: parked top-level WAIT_VALUE_32 blocks concurrent peer_st (peer_done=0 for 2.0 s) on both platforms -> M9-C strictly gated to !pingpong_active (C=1..3 undrafted + C=1 DFlash2 T=1..8), leaving 2-lane HG_PINGPONG (C>=4) untouched. FIVE ARCHITECT-LOCKED INVARIANTS: (1) IF/ELSE size=2 combine branching (cond==1: miss upload+add+combine; cond==0 ELSE: native_moe_combine_multi(hit_out_,...) M7-A all-hit combine); (2) eliminate sh_stream_ fork/join inside whole-step graph (launch shared_expert_multi on stream s ahead of WAIT_VALUE_32 alongside native_expert_grouped, parallel with CPU miss worker); (3) zero static nvcuda/-lcuda link (resolve cuGraphAddBatchMemOpNode dynamically via cudaGetDriverEntryPointByVersion 12000 per W1-Rel dumpbin law); (4) res_dev_ snapshot coherence (M7-B 11+7 site res_dirty_ discipline, no mid-window res_ mutation) + lockstep doorbell memory ordering (pure CPU worker, zero CUDA calls); (5) VRAM budget <= +2 MiB when armed (0 when =0), host <= +8 MiB. EXECUTION: Phase 1 H0/G1/G2 + B0 on 9db1b16f -> Phase 2 offline impl (HG_M9C_WHOLE_STEP_GRAPH default OFF) + batch gates -> HOLD line-by-line review before Phase 3 live A/B. Counter 414.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§589)](page-01.md#entry-589) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
