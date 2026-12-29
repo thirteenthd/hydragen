@@ -416,9 +416,6 @@ bool Dflash2Drafter::reload_weights(const std::string& path, std::string& err) {
         return false;
     }
 
-    uint64_t max_bytes = 0;
-    for (const auto& t : new_idx.tensors) max_bytes = std::max(max_bytes, t.bytes);
-
     const OnDevice on_device(device_);
     if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("dflash2 drafter: reload_weights drain cs_: ") + cudaGetErrorString(cudaGetLastError());
@@ -429,13 +426,74 @@ bool Dflash2Drafter::reload_weights(const std::string& path, std::string& err) {
         return false;
     }
 
-    std::vector<uint8_t> hbuf(max_bytes);
-    uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) {
-        err = "dflash2 drafter: reload_weights scratch allocation failed";
+    const size_t kring0_bytes = (idx_.L > 0 && kring_[0])
+        ? ((size_t) kRingPool * (size_t) idx_.NKV * (size_t) idx_.HD * sizeof(float))
+        : 0;
+    const size_t slot_cap = std::min<size_t>(kring0_bytes / 2u, 2u << 20);
+    if (slot_cap == 0) {
+        err = "dflash2 drafter: reload_weights staging buffer unavailable";
         return false;
     }
-    struct TmpFree { uint8_t* p; ~TmpFree() { if (p) cudaFree(p); } } tmp_free{tmp};
+    uint8_t* dev_stage[2] = {
+        reinterpret_cast<uint8_t*>(kring_[0]),
+        reinterpret_cast<uint8_t*>(kring_[0]) + slot_cap
+    };
+
+    // Declare pageable fallback before StageGuard so StageGuard drains cs_ before either is freed.
+    std::vector<uint8_t> hfallback[2];
+    struct StageGuard {
+        cudaStream_t cs = nullptr;
+        uint8_t* hpin[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        ~StageGuard() {
+            if (cs) cudaStreamSynchronize(cs);
+            for (int i = 0; i < 2; ++i) {
+                if (ev[i]) cudaEventDestroy(ev[i]);
+                if (hpin[i]) cudaFreeHost(hpin[i]);
+            }
+        }
+    } sg;
+    sg.cs = cs_;
+
+    for (int i = 0; i < 2; ++i) {
+        if (cudaHostAlloc((void**) &sg.hpin[i], slot_cap, cudaHostAllocDefault) != cudaSuccess) {
+            sg.hpin[i] = nullptr;
+            (void) cudaGetLastError();
+            hfallback[i].resize(slot_cap);
+        }
+        if (cudaEventCreateWithFlags(&sg.ev[i], cudaEventDisableTiming) != cudaSuccess) {
+            sg.ev[i] = nullptr;
+            err = "dflash2 drafter: reload_weights event create failed";
+            return false;
+        }
+    }
+    auto host_ptr = [&](int i) -> uint8_t* {
+        return sg.hpin[i] ? sg.hpin[i] : hfallback[i].data();
+    };
+    bool ev_armed[2] = {false, false};
+    int bi = 0;
+
+    auto wait_slot = [&](int i) -> bool {
+        if (ev_armed[i]) {
+            if (cudaEventSynchronize(sg.ev[i]) != cudaSuccess) {
+                err = std::string("dflash2 drafter: reload_weights event wait failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            ev_armed[i] = false;
+        }
+        return true;
+    };
+    auto finish_slot = [&](int i) -> bool {
+        if (cudaEventRecord(sg.ev[i], cs_) != cudaSuccess) {
+            err = std::string("dflash2 drafter: reload_weights event record failed: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        ev_armed[i] = true;
+        bi ^= 1;
+        return true;
+    };
 
     for (const auto& t : new_idx.tensors) {
 #if defined(_WIN32)
@@ -446,30 +504,73 @@ bool Dflash2Drafter::reload_weights(const std::string& path, std::string& err) {
             err = "dflash2 drafter: reload_weights seek failed for " + t.name;
             return false;
         }
-        if (std::fread(hbuf.data(), 1, t.bytes, f) != t.bytes) {
-            err = "dflash2 drafter: reload_weights short read for " + t.name;
-            return false;
-        }
         if (t.dtype == "q8_0") {
-            if (cudaMemcpyAsync(tmp, hbuf.data(), t.bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-                err = "dflash2 drafter: reload_weights upload failed for " + t.name;
+            const int64_t nb = t.cols / 32;
+            const size_t row_raw = (size_t) nb * 34u;
+            const int64_t row_step = (row_raw > 0) ? (int64_t) (((slot_cap / row_raw) / 8u) * 8u) : 0;
+            if (nb <= 0 || row_step < 8) {
+                err = "dflash2 drafter: reload_weights staging slot too small for " + t.name;
                 return false;
             }
-            sk::df2_q8_tile(tmp, blob_ + t.off,
-                            blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols,
-                            (int) t.cols, t.rows * t.cols / 32, cs_);
+            for (int64_t row0 = 0; row0 < t.rows; row0 += row_step) {
+                const int64_t rc = std::min<int64_t>(row_step, t.rows - row0);
+                const size_t chunk_b = (size_t) rc * row_raw;
+                if (!wait_slot(bi)) return false;
+                if (std::fread(host_ptr(bi), 1, chunk_b, f) != chunk_b) {
+                    err = "dflash2 drafter: reload_weights short read for " + t.name;
+                    return false;
+                }
+                if (cudaMemcpyAsync(dev_stage[bi], host_ptr(bi), chunk_b, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                    err = "dflash2 drafter: reload_weights upload failed for " + t.name;
+                    return false;
+                }
+                sk::df2_q8_tile(dev_stage[bi],
+                                blob_ + t.off + (uint64_t) row0 * (uint64_t) t.cols,
+                                blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols +
+                                    (uint64_t) row0 * (uint64_t) nb * 2u,
+                                (int) t.cols, rc * nb, cs_);
+                if (!finish_slot(bi)) return false;
+            }
         } else if (t.dtype == "q4_0" && t.name.find("_codebook") == std::string::npos) {
-            if (cudaMemcpyAsync(tmp, hbuf.data(), t.bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-                err = "dflash2 drafter: reload_weights upload failed for " + t.name;
+            const int64_t nb = t.cols / 32;
+            const size_t row_raw = (size_t) nb * 18u;
+            const int64_t row_step = (row_raw > 0) ? (int64_t) (((slot_cap / row_raw) / 8u) * 8u) : 0;
+            if (nb <= 0 || row_step < 8) {
+                err = "dflash2 drafter: reload_weights staging slot too small for " + t.name;
                 return false;
             }
-            sk::df2_q4_tile(tmp, blob_ + t.off,
-                            blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2,
-                            (int) t.cols, t.rows * t.cols / 32, cs_);
+            for (int64_t row0 = 0; row0 < t.rows; row0 += row_step) {
+                const int64_t rc = std::min<int64_t>(row_step, t.rows - row0);
+                const size_t chunk_b = (size_t) rc * row_raw;
+                if (!wait_slot(bi)) return false;
+                if (std::fread(host_ptr(bi), 1, chunk_b, f) != chunk_b) {
+                    err = "dflash2 drafter: reload_weights short read for " + t.name;
+                    return false;
+                }
+                if (cudaMemcpyAsync(dev_stage[bi], host_ptr(bi), chunk_b, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                    err = "dflash2 drafter: reload_weights upload failed for " + t.name;
+                    return false;
+                }
+                sk::df2_q4_tile(dev_stage[bi],
+                                blob_ + t.off + (uint64_t) row0 * (uint64_t) (t.cols / 2),
+                                blob_ + t.off + (uint64_t) (t.rows * t.cols / 2) +
+                                    (uint64_t) row0 * (uint64_t) nb * 2u,
+                                (int) t.cols, rc * nb, cs_);
+                if (!finish_slot(bi)) return false;
+            }
         } else {
-            if (cudaMemcpyAsync(blob_ + t.off, hbuf.data(), t.bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-                err = "dflash2 drafter: reload_weights upload failed for " + t.name;
-                return false;
+            for (uint64_t off = 0; off < t.bytes; off += slot_cap) {
+                const size_t chunk_b = (size_t) std::min<uint64_t>((uint64_t) slot_cap, t.bytes - off);
+                if (!wait_slot(bi)) return false;
+                if (std::fread(host_ptr(bi), 1, chunk_b, f) != chunk_b) {
+                    err = "dflash2 drafter: reload_weights short read for " + t.name;
+                    return false;
+                }
+                if (cudaMemcpyAsync(blob_ + t.off + off, host_ptr(bi), chunk_b, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                    err = "dflash2 drafter: reload_weights upload failed for " + t.name;
+                    return false;
+                }
+                if (!finish_slot(bi)) return false;
             }
         }
     }
@@ -501,6 +602,20 @@ bool Dflash2Drafter::copy_f32_tensor_to_host(const std::string& name, std::vecto
     out.resize((size_t) (t->bytes / sizeof(float)));
     if (cudaMemcpy(out.data(), blob_ + t->off, t->bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
         err = "dflash2 drafter: copy_f32_tensor_to_host failed for " + name;
+        return false;
+    }
+    return true;
+}
+
+bool Dflash2Drafter::copy_tensor_bytes_to_host(const std::string& name, std::vector<uint8_t>& out,
+                                               std::string& err) const {
+    if (!loaded()) { err = "dflash2 drafter: pack not loaded"; return false; }
+    const auto* t = idx_.find(name);
+    if (!t) { err = "dflash2 drafter: tensor not found: " + name; return false; }
+    const OnDevice on_device(device_);
+    out.resize((size_t) t->bytes);
+    if (cudaMemcpy(out.data(), blob_ + t->off, t->bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "dflash2 drafter: copy_tensor_bytes_to_host failed for " + name;
         return false;
     }
     return true;
