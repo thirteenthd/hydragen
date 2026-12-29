@@ -15165,6 +15165,450 @@ static void test_m17a_warmup_and_rerank() {
     if (g_failures == f0) OK("M17a: env truth tables, expert-usage.bin IO, sliced warmup parity/rewind, and two-timescale rerank verified");
 }
 
+static void test_m17b_pcie_and_tuneup() {
+    std::printf("[m17b pcie_and_tuneup]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    // Part (a): hg_resolve_pcie_frac & hg_pcie_auto_max_frac precedence & Gate 2 safety truth table.
+    {
+        ScopedEnv e_pf("HG_PCIE_FRAC", nullptr);
+        ScopedEnv e_lv("HG_LEVERS", nullptr);
+        ScopedEnv e_am("HG_PCIE_AUTO_MAX", nullptr);
+
+        // 1. Unset env + empty CLI -> kOff
+        {
+            const PcieFracSpec sp = hg_resolve_pcie_frac("", false);
+            CHECK(sp.mode == PcieFracMode::kOff && sp.fixed_frac == 0.0 && !sp.cli_numeric_held_off,
+                  "M17b(a.1) unset env + empty CLI must resolve to kOff");
+        }
+        // 2. Bare numeric CLI "0.5" with levers_on=false -> kOff, held off (Gate 2 invariant)
+        {
+            const PcieFracSpec sp = hg_resolve_pcie_frac("0.5", false);
+            CHECK(sp.mode == PcieFracMode::kOff && sp.cli_numeric_held_off &&
+                  std::fabs(sp.held_off_cli_val - 0.5) < 1e-9,
+                  "M17b(a.2) bare numeric CLI 0.5 with levers_on=false must hold off");
+        }
+        // 3. Numeric CLI "0.5" with levers_on=true -> kFixed 0.5
+        {
+            const PcieFracSpec sp = hg_resolve_pcie_frac("0.5", true);
+            CHECK(sp.mode == PcieFracMode::kFixed && std::fabs(sp.fixed_frac - 0.5) < 1e-9 &&
+                  !sp.cli_numeric_held_off,
+                  "M17b(a.3) numeric CLI 0.5 with levers_on=true must resolve to kFixed 0.5");
+        }
+        // 4. CLI "auto" with levers_on=false -> kAuto
+        {
+            const PcieFracSpec sp = hg_resolve_pcie_frac("auto", false);
+            CHECK(sp.mode == PcieFracMode::kAuto && !sp.cli_numeric_held_off,
+                  "M17b(a.4) CLI auto with levers_on=false must resolve to kAuto");
+        }
+        // 5. HG_PCIE_FRAC=auto (even with CLI "0.5" or "") -> kAuto
+        {
+            ScopedEnv e_auto("HG_PCIE_FRAC", "auto");
+            CHECK(hg_resolve_pcie_frac("0.5", false).mode == PcieFracMode::kAuto,
+                  "M17b(a.5) HG_PCIE_FRAC=auto must override CLI 0.5");
+            CHECK(hg_resolve_pcie_frac("", false).mode == PcieFracMode::kAuto,
+                  "M17b(a.5) HG_PCIE_FRAC=auto with empty CLI must resolve to kAuto");
+        }
+        // 6. HG_PCIE_FRAC=0 overrides CLI "auto" -> kOff
+        {
+            ScopedEnv e_zero("HG_PCIE_FRAC", "0");
+            CHECK(hg_resolve_pcie_frac("auto", true).mode == PcieFracMode::kOff,
+                  "M17b(a.6) HG_PCIE_FRAC=0 must override CLI auto");
+        }
+        // 7. HG_PCIE_FRAC=0.45 -> kFixed 0.45
+        {
+            ScopedEnv e_fix("HG_PCIE_FRAC", "0.45");
+            const PcieFracSpec sp = hg_resolve_pcie_frac("", false);
+            CHECK(sp.mode == PcieFracMode::kFixed && std::fabs(sp.fixed_frac - 0.45) < 1e-9,
+                  "M17b(a.7) HG_PCIE_FRAC=0.45 must resolve to kFixed 0.45");
+        }
+        // 8. HG_PCIE_FRAC=1.8 clamps to 1.0; HG_PCIE_FRAC=off -> kOff
+        {
+            ScopedEnv e_hi("HG_PCIE_FRAC", "1.8");
+            const PcieFracSpec sp = hg_resolve_pcie_frac("", false);
+            CHECK(sp.mode == PcieFracMode::kFixed && std::fabs(sp.fixed_frac - 1.0) < 1e-9,
+                  "M17b(a.8) HG_PCIE_FRAC=1.8 must clamp fixed_frac to 1.0");
+        }
+        {
+            ScopedEnv e_off("HG_PCIE_FRAC", "off");
+            CHECK(hg_resolve_pcie_frac("auto", true).mode == PcieFracMode::kOff,
+                  "M17b(a.8) HG_PCIE_FRAC=off must resolve to kOff");
+        }
+        // 9. hg_pcie_auto_max_frac() default and clamps
+        CHECK(std::fabs(hg_pcie_auto_max_frac() - 0.55) < 1e-9,
+              "M17b(a.9) unset HG_PCIE_AUTO_MAX must default to 0.55");
+        {
+            ScopedEnv e_lo("HG_PCIE_AUTO_MAX", "0.01");
+            CHECK(std::fabs(hg_pcie_auto_max_frac() - 0.05) < 1e-9,
+                  "M17b(a.9) HG_PCIE_AUTO_MAX=0.01 must clamp to 0.05");
+        }
+        {
+            ScopedEnv e_hi("HG_PCIE_AUTO_MAX", "0.99");
+            CHECK(std::fabs(hg_pcie_auto_max_frac() - 0.85) < 1e-9,
+                  "M17b(a.9) HG_PCIE_AUTO_MAX=0.99 must clamp to 0.85");
+        }
+        {
+            ScopedEnv e_mid("HG_PCIE_AUTO_MAX", "0.40");
+            CHECK(std::fabs(hg_pcie_auto_max_frac() - 0.40) < 1e-9,
+                  "M17b(a.9) HG_PCIE_AUTO_MAX=0.40 must return 0.40");
+        }
+    }
+
+    // Part (b): CompositionHook::compute_auto_pcie_num closed-loop & contention-gate state machine.
+    {
+        // 1. Hard contention gates all return 0.
+        {
+            double cur = 0.25, ewma = 0.45;
+            CHECK(CompositionHook::compute_auto_pcie_num(4, 1, false, false, 0.50, cur, ewma, 5.0, 10.0, false) == 0,
+                  "M17b(b.1) active_c=4 must gate to 0");
+            CHECK(CompositionHook::compute_auto_pcie_num(1, 4, false, false, 0.50, cur, ewma, 5.0, 10.0, false) == 0,
+                  "M17b(b.1) window_rows=4 must gate to 0");
+            CHECK(CompositionHook::compute_auto_pcie_num(1, 1, true, false, 0.50, cur, ewma, 5.0, 10.0, false) == 0,
+                  "M17b(b.1) ext_busy=true must gate to 0");
+            CHECK(CompositionHook::compute_auto_pcie_num(1, 1, false, true, 0.50, cur, ewma, 5.0, 10.0, false) == 0,
+                  "M17b(b.1) res_async_pending=true must gate to 0");
+            CHECK(CompositionHook::compute_auto_pcie_num(1, 1, false, false, 0.0, cur, ewma, 5.0, 10.0, false) == 0,
+                  "M17b(b.1) frac_max=0.0 must gate to 0");
+        }
+        // 2. C=1 ramp-up under high CPU-pool share (0.75 > 0.55).
+        {
+            double cur = 0.20, ewma = 0.45;
+            int32_t last_n = 0;
+            for (int i = 0; i < 20; ++i) {
+                last_n = CompositionHook::compute_auto_pcie_num(
+                    1, 1, false, false, 0.40, cur, ewma, 7.5, 10.0, true);
+                CHECK(cur <= 0.40 + 1e-9, "M17b(b.2) cur_frac must never exceed frac_max");
+            }
+            CHECK(std::fabs(cur - 0.40) < 1e-9,
+                  "M17b(b.2) cur_frac must ramp up to 0.40 (got %f)", cur);
+            const int32_t want_n = (int32_t) std::llround(0.40 * 256.0);
+            CHECK(last_n == want_n,
+                  "M17b(b.2) pcie_num mismatch: got %d want %d", (int) last_n, (int) want_n);
+        }
+        // 3. C=1 taper-down under low CPU-pool share (0.15 < 0.35).
+        {
+            double cur = 0.40, ewma = 0.45;
+            int32_t last_n = -1;
+            for (int i = 0; i < 30; ++i) {
+                last_n = CompositionHook::compute_auto_pcie_num(
+                    1, 1, false, false, 0.40, cur, ewma, 1.5, 10.0, true);
+                CHECK(cur >= -1e-9, "M17b(b.3) cur_frac must never go negative");
+            }
+            CHECK(std::fabs(cur) < 1e-9 && last_n == 0,
+                  "M17b(b.3) cur_frac must taper to 0.0 and pcie_num to 0 (cur=%f n=%d)", cur, (int) last_n);
+        }
+        // 4. Deadband (0.45 in [0.35, 0.55]).
+        {
+            double cur = 0.24, ewma = 0.45;
+            for (int i = 0; i < 10; ++i) {
+                (void) CompositionHook::compute_auto_pcie_num(
+                    1, 1, false, false, 0.50, cur, ewma, 4.5, 10.0, true);
+            }
+            CHECK(std::fabs(cur - 0.24) < 1e-9,
+                  "M17b(b.4) deadband must leave cur_frac unchanged (got %f)", cur);
+        }
+        // 5. C=2..3 concurrency taper (0.65 multiplier).
+        {
+            double cur1 = 0.30, ewma1 = 0.45;
+            double cur2 = 0.30, ewma2 = 0.45;
+            const int32_t n1 = CompositionHook::compute_auto_pcie_num(
+                1, 1, false, false, 0.50, cur1, ewma1, 4.5, 10.0, false);
+            const int32_t n2 = CompositionHook::compute_auto_pcie_num(
+                2, 2, false, false, 0.50, cur2, ewma2, 4.5, 10.0, false);
+            const int32_t want_n2 = (int32_t) std::llround(0.30 * 0.65 * 256.0);
+            CHECK(n2 > 0 && n2 < n1 && n2 == want_n2,
+                  "M17b(b.5) C=2 taper mismatch: n1=%d n2=%d want=%d", (int) n1, (int) n2, (int) want_n2);
+        }
+    }
+
+    // Part (c): Synthetic GPU CompositionHook test with pcie_auto = true.
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "hg_v040_m17b_unit_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+    std::string err;
+    {
+        const std::filesystem::path p4 = tmp / "m17b_qwen36_4l.gguf";
+        m10b_synth::CpuModel ref_base;
+        CHECK(m12_synth::build_mapped_model(p4, true, 4, {0, 1, 2, 3}, ref_base),
+              "M17b(c) build_mapped_model 4L failed");
+
+        auto calc_slot_bytes = [](int64_t nl) -> int64_t {
+            int64_t max_blob = 0;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (int64_t l = 0; l < nl; ++l) {
+                max_blob = std::max<int64_t>(max_blob, (int64_t) lay.blob_bytes(l));
+            }
+            return strata::core::ExpertCache::slot_stride(max_blob);
+        };
+
+        // (c.1) Inert high-residency (whole_step_graph_ == true) check.
+        {
+            ScopedEnv e_ws("HG_WS_SM_WAIT", "1");
+            ModelCore mc;
+            VramPool pool;
+            PagedKvPool kv;
+            StreamStatePool states;
+            CompositionHook hook;
+            LinearLayerSchedule sched(4);
+
+            ModelCore::Config mcfg;
+            mcfg.native_shards = {p4.string()};
+            mcfg.threads = 4;
+            mcfg.include_ple_key = false;
+            mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+            CHECK(mc.open(mcfg, err), "M17b(c.1) mc.open failed: %s", err.c_str());
+
+            const auto& g = mc.geometry();
+            const int64_t total_pairs = g.n_layers * g.n_expert;
+            const int64_t slot_bytes = calc_slot_bytes(g.n_layers);
+            const int64_t full_budget = (total_pairs + 4) * slot_bytes;
+            CHECK(mc.open_expert_tier(full_budget, 0, err),
+                  "M17b(c.1) open_expert_tier full failed: %s", err.c_str());
+            CHECK(mc.fill_expert_tier(err), "M17b(c.1) fill_expert_tier failed: %s", err.c_str());
+
+            CHECK(pool.open(128ll << 20, 0, err), "M17b(c.1) pool.open failed: %s", err.c_str());
+            KvPageGeometry geo = KvPageGeometry::for_model(g, 64, err, &sched);
+            CHECK(err.empty(), "M17b(c.1) KvPageGeometry failed: %s", err.c_str());
+            CHECK(kv.open(geo, pool, 32, err), "M17b(c.1) kv.open failed: %s", err.c_str());
+            CHECK(states.open(g, pool, err, false, &sched), "M17b(c.1) states.open failed: %s", err.c_str());
+
+            CompositionHook::Config hcfg;
+            hcfg.max_cells = 256;
+            hcfg.gdn_bf16 = false;
+            hcfg.use_hits = true;
+            hcfg.pcie_auto = true;
+            hcfg.allow_whole_step_graph = true;
+            hcfg.pool_threads = 4;
+            hcfg.native_gguf = p4.string();
+            hcfg.schedule = &sched;
+            CHECK(hook.open(mc, kv, states, hcfg, err), "M17b(c.1) hook.open failed: %s", err.c_str());
+            CHECK(hook.whole_step_graph_enabled(),
+                  "M17b(c.1) expected whole_step_graph_enabled at 100pct residency with HG_WS_SM_WAIT=1");
+            CHECK(hook.stats().pcie_auto_frac_max == 0.0 && hook.stats().pcie_auto_last_num == 0,
+                  "M17b(c.1) PCIe auto-share must stay inert when whole_step_graph is enabled");
+            CHECK(hook.stats().gpu_errors == 0, "M17b(c.1) gpu_errors must be 0");
+
+            hook.close();
+            const int64_t kl = kv.close();
+            states.close();
+            const int64_t pl = pool.leak_count();
+            pool.close();
+            mc.close();
+            CHECK(kl == 0 && pl == 0, "M17b(c.1) leaks detected kv=%lld pool=%lld",
+                  (long long) kl, (long long) pl);
+        }
+
+        // (c.2) Partial-residency pinned arena check + greedy parity vs pcie_frac = 0.0 + 0 extra recaptures.
+        {
+            ModelCore mc;
+            VramPool pool;
+            PagedKvPool kv;
+            StreamStatePool states;
+            LinearLayerSchedule sched(4);
+
+            ModelCore::Config mcfg;
+            mcfg.native_shards = {p4.string()};
+            mcfg.threads = 4;
+            mcfg.include_ple_key = false;
+            mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+            CHECK(mc.open(mcfg, err), "M17b(c.2) mc.open failed: %s", err.c_str());
+
+            const auto& g = mc.geometry();
+            const int64_t total_pairs = g.n_layers * g.n_expert;
+            const int64_t slot_bytes = calc_slot_bytes(g.n_layers);
+            const int64_t partial_budget = std::max<int64_t>(8, total_pairs / 2) * slot_bytes;
+            CHECK(mc.open_expert_tier(partial_budget, 0, err),
+                  "M17b(c.2) open_expert_tier partial failed: %s", err.c_str());
+            CHECK(mc.fill_expert_tier(err), "M17b(c.2) fill_expert_tier failed: %s", err.c_str());
+
+            CHECK(pool.open(128ll << 20, 0, err), "M17b(c.2) pool.open failed: %s", err.c_str());
+            KvPageGeometry geo = KvPageGeometry::for_model(g, 64, err, &sched);
+            CHECK(err.empty(), "M17b(c.2) KvPageGeometry failed: %s", err.c_str());
+            CHECK(kv.open(geo, pool, 32, err), "M17b(c.2) kv.open failed: %s", err.c_str());
+            CHECK(states.open(g, pool, err, false, &sched), "M17b(c.2) states.open failed: %s", err.c_str());
+
+            const std::vector<int32_t> dtoks = {9, 31, 77, 142};
+            const int64_t NV = g.n_vocab;
+            const bool pcie_armed = mc.expert_source().pcie_layer(0);
+
+            auto run_one_token = [&](CompositionHook& hk, WideBatchExecutor& ex,
+                                     std::vector<PageId>& pages, int64_t pos, int32_t tok,
+                                     std::vector<float>& lg_out, int32_t& argmax_out) -> bool {
+                if (pos % geo.page_tokens == 0) {
+                    const int64_t lp = pos / geo.page_tokens;
+                    while ((int64_t) pages.size() < (lp + 1) * geo.n_qsa_layers) {
+                        pages.push_back(kv.alloc_page((int) (pages.size() % geo.n_qsa_layers)));
+                    }
+                    if (!hk.update_pages(1, pages, err, ex.stream())) return false;
+                }
+                CompositionHook::WindowRow wr{};
+                wr.stream_id = 1; wr.token = tok; wr.pos = pos; wr.first = (pos == 0); wr.need_logits = true;
+                StepRow sr{}; sr.stream_id = 1; sr.tokens = 1; sr.prefix_cells = pos; sr.decode = true;
+                StepBatch batch; batch.rows = {sr};
+                WideBatchExecutor::Stats st;
+                if (!hk.begin_window({wr}, ex.stream(), err) ||
+                    !ex.run(batch, StreamDeviceTable{}, st, err) ||
+                    !hk.finish_window({wr}, ex.stream(), err) ||
+                    cudaStreamSynchronize(ex.stream()) != cudaSuccess) return false;
+                lg_out.resize((size_t) NV);
+                cudaMemcpy(lg_out.data(), hk.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+                int32_t best = 0;
+                float best_v = lg_out[0];
+                for (int64_t v = 1; v < NV; ++v) {
+                    if (lg_out[(size_t) v] > best_v) { best_v = lg_out[(size_t) v]; best = (int32_t) v; }
+                }
+                argmax_out = best;
+                return true;
+            };
+
+            std::vector<int32_t> base_ids;
+            std::vector<std::vector<float>> base_logits;
+            {
+                CompositionHook hook;
+                WideBatchExecutor ex;
+                CompositionHook::Config hcfg;
+                hcfg.max_cells = 256;
+                hcfg.gdn_bf16 = false;
+                hcfg.use_hits = true;
+                hcfg.pcie_auto = false;
+                hcfg.pcie_frac = 0.0;
+                hcfg.allow_whole_step_graph = false;
+                hcfg.pool_threads = 4;
+                hcfg.native_gguf = p4.string();
+                hcfg.schedule = &sched;
+                CHECK(hook.open(mc, kv, states, hcfg, err), "M17b(c.2) baseline hook.open failed: %s", err.c_str());
+                std::vector<LayerHook*> hs((size_t) sched.n_visits(), &hook);
+                CHECK(ex.open((int) sched.n_visits(), hs, err), "M17b(c.2) baseline ex.open failed: %s", err.c_str());
+                hook.set_exec_stream(ex.stream());
+                std::vector<PageId> pages;
+                CHECK(hook.bind_stream(1, pages, err), "M17b(c.2) baseline bind_stream failed: %s", err.c_str());
+                for (size_t i = 0; i < dtoks.size(); ++i) {
+                    std::vector<float> lg;
+                    int32_t id = -1;
+                    CHECK(run_one_token(hook, ex, pages, (int64_t) i, dtoks[i], lg, id),
+                          "M17b(c.2) baseline token %zu failed: %s", i, err.c_str());
+                    base_ids.push_back(id);
+                    base_logits.push_back(std::move(lg));
+                }
+                CHECK(hook.stats().gpu_errors == 0, "M17b(c.2) baseline gpu_errors must be 0");
+                hook.unbind_stream(1);
+                for (PageId pid : pages) kv.free_page(pid);
+                ex.close();
+                hook.close();
+            }
+
+            {
+                CompositionHook hook;
+                WideBatchExecutor ex;
+                CompositionHook::Config hcfg;
+                hcfg.max_cells = 256;
+                hcfg.gdn_bf16 = false;
+                hcfg.use_hits = true;
+                hcfg.pcie_auto = true;
+                hcfg.pcie_frac = 0.0;
+                hcfg.allow_whole_step_graph = false;
+                hcfg.pool_threads = 4;
+                hcfg.native_gguf = p4.string();
+                hcfg.schedule = &sched;
+                CHECK(hook.open(mc, kv, states, hcfg, err), "M17b(c.2) auto hook.open failed: %s", err.c_str());
+                if (pcie_armed) {
+                    CHECK(hook.stats().pcie_cal_bw_pcie_gbs > 0.0 &&
+                          hook.stats().pcie_cal_bw_cpu_gbs >= 8.0 &&
+                          hook.stats().pcie_auto_frac_max >= 0.05,
+                          "M17b(c.2) unexpected auto calibration bw_pcie=%f bw_cpu=%f frac_max=%f",
+                          hook.stats().pcie_cal_bw_pcie_gbs, hook.stats().pcie_cal_bw_cpu_gbs,
+                          hook.stats().pcie_auto_frac_max);
+                }
+                std::vector<LayerHook*> hs((size_t) sched.n_visits(), &hook);
+                CHECK(ex.open((int) sched.n_visits(), hs, err), "M17b(c.2) auto ex.open failed: %s", err.c_str());
+                hook.set_exec_stream(ex.stream());
+                std::vector<PageId> pages;
+                CHECK(hook.bind_stream(1, pages, err), "M17b(c.2) auto bind_stream failed: %s", err.c_str());
+
+                int64_t caps_after_active = 0;
+                for (size_t i = 0; i < dtoks.size(); ++i) {
+                    if (i < 2) {
+                        hook.set_active_concurrency(1);
+                        hook.set_external_pcie_busy(false);
+                    } else if (i == 2) {
+                        hook.set_active_concurrency(4);
+                        hook.set_external_pcie_busy(false);
+                    } else {
+                        hook.set_active_concurrency(1);
+                        hook.set_external_pcie_busy(true);
+                    }
+                    std::vector<float> lg;
+                    int32_t id = -1;
+                    CHECK(run_one_token(hook, ex, pages, (int64_t) i, dtoks[i], lg, id),
+                          "M17b(c.2) auto token %zu failed: %s", i, err.c_str());
+                    CHECK(id == base_ids[i],
+                          "M17b(c.2) greedy argmax mismatch at token %zu: auto=%d base=%d",
+                          i, (int) id, (int) base_ids[i]);
+                    if (pcie_armed) {
+                        if (i == 1) {
+                            CHECK(hook.stats().pcie_auto_active_windows >= 2,
+                                  "M17b(c.2) expected pcie_auto_active_windows >= 2, got %lld",
+                                  (long long) hook.stats().pcie_auto_active_windows);
+                            caps_after_active = hook.stats().graph_captures;
+                        } else if (i == 2) {
+                            CHECK(hook.stats().pcie_auto_last_num == 0 &&
+                                  hook.stats().pcie_auto_gated_windows >= 1,
+                                  "M17b(c.2) C=4 must gate auto PCIe share to 0");
+                        } else if (i == 3) {
+                            CHECK(hook.stats().pcie_auto_last_num == 0 &&
+                                  hook.stats().pcie_auto_gated_windows >= 2,
+                                  "M17b(c.2) ext_busy must gate auto PCIe share to 0");
+                        }
+                    }
+                }
+                if (pcie_armed) {
+                    int64_t hit = 0, look = 0, pcie = 0;
+                    CHECK(hook.stream_expert_stats(1, hit, look, &pcie) &&
+                          look > 0 && (hit + pcie) <= look,
+                          "M17b(c.2) stream_expert_stats invariant failed hit=%lld pcie=%lld look=%lld",
+                          (long long) hit, (long long) pcie, (long long) look);
+                    CHECK(hook.stats().graph_captures == caps_after_active,
+                          "M17b(c.2) unexpected graph recaptures toggling active->gated: %lld vs %lld",
+                          (long long) hook.stats().graph_captures, (long long) caps_after_active);
+                }
+                CHECK(hook.stats().gpu_errors == 0, "M17b(c.2) auto gpu_errors must be 0");
+                hook.unbind_stream(1);
+                for (PageId pid : pages) kv.free_page(pid);
+                ex.close();
+                hook.close();
+            }
+
+            const int64_t kl = kv.close();
+            states.close();
+            const int64_t pl = pool.leak_count();
+            pool.close();
+            mc.close();
+            CHECK(kl == 0 && pl == 0, "M17b(c.2) leaks detected kv=%lld pool=%lld",
+                  (long long) kl, (long long) pl);
+        }
+    }
+
+    std::filesystem::remove_all(tmp, ec);
+    if (g_failures == f0) OK("M17b: PCIe auto-share precedence, closed-loop gating, and synthetic GPU parity verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -15242,6 +15686,7 @@ int unit_tests() {
     test_m15_high_vram_and_fused_lora();       // v0.4.0 M15: auto-tiering law, dev_hit_plan T=16, D3 conditional graph, fused multi-target/vec4 LoRA
     test_m16_chain_corpus_specpilot();         // v0.4.0 M16: tail chaining, 0 B corpus ring, dynamic 4-ring mapper, SpecPilot cliff fix
     test_m17a_warmup_and_rerank();             // v0.4.0 M17-1: env truth tables, expert-usage.bin IO, sliced warmup, two-timescale rerank
+    test_m17b_pcie_and_tuneup();               // v0.4.0 M17-2: auto PCIe share precedence, closed-loop gating, synthetic GPU parity
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
