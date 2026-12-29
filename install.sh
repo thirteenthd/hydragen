@@ -46,6 +46,7 @@ BUILD_FROM_SOURCE=0
 RELEASE_TAG="${HYDRAGEN_RELEASE_TAG:-}"
 PREBUILT_URL="${HYDRAGEN_RELEASE_BASE_URL:-${HYDRAGEN_PREBUILT_URL:-}}"
 DRY_RUN=0
+TUNEUP_FLAG=""
 MMPROJ_ARG=""
 VISION_ARG=""
 
@@ -97,6 +98,8 @@ Options:
   --prebuilt-url URL          Base URL containing prebuilt asset and SHA256SUMS.txt (supports file://;
                               also honors HYDRAGEN_RELEASE_BASE_URL / HYDRAGEN_PREBUILT_URL)
   --dry-run                   Print planned CMake commands and config JSON without mutating disk
+  --tuneup                    Automatically run ./tuneup.sh --yes when host warnings are detected
+  --no-tuneup                 Skip interactive ./tuneup.sh offer (print 1-line tip instead)
   -h, --help                  Show this help
 EOF
 }
@@ -128,6 +131,8 @@ while [ $# -gt 0 ]; do
     --release-tag) RELEASE_TAG="${2:?--release-tag requires a tag}"; shift 2 ;;
     --prebuilt-url) PREBUILT_URL="${2:?--prebuilt-url requires a URL}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --tuneup) TUNEUP_FLAG="yes"; shift ;;
+    --no-tuneup) TUNEUP_FLAG="no"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install.sh: unknown argument: $1 (try --help)" >&2; exit 2 ;;
   esac
@@ -1063,9 +1068,38 @@ echo "  Binary: $BIN"
 echo "  Config: $CONFIG_PATH"
 echo "  Start:  .venv/bin/python engine/serve/server.py --engine hydragen --config \"$CONFIG_PATH\" --port $PORT --api-monitor"
 
-# ------------------------------------------------------------------ advisory host-environment doctor (v0.3.5 Lane 5 B5)
+# ------------------------------------------------------------------ advisory host-environment doctor & tuneup offer
 if [ -x "$REPO_DIR/.venv/bin/python" ] && [ -f "$REPO_DIR/engine/tools/configure.py" ]; then
   echo ""
   echo "install.sh: Running advisory host environment check ..."
-  "$REPO_DIR/.venv/bin/python" "$REPO_DIR/engine/tools/configure.py" --check-env --config "$CONFIG_PATH" >/dev/null || true
+  DOC_JSON="$("$REPO_DIR/.venv/bin/python" "$REPO_DIR/engine/tools/configure.py" --check-env --config "$CONFIG_PATH" || true)"
+  WARN_COUNT=0
+  if [ -n "$DOC_JSON" ]; then
+    WARN_COUNT="$("$REPO_DIR/.venv/bin/python" -c 'import json,sys; print(int((json.loads(sys.argv[1]) or {}).get("warning_count", 0)))' "$DOC_JSON" 2>/dev/null || echo 0)"
+  fi
+  if [ "${WARN_COUNT:-0}" -gt 0 ] 2>/dev/null; then
+    if [ "$TUNEUP_FLAG" = "no" ]; then
+      echo "Tip: run ./tuneup.sh to apply recommended host tuning."
+    elif [ "$TUNEUP_FLAG" = "yes" ]; then
+      if [ -x "$REPO_DIR/tuneup.sh" ]; then
+        "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" --yes
+      fi
+    elif ([ -t 0 ] && [ -t 1 ]) || [ "${HYDRAGEN_ASSUME_TTY:-0}" = "1" ]; then
+      printf "Untuned host settings detected. Run ./tuneup.sh now for optimal MoE performance? [Y/n] "
+      REPLY=""
+      read -r REPLY || true
+      case "$REPLY" in
+        ""|[Yy]|[Yy][Ee][Ss])
+          if [ -x "$REPO_DIR/tuneup.sh" ]; then
+            "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" --yes
+          fi
+          ;;
+        *)
+          echo "Tip: run ./tuneup.sh to apply recommended host tuning."
+          ;;
+      esac
+    else
+      echo "Tip: run ./tuneup.sh to apply recommended host tuning."
+    fi
+  fi
 fi
