@@ -4179,13 +4179,14 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         }
         if (hg_query_take(cudaEventRecord(ev_win_a_, s)) == cudaSuccess) { win_pair_ = true; tele_prev_T_ = (int) rows_.size(); }
         tele_t0_ = tele_t0;
+        tele_pool0_ = st_.ms_pool;
     }
     if (pcie_auto_active_) {
         pcie_win_t0_ = tele_clock_ms();
         pcie_win_pool0_ = st_.ms_pool;
         const bool res_pend = (res_svc_p_ != nullptr && res_svc_p_->async_pending());
         const int32_t pnum = compute_auto_pcie_num(
-            active_c_, n, ext_pcie_busy_, res_pend, pcie_frac_max_,
+            active_c_, (int) rows_.size(), ext_pcie_busy_, res_pend, pcie_frac_max_,
             pcie_cur_frac_, pcie_pool_share_ewma_, 0.0, 0.0, false);
         disp_.pcie_num = pnum;
         st_.pcie_auto_last_num = pnum;
@@ -4196,8 +4197,6 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             ++st_.pcie_auto_gated_windows;
             pcie_win_was_active_ = false;
         }
-    }
-        tele_pool0_ = st_.ms_pool;
     }
     return true;
 }
