@@ -1,10 +1,10 @@
-# HydraGen v0.4.0 M19-2: 3-Level Structural Profiles and Two-Track OS Tuneup (Pre-Registered Report)
+# HydraGen v0.4.0 M19-2: 3-Level Structural Profiles and Two-Track OS Tuneup (Certified Report)
 
-Status: **Pre-Registered - Phase 1 Complete (Stage 2.1 and Stage 2.2 PENDING - Phase 2)**.
+Status: **Phase 2 Certified** at code commit `5a64fc7fd2b3e7f016247eb900068d58f813b1e8` (Stage 2.1 and Stage 2.2 pre-registered as PENDING in Phase 1; completed in Phase 2).
 
 ## Scope and Exact 9-File Fence
 
-Base commit: `ff891aff` (`0` C++/CUDA engine source edits; `HYDRAGEN_VERSION == "0.3.6"` untouched in `engine/src/hydragen/hydragen_serve.cpp`).
+Base commit: `ff891afff9e5c94ce7fc70a7ba4af418bcfd7e2b` (`Ledger 596`; `0` C++/CUDA engine source edits; `HYDRAGEN_VERSION == "0.3.6"` untouched in `engine/src/hydragen/hydragen_serve.cpp`; `0` git tags).
 
 Total diff vs `ff891aff`: **9 files** (`7` modified + `2` added).
 
@@ -66,29 +66,36 @@ Both `tuneup.sh` (POSIX/Linux, pure LF, mode `100755`) and `tuneup.ps1` (Windows
    - Interactive choice `[A/M/S]`: apply automatically (`sudo` / Administrator UAC), print manual commands (`--print-os-commands` / `-PrintOsCommands`), or skip (`--os-tuneup skip` / `-OsTuneup skip`).
    - Never mutates `hydragen.json` under `--print-os-commands` / `--os-only --os-tuneup skip`.
 3. **Post-OS capability refresh:**
-   - After Track 2 applies OS changes, Track 1 re-runs `configure.py --config ... --profile ...` in user-space (never inside `sudo`) so newly unlocked `lock_mem_ok` capabilities take effect immediately in `hydragen.json`.
+   - After Track 2 applies OS changes, Track 1 re-runs `configure.py --config ... --profile ...` in user-space (never inside `sudo` or `-ElevatedChild`) so newly unlocked `lock_mem_ok` capabilities take effect immediately in `hydragen.json`.
 4. **`install.{sh,ps1}` and `update.{sh,ps1}` forwarding:**
    - All four scripts validate `--profile` / `-Profile` and `--os-tuneup` / `-OsTuneup` (exiting `2` on invalid values).
    - Interactive `[Y/n]` acceptance forwards into two-track `tuneup.{sh,ps1}` without forcing `--yes` / `-Yes`, preserving both Track 1 `[1/2/3/S]` and Track 2 `[A/M/S]` prompts.
    - `update.sh` retains pure LF and final line `main "$@"; exit $?`.
 
-## Pre-Registered Verification Plan
+## Stage 2.1 - Dual-Platform Offline Suites and Syntax Certification (`5a64fc7f`)
 
-Target model family: `Qwen3.8-Flash-Next`.
+| Check | Scope | Result |
+|---|---|---|
+| Offline Python contract suites | `16/16` suites (`199` tests total, incl. `test_v040_m19b_profiles_and_tuneup.py` `15/15`, `test_v040_m17b_pcie_and_tuneup.py` `8/8`, `test_v034_configure_env_doctor.py` `53/53`, `test_v034_installer_env_contract.py` `5/5`, `test_hydragen_install_update_v022.py` `10/10`, `test_v040_m19a_runtime_autotuners.py` `6/6`) | **PASS (`0` failures)** |
+| Shell syntax & LF / mode | `bash -n` on `tuneup.sh` (`100755`), `install.sh`, `update.sh` (`0` CR bytes, `update.sh` final line `main "$@"; exit $?`) | **PASS** |
+| PowerShell 5.1 AST | `Parser::ParseFile` on `tuneup.ps1`, `install.ps1`, `update.ps1` (`0` errors) | **PASS** |
+| Fence & hygiene | Exact 9-file fence vs `ff891aff`, `0` C++/CUDA files modified, pure ASCII new files, `0` CJK / banned tokens, `HYDRAGEN_VERSION == "0.3.6"` | **PASS** |
 
-### Stage 2.1 - Offline Contract Suites and Syntax Checks
+## Stage 2.2 - Live Read-Only OS Preview and 3-Profile `Qwen3.8-Flash-Next` Boot Smoke
 
-Status: **PENDING - Phase 2**
+### Leg A - Live Read-Only Track 2 Preview (`0` Elevation, `0` Config Mutations)
 
-Planned checks:
-- Run all 16 offline Python contract suites with `PYTHONPATH=engine` (including `test_v040_m19b_profiles_and_tuneup.py`, `test_v040_m17b_pcie_and_tuneup.py`, `test_v034_configure_env_doctor.py`, `test_v034_installer_env_contract.py`, `test_hydragen_install_update_v022.py`, and `test_v040_m19a_runtime_autotuners.py`).
-- Verify `bash -n` and pure LF on `tuneup.sh`, `install.sh`, and `update.sh`, plus PowerShell 5.1 AST parse (`0` errors) on `tuneup.ps1`, `install.ps1`, and `update.ps1`.
-- Verify exact 9-file fence vs `ff891aff`, `0` C++/CUDA edits, pure ASCII on both new files, and `HYDRAGEN_VERSION == "0.3.6"`.
+- **Windows:** `tuneup.ps1 -PrintOsCommands -Config <tmp>` exited `0` with `0` UAC elevation and byte-identical `<tmp>`, printing `# Run in an elevated PowerShell terminal:` + `powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c` for the 1 detected warning (`windows_power_plan`); `-Check` exited `2` matching `warning_count=1`.
+- **Linux:** `tuneup.sh --print-os-commands --config <tmp>` exited `0` with `0` `sudo` execution and byte-identical `<tmp>`, printing `# Run with sudo:` + exact commands for all 4 detected warnings (`linux_swap_pressure`, `linux_cpu_power_governor`, `linux_systemd_user_memlock`, `linux_nvme_apst_latency`); `--check` exited `2` matching `warning_count=4`.
 
-### Stage 2.2 - Live Read-Only Smoke and Temporary-Config 3-Profile Boot
+### Leg B - Live 3-Profile Temporary-Config Boot Smoke on `12 GB` `Qwen3.8-Flash-Next-IQ3_XXS`
 
-Status: **PENDING - Phase 2**
+Generated three temporary configs from a copy of production `hydragen.json` via unprivileged `./tuneup.sh --engine-only --no-service-restart --profile <level> --config <tmp>` and booted certified `hydragen_serve` (`ff891aff`, MD5 `62d2839475ad2bdd5156e84d47afe7ae`) for a 32-token greedy smoke (`temp=0`, `seed=42`). Because the Linux host reported `systemd_user_memlock = 8 MiB < 8 GiB` (`lock_mem_ok=False`), capability gating automatically applied `HG_HOST_EXPERT_MODE="mmap"` across all 3 profiles, while `24` logical CPU threads armed `HG_POOL_AUTO_TASKS="auto"` on `balanced` and `high-speed`:
 
-Planned checks on `Qwen3.8-Flash-Next`:
-- Read-only `tuneup.{sh,ps1} --print-os-commands` and `--check` (zero host mutation, zero elevation).
-- Temporary-config boot smoke across all three profiles (`high-precision`, `balanced`, `high-speed`) verifying engine startup, `/health` readiness, and clean shutdown without touching the operator's production `hydragen.json`.
+| Profile | KV Banner (`kv_format`, `bytes/tok`) | `--vram-reserve-mib` | `expert_slots` | Ignored CLI Flags | `hydragen serve autotune:` | Tokens / `rc` / Leaks |
+|---|---|---|---|---|---|---|
+| `high-precision` | `int8` (`13,440 B/tok`) | `1536` | `3,600` | `0` | `0` lines (default OFF) | `32` / `0` / `0` |
+| `balanced` | `k8v4` (`10,560 B/tok`) | `640` | `4,128` (`+528`) | `0` | `xover=1 min_t=4 flips=0 conf_auto=1 prefix_auto=1 prefix_tok=16384 smin_auto=1 defer_auto=1` | `32` / `0` / `0` |
+| `high-speed` | `q4` (`7,680 B/tok`, `--spec 6`) | `512` | `4,224` (`+624`) | `0` | `xover=1 min_t=4 flips=0 conf_auto=1 prefix_auto=1 prefix_tok=16384 smin_auto=1 defer_auto=1` | `32` / `0` / `0` |
+
+Production services on both hosts remained untouched and healthy (`loaded: true`, `engine: 0.3.6`) with unchanged production `hydragen.json`.
