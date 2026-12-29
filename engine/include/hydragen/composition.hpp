@@ -889,6 +889,8 @@ public:
     bool owns_ple() const { return owns_ple_; }
     /// The PLE table this hook actually reads: its own mapped shard, or the owner's when shared_ple was set.
     strata::kernels::PleTable* ple_table() { return owns_ple_ ? &ple_table_ : cfg_.shared_ple; }
+    const strata::kernels::PleTable* ple_table() const { return owns_ple_ ? &ple_table_ : cfg_.shared_ple; }
+    bool ple_open() const { const auto* pt = ple_table(); return pt != nullptr && pt->is_open(); }
     /// The window width this hook's buffers are sized for: strata::kernels::kWindowMaxT unless
     /// Config::window_max_t asked for less.  begin_window refuses a wider window than this.
     int window_cap() const { return MT_; }

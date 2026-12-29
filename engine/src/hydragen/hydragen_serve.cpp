@@ -6240,6 +6240,19 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
         if (!E.hook.finish_window(rowsA, sA, E.err)) {
             std::fprintf(stderr, "ERR pp finish_window A: %s\n", E.err.c_str()); return false; }
         if (cudaStreamSynchronize(sA) != cudaSuccess) { std::fprintf(stderr, "ERR pp sync A\n"); return false; }
+        if (E.hook.residency_async_pending()) {
+            std::string derr;
+            if (!E.hook.drain_residency_async(derr)) {
+                std::fprintf(stderr, "ERR pp drain_residency_async: %s\n", derr.c_str()); return false;
+            }
+        }
+        {
+            const auto& hs_s = E.hook.stats();
+            if (hs_s.res_epochs != E.pp_last_epochs || hs_s.res_swaps != E.pp_last_swaps) {
+                E.hook_b.refresh_residency(); ++E.pp_res_refreshes;
+                E.pp_last_epochs = hs_s.res_epochs; E.pp_last_swaps = hs_s.res_swaps;
+            }
+        }
         if (!E.hook_b.begin_window(rowsB, sB, E.err)) {
             std::fprintf(stderr, "ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
         for (int l = 0; l < L; ++l) {
@@ -6263,8 +6276,12 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
             std::fprintf(stderr, "ERR pp begin_window A: %s\n", E.err.c_str()); return false; }
         // (b) A's begin_window polls the async publish at its front: if a pending batch went in, the
         // incoming slots are now in the table and lane B's view must reload before it plans a single layer.
-        if (res_published && !E.hook.residency_async_pending()) {
+        // Also catch cross-mode epoch/swap drift (e.g., C=1..3 -> C>=4).
+        const auto& hs_b = E.hook.stats();
+        if ((res_published && !E.hook.residency_async_pending()) ||
+            hs_b.res_epochs != E.pp_last_epochs || hs_b.res_swaps != E.pp_last_swaps) {
             E.hook_b.refresh_residency(); ++E.pp_res_refreshes;
+            E.pp_last_epochs = hs_b.res_epochs; E.pp_last_swaps = hs_b.res_swaps;
         }
         if (!E.hook_b.begin_window(rowsB, sB, E.err)) {
             std::fprintf(stderr, "ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
@@ -6300,11 +6317,13 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
         // (a) A's finish_window is where the single ResidencyService fires its epoch (or launches a swap
         // batch): whenever the epoch/swaps counters moved or an async batch is in flight, lane B reloads.
         const auto& hs = E.hook.stats();
-        if (hs.res_epochs != E.pp_last_epochs || hs.res_swaps != E.pp_last_swaps ||
-            E.hook.residency_async_pending()) {
+        const bool async_pend = E.hook.residency_async_pending();
+        if (hs.res_epochs != E.pp_last_epochs || hs.res_swaps != E.pp_last_swaps || async_pend) {
             E.hook_b.refresh_residency(); ++E.pp_res_refreshes;
         }
-        E.pp_last_epochs = hs.res_epochs; E.pp_last_swaps = hs.res_swaps;
+        if (!async_pend) {
+            E.pp_last_epochs = hs.res_epochs; E.pp_last_swaps = hs.res_swaps;
+        }
     }
     if (E.hook.failed() || E.hook_b.failed()) {
         std::fprintf(stderr, "ERR pp hook: %s\n", E.hook.failed() ? E.hook.error().c_str()
