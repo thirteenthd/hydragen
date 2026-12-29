@@ -15509,7 +15509,7 @@ static void test_m17b_pcie_and_tuneup() {
                 }
                 CHECK(hook.stats().gpu_errors == 0, "M17b(c.2) baseline gpu_errors must be 0");
                 hook.unbind_stream(1);
-                for (PageId pid : pages) kv.free_page(pid);
+                for (PageId pid : pages) kv.release_page(pid);
                 ex.close();
                 hook.close();
             }
@@ -15590,7 +15590,7 @@ static void test_m17b_pcie_and_tuneup() {
                 }
                 CHECK(hook.stats().gpu_errors == 0, "M17b(c.2) auto gpu_errors must be 0");
                 hook.unbind_stream(1);
-                for (PageId pid : pages) kv.free_page(pid);
+                for (PageId pid : pages) kv.release_page(pid);
                 ex.close();
                 hook.close();
             }
