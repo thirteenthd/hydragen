@@ -1366,14 +1366,15 @@ bool claim_page(Engine& E, Slot& r) {
 // v0.4.0 M14 Lane 2b adds the KvFormat term: a quantized page seals under its own format seed, and at kInt8 that term
 // is 0ull, so the shipped seed is returned verbatim.
 uint64_t slot_prefix_seed(const Engine& E, const Slot& r) {
-    const uint64_t lseed = E.lora_on ? E.lora.prefix_seed(r.lora_id) : 0ull;
+    uint64_t lseed = E.lora_on ? E.lora.prefix_seed(r.lora_id) : 0ull;
+    if (E.loop_adapter_on) {
+        const int eff_p = (r.loop_passes == 1) ? 1 : E.loop_adapter.num_passes();
+        const uint64_t pseed = E.loop_adapter.prefix_seed(eff_p);
+        if (pseed != 0ull) lseed = combine_prefix_seed(lseed, pseed);
+    }
     const uint64_t base = combine_prefix_seed(E.schedule_seed, lseed);
     const uint64_t fseed = kv_format_prefix_seed(E.kv_format);
-    const uint64_t with_fmt = fseed == 0ull ? base : combine_prefix_seed(base, fseed);
-    if (!E.loop_adapter_on) return with_fmt;
-    const int eff_p = (r.loop_passes == 1) ? 1 : E.loop_adapter.num_passes();
-    const uint64_t pseed = E.loop_adapter.prefix_seed(eff_p);
-    return pseed == 0ull ? with_fmt : combine_prefix_seed(with_fmt, pseed);
+    return fseed == 0ull ? base : combine_prefix_seed(base, fseed);
 }
 
 bool slot_seen_end_think_before(const Slot& r, int64_t end_excl, int32_t think_end_id) {
