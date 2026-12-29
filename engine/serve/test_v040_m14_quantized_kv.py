@@ -41,6 +41,7 @@ PAGED_KV_CPP = REPO_ROOT / "engine" / "src" / "hydragen" / "paged_kv.cpp"
 Q4_ADAPTER_CPP = REPO_ROOT / "engine" / "src" / "hydragen" / "qwen4_exp_adapter.cpp"
 MOE_ADAPTER_CPP = REPO_ROOT / "engine" / "src" / "hydragen" / "qwen35_moe_adapter.cpp"
 KV_Q4_HPP = REPO_ROOT / "engine" / "include" / "strata" / "kernels" / "kv_q4.hpp"
+KV_Q4_CU = REPO_ROOT / "engine" / "src" / "kernels" / "cuda" / "kv_q4.cu"
 KV_Q8_HPP = REPO_ROOT / "engine" / "include" / "strata" / "kernels" / "kv_q8.hpp"
 QSA_DECODE_HPP = REPO_ROOT / "engine" / "include" / "strata" / "kernels" / "qsa_decode_attn.hpp"
 QSA_DECODE_CU = REPO_ROOT / "engine" / "src" / "kernels" / "cuda" / "qsa_decode_attn.cu"
@@ -61,6 +62,7 @@ OUT_OF_FENCE_CONSUMERS = (
 
 LANE2_FILES = (SERVE_CPP, COMPOSITION_CPP, COMPOSITION_HPP, BULK_CPP, TEST_CPP)
 LANE2_NEW_FILES = (pathlib.Path(__file__), REPORT_MD)
+LANE2_DIFF_PATHS = LANE2_FILES + LANE2_NEW_FILES + (ADAPTER_HPP, KV_Q4_CU)
 LANE2_BASE = "7d875cf0"          # the commit this lane's branch starts from
 
 CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
@@ -113,7 +115,8 @@ def _lane_added_lines() -> list[tuple[str, int, str]] | None:
     shipped receipt carries, and Lane 2 does not own that text.  The law this suite grades is what the LANE
     ADDED, so it reads the diff against the lane's base commit.  None when the base is unavailable.
     """
-    res = subprocess.run(["git", "-C", str(REPO_ROOT), "diff", "--no-color", "-U0", LANE2_BASE, "--"],
+    rel_paths = [p.relative_to(REPO_ROOT).as_posix() for p in LANE2_DIFF_PATHS]
+    res = subprocess.run(["git", "-C", str(REPO_ROOT), "diff", "--no-color", "-U0", LANE2_BASE, "--", *rel_paths],
                          capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
         return None
