@@ -26,6 +26,8 @@ FORCE_REBUILD=0
 NO_RESTART=0
 DRY_RUN=0
 TUNEUP_FLAG=""
+PROFILE=""
+OS_TUNEUP=""
 SKIP_FETCH=0
 RECONFIGURE=0
 BUILD_FROM_SOURCE=0
@@ -67,6 +69,8 @@ Options:
   --dry-run           Print resolved target, prebuilt/build plan, and restart plan without mutating disk
   --tuneup            Automatically run ./tuneup.sh --yes when host warnings are detected
   --no-tuneup         Skip interactive ./tuneup.sh offer (print 1-line tip instead)
+  --profile LEVEL     Structural profile: high-precision|precision|balanced|high-speed|speed
+  --os-tuneup MODE    OS kernel tuning mode: auto|print|skip
   -h, --help          Show this help
 EOF
 }
@@ -91,6 +95,8 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1; shift ;;
     --tuneup) TUNEUP_FLAG="yes"; shift ;;
     --no-tuneup) TUNEUP_FLAG="no"; shift ;;
+    --profile) PROFILE="${2:?--profile requires high-precision|precision|balanced|high-speed|speed}"; shift 2 ;;
+    --os-tuneup) OS_TUNEUP="${2:?--os-tuneup requires auto|print|skip}"; shift 2 ;;
     --skip-fetch) SKIP_FETCH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "update.sh: unknown argument: $1 (try --help)" >&2; exit 2 ;;
@@ -102,6 +108,14 @@ done
 case "$VISION_ARG" in
   ""|auto|cpu|gpu|off) ;;
   *) echo "update.sh: --vision requires auto|cpu|gpu|off" >&2; exit 2 ;;
+esac
+case "$PROFILE" in
+  ""|high-precision|precision|balanced|high-speed|speed) ;;
+  *) echo "update.sh: --profile requires high-precision|precision|balanced|high-speed|speed" >&2; exit 2 ;;
+esac
+case "$OS_TUNEUP" in
+  ""|auto|print|skip) ;;
+  *) echo "update.sh: --os-tuneup requires auto|print|skip" >&2; exit 2 ;;
 esac
 
 [ -n "$CONFIG_PATH" ] || CONFIG_PATH="$REPO_DIR/hydragen.json"
@@ -175,11 +189,14 @@ run_env_doctor_advisory() {
     warn_count="$("$pybin" -c 'import json,sys; print(int((json.loads(sys.argv[1]) or {}).get("warning_count", 0)))' "$doc_json" 2>/dev/null || echo 0)"
   fi
   if [ "${warn_count:-0}" -gt 0 ] 2>/dev/null; then
+    local tuneup_extra=()
+    [ -n "$PROFILE" ] && tuneup_extra+=(--profile "$PROFILE")
+    [ -n "$OS_TUNEUP" ] && tuneup_extra+=(--os-tuneup "$OS_TUNEUP")
     if [ "$TUNEUP_FLAG" = "no" ]; then
       echo "Tip: run ./tuneup.sh to apply recommended host tuning."
     elif [ "$TUNEUP_FLAG" = "yes" ]; then
       if [ -x "$REPO_DIR/tuneup.sh" ]; then
-        "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" --yes
+        "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" --yes ${tuneup_extra[@]+"${tuneup_extra[@]}"}
       fi
     elif ([ -t 0 ] && [ -t 1 ]) || [ "${HYDRAGEN_ASSUME_TTY:-0}" = "1" ]; then
       printf "Untuned host settings detected. Run ./tuneup.sh now for optimal MoE performance? [Y/n] "
@@ -188,13 +205,15 @@ run_env_doctor_advisory() {
       case "$reply" in
         ""|[Yy]|[Yy][Ee][Ss])
           if [ -x "$REPO_DIR/tuneup.sh" ]; then
-            "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" --yes
+            "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" ${tuneup_extra[@]+"${tuneup_extra[@]}"}
           fi
           ;;
         *)
           echo "Tip: run ./tuneup.sh to apply recommended host tuning."
           ;;
       esac
+    elif [ "$OS_TUNEUP" = "print" ] && [ -x "$REPO_DIR/tuneup.sh" ]; then
+      "$REPO_DIR/tuneup.sh" --config "$CONFIG_PATH" --os-only --os-tuneup print
     else
       echo "Tip: run ./tuneup.sh to apply recommended host tuning."
     fi
@@ -229,6 +248,7 @@ if [ "$RECONFIGURE" -eq 1 ]; then
   [ -n "$GPU_ARG" ] && CFG_CMD+=(--gpu "$GPU_ARG")
   [ -n "$MMPROJ_ARG" ] && CFG_CMD+=(--mmproj "$MMPROJ_ARG")
   [ -n "$VISION_ARG" ] && CFG_CMD+=(--vision "$VISION_ARG")
+  [ -n "$PROFILE" ] && [ "$DRY_RUN" -eq 0 ] && CFG_CMD+=(--profile "$PROFILE")
   [ "$DRY_RUN" -eq 1 ] && CFG_CMD+=(--dry-run)
   echo "update.sh: Reconfiguring $CONFIG_PATH (no rebuild) ..."
   "${CFG_CMD[@]}"
@@ -651,6 +671,17 @@ if [ "$HEAD_ADVANCED" -eq 1 ] && [ -z "${HG_UPDATER_REEXEC:-}" ] && [ -x "$REPO_
   echo "update.sh: Re-running the checked-out update.sh once for post-checkout unit hygiene ..."
   HG_UPDATER_REEXEC=1 "$REPO_DIR/update.sh" --skip-fetch --no-restart --no-tuneup || \
     echo "update.sh: the hygiene pass reported a problem; the upgrade result stands." >&2
+fi
+
+if [ -n "$PROFILE" ] && [ -f "$CONFIG_PATH" ] && [ -x "$REPO_DIR/.venv/bin/python" ] && [ -f "$REPO_DIR/engine/tools/configure.py" ]; then
+  CFG_PROF_ARG="$CONFIG_PATH"
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$REPO_DIR/.venv/bin/python" in
+      *.exe|*.EXE) CFG_PROF_ARG="$(cygpath -m "$CONFIG_PATH")" ;;
+    esac
+  fi
+  echo "update.sh: Applying structural profile '$PROFILE' to $CONFIG_PATH ..."
+  "$REPO_DIR/.venv/bin/python" "$REPO_DIR/engine/tools/configure.py" --config "$CFG_PROF_ARG" --profile "$PROFILE"
 fi
 
 # ------------------------------------------------------------------ atomic restart & /health gate
