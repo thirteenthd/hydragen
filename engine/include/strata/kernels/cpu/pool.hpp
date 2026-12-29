@@ -284,9 +284,14 @@ public:
     /// spinning forever, and the server starts it again (issue #29).
     static constexpr std::chrono::seconds kStall{60};
 
+    void set_auto_task_min_rows(int min_rows) { auto_min_rows_ = min_rows > 0 ? min_rows : 0; }
+    int auto_task_min_rows() const { return auto_min_rows_; }
+    int compute_phase_tasks_for_test(int64_t rows) const { return phase_tasks(rows); }
+
 private:
     int phase_tasks(int64_t rows) const;
     int tasks_ = 0;
+    int auto_min_rows_ = 0;
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
