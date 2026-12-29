@@ -1,9 +1,9 @@
-# HydraGen Change Log — Oldest First (Chronological) (Page 3 of 12)
+# HydraGen Change Log — Oldest First (Chronological) (Page 3 of 13)
 
 > Entries on this page: **25** (`§383 → §371`)
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
 
 ---
 
@@ -357,5 +357,5 @@ DISCLOSURES: Round-1 15-fail / Round-2 11-fail (stride typo) / Round-3 6-fail (h
 
 ---
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

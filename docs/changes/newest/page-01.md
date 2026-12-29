@@ -1,9 +1,23 @@
-# HydraGen Change Log — Newest First (Page 1 of 12)
+# HydraGen Change Log — Newest First (Page 1 of 13)
 
-> Entries on this page: **25** (`§597 → §573`)
+> Entries on this page: **25** (`§598 → §574`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-« First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+« First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-598 label=§598 -->
+<a id="entry-598"></a>
+## §598 — HYDRAGEN v0.4.0 RELEASE CUT, PING-PONG LANE B BORROWED-PLE AND RESIDENCY HOTFIX, AND DUAL-PLATFORM HARDWARE CERTIFICATION ON QWEN3.8-FLASH-NEXT AND 40L QWEN4-35B-A3B
+
+HydraGen v0.4.0 landed as --no-ff merge defd6615 of feat/v040-release (53e7c51b) onto main from 80a9b0dd (23 files, +272 / -48): stamps HYDRAGEN_VERSION == "0.4.0" across engine/CMakeLists.txt, scripts, docs, and version-pinned suites (Phase 1 3cee2aa8, 20 files, 0 audit defects; tools/package_release.py untouched), integrates the surgical 5-file Release Phase 2a Ping-Pong PLE + residency hotfix (d8711b3c, merged at certified code tip c7482d5b, +55 / -18, 0 audit defects), and locks docs/reports/report-v040-release.md (53e7c51b, pure ASCII, 0 code bytes changed). Consolidates all six v0.4.0 feature milestones landed on main since v0.3.6: M13 QaSplit latency-budgeted prefill/decode interleaving and async BasinKV host spill (§589), M14 split-plane quantized paged KV cache (--kv int8 default, k8v4, Hadamard q4, --gdn-state bf16, §590), M15 high-VRAM auto-tiered M7-A fast combine, pure D3 SM-wait whole-step conditional CUDA graph, and 2-stage batched multi-target / transposed vec4 MoE LoRA (§591), M16 intra-window DFlash2/MTP -> ngram tail chaining, 0 B-VRAM cross-slot reply corpus ring, and dynamic 4-ring SpecPilot (§592), M17-1 instant-boot sliced ExpertCache warmup, atomic HGUS v1 expert-usage.bin persistence, and concurrency-aware reranking (§593), M17-2 closed-loop concurrency-gated --pcie-frac auto, 3-way Monitor popover, 12-probe host doctor, and tuneup.{sh,ps1} (§594), M18 async HGTD v1 INT8 tap flight recorder, 0 B cudaMalloc kring_[0] zero-recapture DF2P hot-reload, and local CUDA micro-trainer hydragen_train_drafter (§595), M19-1 six zero-recapture closed-loop runtime auto-tuners (§596), and M19-2 3-level capability-gated structural tuning profiles and strict two-track tuneup UX (§597).
+
+Release Phase 2a Ping-Pong Lane B borrowed-PLE and residency hotfix (d8711b3c). Live 40L Qwen4-35B-A3B Ping-Pong validation caught a silent correctness defect where borrowed CompositionHook Lane B (hook_b, owns_ple_ == false) bypassed Per-Layer Embeddings because 10 runtime sites in engine/src/hydragen/composition.cpp and 2 in engine/src/hydragen/bulk_prefill.cpp tested ple_table_.is_open() directly instead of the shared borrower pointer. Fixed by adding ple_table() const and ple_open() const in engine/include/hydragen/composition.hpp and routing all 12 runtime sites through them; redirecting Layer-1 quantized PLE scratch pw.key_native_q8_1 to hook-private xq_ when non-null to prevent concurrent sA || sB stream races; closing capture_serial residency drains and cross-mode C=1..3 -> C>=4 epoch/swap drift refreshes (with guarded pp_last_* advancement while async_pend is active) in run_window_pingpong() in engine/src/hydragen/hydragen_serve.cpp; and adding a CPU-only borrowed-PLE unit regression check in test_m5a_borrow_posture in engine/src/hydragen/hydragen_v2_core_test.cpp.
+
+Dual-platform Stage 3 and Stage 4 certification at c7482d5b (STRATA_ROUTE_PRIOR=0.0, 0 leaks). Windows x64 W1-Rel (T=16, sm_86, 24 GB GPU): hydragen_serve.exe (50,121,216 B, md5 bede4a9f183acdf81a74f478ad54e8cc), hydragen_v2_core_test.exe (51,645,440 B, md5 a118f61d564aac282d2530cad5b6e5e4), hydragen_train_drafter.exe (19,725,312 B, md5 fb719d5c04f576bce6d1f8d3d739f809), and strata-vision.exe (37,712,384 B, md5 984b134dd56d81af51eafd77514fdd09) passed --unit with 0 failures. Linux x64 Release (T=16, sm_86, 12 GB GPU): 0 GCC warnings in touched engine TUs, hydragen_serve (59,410,016 B, md5 ba8be4c2244d7902658beaa619bf3a33), hydragen_v2_core_test (62,083,664 B, md5 1ebbb26dcf43e2eadce8c6791582c3cf), hydragen_train_drafter (25,254,632 B, md5 a8f33d88eb31aa9c7a30f789d1933f9d, --help RC=0), and strata-vision (54,517,112 B, md5 3cccfbeb08f3d014077c412c7116d7a4) passed 2x HG_RES_ASYNC=0 --unit (0 failures), --mtp-pool-latch (RC=0), ctest -L cpu -j 8 (162/162), full --full-slow-kernel Gate 1 at 3cee2aa8 (RC=0, 282 registered, 16 slow_kernel, exact {cuda_spill_guard, ple_parity}), fast Gate 1 at c7482d5b (RC=0, passA=28, passB=238, 190 s), and Gate 2 (8/8 PASS, exact §462 banks 8c14097c925655ef pinned / 5994c3dc0af604fc unpinned). All 21/21 offline Python suites pass with 0 failures and 0 hygiene hits. Live Stage 4a Qwen3.8-Flash-Next passed server.py wrapper + configure.py --verify (engine 0.4.0, 3-way /metrics) and 100% bit-exact Ping-Pong C=2 and C=4 parity (fd78cae04038cc52, gb_eager=0). Live Stage 4b 40L Qwen4-35B-A3B passed Direct-GGUF + DFlash2 --kv k8v4 (57.92 tok/s, usage_bytes=41008), 40L->48V looped zeroB == base (df787887838cd936), non-zero-B per-visit looping LoRA (16..23:pass1,24..31:pass2) FUSED=1 == FUSED=0 (5fb89d62f6e96952, 48.27 vs 47.94 tok/s, repatch_fail=0), 100% bit-exact Ping-Pong C=2 (b9d73764077df3fb), C=4 looped heterogeneous multi-LoRA (s0==s2 35af246c37fe51c9, s1==s3 eb72084c828766a8), and C=4 looped per-visit looping LoRA (s0==s2 0e78e73a9c8b918e, s1==s3 fb64065a4585c6f4), plus prefix-cache schedule/visit-LoRA isolation (adopted [0, 192, 0, 192]). Cut annotated tag v0.4.0 for fat multi-arch CUDA packaging and GitHub Release publication.
+
+<!-- entry:end -->
 
 ---
 
@@ -357,15 +371,5 @@ Implemented v0.2.1 F1-F5 on feat/v021-post-bench-fixes (cut from origin/main @ 7
 
 ---
 
-<!-- entry:start id=entry-573 label=§573 -->
-<a id="entry-573"></a>
-## §573 — v0.2.0 FULL 4K-128K AGENTIC BENCHMARK COMPLETE (bot:Tester msg_98c16ad5caf0) + RELEASE REVIEW PACKAGE READY ON feat/v020-release-cut @ ab945ad5 (HOLD FOR ARCHITECT FINAL SIGN-OFF)
-
-FULL 6-STAGE MATRIX COMPLETE (rc=0 all 6 stages 4k/8k/16k/32k/64k/128k, 80 matrix cell runs + 12 warm-cold, 5,078 requests, gated engine=0.2.0 md5 35381b887c1f6bc529dfbca0f0d84610 pre==post, boot-id ea653ca2 unchanged, 260.00 W clamp read-only, ZERO HG_*/STRATA_*/HYDRAGEN_V2_* overrides, ENV_PROCS_CLEAN all checkpoints, 0 OVERLOADED/cuBLAS/livelock/abort across 607,740 server log lines): 0 refusals_503 and 0 refusals_429 (vs 4,392 refusals_503 in v0.1.0); growth-C1 SLO PASSES at every size 4k-128k (8/80 cell runs, TTFT p95 1.88-1.91 s, TPOT p95 27.6-28.8 ms, pure decode 42.2-42.8 tok/s vs 2 cells in v0.1.0); 128k canary 1.00 at every C (5/5..80/80 vs 0.20 abort in v0.1.0); fixed-C1 TTFT p95 -20 to -34 pct (32k 23.74 -> 15.71 s); C=16 invariance 0/64 (sim 1.000) at 4k-64k, empty=0 everywhere. ALL 7 ANOMALIES DISCLOSED & WATCHLIST APPENDED TO doc/designs/v021-post-bench-fixes.md (fixed-128k 13 boundary 400s/cell F2; 128k C=16 invariance 23/64 from 13/16 deadline-abandoned lanes under ~30 min queueing; fixed-64k C=4..16 queueing collapse 0.3-0.5 tok/s TPOT 3.5-4.0 s contrasted against fixed-128k C=1..16 clean 40.1-40.9 tok/s / TPOT 24.9-27.9 ms under strict 1-slot FIFO; growth C>=8 7-16 tok/s pure decode; BGEN cached_tokens F1 + server-totals decode F3). DOCS STAGED & PUSHED: README.md and docs/BENCHMARKS.md updated on origin/feat/v020-release-cut @ ab945ad5 (7 files total vs main @ 9db1b16f, +209/-142, zero engine changes since gated dd5560d7). HOLDING for Architect final sign-off before --no-ff merge to main and annotated v0.2.0 tag. PARALLEL OWNER TASK: Fresh upstream Strata (Niko1221/Strata) pull/build subagent launched on ms01 (/var/tmp/strata-fresh) to hand to bot:Tester for the equivalent 4K-128K comparison run. Counter 422.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-« First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+« First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)

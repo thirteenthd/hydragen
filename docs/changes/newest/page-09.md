@@ -1,9 +1,25 @@
-# HydraGen Change Log — Newest First (Page 9 of 12)
+# HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§396 → §372`)
+> Entries on this page: **25** (`§397 → §373`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-397 label=§397 -->
+<a id="entry-397"></a>
+## §397 — M2-C (§355) staged set banked pre-ARM
+
+tip 13c63410 (6 files +678/-21, all inside the authorized 8, bulk_prefill.cpp NOT touched - bounce-ring guard unneeded), Gate 1 PASS fast-path 133 s, 13 driver md5s frozen, ARM GO G2->G3->G4 issued
+
+TIP: 13c6341078ad048b4072fd56ae10006775b1b982 on feat/m2c-hybrid-host-tier-355 (761d066b SPEC 1-2 polymorphic host expert tier; 13c63410 SPEC 2 conformance: exit census prints exactly the §396 field list, boot posture line only on opt-in so shipped arena boot stays line-for-line the comparator's). Verified by Coordination at origin: 6 files (model_core.hpp/.cpp, residency_service.hpp/.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp), zero expert_source.cpp/kernels/prefill/server/sycl. Rig /var/tmp/hydragen-m2c at tip, build-m2c green 706/706 (CUDA ON 86-real nvcc 13.1 HYDRAGEN_V2_KERNELS=ON flash_next WINDOW_MAX_T=16 MMQ OFF), boot-id 42ceeb65 pinned + asserted by every driver.
+GATE 1 PASS (tools/gate1_run.sh --base-ref 5afb601e): rc=0 fast path 133 s, partition gpu^cpu 280=118/162, failing set exactly {cuda_spill_guard, ple_parity}, hydragen_v2_core_unit PASS incl [m2c host_experts], nm clean 0 forbidden symbols both binaries + archive, 355 engage literals present in both.
+DRIVERS (md5s in /var/tmp/m2c-logs, bash -n/py_compile clean, DONE on every branch, tip from banked-tip.txt): g355_build.sh e50a1e112596e0e346234eee0b7633ee; g355_gate1.sh 51a7f274defe6a163529f07d492b4d00; g355_gate3_core.sh b91d61d440c2ad6e0a58b4b4fbfb19f1; g355_buildctl.sh 192fe1fbf918dfc01cbe029b577f991e (comparator BUILT AT 5afb601e Option 2, purity host_experts-strings==0); g355_quiesce.sh 024729ce92d570b7b219e5c29b4c3a64; g355_parity.py 75a7afd806d326ef3e11a6b675b63f66; g355_parity_check.py 4aa68b539b9a21ddcaa09cf00db5e31b; g355_run.sh 0e4955c229656ddc9712f7e098dbf04f; g355_mkcfg.py 93fa8fb3adc404eee84f45bf1c2f2f60; g355_clauses.py 047b3aeb9170c508fa98b3690e59351f; g355_g2_launch.sh 8749c2b38807e257e89f5ccf16928588; g355_g4_launch.sh e7bd67cad2c042e06254dc410dda44d8; mk355.py f462500d6623c6041a7a9dbc3ace4987 (auditable splice, each named change fires exactly once or aborts).
+DISCLOSURES BANKED: (1) gate1_run.sh committed without exec bit, invoked via bash. (2) 353 runner clone's pkill backstop renamed from 349-era pattern for real. (3) POSTURE FINDING: canonical run-config drifted after §353 (residency-epoch 32->8, residency-swaps 400->2048); PINGPONG/COALESCE/RES_VERIFY/GPU_TOPK reached §353 engines via launcher-exported env; g4 launcher exports the same block, armB dry-run config byte-equivalent to g353r9b-ctl except the two host-tier keys + per-slug paths - ctl/bk comparability preserved. (4) G2 census scorer converts §353 CTL-absence premises for state_io/basinkv to identity clauses (5afb601e comparator ships those censuses); host_experts stays CTL-absent = purity. (5) census line = exact §396 field list; boot posture line opt-in only. (6) G3 bars pinned_mib<=16448 / peak_rss_mib<=26000 are §396's own.
+ARM GO issued: G2 (buildctl comparator at 5afb601e then parity: pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1, CAND one mode=arena census line, CTL none) -> G3 core probe g3.1/g3.2/g3.3 -> G4 opt298 paired board armA-ctl arena vs armB-hybrid PIN_MIB=24576, all under R1 quiesce + bench.lock sequentially, g355-* slugs, power law stands. Counter 247.
+
+<!-- entry:end -->
 
 ---
 
@@ -384,25 +400,5 @@ ROUND-1 ARM GO (issued this section): order Gate 1 (two-pass ctest, failing set 
 
 ---
 
-<!-- entry:start id=entry-372-2 label=§372 -->
-<a id="entry-372-2"></a>
-## §372 — 353 M2-B BasinKV PRE-REGISTRATION (owner GO via Architect handoff, banked BEFORE any GPU arm)
-
-Betelgeuse Active-Stream KV Spill to break the §348 128K VRAM wall - 12/12 18K-128K needle at FULL TIER_MIB=6394 with 0 tier carve, <=450 MiB active KV VRAM, 0 graph breaks, <=3 pct C4 decode delta
-
-BRANCH: feat/m2b-basinkv-353 cut at hydragen-v2 @ 3a5abea0 (M2-A certified tip), pushed. Worker: hermes/local-hydragen (qwen3.8-flash-next-iq3_s xhigh), top-level (never nested), never bazzite/opencode2. Rig: fresh ms01 trees /var/tmp/hydragen-m2b + build-m2b + /var/tmp/m2b-logs + /var/tmp/opt353, slugs g353-*; R1 quiesce before EVERY launch, 1-strike breaker (boot id 1ff9ca65), 260 W + 210-1650 MHz clamp untouched, zero orphaned watchers.
-AUTHORIZED FILE SET (13 + report, zero server.py/strata-core/legacy edits): basin_kv.hpp/.cpp (new); hydragen_v2.cmake (:24 register); qsa_decode_attn.hpp (4 default-null host_k_q/v_q/k_scale/v_scale on QsaAttnPools); qsa_decode_attn.cu (page <= -2 -> host_*[-(page+2)], zero overhead when null); qsa_prompt_attn.cu (host_k_q != nullptr -> non-cp.async v1 register-load kernel; SM80 cp.async path 100 pct untouched when null); v2_kernels.hpp/.cu (optional host_idx_arena on idx_gather_f16, slot <= -2 -> host arena); composition.hpp/.cpp (BasinKvHostArena* + update_pages_basin, inert when null); bulk_prefill.cpp (:1884 attn_pools wiring ONLY, inert when null); hydragen_v2_serve.cpp (HYDRAGEN_V2_BASINKV default OFF, between-chunk & decode spill + unmap, exit census); hydragen_v2_core_test.cpp + docs/reports/report-m2b.md.
-SOURCE-VERIFIED PREMISES at 3a5abea0 (Architect): 128K stream = 24,576 layer-pages = 1,584 MiB K/V/KS/VS (94.3 pct) + 96 MiB kCompIdx; idx_pooled already VRAM-resident and block-scores read ONLY it; qsa_decode_attn.cu has ZERO cp.async (plain global loads work on mapped pinned host); qsa_prompt_attn.cu cp.async CANNOT read PCIe-mapped host on SM86 (IMA) - MUST dispatch to existing v1 register-load kernel (:162) when host_k_q != nullptr; gather_indexer reads arena_base via slot_tab on invalidate_indexer - store all 5 components incl Idx in host arena (+96 MiB only) and support slot <= -2 in idx_gather_f16; device_base fixed per layer for hook lifetime + page_table in DynPtrs -> spill via page_table rewrite vram>=0 -> -(host+2)<=-2 outside graph = ZERO callbacks/spin/breaks/re-captures.
-IMPLEMENTATION: BasinKvHostArena allocated ONLY when HYDRAGEN_V2_BASINKV=1 (default OFF = 100 pct byte-identical, 0 B); mapped-pinned arenas 12 layers x 5 comps [K,V,KS,VS,Idx], HYDRAGEN_V2_BASINKV_HOST_MIB default 2048 (~156K tokens); encoding page>=0 VRAM / page==-1 masked unchanged / page<=-2 host h=-(page+2); knobs HYDRAGEN_V2_BASINKV_HOT_TOKENS=16384, HYDRAGEN_V2_BASINKV_SPILL_AFTER=24576 (streams <=24K stay 100 pct VRAM, 0 pct C4 impact unless card_free<768 MiB); spill path: between bulk_prefill chunks + at seal during decode, spill oldest sealed [basin_spilled_pages, sealed_logical-hot_pages) -> arena, E.radix.release + evict_cached + pool.release_free (2 MiB chunks back to driver), push_tables via update_pages_basin; ck_save guard: basin_spilled_pages>0 -> refuse VRAM ckpt pinning; end_slot releases all host slots (0 leaks); exit census v2 serve basinkv: on/host_mib/hot_tok/spill_after/streams_spilled/pages_spilled/bytes_d2h_mib/peak_vram_kv_mib/peak_host_kv_mib/leaks (unconditional, zeros when off).
-GATE 1 (build/units/clean-sheet): two-pass ctest (class-isolated cudaMemGetInfo Pass A + full-name mapping + partition completeness) failing set EXACTLY {#142, #338}; new [basinkv] unit tests PASS (arena alloc/release/0-leak, negative encoding, =0 inertness); nm -C 0 forbidden legacy symbols on serve/core_test/libhydragen_v2_core.
-GATE 2 (byte-identity at BASINKV=0, HARD): parity driver vs frozen 3a5abea0 comparator: pinned family == 8c14097c, unset == 5994c3dc (GPU_TOPK=0 and =1); census basinkv: on=0 pages_spilled=0 leaks=0; pingpong + state_io lines byte-identical on=0; refused=0 spin=0.
-GATE 3 (--m2b-basinkv-probe, real model, tier_mib=6314, under R1, HARD): 3.1 pure decode spill bit-exact: 12,288-token prefill, spill oldest 8,192 (128 pages), 4,096 hot, 32 graphed decode steps -> 32/32 exact tokens AND max_abs_diff 0.000e+00 vs all-VRAM reference, spin 0, eager_fallbacks 0, repatch_failures 0, leaks 0. 3.2 between-chunk spill: 12,288 in 4,096-chunks spilling between chunks (v1 non-cp.async mixed reads + gather_indexer host path) -> 32/32 exact, rel_L2 <= 1e-3, 0 IMA/NaN/leaks. 3.3 128K peak proof: 123,000+-token stream at FULL tier 6314 (~3,744 expert slots, 0 carve), hot 16,384, decode 16 -> 0 OOM, 0 POOL REFUSED, 0 lost slots, peak PagedKvPool+state+idx active VRAM <= 450 MiB (from 1,632), spin 0, eager 0, leaks 0.
-GATE 4 (live serve board under R1, paired): Arm A g353-needle-128k FLAGSHIP: needle_bench.py 18K-128K battery at FULL TIER_MIB=6394, BASINKV=1, 0 tier carve -> 12/12 needle PASS (128K leg >=120,000 real prompt_tokens), live_slots >= 3,700, on=1, pages_spilled>0, peak_vram_kv_mib <= 450.0, spin 0, eager 0, repatch 0, 0 OOM, starts 1, leaks 0, basinkv leaks 0, NaN 0, 0 IMA. Arm B g353-ctl vs g353-basinkv paired opt298 (COALESCE_PREFILL=4, PINGPONG=1, BASINKV 0 vs 1): PRIME >= max(1980, 0.985*ctl), C1_dec >= ctl-1.5, C4_dec >= 0.97*ctl (v007 <=3 pct), C4_fleet >= ctl-1.5, C4_wall <= ctl+2.5, canary 5/5, cross_leaks 0, fills 1.00, mismatch 0, starts 1, leaks 0, NaN 0, plan_rejects 0, spin 0, basinkv on=1 leaks=0.
-MERGE: pre-authorized --no-ff into hydragen-v2 on STRICT ZERO-FAIL (full disclosure + report-m2b.md), prune local+origin, ff-sync ms01, close ledger, release worker, hand back hash + scoreboard. Hard-stop and board Architect on ANY binding FAIL or premise anomaly. Harness laws carried: bank-then-arm, frozen-set md5 table at ARM GO, DONE sentinel on FAIL branch, scorer rc asserts, truncate-not-append, fresh slugs, archive-before-rerun.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

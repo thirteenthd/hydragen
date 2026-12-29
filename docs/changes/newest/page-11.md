@@ -1,9 +1,21 @@
-# HydraGen Change Log — Newest First (Page 11 of 12)
+# HydraGen Change Log — Newest First (Page 11 of 13)
 
-> Entries on this page: **25** (`§382 → §358`)
+> Entries on this page: **25** (`§383 → §359`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-383 label=§383 -->
+<a id="entry-383"></a>
+## 383. §351 Round-2 scorer clone banked; read-only fail-loud proof PASSES on Round-1 logs (79 lines 0 failing, only the three amended blocks move); ARM GO issued for the fresh paired g351r2-* board
+
+Stage 1 rig-verified by Coordination (all md5s exact): transform mk351r2.py 126d4e638e27f19e537154a6cc2b7d2d (asserts each edit old_string occurs exactly once) built g351r2_clauses.py b023607afbae09ff2b5ff2469abbd953 from the untouched banked g351_clauses.py b08b8058d6ce71165949722a3bd1dd9d - exactly the three §382 edits plus slug rename on the four slug-assignment lines; clone diff banked at /var/tmp/m5a2-logs/clauses-clone-diff-r2.txt (119 lines). Board clone g351r2_board.sh 2de466455e071bab0650efee3a7ac243 from untouched g351_board.sh 5e4dd039 (named changes R2a-R2e: r2 slugs/holders, status/table/scorer output files, sentinel DONE-M5A2R2-BOARD[-FAIL]); diff banked board-clone-diff-r2.txt (71 lines), bash -n OK. Reused slug-agnostic drivers UNCHANGED, md5s re-verified: g351_run.sh deba1a7df0244e914a6ae3faf0b03bab, g351_quiesce.sh 5853082c1ed636815d5bec7bece7f145, g351_mkcfg.py a9a8a654c48471b796142c6074e14895, table-g351.py 863f9505255c7d2913e03278e885c2df, g351_prompts.py 5913aba8621f970c1a5f39f7fd793a6c.
+
+READ-ONLY FAIL-LOUD PROOF (§382 step 1, before any r2 arm): slug-renamed validation copy g351r2_clauses_r1val.py 83e98e72e57fab7d7e62b4a3ce64be79 scored the Round-1 g351-* artifacts: rc=0, GATE-CLAUSES 79 lines 0 failing (clauses-r1val-r2.txt). Movement confined to the three amended blocks: armB C4-dec-paired FAIL->PASS at gate max(79, 1.07*73.9)=79.07 vs 80.6; Arm C four tele-proxy lines become seven census-field lines all PASS (on=1, windows 2941 >= 1000, rows_a 7254 rows_b 6804 both > 0, graph_b_captures 2 >= 2, spin 0, repatch_fail 0, readback); Arm D solo_spec_win becomes pingpong-engaged on=1 windows 1973 PASS plus draft-engagement spec_windows 640 rounds 640 PASS. Every other line byte-identical. Binaries untouched and re-asserted: serve e4903460168377e19e1ad83699ba93c4, core_test 9c52d4629c8a843be975560ea791dbf9. ARM GO issued: fresh paired board g351r2-{ctl,pp,pp-scale,pp-draft} under R1 quiesce, boot-id breaker, 260 W clamp, serve/core_test assert at lock-take, scorer rc asserted to the DONE-M5A2R2-BOARD[-FAIL] sentinel. Merge pre-authorization per §382 stands: strict zero-fail Round-2 PASS -> --no-ff merge into hydragen-v2 with report-m5a2.md, prune both §350/§351 branches, ff-sync ~/hydragen-sync180. counter 341.
+
+<!-- entry:end -->
 
 ---
 
@@ -403,19 +415,5 @@ THREE RULINGS BOARDED TO ARCHITECT: (1) wedge: fix-in-349 floor-clamp candidate 
 
 ---
 
-<!-- entry:start id=entry-358 label=§358 -->
-<a id="entry-358"></a>
-## 358. 349 Architect ratifies census-based gate4a errs-excuse clone fix and S3 v2 lineage; landing plan under the live run
-
-RATIFIED (Architect): apply the 1-line clone-scorer fix so gate4a wave-C6/C8 read structured refusals from the authoritative v2 serve admit: census (refused_vram + refused_bulk) instead of grepping ERR OVERLOADED in the engine log (that text goes to stdout/server.py, never engine stderr). Not a bar move: every non-200 error must still be accounted for by structured refusals, with 0 OOM, 0 restarts, 0 HTTP 400, 0 leaks; S3 stays strictly scoped to closed-loop flood arms only. S3 v2 lineage ratified (clone e0ca3742 / rescore 360dfa16, 0 failing). Pre-authorized merge sequence stands verbatim on Gate 4 FULL PASS.
-
-LANDING PLAN (coordination, safety under the LIVE Gate 4 chain started 22:59:09Z): the census fix lands as a NEW clone m3c_clauses_s3b.py built from e0ca3742, one hunk (gate4a wave-C6/C8 errs-excuse via census), own md5 chain disclosed and banked on dev before any use; banked originals (be5ed239, e0ca3742) untouched. Board scorer paths are NOT swapped while the chain runs (bash reads scripts incrementally; mid-run edits are forbidden). If the live run passes gate4a wave clauses as-written (errs 0), s3b stays a banked harness improvement for future campaigns. If a wave clause FAILs on the log-absence technicality with census carrying the refusals, the chain hard-stops, s3b is banked and armed into the board paths, and the affected gate4a arm re-runs with fresh slugs under R1.
-
-counter 316.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)

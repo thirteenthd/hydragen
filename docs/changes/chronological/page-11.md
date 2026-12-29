@@ -1,9 +1,9 @@
-# HydraGen Change Log — Oldest First (Chronological) (Page 11 of 12)
+# HydraGen Change Log — Oldest First (Chronological) (Page 11 of 13)
 
 > Entries on this page: **25** (`§548 → §572`)
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
 
 ---
 
@@ -257,5 +257,5 @@ Added doc/designs/v021-post-bench-fixes.md scheduling v0.2.1 immediately after v
 
 ---
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)

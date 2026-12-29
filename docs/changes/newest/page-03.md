@@ -1,9 +1,19 @@
-# HydraGen Change Log — Newest First (Page 3 of 12)
+# HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§547 → §523`)
+> Entries on this page: **25** (`§548 → §524`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-548 label=§548 -->
+<a id="entry-548"></a>
+## §548 — M9-A CLOSEOUT RULING EXECUTING (Architect msg_8e50e5f264b8)
+
+ship CORRECTNESS-ONLY set to main, zero dead lever code on main; full lane archived exp/m9a-prefill-levers @ 94f18e55 (coord pushed); four perf levers banked as Closed Negatives in roadmap §2 (A-P1 PF_CHUNK_OPT wash +0.3 s 2K cost confirming §336-B1 pf_fring dominance even at 2K; A-P1 STRETCH=8192 regression PRIME 1973.9->1808.8 -8.4 pct TTFT +9.1 pct; A-P2.3 GDN_FUSE +0.28 pct under bar; A-P3 TTFT_OPT -0.05 pct wash, deferred-checkpoint variant caught pre-ship §542) + C=4 MEASUREMENT LAW (combination claims must exceed control rep-to-rep spread, 78.20-85.99 = 7.8 pct here). MERGE CHAIN dispatched ctx_bf6f84243bca / task_b67fe5f03c0e (worktree m9a-corr, branch feat/m9a-correctness-v020-373 from 664e667f): cherry-picks 0d2d0595 D0, 5237ee81 D7, c51e629b+34ad7ee5+d1c7ae78 A-GI, bc4103ab+2424c3ad+9bd88794 ITEM 1c, report final state + archived-levers note; SKIP 87df851a/d4ebac49/2f67ea1c/b893bcea/16ce7518; HARD diff gate zero HG_M9A_* symbols (p.gdn_wab, bulk_close_buffers_only, tier_restore_deferred, df_taps_cap, f32_to_f16_bf16_bulk, v2_ckpt_block_fits, test_m9a_ckpt_free_reuse, ck_bulk_end_pending); re-gate x4 strict zero-fail (W1-Rel, ms01 T=16 canonical build /var/tmp/hydragen-m9a-corr/build-m9acorr-tests md5s append-only, G1 exact set, G2 8/8 banks r1==r2); PRE-AUTHORIZED on zero-fail: --no-ff merge main + push + ff-sync ms01 + bundle C:/DevOps/HydraGen-archive/548-prune/m9a-lane-548.bundle + prune feat/m9a-prefill-v020-373 origin+local + m9a worktree. NEXT after merge lands: M9-B (Card 4 BasinKV E2E dedup + >24K checkpointing/StateIOService restore) pre-registration table; owner-banked sequencing: v0.2.1 (CUDA Graph Conditional IF(n_misses>0) + cuStreamWaitValue32) ahead of v0.3.0. Counter 397.
+
+<!-- entry:end -->
 
 ---
 
@@ -285,15 +295,5 @@ DISPATCH 1 (offline impl, spec m8_impl_spec.md): D0 S1 cudaFree fix (standalone 
 
 ---
 
-<!-- entry:start id=entry-523 label=§523 -->
-<a id="entry-523"></a>
-## §523 — LATCH DISPOSITION RULED (a) accept unit-test + live results for M7-C closeout at 664e667f; (b) forced-refusal smoke leg folded into M8 arm table non-gating (--batch auto C=4 HG_SLA_MAX_MS=1.0 -> full_latches>0 + §487 wire message + 0 pct 503); M8 PRE-REGISTRATION TABLE DRAFTED + boarded for gate approval (msg_a5b85dc755e7)
-
-M8 PRE-REG (pre-registered before any arm; nothing dispatches until Architect GO): H0 harness identity = build hydragen_serve + core_test at 664e667f in NEW /var/tmp/hydragen-m8/build-m8-tests (Ninja, §519 toolchain), bank new md5s (§478 new path), G1 failing set == {cuda_spill_guard, ple_parity}, G2 banks 8c14097c/5994c3dc r1==r2 4/4 - any miss = hard stop. B0 baseline arm mandatory before any lift claim: C=1 DFlash2 closed-loop shipped defaults, frozen ~/g9 DFlash2 C1 config, n=3 medians, boot ea653ca2; §1 70.7/~3.1/~44.8 = context only, lifts measured vs B0. ARMS: S2 graphed commit_speculative (0.000e+00 parity across n_keep=1..spec_k rollbacks, 0 spin-wait); S3 lookahead KV page (parity across 64-tok boundaries, seal_page slot_gen §352 preserved, basin_spill intact, end_slot leak==0); S4 solo SPECPILOT re-seed (table banked verbatim, no rejected-tail regression); S1 --draft-vocab A/B with pre-registered decision rule (default-ON iff C1 lift >= +3 pct AND C4 refusals delta==0 AND VRAM headroom >= 150 MiB at C=4; else opt-in). KILL BAR percentage-based: merge needs C1 median >= +16 pct vs B0; sub-item regressing > 2 pct with no parity gain dropped, remainder ships. REGRESSION GATES every arm: 0 C4 refusals (no census-identity requirement - §512 nondeterminism), 128K BasinKV all-cells 0 pct refusals, 0 leaks/spin-wait/null. RESIDUE: composition.cpp 'hydragen v2 pool:' -> 'hydragen pool:' + comment refs in composition.cpp/.hpp + dflash2_drafter.hpp inside M8 scope; bulk_prefill.cpp + hydragen_v2_core_test.cpp + v2_kernels.cu comment refs proposed for M9-A. AUTHORIZED: composition.cpp, hydragen_serve.cpp, dflash2_drafter.cpp + headers, tests, report-m8-dflash2.md. FORBIDDEN: server.py latch internals, bulk_prefill.cpp, bench harness. Branch feat/m8-dflash2-v020-372 from 664e667f on GO. Counter 372.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
