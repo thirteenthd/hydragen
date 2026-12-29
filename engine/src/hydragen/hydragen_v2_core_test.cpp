@@ -14531,23 +14531,25 @@ static void test_m17a_warmup_and_rerank() {
                   "M17a(a) slice slots=256 should remain 256");
         }
 
-        // hg_expert_rerank_law
-        CHECK(hg_expert_rerank_law(true, true, 0.0f) == 2,
-              "M17a(a) live profiled default should resolve law 2");
-        CHECK(hg_expert_rerank_law(false, false, 0.8f) == 2,
-              "M17a(a) unprofiled Direct-GGUF should resolve law 2 even with res_async=false/prior=0.8");
-        CHECK(hg_expert_rerank_law(false, true, 0.0f) == 2,
-              "M17a(a) unprofiled Direct-GGUF should resolve law 2");
+        // hg_expert_rerank_law (Option A: default law 1 everywhere; explicit 2/twoscale opts in)
+        CHECK(hg_expert_rerank_law(true, true, 0.0f) == 1,
+              "M17a(a) live profiled default should resolve law 1");
+        CHECK(hg_expert_rerank_law(false, false, 0.8f) == 1,
+              "M17a(a) unprofiled Direct-GGUF default should resolve law 1");
+        CHECK(hg_expert_rerank_law(false, true, 0.0f) == 1,
+              "M17a(a) unprofiled Direct-GGUF should resolve law 1");
         CHECK(hg_expert_rerank_law(true, false, 0.0f) == 1,
-              "M17a(a) Gate 2 profiled (res_async=false, prior=0.0) should resolve legacy law 1");
+              "M17a(a) Gate 2 profiled (res_async=false, prior=0.0) should resolve law 1");
         CHECK(hg_expert_rerank_law(true, false, 0.8f) == 1,
-              "M17a(a) Gate 2 profiled (res_async=false, prior=0.8) should resolve legacy law 1");
+              "M17a(a) Gate 2 profiled (res_async=false, prior=0.8) should resolve law 1");
         CHECK(hg_expert_rerank_law(true, true, 0.8f) == 1,
-              "M17a(a) profiled with route_prior=0.8 should resolve legacy law 1");
+              "M17a(a) profiled with route_prior=0.8 should resolve law 1");
         {
             ScopedEnv e_auto("HG_EXPERT_RERANK", "auto");
-            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 2,
-                  "M17a(a) auto live profiled should resolve law 2");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 1,
+                  "M17a(a) auto live profiled should resolve law 1");
+            CHECK(hg_expert_rerank_law(false, false, 0.8f) == 1,
+                  "M17a(a) auto unprofiled should resolve law 1");
             CHECK(hg_expert_rerank_law(true, false, 0.8f) == 1,
                   "M17a(a) auto Gate 2 profiled should resolve law 1");
         }
@@ -14557,9 +14559,24 @@ static void test_m17a_warmup_and_rerank() {
                   "M17a(a) legacy string should resolve law 1");
         }
         {
+            ScopedEnv e_on("HG_EXPERT_RERANK", "on");
+            CHECK(hg_expert_rerank_law(true, false, 0.8f) == 1,
+                  "M17a(a) on string should resolve law 1");
+        }
+        {
+            ScopedEnv e_one("HG_EXPERT_RERANK", "1");
+            CHECK(hg_expert_rerank_law(true, false, 0.8f) == 1,
+                  "M17a(a) HG_EXPERT_RERANK=1 should resolve law 1");
+        }
+        {
             ScopedEnv e_zero("HG_EXPERT_RERANK", "0");
-            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 1,
-                  "M17a(a) HG_EXPERT_RERANK=0 should resolve law 1");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 0,
+                  "M17a(a) HG_EXPERT_RERANK=0 should resolve law 0");
+        }
+        {
+            ScopedEnv e_off("HG_EXPERT_RERANK", "off");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 0,
+                  "M17a(a) HG_EXPERT_RERANK=off should resolve law 0");
         }
         {
             ScopedEnv e_st("HG_EXPERT_RERANK", "static");
@@ -14572,6 +14589,11 @@ static void test_m17a_warmup_and_rerank() {
                   "M17a(a) none should resolve law 0");
         }
         {
+            ScopedEnv e_two("HG_EXPERT_RERANK", "2");
+            CHECK(hg_expert_rerank_law(true, false, 0.8f) == 2,
+                  "M17a(a) HG_EXPERT_RERANK=2 should resolve law 2");
+        }
+        {
             ScopedEnv e_ts("HG_EXPERT_RERANK", "twoscale");
             CHECK(hg_expert_rerank_law(true, false, 0.8f) == 2,
                   "M17a(a) twoscale should resolve law 2");
@@ -14580,15 +14602,16 @@ static void test_m17a_warmup_and_rerank() {
                   "M17a(a) HG_RES_ADAPT_LAW=0 must override HG_EXPERT_RERANK=twoscale");
         }
         {
-            ScopedEnv e_one("HG_EXPERT_RERANK", "1");
-            CHECK(hg_expert_rerank_law(true, false, 0.8f) == 2,
-                  "M17a(a) HG_EXPERT_RERANK=1 should resolve law 2");
-        }
-        {
             ScopedEnv e_ts("HG_EXPERT_RERANK", "twoscale");
             ScopedEnv e_ov1("HG_RES_ADAPT_LAW", "1");
             CHECK(hg_expert_rerank_law(true, true, 0.0f) == 1,
                   "M17a(a) HG_RES_ADAPT_LAW=1 must override HG_EXPERT_RERANK=twoscale");
+        }
+        {
+            ScopedEnv e_st("HG_EXPERT_RERANK", "static");
+            ScopedEnv e_ov2("HG_RES_ADAPT_LAW", "2");
+            CHECK(hg_expert_rerank_law(true, true, 0.0f) == 2,
+                  "M17a(a) HG_RES_ADAPT_LAW=2 must override HG_EXPERT_RERANK=static");
         }
         {
             ScopedEnv e_ov9("HG_RES_ADAPT_LAW", "9");
@@ -14709,6 +14732,25 @@ static void test_m17a_warmup_and_rerank() {
         CHECK(std::fabs(exported[1 * 16 + 0] - 4.5f) < 1e-4f,
               "M17a(b) layer 1 normalized score mismatch: got %f (want 4.5)", exported[1 * 16 + 0]);
         svc.close();
+
+        // adapt_law == 1 passive slow_ewma_ seeding parity.
+        {
+            ResidencyService svc1;
+            ResidencyService::Config rcfg1;
+            rcfg1.enabled = true;
+            rcfg1.adapt_law = 1;
+            svc1.open(rcfg1, 4, 16);
+            svc1.seed_usage_scores(seed_in, 7ULL);
+            std::vector<float> exp1;
+            uint64_t exp1_win = 0;
+            CHECK(svc1.export_usage_scores(exp1, &exp1_win) && exp1_win == 7ULL,
+                  "M17a(b) adapt_law=1 export_usage_scores after seed failed");
+            CHECK(std::fabs(exp1[0 * 16 + 0] - 9.0f) < 1e-4f,
+                  "M17a(b) adapt_law=1 layer 0 normalized score mismatch: got %f (want 9.0)", exp1[0 * 16 + 0]);
+            CHECK(std::fabs(exp1[1 * 16 + 0] - 4.5f) < 1e-4f,
+                  "M17a(b) adapt_law=1 layer 1 normalized score mismatch: got %f (want 4.5)", exp1[1 * 16 + 0]);
+            svc1.close();
+        }
     }
 
     // Parts (c) & (d): ModelCore sliced warmup parity/rewind + ResidencyService adapt_law == 2 invariants.
@@ -14860,6 +14902,79 @@ static void test_m17a_warmup_and_rerank() {
             mc_rewind.close();
         }
 
+        // Partial VMM shrink + mid-warmup pre-seated assign_slot regression (LEG_A_ASYNC_IMM).
+        {
+            ModelCore mc_partial;
+            CHECK(mc_partial.open(mcfg, err), "M17a(c) mc_partial open failed: %s", err.c_str());
+            CHECK(mc_partial.seed_ranking_from_usage(usage_scores, err),
+                  "M17a(c) mc_partial seed_ranking_from_usage failed: %s", err.c_str());
+            CHECK(mc_partial.open_expert_tier(partial_budget, 0, err),
+                  "M17a(c) mc_partial open_expert_tier failed: %s", err.c_str());
+            mc_partial.begin_async_warmup();
+            CHECK(mc_partial.warmup_expert_tier_slice(4, &seated, err),
+                  "M17a(c) mc_partial initial slice failed: %s", err.c_str());
+            if (mc_partial.experts().segmented() && mc_partial.experts().full_bytes() > (2ll << 20)) {
+                const int64_t keep_bytes = mc_partial.experts().full_bytes() - (2ll << 20);
+                CHECK(mc_partial.experts().shrink(keep_bytes, err),
+                      "M17a(c) mc_partial partial shrink failed: %s", err.c_str());
+                mc_partial.experts().invalidate_residency_at_or_above(mc_partial.experts().slots());
+                CHECK(mc_partial.experts().slots() > 0 &&
+                      mc_partial.experts().slots() < mc_partial.experts().full_slots(),
+                      "M17a(c) mc_partial expected 0 < slots < full_slots after partial shrink");
+            }
+            const int64_t live_p = mc_partial.experts().slots();
+            std::vector<uint8_t> used_p((size_t) std::max<int64_t>(0, live_p), 0);
+            for (int64_t l = 0; l < NL; ++l) {
+                for (int64_t e = 0; e < NE; ++e) {
+                    const int32_t s = mc_partial.experts().slot_of(l, e);
+                    if (s >= 0 && s < live_p) used_p[(size_t) s] = 1;
+                }
+            }
+            for (int64_t l = 0; l < NL; ++l) {
+                int64_t lo = 0, hi = 0;
+                mc_partial.experts().layer_slot_range(l, lo, hi);
+                lo = std::max<int64_t>(0, lo);
+                hi = std::max<int64_t>(lo, std::min<int64_t>(hi, live_p));
+                const int64_t nb = (int64_t) lay.blob_bytes(l);
+                int32_t free_s = -1;
+                for (int64_t s = lo; s < hi; ++s) {
+                    if (!used_p[(size_t) s] && (int64_t) mc_partial.experts().slot_room((int32_t) s) >= nb) {
+                        free_s = (int32_t) s;
+                        break;
+                    }
+                }
+                int32_t free_e = -1;
+                for (int32_t e = 0; e < (int32_t) NE; ++e) {
+                    if (mc_partial.experts().slot_of(l, e) == strata::core::kNotResident) {
+                        free_e = e;
+                        break;
+                    }
+                }
+                if (free_s >= 0 && free_e >= 0) {
+                    const uint8_t* b = mc_partial.expert_source().blob_stable(l, free_e);
+                    CHECK(b != nullptr, "M17a(c) mc_partial pre-seat blob missing");
+                    if (b != nullptr) {
+                        CHECK(mc_partial.experts().fill_slot_blocking(free_s, b, err, nb),
+                              "M17a(c) mc_partial pre-seat fill_slot_blocking failed: %s", err.c_str());
+                        CHECK(mc_partial.experts().assign_slot(l, free_e, free_s),
+                              "M17a(c) mc_partial pre-seat assign_slot failed");
+                    }
+                    break;
+                }
+            }
+            int p_iters = 0;
+            while (!mc_partial.warmup_complete() && p_iters < 64) {
+                CHECK(mc_partial.warmup_expert_tier_slice(4, &seated, err),
+                      "M17a(c) mc_partial post-shrink slice %d failed: %s", p_iters, err.c_str());
+                ++p_iters;
+            }
+            CHECK(mc_partial.warmup_complete() &&
+                  mc_partial.experts().resident() == mc_partial.experts().slots(),
+                  "M17a(c) mc_partial did not fill all live slots after partial shrink (res=%lld slots=%lld)",
+                  (long long) mc_partial.experts().resident(), (long long) mc_partial.experts().slots());
+            mc_partial.close();
+        }
+
         // Part (d): ResidencyService adapt_law == 2 invariants.
         auto make_res_vec = [&]() {
             std::vector<int32_t> r((size_t) total_pairs, strata::core::kNotResident);
@@ -15005,6 +15120,41 @@ static void test_m17a_warmup_and_rerank() {
             CHECK(res_v[(size_t) (0 * NE + l0_cand)] == strata::core::kNotResident,
                   "M17a(d4) layer 0 (visit_weight=1) should wait behind layer 2");
             svc_v.close();
+        }
+
+        // (d.5) adapt_law == 1 passive slow_ewma_ multi-window & Origin::Bulk persistence.
+        {
+            ResidencyService::Config rcfg;
+            rcfg.enabled = true;
+            rcfg.adapt_law = 1;
+            rcfg.epoch_windows = 1;
+            rcfg.max_swaps_per_epoch = 0;
+
+            ResidencyService svc_l1;
+            svc_l1.open(rcfg, NL, NE);
+            auto res_l1 = make_res_vec();
+            const int32_t e_win = std::min<int32_t>(3, (int32_t) (NE - 1));
+            const int32_t e_blk = std::min<int32_t>(5, (int32_t) (NE - 1));
+            for (int i = 0; i < 20; ++i) {
+                svc_l1.note(0, &e_win, 1, ResidencyService::Origin::Window);
+            }
+            for (int i = 0; i < 40; ++i) {
+                svc_l1.note(1, &e_blk, 1, ResidencyService::Origin::Bulk);
+            }
+            for (int w = 0; w < 200; ++w) {
+                CHECK(svc_l1.epoch_window_end(mc_sync.experts(), mc_sync.expert_source(), res_l1, nullptr, err),
+                      "M17a(d5) adapt_law=1 decay window %d failed: %s", w, err.c_str());
+            }
+            std::vector<float> s_l1;
+            CHECK(svc_l1.export_usage_scores(s_l1),
+                  "M17a(d5) adapt_law=1 export_usage_scores failed");
+            CHECK(s_l1[(size_t) (0 * NE + e_win)] > 10.0f,
+                  "M17a(d5) adapt_law=1 slow_ewma_ must retain Window score > 10.0 after 200 windows (got %f)",
+                  s_l1[(size_t) (0 * NE + e_win)]);
+            CHECK(s_l1[(size_t) (1 * NE + e_blk)] > 1.0f,
+                  "M17a(d5) adapt_law=1 slow_ewma_ must retain Bulk score > 1.0 after 200 windows (got %f)",
+                  s_l1[(size_t) (1 * NE + e_blk)]);
+            svc_l1.close();
         }
 
         mc_async.close();
