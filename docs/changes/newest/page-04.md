@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§520 → §496`)
+> Entries on this page: **25** (`§521 → §497`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-521 label=§521 -->
+<a id="entry-521"></a>
+## §521 — OPTION A APPROVED
+
+live arms + merge pre-auth re-pinned to 5b733e71; coord rebuild verification: split-line TU (md5 88e2dccbd80592ef791496a7083a0eca) compiles to BYTE-IDENTICAL binaries 04482a70/e6d98545 with ZERO misleading-indentation warnings (build-tests-2.log, build-w1rel-2.log 09:01) = strongest zero-behavior-change proof; live GO issued to ctx_ca4498c151b9
+
+RULING (msg_120dfdb36869): Architect verified all 10 hunks in de11d7d6..5b733e71 are strictly newline splits of 'if (!take(...)) return false; o.* = ...; i += 1;' - zero AST/behavior change. Pins: live C=8 legs on 5b733e71's rebuilt ms01 binary; fresh md5s + 0-warning count into docs-only report addendum; NO Python suite re-run needed (zero Python files changed after de11d7d6). Merge pre-auth re-pinned verbatim to 5b733e71: zero further code edits, both legs STRICT ZERO-FAIL, docs-only addendum -> --no-ff merge to main, ms01 ff-sync, bundle+prune branch, Cards 2-4 re-point to hydragen_serve.cpp, then M8 pre-registration table to Architect.
+COORD VERIFICATION (independent of worker): ms01 source carries split lines; 09:01 rebuild logs show 0 misleading-indentation warnings; rebuilt binaries md5-identical to the pre-split frozen pair (build-tests 04482a700793edb6a85c1f02424059ec, build-w1rel e6d98545520678465ef4c9354ddb53ed) - Release objects insensitive to newline-only TU edits (no debug info/__LINE__ in this TU), so the ARM GO's frozen-md5 premise is satisfied LITERALLY, and identity is itself the zero-behavior-change proof. GO sent msg (m7c_go2): legs 1+2 per live spec, evidence /var/tmp/m7-logs/live6/, md5-verify before/after each leg, docs-only addendum, ONE worker_done, HARD STOP on any FAIL/power cut. Counter 370.
+
+<!-- entry:end -->
 
 ---
 
@@ -306,17 +319,5 @@ Tester (session on §494 reassignment) ran the three remaining arms strictly seq
 
 ---
 
-<!-- entry:start id=entry-496 label=§496 -->
-<a id="entry-496"></a>
-## §496 — PYTHON-DRIVER SESSION
-
-G3.1 PASS + 68k repro PASS, then 1-STRIKE BREAKER FIRED (driver BrokenPipeError at 20:21:33Z, teardown killed serve mid-payload, G3.3 3/4 cells INCOMPLETE); board REASSIGNED to bot:Tester per §494
-
-ctx_a6b7f3e156aa results, coord-verified host-side: G3.1 PASS - boot clauses verbatim ('prompt chunk: 7168 cells (<=256: window rows per stream; >256: N_fresh > 256 routed to BulkPrefillPass up to 7168 rows)' + 'hydragen v2 serve: HydraGen engine=0.1.1 posture batch_auto=0 pingpong=1 state_io=1 basinkv=1 host_experts=arena coalesce_prefill=4 draft_mode=none spec_pilot=0'), cold 4k C1 p50 1899.0 ms p95 2419.2 ms <= 2500 bar, ok 2/2, 0 refusals. G3.2(b) 68k repro PASS: FOUND 68,296 tok 48.6 s rc=0 - the §488 one-time stall NOT reproducible second time. G3.3 HARD STOP: worker's 600 s tool call closed the ssh/stdout pipe at 20:20:44Z; driver (md5 e8fce7d5, successor robust a62a628e unused) raised BrokenPipeError in log() before writing verdict, finally-teardown SIGTERM'd serve mid-payload -> growth-32k-C2 16 ok/4 connection-refused (teardown, not engine), growth-32k-C4 never started, payload rc=1; fixed-32k-C2 6/6 + fixed-32k-C4 7/7 clean; engine census 84 requests 0 refused/leaks/spin/split, zero livelock/cublasCreate/OOM, serve log ends with clean state_io close. Evidence /var/tmp/m9s-logs/evidence-g33-20261218T202133Z/ (all 9 entries incl HARD_STOP.txt 389 B verified present - my initial combined-ssh tail -22 had clipped the first ls line; worker correction accepted); host verified clean after (zero PIDs, port closed, lock absent); g365_py.out confirms preflight md5 b983e664 + probe 200 + PAYLOAD-DONE rc=1 + CLEAN teardown + DRIVER-EXCEPTION. Infra failure = §494 breaker: remaining scope (growth-32k-C2 re-run + growth-32k-C4, G3.4 closed-loop, G4-flood) handed to bot:Tester with the robust driver + certified-arms list (G1, G2, waves 1+4, needle 12/12, G3.1, 68k repro - do not re-burn). Worker outcome=failed (task_e60edf5ba225), HOLD honored, no report/merge/tag. Counter 345.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

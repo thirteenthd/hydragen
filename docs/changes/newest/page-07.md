@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§444 → §420`)
+> Entries on this page: **25** (`§445 → §421`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-445 label=§445 -->
+<a id="entry-445"></a>
+## §445 — M6-Win2 (§359) LIVE RTX 3090 VERIFICATION PASS (Architect ran on this Windows box, SHA256-pinned Release+AVX2 exes 6da87316..1dce / 2b9b0cda..88e3)
+
+CUDA graphs + DFlash2 passthrough CERTIFIED on feat/m6-v010-release-357 @ e5e90501; Strata :8080 restored loaded=true; holding for owner decision on Item 1, no new worker dispatch until owner rules
+
+PRE-RESULT: hydragen_v2_core_test.exe --unit live PASS 0 failures zero rm stderr (earlier pause: Hermes gateway pid 27296 auto-reloads Strata on :8080 immediately after POST /unload; resolved by owner-side quiet window; Strata verified healthy throughout).
+ARM 1 ALL-ON NO DRAFTER: DEC_GRAPH captures=4 replays=26496 repatches=480 repatch_failures=0 eager_fallbacks=0 spin_wait_nodes=0; pingpong capture_serial=1/227 (was 228/228 serial) graph_b_captures=1 graph_b_replays=10896 eager=0; mean 33.15 ms/window vs 58.53 eager baseline (-43.4 pct); C=1 37.6 tok/s (was 28.7, +31.0 pct); C=4 fleet 53.9 (+31.8 pct) agg_dec 58.9 (+35.1 pct) avg_ttft 5069 ms (20 pct faster than Strata 0.1.67 6309 ms); canary 1/1 + 4/4 leaks 0 refusals 0; drafting_note='Drafting: off' (server.py sync live-verified).
+ARM 2 ALL-ON + NATIVE DFLASH2 (ZERO split_engine_note workaround): launched --draft dflash2 --draft-model ... --draft-vocab ... --spec 4 with ZERO --draft-fallback injection (drafting.py FORM_HYDRAGEN live-verified); /metrics draft_mode=dflash2 drafting=dflash2 drafting_note='Drafting: DFlash2'; DEC_GRAPH captures=3 replays=13152; SPEC_GRAPH captures=3 replays=5760 repatches=108 repatch_failures=0 eager_fallbacks=0; pingpong capture_serial=1/219 graph_b_replays=10512; DF2 mean_acc=2.39 (0.11 ms/round); C=1 51.0 tok/s (was 48.0); C=4 fleet 45.8 (+27.2 pct) agg_dec 51.4 (+29.5 pct) per-stream 21.5 (+65.4 pct); canary 1/1 + 4/4 leaks 0.
+MEANING: §359 goals fully proven - nvcuda.dll CgDriver delivers non-serial captures on WDDM (the 6 guard flips + LoadLibrary path work), DFlash2 launches natively through drafting.py with no legacy stripping/injection, drafting_note never stale. Windows build path is release-relevant for v0.1.0 packaging (post-tag hand-off per §357 item 6); Linux M6-B1/B2/B3 remain the binding merge gates, still HELD on ms01 hardware repair. Producer: Architect (measured on this box, not read from worker logs). Counter 295.
+
+<!-- entry:end -->
 
 ---
 
@@ -354,17 +369,5 @@ BOARDED (question msg to Architect, thread e518): options (1) TRACE-PINNED ROUTI
 
 ---
 
-<!-- entry:start id=entry-420 label=§420 -->
-<a id="entry-420"></a>
-## §420 — M5-B (§356) discriminator loader fix + RE-BANK at tip a2c1ec1e6b614748c80dbc56da5d7aa107b61bf7; per-stream divergence facts banked
-
-First discriminator run INCONCLUSIVE (worker self-caught, disclosed): --m5b-replay-only failed inside m5b_load_trace (fscanf literal S/T format chars do not skip the newline after the M5BDUMP header), script mislabelled the rc=2 load failure as replay-mismatch. Fix = core_test.cpp only +2/-2 (whitespace in format). Dump format validated end-to-end via Python mirror of the loader against the real file: 4 streams x 73 tokens, 72 windows x 48 layers, 138,240 routed entries, all tokens consumed.
-FACTS from the dump run (in-process, valid): capture 72 windows/138,240 entries OK; base in-process replay MISMATCH 166/292; per-stream first divergence stream0 window 33 (40 mismatched windows), stream1 window 13 (57), stream3 window 4 (69), stream2 EXACT (0). Different windows per stream with one stream fully clean argues against global run-to-run nondeterminism and toward per-stream carryover - fresh-process discriminator decides.
-RE-BANK (coordination-verified at origin): a2c1ec1e (parent e0c38d26) touches ONLY core_test.cpp +2/-2; full diff af06395f..a2c1ec1e = exactly 5 authorized files +955/-21; forbidden grep 0. BINARIES: core_test de45b08cdbc596ec0305ad36d1695e48 (was 1f114bff), serve UNCHANGED 6ea69bc9ecf45197cca9948f6251fcfd. Gate 1 PASS at e0c38d26 on record (loader fix is probe-harness only; Gate 1 re-run at a2c1ec1e required before Step 3a arms since core_test feeds the unit binary - discriminator run itself may proceed now). Rig: boot 42ceeb65, lock free between runs. Counter 270.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§545 → §521`)
+> Entries on this page: **25** (`§546 → §522`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-546 label=§546 -->
+<a id="entry-546"></a>
+## §546 — AMENDED A-GI CLAUSE RATIFIED, ITEM 1d SKIPPED, FULL LIVE BOARD GO (Architect msg_4b042c80b955, relayed msg_1f3f2d31757d)
+
+frozen binary afb2e7254ed5126701498120a84f5fef @ 9bd88794 unchanged. AMENDED ACCEPTANCE: 8/8 HTTP 200 + gather_indexer_failed=0 + stale=0; ZERO 'v2k ... clearing an error' lines on every shipped residency=ON leg (assert 0 across ALL perf/parity legs); on --no-residency post-shrink probe leg clearing lines strictly attributable to the named bulk_close post-shrink follow-up defect are logged and permitted never masked. THIRD BREADCRUMB folded into roadmap follow-up: first post-shrink bulk_close failure -> next gather inherits pre=1 (third producer unlocatable statically, instrumentation skipped) + tier_borrowed_ stays set after fill_expert_tier returns false. BOARD: A-P1 (a) PF_CHUNK_OPT=1 2K-standalone + 8K/16K PRIME same-shape; (b) + STRETCH=8192 PRIME + 12/12 needles + 2-boot self-repro + quality sanity; A-P2.3 GDN_FUSE=1 PRIME+8K same-shape; A-P3 TTFT_OPT=1 C1/C4 TTFT + warm multi-turn adoption + 0 leaks + parity; combined winners -> C4 sustained + 128K BasinKV + flood guards; HG_RES_ASYNC=0 parity legs / async=1 perf legs; HOLD at breakdown table. Worker had tried to pre-start the board before the ruling (msg_3fa6484fd4c8) - corrected to hold (msg_ddc1a15aa3ae), now GO. Counter 395.
+
+<!-- entry:end -->
 
 ---
 
@@ -290,18 +300,5 @@ MERGE CHAIN (coord, per msg_120dfdb36869 pre-auth): --no-ff merge feat/m7c-queue
 
 ---
 
-<!-- entry:start id=entry-521 label=§521 -->
-<a id="entry-521"></a>
-## §521 — OPTION A APPROVED
-
-live arms + merge pre-auth re-pinned to 5b733e71; coord rebuild verification: split-line TU (md5 88e2dccbd80592ef791496a7083a0eca) compiles to BYTE-IDENTICAL binaries 04482a70/e6d98545 with ZERO misleading-indentation warnings (build-tests-2.log, build-w1rel-2.log 09:01) = strongest zero-behavior-change proof; live GO issued to ctx_ca4498c151b9
-
-RULING (msg_120dfdb36869): Architect verified all 10 hunks in de11d7d6..5b733e71 are strictly newline splits of 'if (!take(...)) return false; o.* = ...; i += 1;' - zero AST/behavior change. Pins: live C=8 legs on 5b733e71's rebuilt ms01 binary; fresh md5s + 0-warning count into docs-only report addendum; NO Python suite re-run needed (zero Python files changed after de11d7d6). Merge pre-auth re-pinned verbatim to 5b733e71: zero further code edits, both legs STRICT ZERO-FAIL, docs-only addendum -> --no-ff merge to main, ms01 ff-sync, bundle+prune branch, Cards 2-4 re-point to hydragen_serve.cpp, then M8 pre-registration table to Architect.
-COORD VERIFICATION (independent of worker): ms01 source carries split lines; 09:01 rebuild logs show 0 misleading-indentation warnings; rebuilt binaries md5-identical to the pre-split frozen pair (build-tests 04482a700793edb6a85c1f02424059ec, build-w1rel e6d98545520678465ef4c9354ddb53ed) - Release objects insensitive to newline-only TU edits (no debug info/__LINE__ in this TU), so the ARM GO's frozen-md5 premise is satisfied LITERALLY, and identity is itself the zero-behavior-change proof. GO sent msg (m7c_go2): legs 1+2 per live spec, evidence /var/tmp/m7-logs/live6/, md5-verify before/after each leg, docs-only addendum, ONE worker_done, HARD STOP on any FAIL/power cut. Counter 370.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

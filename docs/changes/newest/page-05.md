@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§495 → §470`)
+> Entries on this page: **25** (`§496 → §471`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-496 label=§496 -->
+<a id="entry-496"></a>
+## §496 — PYTHON-DRIVER SESSION
+
+G3.1 PASS + 68k repro PASS, then 1-STRIKE BREAKER FIRED (driver BrokenPipeError at 20:21:33Z, teardown killed serve mid-payload, G3.3 3/4 cells INCOMPLETE); board REASSIGNED to bot:Tester per §494
+
+ctx_a6b7f3e156aa results, coord-verified host-side: G3.1 PASS - boot clauses verbatim ('prompt chunk: 7168 cells (<=256: window rows per stream; >256: N_fresh > 256 routed to BulkPrefillPass up to 7168 rows)' + 'hydragen v2 serve: HydraGen engine=0.1.1 posture batch_auto=0 pingpong=1 state_io=1 basinkv=1 host_experts=arena coalesce_prefill=4 draft_mode=none spec_pilot=0'), cold 4k C1 p50 1899.0 ms p95 2419.2 ms <= 2500 bar, ok 2/2, 0 refusals. G3.2(b) 68k repro PASS: FOUND 68,296 tok 48.6 s rc=0 - the §488 one-time stall NOT reproducible second time. G3.3 HARD STOP: worker's 600 s tool call closed the ssh/stdout pipe at 20:20:44Z; driver (md5 e8fce7d5, successor robust a62a628e unused) raised BrokenPipeError in log() before writing verdict, finally-teardown SIGTERM'd serve mid-payload -> growth-32k-C2 16 ok/4 connection-refused (teardown, not engine), growth-32k-C4 never started, payload rc=1; fixed-32k-C2 6/6 + fixed-32k-C4 7/7 clean; engine census 84 requests 0 refused/leaks/spin/split, zero livelock/cublasCreate/OOM, serve log ends with clean state_io close. Evidence /var/tmp/m9s-logs/evidence-g33-20261218T202133Z/ (all 9 entries incl HARD_STOP.txt 389 B verified present - my initial combined-ssh tail -22 had clipped the first ls line; worker correction accepted); host verified clean after (zero PIDs, port closed, lock absent); g365_py.out confirms preflight md5 b983e664 + probe 200 + PAYLOAD-DONE rc=1 + CLEAN teardown + DRIVER-EXCEPTION. Infra failure = §494 breaker: remaining scope (growth-32k-C2 re-run + growth-32k-C4, G3.4 closed-loop, G4-flood) handed to bot:Tester with the robust driver + certified-arms list (G1, G2, waves 1+4, needle 12/12, G3.1, 68k repro - do not re-burn). Worker outcome=failed (task_e60edf5ba225), HOLD honored, no report/merge/tag. Counter 345.
+
+<!-- entry:end -->
 
 ---
 
@@ -284,17 +296,5 @@ GATES (strict zero-fail, ms01 boot 046119cf, bench.lock, clamp untouched, 1-stri
 
 ---
 
-<!-- entry:start id=entry-470 label=§470 -->
-<a id="entry-470"></a>
-## §470 — PENCILLED
-
-closed-probe dispositions + post-v0.1.0 prune plan (owner review 2026-12-17); PR #4 agentic-bench confirmed owner-side, bench-only, rides into v0.1.0
-
-Probe viability audit vs shipped mainline: ABSORBED (prune after v0.1.0 merge) = exp/cudagraph-334 (spin-free per-layer graph executor shipped as DEC_GRAPH), exp/serve-bulk-331 (ring geometry promoted §336-B1 PF_FRING 512; fold null, yield unsafe), exp/kvreclaim-334 (driver-bytes mechanism shipped twice: §336-B2 release_free+elasticity, §466 Fix 2; slot-floor goal measured NEG §334-B1b/B1c), exp/t1-probe-332 (diagnostic; ev_pub_ 36pct finding consumed by graph work), exp/cadence-332 (wrong-direction hard stop), exp/h0-294 (pre-rewrite era). SUPERSEDED-BY-LANE: exp/pubwait-333 device hit-plan = the v0.2.0 HG_DEV_HIT_PLAN line (§363); prune once M7-B live gates certify. KEEP FOR v0.2.x SCOPING: exp/prefix-332-trim-unit (entry-granular ck_trim LRU) - newly attractive because §466 Fix 2 Stage 2 drops ALL checkpoints on persistent bulk trip: coarsest eviction in the engine, on the C4 hot path; fine-grained reclaim candidate. KEEP: exp/m5b-lookahead-probe-356 (Option (c) bank). Prune mechanics: patch-bundle the 26 unique commits from stale local branches (backup/prefix-adopt-fix-334-pre-rebase 9, thirteenthd/refill-fix 5, docs/328a + thirteenthd/decode-cost 3 each, docs/311 + thirteenthd/prefill-329 2, pubwait-333/gap-diag-335p2b/docs/318 1 each) into ledger lineage before deleting locals; ms01 junk refs cleaned at next ff-sync. PR #4 (a01bc6e9, 56e6b670-era, 26 files +6164) verified bench-only zero engine files; hydragen-v2 lineage af06395f -> a01bc6e9 clean; v0.1.0 merge lands on top; release notes get a bench-suite line. Counter 320.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

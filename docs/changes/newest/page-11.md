@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 11 of 12)
 
-> Entries on this page: **25** (`§380 → §356`)
+> Entries on this page: **25** (`§381 → §357`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-381 label=§381 -->
+<a id="entry-381"></a>
+## 381. §351: Gate 3 live smoke GREEN (ping-pong runs clean in live serve); Gate 4 Round-1 board FAIL 3-of-76 - one real decode miss (Arm B 80.6 vs 85.0; fleet 75.5 PASSED, first >=75 in campaign), two scorer-vs-semantics clause defects
+
+Gate 3 live smoke 15:22:09Z, slug g351-smoke: DONE-M5A2-SMOKE, 0 FAILs on all ten §377 clauses with denominators. Census verbatim from /var/tmp/opt351/logs/strata-g351-smoke-fix.log: 'v2 serve pingpong: on=1 min_t=4 windows=1969 capture_serial=1 rows_a=3938 rows_b=3938 hookb_vram_mib=20.0 graph_b_captures=1 graph_b_replays=94512 graph_b_eager=0 graph_b_repatch_fail=0 graph_b_spin=0 res_refreshes=6025'. capture_serial=1 is the designed capture-safety path (exactly one serial window so cudaStreamBeginCapture never overlapped). Smoke launcher g351_smoke.sh md5 0faafe90317ca8dc851193ac89360963: new one-shot file, arm body and clause helpers sed-extracted VERBATIM from banked g351_board.sh 5e4dd039 and g351_clauses.py b08b8058 (ARM-VERBATIM-OK diff-verified); no banked file touched; ruled in order by Coordination before launch.
+
+Gate 4 Round-1 board 15:47:37Z on the §380-frozen harness (all seven md5s re-verified at launch), slugs g351-{ctl,pp,pp-scale,pp-draft}: DONE-M5A2-BOARD-FAIL, GATE-CLAUSES 76 lines 3 failing. Arm A ctl baseline: PRIME 2021.8, C1 dec 50.9, C4 dec 73.9, C4 fleet 69.6, C4 wall 117.7, on=0 windows=0, integrity all PASS. Arm B pp: FAIL C4-dec-paired 80.6 vs max(85.0, 1.12*73.9=82.77) = 85.00 (short 4.4; +9.1 pct over ctl); PASS PRIME 2016.5, C1 dec 51.5, C4 FLEET 75.5 vs max(75.0, 69.6+3.5) - first >=75.0 fleet measured in the campaign - and C4 wall 108.5 vs 109.5; integrity fully green (on=1 windows 1976 capture_serial 1 hookb 20.0 MiB replays 94848 spin/eager/repatch 0, canary 5/5 cross_leaks 0, fills 1.00, mismatch 0, plan_rejects 0, leaks 0, NaN 0, starts 1). Arm C pp-scale: FAIL engaged-at-T6 - SCORER-VS-SEMANTICS DEFECT: the proxy demands a T=6 tele line, but the split law sends engaged C6 windows to 3+3 lanes which emit T=3 lines, so T=6 exists only for NON-engaged full-width C6; verified counts T=2 25, T=3 18, T=4 22, T=5 18, T=6 ZERO, T=7 22, T=8 10. Arm C engagement itself clean: on=1 windows 2941 replays 141168 rows_a 7254 rows_b 6804, five waves fill 1.00, cross_leaks 0, canary 8/21 vs ref 9/21 report-only, mismatch/plan_rejects/leaks/NaN/OOM 0, starts 1; per-wave dec C1 51.9 C2 60.1 C4 80.0 C6 64.3 C8 61.9 vs refs 76.1/72.2/50.5 report-only. Arm D pp-draft: FAIL solo-spec-win - FIELD DEFECT: solo_spec_win lives in the SpecPilot census and the posture runs specpilot off ('v2 serve specpilot: off solo_spec_win 0'), structurally unsatisfiable as written; the draft demonstrably ran: 'v2 serve draft: mode dflash2 vram_mib 417 rounds 640 proposed 1808 accepted 1957 mean_acc 3.06 spec_windows 640 spec_rollbacks 281', pingpong on=1 windows 1973, C1 dec 70.6 vs ctl 50.9, all other Arm D clauses PASS. Classification (Coordination-verified): FAIL 1 genuine post-arm numeric miss; FAIL 2/3 §373/§378-class scorer proxies contradicting engine semantics. Round-1 records preserved untouched: clauses-g351-board.txt, table-g351-board.txt, status-g351-board.txt, arm-g351-*.log, /var/tmp/opt351/logs/strata-g351-*-fix.log. counter 339.
+
+<!-- entry:end -->
 
 ---
 
@@ -407,25 +419,5 @@ GATE 4 LIVE: m3c_gate4_r1.sh started 22:59:09Z under R1 (pre-gate4 quiesce clear
 
 ---
 
-<!-- entry:start id=entry-356 label=§356 -->
-<a id="entry-356"></a>
-## 356. 349 S3 clone rescore closes Gate 3; Gate 4 harness armed; md5 chain banked; ARM GO
-
-S3 EXECUTED (zero GPU): flood 1-field edit m3c_flood.py e449fdb47cd5782b7a4a631a9da78011 -> 6edc8fa63be5967aa5a923cb09f5874e (choices[0].finish_reason on HTTP 200 only, finish_reason_unparsed fallback, no clause reads it). S3 clone scorer m3c_clauses_s3.py built from armed be5ed239, md5 4cc766a593b695f395c769600d09812d, 251 -> 321 lines, exactly four hunks (header lineage, one helper block, gate3 fill emit, gate4b fill emit); strict expression s["fill_200"] == 1.0 appears ZERO times in the clone (verified by coordination grep); every other clause line byte-identical. Carve-out implementation (adopted from worker log-artifact facts, written into the file for audit): the #606 guard line lives ONLY in the .boot log (arm_paths fourth element); boot log has no request id so the 1-to-1 match is positional-plus-arithmetic - guard line adjacent to its done: N tokens (length, cancel=False) line within 3 boot lines, multiset of paired N equals multiset of short completion_tokens exactly, unpaired guard excuses nothing, boot warmup done: 1 tokens never pairs; every non-#606 200 still exact at max_tokens. finish_reason records length on a guard cut so it is diagnosis-only, never the discriminator.
-
-RESCORE OUTPUT: /var/tmp/m3c-logs/clauses-m3c-board2-s3.txt md5 604728d035aa2c49a749c4ef786dfb03, 52 clause lines, 0 FAILING, RC=0. gate3-calib fill-200 PASS via carve-out (5 of 6 exact at 512; short [346]; guard lines 1 paired 1-to-1 as [346]; unpaired 0); gate3-q429 fill-200 PASS 6 of 6 exact. Banked originals untouched (m3c_clauses.py still be5ed239, prior clause outputs unchanged). GATE 3 CLOSED under S3.
-
-HARNESS PATH EDITS (disclosed, posture/slug/threshold/clause text untouched): m3c_board1.sh cca60a2d -> 4814ddc1b812033713b4231adc34da48 (line 210 only) and m3c_board3.sh ca5932e7 -> 2dcb3650f55bb49800c83906bae925d0 (line 157 only) - both boards re-score banked board2 artifacts internally and would hard-stop Gate 4 on the clause S3 already closed, so their scorer path now points at the clone. Gate 4 driver m3c_gate4_r1.sh md5 b6c0879ca7529531adc056a42d56cea5 = m3c_chain_r1.sh lines 59-75 verbatim, R1 quiesce at pre-gate4/pre-board3/every arm(), ramwatch ensured, boot-id breaker unchanged, QUIESCE_SETTLE_S=20.
-
-PROCESS NOTE: worker announced launching Gate 4 on receipt of the ruling GO, before coordination bank of the S3 chain; coordination probe found NO live runner, NO lock, GPU idle, so bank-then-arm was restored without lost work: all md5s above verified by coordination hands on ms01, this section banked, then explicit ARM GO issued. Deviation recorded, no GPU spend occurred before the bank.
-
-PRE-REGISTERED WATCH (worker pre-emptive disclosure, no action): gate4a wave-C6/C8 clause falls back to counting ERR OVERLOADED in the engine log when errs > 0, and that text never reaches the engine log (grep -c OVERLOADED = 0 in both r2 arm logs; refusals observable only in HTTP body, finish error tele, census refused_bulk). If C6/C8 shows errs > 0 with fill under 1.00 the clause FAILs on the log-absence technicality despite the census carrying the refusals; worker will hard-stop and board with census numbers, no unilateral clause change. Ruling owed only if it binds.
-
-Pre-arm state verified by coordination: boot id aad5bb3d unchanged, no lock, zero engines, GPU 9 MiB 0 pct, four scored binaries byte-identical (53e6280e/d2d499b0/97f8e669/8c3f4b5c), server.py c68d2c5c both trees. ARM GO for Gate 4 with g349-coal, g349-auto-scale, g349-auto-flood issued. counter 314.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
