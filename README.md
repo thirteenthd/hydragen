@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.4.2` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B-100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU -- Linux and Windows -- without multi-GPU clusters or datacenter VRAM. `v0.4.2` ships Stage `M19-H` autotune and park-scan fixes: elastic expert-tier-aware `--prefix-cache-tokens auto` (`98,304..131,072` on 24 GB GPUs, `>= 37,440..65,536` on 12 GB `k8v4`), active-pool-thread gating on `HG_POOL_AUTO_TASKS=auto`, solo `--specpilot auto` context-jump resets with cumulative `DraftConfAutotuner` floor (`[0.12, 0.25]`), high-VRAM `C=2` crossover guard, host-expert `HG_MTP_MAX_STEPS` cap (`2` host / `3` VRAM), metadata-first `StateIOService::index_park_dir()` (`0`-`fopen` page scan + 1-page manifest spot-check), and UTF-8-BOM-tolerant `configure.py`.
+HydraGen `v0.4.3` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B-100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU -- Linux and Windows -- without multi-GPU clusters or datacenter VRAM. `v0.4.3` ships Stage `M19-P` spec-verify and residency fixes: residency auto-cadence and steady-state hysteresis (`-55%` to `-72%` PCIe swap churn), solo speculative-verify PCIe offload with empirical `ms/row` IMC contention guard and barrier-synced `bw_cpu` calibration, true `SpecPilot` `plan_solo` pricing on hybrid host-expert MoEs, and automatic hybrid CPU E-core pool recruitment (`HG_POOL_HYBRID_ECORES`).
 
 ---
 
@@ -227,11 +227,16 @@ To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path
   - **M18:** Async `HGTD` v1 `INT8` tap flight recorder (`--record-draft-taps`), `0 B` `cudaMalloc` `kring_[0]` zero-recapture `DF2P` hot-reload (`RELOAD_DRAFTER` / `--watch-draft-model`), and local CUDA micro-trainer (`hydragen_train_drafter`).
   - **M19:** Six zero-recapture closed-loop runtime auto-tuners (`--specpilot auto`, `--draft-conf auto`, `--residency-epoch/swaps auto`, `--prefix-cache-tokens auto`, `HG_QASPLIT_SMIN=auto`, `HG_COALESCE_DEFER=auto`, `HG_POOL_AUTO_TASKS=auto`) (`M19-1`), plus capability-gated 3-level structural tuning profiles (`high-precision` / `balanced` / `high-speed`) and strict two-track `tuneup.{sh,ps1}` separating unprivileged engine profiles from privileged OS tuning (`[A/M/S]`) (`M19-2`).
 - **`v0.4.1`:** Native Strata dual-coda loop adapter (`M19-L`, `strata_dual_coda_loop_v1`) supporting `--loop-adapter <safetensors>`, `--loop-passes 2|3`, `--loop-coda universal|compact`, `--loop-direct-t1` / `reasoning_effort: "none"` auto-`T=1` fast-skip, zero-capture-churn sticky `</think>` modulation (`248069`), per-request `loop_passes` validation across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`, Ping-Pong / DFlash2 / MTP compatibility, prefix-cache isolation across `T=1`/`T=N` and coda modes, and `configure.py --loop-adapter` inspection and verification.
-- **`v0.4.2` (current):** Stage `M19-H` autotune and park-scan fixes:
+- **`v0.4.2`:** Stage `M19-H` autotune and park-scan fixes:
   - Elastic expert-tier-aware `--prefix-cache-tokens auto` (`98,304..131,072` on 24 GB GPUs, `>= 37,440..65,536` on 12 GB `k8v4`), eliminating the `16,384` clamp.
   - Active-pool-thread gate on `HG_POOL_AUTO_TASKS=auto` (`0` below 16 pool threads, `32` at `>= 16` threads).
   - Solo `--specpilot auto` context-jump reset, residency-scaled slope, cumulative `DraftConfAutotuner` floor (`[0.12, 0.25]`), high-VRAM `C=2` crossover guard, and host-expert `HG_MTP_MAX_STEPS` cap (`2` host / `3` VRAM).
   - Metadata-first `StateIOService::index_park_dir()` (`0`-`fopen` page scan + 1-page manifest spot-check) and UTF-8-BOM-tolerant `configure.py`.
+- **`v0.4.3` (current):** Stage `M19-P` spec-verify and residency fixes:
+  - Residency auto-cadence and steady-state hysteresis (`-55%` to `-72%` PCIe swap churn) honoring `Burst 12` / `Normal 32` / `Quiet 64` cadences with `1.12x` steady-state hysteresis and `steady_cap`.
+  - Solo speculative-verify PCIe offload with empirical `ms/row` probe-off IMC contention guard (`0.35x` fast backoff) and barrier-synced `bw_cpu` calibration.
+  - True `SpecPilot` `plan_solo` pricing on hybrid host-expert MoEs (`near_full_vram` guard and widened `max_dw` clamp).
+  - Automatic hybrid CPU E-core pool recruitment (`HG_POOL_HYBRID_ECORES`, default `1`/`auto`).
 
 ---
 
