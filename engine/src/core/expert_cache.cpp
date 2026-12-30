@@ -776,6 +776,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {
+        if (base_ != nullptr) cudaDeviceSynchronize();
         vmm_.reset();   // unmaps and frees every chunk it still holds
         base_ = nullptr;
     } else if (base_ != nullptr) {
