@@ -94,6 +94,7 @@ int64_t BasinKvHostArena::close() {
     host_ = nullptr;
     dev_ = nullptr;
     if (moment_range_) {
+        if (moments_chunks_held() > 0) cudaDeviceSynchronize();
         if (moment_pool_) {
             for (int64_t c = 0; c < moment_chunks_; ++c) {
                 if (c < (int64_t) moment_chunk_mapped_.size() && moment_chunk_mapped_[(size_t) c]) {

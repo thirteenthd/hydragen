@@ -244,6 +244,7 @@ int64_t PagedKvPool::close() {
         group_mapped_[g] = 0;
     }
     if (moment_range_) {
+        if (moments_chunks_held() > 0) cudaDeviceSynchronize();
         for (int64_t c = 0; c < moment_chunks_; ++c) {
             if (c < (int64_t) moment_chunk_mapped_.size() && moment_chunk_mapped_[(size_t) c]) {
                 pool_->unmap(*moment_range_, c, Consumer::Kv);
@@ -363,6 +364,21 @@ void PagedKvPool::touch_group(int64_t ggroup) {
 
 PageId PagedKvPool::alloc_page(int layer) {
     if (!open_ || layer < 0 || layer >= geo_.n_qsa_layers) return kNoPage;
+    auto clear_moment_if_mapped = [&](PageId pid) {
+        if (!moments_enabled() || pid < 0 || pid >= slots_total()) return;
+        const int64_t G = (int64_t) VramPool::granularity();
+        if (G <= 0) return;
+        const int64_t off = (local_of(pid) * geo_.n_qsa_layers + layer_of(pid)) * moment_page_bytes_;
+        const int64_t c0 = off / G;
+        const int64_t c1 = (off + moment_page_bytes_ - 1) / G;
+        if (c0 < 0 || c1 >= moment_chunks_) return;
+        for (int64_t c = c0; c <= c1; ++c) {
+            if (c >= (int64_t) moment_chunk_mapped_.size() || !moment_chunk_mapped_[(size_t) c]) return;
+        }
+        if (cudaMemsetAsync(moment_addr(pid), 0, (size_t) moment_page_bytes_, (cudaStream_t) 0) != cudaSuccess) {
+            cudaGetLastError();
+        }
+    };
     // Reuse a cached slot in this layer first: its bytes are stale, so the owner overwrites them, but its
     // physical backing is already paid for.
     int64_t& nl = next_local_[(size_t) layer];
@@ -391,6 +407,7 @@ PageId PagedKvPool::alloc_page(int layer) {
                 ++group_live_[ggroup];
                 in_lru_.erase(ggroup);
                 std::erase(lru_groups_, ggroup);
+                clear_moment_if_mapped((PageId) id);
                 return (PageId) id;
             }
         }
@@ -401,6 +418,7 @@ PageId PagedKvPool::alloc_page(int layer) {
     const int64_t id = layer * max_slots_per_layer_ + local;
     slot_state_[id] = 1; refs_[id] = 1; ++slot_gen_[id];   // §358 (b): a fresh slot is still an incarnation
     ++group_live_[layer * n_groups_ + group];
+    clear_moment_if_mapped((PageId) id);
     return (PageId) id;
 }
 
