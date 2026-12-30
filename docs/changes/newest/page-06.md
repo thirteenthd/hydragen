@@ -1,9 +1,26 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§481 → §457`)
+> Entries on this page: **25** (`§482 → §458`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-482 label=§482 -->
+<a id="entry-482"></a>
+## §482 — v0.2.0 MILESTONE CARDS PRE-SCOPED BY ARCHITECT (msg_06ee931faa3a, paths verified vs origin/main)
+
+order M7-Cert -> M8 -> M9-A -> M9-B -> v0.2.0 cut; trim-unit probe CONDITIONAL on M9-S telemetry
+
+CARD 1 M7-Cert (feat/m7-decode-v020-362 rebased on v0.1.1 merge commit): live trio under pre-registered arm table (send to Architect pre-arm): M7-G1 Linux tests-ON + W1-Rel zero-warning + --unit + explicit-OFF parity (HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0) vs v0.1.1; M7-A live A/B HG_M7A_FAST_COMBINE 1v0 (HG_DEV_HIT_PLAN=0) 0.000e+00 across T=1..8 + T=1 decode delta + 0 graph/spin regressions; M7-B Gate 2 HG_DEV_HIT_PLAN 1v0 (FAST_COMBINE=1) 0.000e+00 solo + 2-lane HG_PINGPONG=1 HG_RES_ASYNC=1 (hookA/hookB res_dev_ coherence, 0 spin-waits, 0 eager fallbacks), >= +8 pct T=1 decode kill bar on 12 GB, opt298 C4 zero-regression. Both flags default-OFF through measurement; flip ON only after Gate 2 PASS on Architect sign-off. Authorized: hg_env.hpp, composition.hpp, dev_hit_plan.hpp, composition.cpp, dev_hit_plan.cu, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, cmake/hydragen_v2.cmake, report-m7-live.md. Forbidden: kernels, prefill, CMakeLists.txt, bench.
+CARD 2 M8 spec-decode (feat/m8-spec-decode-v020): S2 graphed commit_speculative + mapped-pinned n_keep + skip rollback when n_keep==spec_k + drop pre-emit sync; S3 lookahead KV page across 64-tok boundaries preserving slot_gen + basin_spill + 0 leaks; S4 solo SPECPILOT decoupled from C4, re-seed sp_W_solo post-M7; S1 --draft-vocab pruned draft head benchmark vs +175 MiB, opt-in 12 GB if C4 tier impact > noise, auto-ON >=16 GB. Bars: 0.000e+00 verify/commit parity across page boundaries and partial rollbacks n_keep=1..spec_k, C1 DFlash2 >= 82 tok/s (target 85-95+), 0 C4/128K BasinKV regressions, 0 leaks. Authorized: hg_env.hpp, composition.hpp, dflash2_drafter.hpp, composition.cpp, dflash2_drafter.cpp, serve.cpp, core_test.cpp, report-m8-spec.md. Forbidden: kernels, prefill, bulk_prefill.cpp, state_io_service.cpp, CMakeLists.txt.
+CARD 3 M9-A prefill (feat/m9a-prefill-v020): P1 per-chunk pf_fring crossover n>=~2560-3072 + 1-chunk stretch ~8192 under PF_BORROW; §389 3-way BCO ensure_vram_headroom vs vram_guard shrink ordering; P2 wire EXISTING sk::qsa_prompt_attn_batch_gated (qsa_prompt_attn.hpp:36 READ-ONLY) with c.basin_spilled>0 guard to ungated i8v3<HOST=true> + existing strata_pf_hcdown_bf16 (wmma_gemm.h:30 READ-ONLY) + stacked [wa;wb] GDN GEMM + single-pass f32->{f16,bf16} in v2_kernels; P3 E.ckpt_free reuse for BULK_TAIL snap + single cached pinned tap <=100 MiB, defer bulk-end ckpt save + non-critical PF_BORROW refill past Token 1. Bars: PRIME >= 2200 tok/s, 8K/remainder prefill >= +15 pct, 12/12 18K-128K needle 0.000e+00 at full tier, 0 BCO refusals opt298 C4, 0 flood OOM. Authorized: hg_env.hpp, v2_kernels.hpp, pf_ffn.hpp, bulk_prefill.cpp, v2_kernels.cu, serve.cpp, core_test.cpp, report-m9a-prefill.md. Forbidden: kernels, prefill, composition.cpp, dflash2_drafter.cpp, CMakeLists.txt.
+CARD 4 M9-B BasinKV dedup (feat/m9b-basinkv-dedup-v020, final engine stage before v0.2.0): content-addressed refcounted BasinKvHostArena keyed by logical page hash (r.keys[i], all n_qsa layers) + slot_gen anti-aliasing + LRU cached pool; hybrid VRAM+BasinKV checkpointing (remove r.basin_spilled>0 refusal in ck_save/ck_adopt, CkEntry pins VRAM PageId or basin_host[i]); direct BasinKV<->StateIOService host-to-host spill (skip D2H, dedup Hash64PageKey) + hybrid restore (newest HG_BASINKV_HOT_TOKENS to VRAM, older pages direct to arena). Bars: 0.000e+00 solo and C4 multi-turn 32K-128K shared prefix, basin_ckpt_refused==0, 0 leaks across PagedKvPool/BasinKvHostArena/StateIOService, >=3x active-spill host RAM savings C4x64K shared prefix, >95 pct warm-turn prefix reuse 64K-128K, 0 opt298 C4 or needle regressions. Authorized: hg_env.hpp, basin_kv.hpp, state_io_service.hpp, paged_kv.hpp, basin_kv.cpp, state_io_service.cpp, serve.cpp, core_test.cpp, report-m9b-basinkv-dedup.md. Forbidden: kernels, prefill, composition.cpp, bulk_prefill.cpp, dflash2_drafter.cpp, CMakeLists.txt.
+CARD 5 CONDITIONAL exp/prefix-332-trim-unit: DO NOT ARM unless M9-S G3.4/G4 telemetry shows pressure_flushes>0 or warm-prefix hit-rate collapse from the all-drop ck_drop loop; if M9-S keeps opens inside envelope with pressure_flushes==0 the probe is DROPPED AS MOOT. If triggered it slots before M9-B; authorized set = serve.cpp (budgeted LRU trim replacing all-drop flush only) + core_test.cpp + report.
+v0.2.0 cut after M9-B merges, with Tester's full 4k-128k bench/agentic comparison vs the locked v0.1.0 baseline (published 5214f491), before unlocking v0.3.0/M10. Counter 332.
+
+<!-- entry:end -->
 
 ---
 
@@ -304,19 +321,5 @@ STATE: feat/m7-decode-v020-362 @ 4e00dafc offline-certified; OPEN live gates (Ar
 
 ---
 
-<!-- entry:start id=entry-457 label=§457 -->
-<a id="entry-457"></a>
-## §457 — M7-B Full CUDA-Graph Integration (§363) WORKER COMPLETE at feat/m7-decode-v020-362 tip 4e00dafc (3 commits on 587544f5)
-
-W1-Rel + W2-Audit + zero-CUDA probe ALL PASS, pushed, worker released; HANDOFF to Architect live --unit + Gate 2 bit-exact parity (HG_DEV_HIT_PLAN=1 vs 0, 0.000e+00) + perf benchmark on quiet GPU; §364 dispatch unblocked and launched
-
-COORDINATION VERIFICATION at origin: 332a804a (device hit-plan inside DEC_GRAPH/SPEC_GRAPH behind HG_DEV_HIT_PLAN default OFF: plan kernel + hadamard/quantize in execute_pre_body, eager grouped launch in post_publish, fetch() publish-suppression + all-hit pool-skip, res_dev_ gate widened to knob, begin_window mirror force for forbidden-file tier sites, graph_shape dev-plan mix, dev_plan_layers/dev_plan_all_hit_skips census, [m7b integration_invariants] unit) -> 9342de86 (plan fixture sized to shipped h_plan_ extent d2_off + 2*64 per composition.cpp:445) -> 4e00dafc (report-m7b-integration.md). 5 files +638/-23, inside the 6-file authorized set (dev_hit_plan.hpp not needed); forbidden grep 0. FROZEN CONFIRMED: feat/m6-v010-release-357 = fe0012dc, hydragen-v2 = af06395f, m6 worktree clean.
-PRE-CODE VERIFICATIONS ALL QUOTED with one contract-premise correction (deviation 1, accepted): composition.cpp:616-617 at base is the window-buffer chain and the res_dev_ alloc at 670-673 is gated on route_prior_ ONLY not hits_on - gate widened per the architecture ensure-allocated mandate (widened site 701). native_expert_grouped has NO host-side cnt[0]==0 early-exit: kernels retire on device-side *n_groups guards (iq_kernels.cu 1951/1982/2218/2247/2861 quoted) - zero-group safety is device-side, equivalent. publish==nullptr clean (expert_source.cpp:5202 null-check, kind[] walk skips resident rows). slot_offsets() element type uint64_t (expert_cache.hpp:102). res_dirty_ audit table: 11 sites + 7 forbidden bulk_prefill sites covered by window-front force.
-W1-Rel PASS: clean Release+AVX2 151/151, 0 errors, 0 hydragen-TU source warnings, dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,401,536 B SHA256 266cadcef2fe0409ee6f3790740f67be5973d6ec44bfc9b1893626e278405608; hydragen_v2_core_test.exe 54,772,736 B SHA256 67d52ce32efd6c39ee42e966eec1edb0b021d2663ea3c86c83671c0c19001f52 in build-m7-win-rel. OPEN GATES (Architect, quiet GPU): live --unit incl [m7b integration_invariants]; Gate 2 bit-exact parity HG_DEV_HIT_PLAN=1 vs 0 at 0.000e+00; perf benchmark. Counter 307.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

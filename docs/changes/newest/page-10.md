@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§381 → §357`)
+> Entries on this page: **25** (`§382 → §358`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-382-2 label=§382 -->
+<a id="entry-382-2"></a>
+## §382 — 353 spot 2 trio PASS but two-spot C4 is ONE measurement (wall identical to 0.1s across spots); Round-3 ARM GO issued on pair 3150e938/fbcfd56b, full Gates 1-4 n=1 bars verbatim
+
+SPOT 2 (g353r9b, DONE-M2B-R9B-SPOT 04:30:45Z, archive-r9b-spot-pass-20261215T043225Z 25/25): TRIO C4 dec 78.5 vs 77.503 PASS, fleet 73.6 vs 73.4 PASS, wall 111.3 vs 111.8 PASS; residency bulk_rows ctl 41,949 vs bk 42,425 (+1.13 pct), expert_rate -0.40 pp. Clone g353r9b_spot.sh c72f3b5d (4 named changes from frozen board, needle dropped per scope, scorer not run, table read-only), diff banked 31 lines, frozen board+scorer untouched 15/15.
+TWO-SPOT META (worker, accepted): C4 trio figures IDENTICAL to the last digit across spots (ctl 79.9/74.9/109.3, bk 78.5/73.6/111.3 both) - fleet is comp/wall so the trio is one wall number, and it repeated exactly, while C1 rows moved (ctl 51.4/43.9/46.6 -> 52.5/44.8/45.7) and ctl bulk_rows moved 45,159->41,949 (-7 pct) WITHOUT moving ctl wall. Reading: C4 wall is insensitive to expert residency at this shape; the bk wall +2.0 s is the kernel tax (consistent with ~+0.9 ms/step T=2). Paired n=2 does not sample trio variance; the lever if variance must matter is residency matching or a different C4 metric - banked for reboard, gate shape unchanged (Architect's ruling: n=1 bars verbatim). T=1 tax unresolvable at sample size (ctl swung 18.71->18.36 on untouched path); T=2 tax consistent ~+0.9 ms. Codegen settled: 1/28 instantiations moved, ld.global 32->24, REG 40->39.
+ROUND-3 ARM GO (Coordination, per §380 order): full Gates 1-4 on pair hydragen_v2_serve 3150e9387e7189231a8f536ad6864708 / core_test fbcfd56b8d545928bd4ca10d5cb94b65 at 0a9cd4b0192ec871c0a1ad8711dcaa292931a18e, frozen harness AGG a463fa05 (15/15), order Gate 1 -> Gate 3 core -> buildctl (comparator 3a5abea0 unchanged, purity 353-strings=0) -> Gate 2 parity (pinned 8c14097c / unset 5994c3dc byte-identity + N4 census) -> frozen board Option A slugs g353r1-* under /var/tmp/opt353 (r8 g353r1-* artifacts MOVED to archive first, disclosed; spot g353r9*/r9b* entries stay, no collision); R1 quiesce before every launch, noclobber lock, md5 asserts at every lock-take, boot id 6614ca70 pin holds (no reboot); hard stop on any binding FAIL; HOLD ALL PUSHES once full PASS board is in; merge stays Coordination-side on strict zero-fail.
+
+<!-- entry:end -->
 
 ---
 
@@ -372,21 +384,5 @@ ROUND-2 PRE-REGISTRATION (zero numeric bar weakenings): full rebuild of BOTH bin
 
 ---
 
-<!-- entry:start id=entry-357-2 label=§357 -->
-<a id="entry-357-2"></a>
-## 357. §352 root-cause pass COMPLETE: GEMM trap confirmed (board-sequence-dependent, PF_WMMA_MIN=32 causal control); cross-boot disk-adopt binds the WRONG conversation (canary CROSS reproduced 2x, state block byte-identical at adopt); disk_write_bytes never incremented; ~85 pct of Arm B spills are depth-trim inside CkWall; state blocks never return to free list
-
-All three §356 items verified with probe evidence (slugs g352-rc-*, bench.lock + R1 quiesce + boot-id breaker; frozen set re-verified byte-identical after the pass: serve ee83971776f7c5b641cc907897e470b2, core_test 272e9cb276c157b93e61141e7093512b). ITEM (i) CONFIRMED with correction: standalone 18,480-token prompt at STATE_IO=0 does NOT trap (http 200 - chunk split differs); the trap needs the board sequence - replaying c0,c1,c2 turn1 (18,835/17,855/18,480) with two ~18K conversations resident gives final chunk 4,144 = 2x2048+48, tail tile nb=48 < pf_wmma_min_ (64), mm_native_f16 refuses (:1681; env HYDRAGEN_V2_PF_WMMA_MIN :315), surfaces as bulk: GDN input cuBLAS GEMM failed on BOTH postures (client outputs byte-identical md5 4e434aaa296e465776d1892dbbda8ceb). CAUSAL CONTROL: same sequence with HYDRAGEN_V2_PF_WMMA_MIN=32 -> c2 passes (turn1_ok=1, 9.6 s). Tile loop verbatim :2184 gdn_min_rows = bulk_tail_ ? max(32, pf_wmma_min_) : 32; :2196-2202 base += GB loop. Fix needs bulk_prefill.cpp (OUTSIDE the 8-file set): gdn_min_rows >= pf_wmma_min_ or tail pad/merge.
-
-ITEM (ii): the c3-style stall is NOT state_io - reproduces on CTL (STATE_IO=0, no park) right after a GEMM 400: engine grinds the 19,907-token prefill to 906 s cancel, emitting keepalive deltas every ~15 s so the SSE socket never idles and the 900 s socket-idle timeout never fires (non-stream probe hit exactly 900 s TimeoutError). Posture-independent. c0 turn2 = REAL DEFECT localized to the CROSS-BOOT disk-restore path, reproduced twice (c0b, c0d): boot1 fresh park c0,c1 turn1 (c0 turn2 canary OK 'ZQX7-0-5fed8a38', 791 ms); boot2 SAME park, adopt from disk (2.4/2.9 s), c0 turn2 answers 'ZQX7-1-28eabaae' = conversation 1's canary (942.9 ms) - Coordination rig-verified in g352-rc-c0d-io.log md5 8255966d1e4561b7c8b7de8de4a375f2 + clients 861752a9761eb032e6d7abc985ee47f9 / a537796b78dce76e1e71aed68be5bd90: state dump site=bulk-tail-snap slot=0 boundary=18816 hash=f5d71497be0427c2 == state load site=adopt same bytes/hash - restored state block provably correct at adopt; manifest pages correct (adopted_pages 294), checksum_fails 0, leaks 0. Wrongness is downstream of the restore read; consistent with second adopt re-sealing against radix entries whose pool pages were evicted/recycled (seal_page dedup returning recycled owners) - static inference, marked; frozen binary cannot print page-content hashes. Fresh-park io replay is CLEAN (radix hit, restores 0) - the defect is specifically cross-boot adopt binding.
-
-ITEM (iii) CONFIRMED: disk_write_mib=0.0 with spills_disk=311 is a proven accounting defect - disk_write_bytes appears ONLY at state_io_service.hpp:110 (decl) and hydragen_v2_serve.cpp:4394 (print), never incremented (Coordination grep-verified); writes happened: boot2 disk_read_mib=710.4. Spill mechanism: spill_checkpoint has exactly ONE call site - ck_drop :820 - so ALL spills (incl per-slot depth-trim of LIVE conversations :1169-1185) run inside ck_save's CkWall timer (:1038-1045); log-derived split Arm B depth_trim_drops 113 io / 112 ctl vs spills_host 133 -> ~85 pct depth-trim (static+log derivation, marked). Census corroboration: io state_free_blocks 0 / state_free_bytes 0 / state_blocks_freed 0 vs ctl 4 / 265257248 / 35 - handed-off state blocks never return to the free list. ck_save_ms 31.2 vs 8.6 consistent with the trim-spill storm in the timer.
-
-FIX AUTHORIZATION REQUESTED (none implemented; pushes held): (a) bulk_prefill.cpp gdn tail-tile vs pf_wmma_min_ - OUT of set, needs Architect ruling; (b) state_io cross-boot adopt binding defect - in-set (serve state_io_adopt seal/dedup law :1345-1360 + spill-side page capture ordering); (c) disk_write_bytes increment - in-set one line; (d) depth-trim spill policy inside CkWall (skip spill on per-slot trim and/or move off timer) - in-set design call; (e) state-block free-list return after hand-off - in-set. Harness: churn payload must bound stream reads wall-clock (keepalive defeats socket-idle timeout). Probe artifacts: scripts g352_rc_gemm.py bcc436ed3ff5f84fbc31988578ec3249, g352_rc_gemm.sh 7f6139fd244de9acb585bdea9742dc7e, g352_rc_c0.py bb3542769a3e5561a8d2dac4c0dc3155, g352_rc_c0.sh 09d4b9cd858d369a2b2efa8788c217d1, gemm3 964eba27f2b7b5e3cef1f5c66bc62ddc, c0b c0b1eb8f1666bab2c6fb96fad38b6559, c0c 25ffa30bb3d759c1c983e18a22c82893, c0d 34dbfbbf18d4cf7524126d8a27334472; clients gemm pass1 140c13a2f5828ae720c7c3214e25e700 pass2 af4b882000f60db41f400cdbd0442fc9, rc-c0 both 4e434aaa296e465776d1892dbbda8ceb, c0b-ctl 76debd2cca705ee67ef0e3fa4b4a1578, c0b-io 865428a61e0d0ba5cf38c2c0151743db, gemm3 a557d88354deea7a65ec286ea5080e2b, c0c 272ee9d8d6503a6aee8b874a2b656606; engine logs rc-c0-ctl 428f008f80f91f75bd442a68f4f82347, rc-c0-io 80ebc524fa3c065702b51ebf68402a65. Gate 4 FAIL stands; nothing re-armed. counter 351.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)

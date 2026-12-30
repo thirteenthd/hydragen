@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§507 → §482`)
+> Entries on this page: **25** (`§508 → §483`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-508 label=§508 -->
+<a id="entry-508"></a>
+## §508 — M7-Cert ARM 1 GATE 2 FAIL
+
+FAST_COMBINE=1 x pingpong control leg (HIT_PLAN=0) unstable - intermittent empty completions + non-self-identical; HIT_PLAN=1 deterministic; ARM 2/3 unrun; Architect ruling asked
+
+Worker ctx_1a68517334d7 executed ARM 1 (server.py HTTP C=4 greedy temp=0 seed=42 max_new=128, PINGPONG=1 RES_ASYNC=1 FAST_COMBINE=1, HIT_PLAN 1 vs 0) on frozen b112777f with full ceremony (boot ea653ca2, clamp 260 W, per-launch md5, lock/quiesce/port-clean, m9s restored f9fc8156 md5-verified). Clause table 5 PASS / 1 FAIL: identity byte-identical across legs FAIL (4/4 slots differ: r1s0 195v94, r1s1 49v145, r1s2 197v0, r1s3 127v116 chars). Determinism matrix (NEW disclosed probes m7_c1_identity.py/diag_leg.sh/cmp_arm1.py, separate processes): HIT_PLAN=1 leg byte-identical across runs (deterministic, dev_plan_active=1 layers=6432 all_hit_skips=1702); HIT_PLAN=0 leg NOT self-identical - 3 diffs incl INTERMITTENT EMPTY COMPLETIONS (ct=128 content="") - control-leg instability. Census clean both legs (hookB ran: replays 5424 res_refreshes 357/356, 0 spin/eager/leaks/refused, repatch_failures 0) - not resource pressure. COORD READING: defect lives in FAST_COMBINE=1 x pingpong/2-lane path when HIT_PLAN=0; single-stream parity battery a1 could not expose it (graph_b never runs there); empty-128-token completions smell like res-buffer/KV race under RES_ASYNC=1 + fast combine on graph B. Inversion noted: HIT_PLAN=1 is the STABLE leg. ARM 2 kill bar + ARM 3 C4 NOT RUN (meaningless pre-resolution). 1-strike hard stop correct; HOLD stands (no flip/commits/merge). M7-Cert live tally: a1+bsol certified, ARM 1 FAIL, 3 unrun. Asks to Architect: (a) static review vs targeted bisect arms (FAST_COMBINE=1 PINGPONG=1 RES_ASYNC=0; FAST_COMBINE=0 PINGPONG=1 RES_ASYNC=1) ~10 min to localize; (b) concurrency clause addition to M7-A certification pre-arm; (c) lane status call. Evidence /var/tmp/m7-logs/live2/ (arm1-report.md, arm1-leg{-A,A2,-B,B2}-*.json, arm1-clauses.txt, diag-ceremony.txt). Host clean, lock free. Counter 357.
+
+<!-- entry:end -->
 
 ---
 
@@ -289,22 +301,5 @@ platy was clean (0 changes, scratch already archived in §481 tgz, no build dirs
 
 ---
 
-<!-- entry:start id=entry-482 label=§482 -->
-<a id="entry-482"></a>
-## §482 — v0.2.0 MILESTONE CARDS PRE-SCOPED BY ARCHITECT (msg_06ee931faa3a, paths verified vs origin/main)
-
-order M7-Cert -> M8 -> M9-A -> M9-B -> v0.2.0 cut; trim-unit probe CONDITIONAL on M9-S telemetry
-
-CARD 1 M7-Cert (feat/m7-decode-v020-362 rebased on v0.1.1 merge commit): live trio under pre-registered arm table (send to Architect pre-arm): M7-G1 Linux tests-ON + W1-Rel zero-warning + --unit + explicit-OFF parity (HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0) vs v0.1.1; M7-A live A/B HG_M7A_FAST_COMBINE 1v0 (HG_DEV_HIT_PLAN=0) 0.000e+00 across T=1..8 + T=1 decode delta + 0 graph/spin regressions; M7-B Gate 2 HG_DEV_HIT_PLAN 1v0 (FAST_COMBINE=1) 0.000e+00 solo + 2-lane HG_PINGPONG=1 HG_RES_ASYNC=1 (hookA/hookB res_dev_ coherence, 0 spin-waits, 0 eager fallbacks), >= +8 pct T=1 decode kill bar on 12 GB, opt298 C4 zero-regression. Both flags default-OFF through measurement; flip ON only after Gate 2 PASS on Architect sign-off. Authorized: hg_env.hpp, composition.hpp, dev_hit_plan.hpp, composition.cpp, dev_hit_plan.cu, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, cmake/hydragen_v2.cmake, report-m7-live.md. Forbidden: kernels, prefill, CMakeLists.txt, bench.
-CARD 2 M8 spec-decode (feat/m8-spec-decode-v020): S2 graphed commit_speculative + mapped-pinned n_keep + skip rollback when n_keep==spec_k + drop pre-emit sync; S3 lookahead KV page across 64-tok boundaries preserving slot_gen + basin_spill + 0 leaks; S4 solo SPECPILOT decoupled from C4, re-seed sp_W_solo post-M7; S1 --draft-vocab pruned draft head benchmark vs +175 MiB, opt-in 12 GB if C4 tier impact > noise, auto-ON >=16 GB. Bars: 0.000e+00 verify/commit parity across page boundaries and partial rollbacks n_keep=1..spec_k, C1 DFlash2 >= 82 tok/s (target 85-95+), 0 C4/128K BasinKV regressions, 0 leaks. Authorized: hg_env.hpp, composition.hpp, dflash2_drafter.hpp, composition.cpp, dflash2_drafter.cpp, serve.cpp, core_test.cpp, report-m8-spec.md. Forbidden: kernels, prefill, bulk_prefill.cpp, state_io_service.cpp, CMakeLists.txt.
-CARD 3 M9-A prefill (feat/m9a-prefill-v020): P1 per-chunk pf_fring crossover n>=~2560-3072 + 1-chunk stretch ~8192 under PF_BORROW; §389 3-way BCO ensure_vram_headroom vs vram_guard shrink ordering; P2 wire EXISTING sk::qsa_prompt_attn_batch_gated (qsa_prompt_attn.hpp:36 READ-ONLY) with c.basin_spilled>0 guard to ungated i8v3<HOST=true> + existing strata_pf_hcdown_bf16 (wmma_gemm.h:30 READ-ONLY) + stacked [wa;wb] GDN GEMM + single-pass f32->{f16,bf16} in v2_kernels; P3 E.ckpt_free reuse for BULK_TAIL snap + single cached pinned tap <=100 MiB, defer bulk-end ckpt save + non-critical PF_BORROW refill past Token 1. Bars: PRIME >= 2200 tok/s, 8K/remainder prefill >= +15 pct, 12/12 18K-128K needle 0.000e+00 at full tier, 0 BCO refusals opt298 C4, 0 flood OOM. Authorized: hg_env.hpp, v2_kernels.hpp, pf_ffn.hpp, bulk_prefill.cpp, v2_kernels.cu, serve.cpp, core_test.cpp, report-m9a-prefill.md. Forbidden: kernels, prefill, composition.cpp, dflash2_drafter.cpp, CMakeLists.txt.
-CARD 4 M9-B BasinKV dedup (feat/m9b-basinkv-dedup-v020, final engine stage before v0.2.0): content-addressed refcounted BasinKvHostArena keyed by logical page hash (r.keys[i], all n_qsa layers) + slot_gen anti-aliasing + LRU cached pool; hybrid VRAM+BasinKV checkpointing (remove r.basin_spilled>0 refusal in ck_save/ck_adopt, CkEntry pins VRAM PageId or basin_host[i]); direct BasinKV<->StateIOService host-to-host spill (skip D2H, dedup Hash64PageKey) + hybrid restore (newest HG_BASINKV_HOT_TOKENS to VRAM, older pages direct to arena). Bars: 0.000e+00 solo and C4 multi-turn 32K-128K shared prefix, basin_ckpt_refused==0, 0 leaks across PagedKvPool/BasinKvHostArena/StateIOService, >=3x active-spill host RAM savings C4x64K shared prefix, >95 pct warm-turn prefix reuse 64K-128K, 0 opt298 C4 or needle regressions. Authorized: hg_env.hpp, basin_kv.hpp, state_io_service.hpp, paged_kv.hpp, basin_kv.cpp, state_io_service.cpp, serve.cpp, core_test.cpp, report-m9b-basinkv-dedup.md. Forbidden: kernels, prefill, composition.cpp, bulk_prefill.cpp, dflash2_drafter.cpp, CMakeLists.txt.
-CARD 5 CONDITIONAL exp/prefix-332-trim-unit: DO NOT ARM unless M9-S G3.4/G4 telemetry shows pressure_flushes>0 or warm-prefix hit-rate collapse from the all-drop ck_drop loop; if M9-S keeps opens inside envelope with pressure_flushes==0 the probe is DROPPED AS MOOT. If triggered it slots before M9-B; authorized set = serve.cpp (budgeted LRU trim replacing all-drop flush only) + core_test.cpp + report.
-v0.2.0 cut after M9-B merges, with Tester's full 4k-128k bench/agentic comparison vs the locked v0.1.0 baseline (published 5214f491), before unlocking v0.3.0/M10. Counter 332.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

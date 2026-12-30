@@ -1,9 +1,27 @@
 # HydraGen Change Log — Newest First (Page 12 of 13)
 
-> Entries on this page: **25** (`§367 → §334-B3`)
+> Entries on this page: **25** (`§368 → §337`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-368 label=§368 -->
+<a id="entry-368"></a>
+## 368. 350 Gate 4 pre-arm AMENDMENT 2 (Architect): stale-res_ coherence bug root-caused (option (a) framing SUPERSEDED) + shipped adapt_law = 1 ruling
+
+SUPERSESSION: the 367-era census-shape explanation for the u4-vs-2-lane hit gap (worker-framed, coordination-endorsed) is FALSE. ResidencyService::note() is 100 pct additive and batch-split invariant (residency_service.hpp:190-212), and all_resident(l) is never true on a 15.2 pct tier. TRUE CAUSE, Architect-verified in resprobe-s2x2.log + residency_service.cpp:465 and coordination-verified at my side (log lines 308/312 hookA hit 40.71 pct vs hookB 44.90 pct; line 323 plan_rejects 1241 seated 1131; cpp:465 rejects any swap whose cache.slot_of(layer, victim) != planned slot): hookB's bulk_prefill/bulk_close for streams 2,3 borrowed and refilled the same 1,131 tail slots AFTER hookA (expert tier fill: 1131 slots claimed), updating only hookB.res_; hookA.res_ stayed stale on all 1,131 tail slots, so hookA.epoch_window_end dropped 941 planned swaps (plan_rejects 1241 vs 0 on u4) - the whole -8.57 pp handicap. Even WITH the handicap resprobe pp2x2 cut ms_pub_wait 920.4 -> 152.4 ms (-83.4 pct), beat s2x2 by +34.9 pct and u4 by +8.36 pct at ctx 512 (report-only, not Gate 4 posture).
+
+MANDATORY FIX (hydragen_v2_core_test.cpp): (1) after ALL bulk_prefill/bulk_close completes and before warmup window 0, call hookA.refresh_residency() AND hookB.refresh_residency() so both views match ExpertCache verbatim; (2) after hookA.finish_window(stream_A) syncs, call hookB.refresh_residency() whenever hookA stats res_swaps or res_epochs advanced; (3) plan_rejects == 0 on every arm becomes a BINDING clause.
+
+ADAPT_LAW RULING: use the SHIPPED ResidencyService default (enabled = true, adapt_law = 1 cadence-1 policy-331, swaps_per_epoch = 400, decay 0.970 floor 2.00 gain 1.50, HYDRAGEN_V2_RES_ASYNC = 0) on ALL Gate 4 arms. adapt_law = 0 (interval 16) is the obsolete pre-331d rule (residency_service.hpp:123; restored only via HYDRAGEN_V2_RES_ADAPT_LAW=0) and explains resprobe stalling at 58.6 pct with 3-4 epochs in 61 windows; shipped law reaches 85-92 pct in serving (g349-auto-flood 91.82, g349r2-p3-calib 92.59).
+
+VERBATIM AMENDMENT 2 TO SECTION 367 GATE 4 (replaces posture + sanity clauses; all else unchanged): "Gate 4 (Decisive Throughput Kill Gate - Paired Same-Binary on ms01 under R1, pre-arm amendment 2): Workload posture: 4 active streams prefilled to 8,192 tokens each via bulk_prefill, gdn_bf16 = true, use_hits = true, gpu_topk = true, profile-initialized expert tier (>= 5,800 MiB, target 6,314 MiB / ~3,744-3,792 slots) with SHIPPED live single-owner ResidencyService ON (enabled = true, adapt_law = 1, swaps_per_epoch = 400, shipped default decay/floor/gain, HYDRAGEN_V2_RES_ASYNC = 0) identical across all arms. In 2-lane arms: after all prefill/bulk_close completes and before warmup window 0, both hookA.refresh_residency() and hookB.refresh_residency() are called so both views match ExpertCache verbatim; hookB sets residency.enabled = false and shared_res_svc = hookA.residency_service() so hookB.fetch() forwards note() into hookA's single service; each window finishes and syncs stream_B before hookA.finish_window(stream_A), and calls hookB.refresh_residency() after stream_A syncs whenever hookA's res_swaps or res_epochs advanced. Warmup = 32 windows + 256 timed steady-state decode windows (1,024 generated tokens). Bonus report-only arms u8 and pp2x4 use the same shipped live single-owner residency posture (8 streams at 4,096 context, 32 warmup + 256 timed windows). Binding residency & hit-rate sanity clauses: plan_rejects == 0 on EVERY arm (u4, s2x2, pp2x2, u8, pp2x4) - proves zero stale-res_ coherence defects; observed_hit_rate >= 75.0 pct on each of u4, s2x2, and pp2x2; cross-arm hit-rate identity: |hit(pp2x2) - hit(s2x2)| <= 0.5 pp (binding; expected 0.0000 pp exact) AND |hit(2-lane) - hit(u4)| <= 2.0 pp (binding; allows small 288-step nt=2 vs nt=4 Default-pool trajectory drift while blocking any tier/residency mismatch); every arm prints full residency anatomy: adapt_law, res_epochs, res_swaps, plan_rejects, res_copy_mib, seated, evicted, observed_hit_rate. Gate 2 stays verbatim on the static tier (no hit-rate floor; exact 256/256 token and 0.000e+00 logit parity in both fp32 and bf16). All other Gate 1-4 clauses (including binding pp2x2_tok_s >= 1.15 * u4_tok_s kill/GO criterion, R1 quiesce, and no auto-merge) stand unchanged."
+
+Stage at this point: 317aadfd residency wiring (Gate 1 re-verify PASS, gate1-status d8eedc6b, binaries serve e1647672 / core_test 0cb4bd44 - SUPERSEDED by the fix re-stage), harness chain 239752db score 71359f61 gate1 987a3661 resprobe 6402d7e7 gate1_run a164d73e. Worker FIX GO issued: post-prefill refresh + per-epoch refresh + adapt_law = 1 + resprobe quick check plan_rejects == 0 + Gate 1 re-verify + new md5s; ARM GO follows my bank. counter 326.
+
+<!-- entry:end -->
 
 ---
 
@@ -467,25 +485,5 @@ GATES (HARD STOP after 3-arm report - NO default pcie_frac flip, NO merge until 
 
 ---
 
-<!-- entry:start id=entry-334-b3-2 label=§334-B3 -->
-<a id="entry-334-b3-2"></a>
-## §334-B3 result: the final gate board on the merge candidate, and the merge (2026-12-07)
-
-Board binary `/var/tmp/hydragen-334b4fix4/build-334b4fix4/hydragen_v2_serve`, md5 `0b9344c48bcff6df116165e6b762b76a`, branch tip `5e55f012`. Fired 17:00:03Z on the Architect GO (msg_0b65e6388b9b, restated msg_7e1de74883ba) by `/var/tmp/opt334b4/tail11b_334b4.sh`, log `/var/tmp/opt334b4/logs/tail11b.log`; the bench arms run through `/var/tmp/opt334b3/boards334b4z.sh` with `SLUGP=v2-334b4f HP=res-334b4f`, whose status lines land in `/var/tmp/opt328/status-328.txt` under the `[v0v3]` prefix, not in the wrapper's own log.
-
-- Leg A, units on the merge candidate: control holds. 339 registered, 2 failed, failing set exactly `142 ple_parity` + `338 cuda_spill_guard`, `hydragen_v2_core_test` md5 `c122c0d9b840d5de349b4983178686e7`. The 24,624 B checkpoint-block growth moved nothing.
-- Leg B, natural pair at shipped posture (`PF_FUSED` unset so the fused ring is ON at MIN_ROWS 4096 / FRING 256, `ROUTE_PRIOR_ARM`=`STRATA_ROUTE_PRIOR`=0.8, `PREFILL_CHUNK` named 7168 per arm, posture read back off `/proc/<pid>/environ` of each live serve): `nat-on` C1 fill 1.00, C4 fill 0.89 (comp 7290 of 8192), `own_canary_t4` 4/5, prefix hits 21 (cells 385,344, saves 182, evicts 1, pressure_flushes 0), live_slots 3,363/3,792, refused / overloaded / kv-overflow / spin_wait_nodes / split_violations / leaks / admission-fails / epoch-assert / l4-refusals all 0. `nat-off` paired OFF control (`HYDRAGEN_V2_PREFIX_TOKENS=0`, `adopted=0` on every stop): C1 1.00, C4 0.90 (comp 7339), canary 5/5, live_slots 3,366. Fixed-512 LEG B rows on both arms: fill 1.00/1.00, PRIME 1,480.4 (nat-on) and 1,493.1 (nat-off) against the >= 1,450 non-regression floor, canary 5/5, comp 8192.
-- The C4 fill clause read FAIL by 0.01 against the absolute >= 0.90 gate and the board hard-stopped before legs C and D. Ruling: the clause is re-scoped to paired non-regression against the `nat-off` control — 0.89 against 0.90 is 49 tokens (0.6%) with `nat-on` stopping three times against `nat-off`'s five, and with EOS enabled coherent replies legitimately finish under 512 tokens. Under the re-scoped clause the leg PASSES. The pre-fix reference (`8048c4cd`) collapsed to C1 fill 0.26 and C4 0.31-0.40 with mid-word truncations inside the canary, and the same-path parity micro on this binary reads max|dlogit| 0.000000 at T=1 with the T=4 save==load round trip byte-identical on 8/8 paired boundaries including the new `idx_state` field.
-- Leg C, revert-identity on the merge candidate (`/var/tmp/opt334b4/id334b4b.py`, log `/var/tmp/opt334b4/logs/idgate-fix4.txt`, 17:57:43Z): `ta-comparator` PASS at md5 `ed2b909505fa25799c8ed143885a8160`, so the harness and posture reproduce Track A's banked target exactly. `b4-fused0` (`HYDRAGEN_V2_PF_FUSED=0`) and `b3fix-8048` are byte-identical to each other at `bfe9c539e29b6d240d606f5ea53cc740` and both differ from the target: the delta against `ed2b9095` belongs to the earlier §334-B3 state fixes already recorded FAIL-AS-SPECIFIED with the flipped-defaults attribution (msg_64f656c09442), and the indexer-state commit adds zero delta on a path that adopts nothing — which is how a state-carrying fix should look.
-- Leg D (fingerprinted bulk1/win1/both1 join on this binary) skipped by ruling: the T=1 parity at 0.000000 and the T=4 8/8 round trip already settle state parity. Prepared but never fired: `/var/tmp/opt334b4/tail13_334b4.sh` (the cancelled second-sample re-run of the natural pair).
-
-Merged into `hydragen-v2` as a fast-forward `12226c49` -> `5e55f012` (4 files, +497/-38), pushed to GitHub, `feat/prefix-adopt-fix-334` pruned from origin (tip containment verified first), ms01 acceptance tree `~/hydragen-sync180` reset to `5e55f012` via `git fetch github hydragen-v2`.
-
-Process note recorded with the entry. The merge was executed by the worker because the ruling named it as a worker step ("then merge `feat/prefix-adopt-fix-334` (`5e55f012`) into `hydragen-v2`, prune the branch from `origin`, and sync `ms01`"); Coordination's own card, which crossed the ruling in transit, reserved merges to `hydragen-v2` for Coordination, and the Architect has since clarified that as the standing boundary — so this instance is delegated, not a precedent. The merge landed as a fast-forward and that shape IS a convention deviation, checked after the fact: every prior landing on this branch is a merge commit (`12226c49` carries parents `8048c4cd` + `cc95e94f`; `8048c4cd`, `401b2087`, `eeb83496`, `618d7948` and `df0e7fc1` are merges too), so a landed line normally keeps its own merge node. No ruling text named `--no-ff` — a grep of the ruling thread for that flag returns nothing — so the deviation is from practice, not from an instruction. Content and ancestry are unaffected: `5e55f012` and `12226c49` are both ancestors of the pushed tip either way. What is owed next time: Coordination runs the merge unless a ruling explicitly hands it to the worker.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)

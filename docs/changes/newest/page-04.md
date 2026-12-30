@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§532 → §508`)
+> Entries on this page: **25** (`§533 → §509`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-533 label=§533 -->
+<a id="entry-533"></a>
+## §533 — M8 CLOSED CLEAN-NEGATIVE per ruling (alpha) msg_f8880cbb7571
+
+(beta) S2-alone-C4 SKIPPED (S2 not invoked at shipped C=4 non-spec run_window; +0.4/+0 fails measured-reason merge law; pre-reg discipline across M7-B+M8 banked as the win). ARCHIVE EXECUTED: exp/m8-dflash2-lane @ 1d552eb0 pushed (full report + S3/S1 packets intact); bundle C:/DevOps/HydraGen-archive/533-prune/m8-lane-533.bundle (168 KB, v0.1.1..tip); feat/m8-dflash2-v020-372 deleted origin+local; worker ctx_f3b0731a2b77 stopped/released; m8 worktree unregistered (dir C:/DevOps/HydraGen/m8 still device-busy, harmless leftover, retry later); main untouched @ 664e667f. WORKER CORRECTION BANKED: the transient procs=2 pgrep hits were SELF-MATCHES (pattern matched the checking shell's own hydragen-path command line), not teardown lag as I claimed; sound instrument = separate quiesce script whose cmdline is only the script path (pgrep -cx hydragen_serve, pgrep -cf "serve/server[.]py", compute-apps, port)
+
+D0+D7 CARRY: main still carries the live dflash2_drafter.cpp:337 UAF/double-free; D0 (cherry-pick 53d97856) + D7 (composition.cpp pool-banner + comment sweep) = Commit 1 of M9-A, landing under M9-A's gate cycle in v0.2.0.
+ROADMAP PATCHED (§2): 4 M8 closed-negative entries (S1 +3.87 pct C1 dropped on boot-nondeterminism 3 hashes/6 boots; S2 parity-clean +0.4 pct, exposed cs_ tail, not invoked at C=4; S3 window-shape drift + double push_tables 38.41->40.51 ms/win; S4 71.9 regression boot-unstable, C4 -8.6 pct confirms §436) + Substrate Findings (a) window-shape FP sensitivity -> split same-shape bit-exact vs cross-shape grading (b) draft-vocab boot nondeterminism -> --no-residency isolation first + Confirmed Clean Gates (128K BasinKV 769.3 tok/s prefill 0 refused/leak; M7-C wire check live-verified 12 SLA refusals queued 0x503 0 hangs).
+M9-A PRE-REG BOARDED msg_d37bbe7df5db: lane feat/m9a-prefill-v020-373 from 664e667f; Commit 1 = D0+D7; H0 with §528 canonical flags incl -DSTRATA_WINDOW_MAX_T=16 + CMakeCache diff vs m9s tree; B0 same-rig baseline (PRIME, 8K/remainder, TTFT C1/C4, vram-floor refusals, 12/12 needles, BCO refused_bulk); substrate binding (e684.1 pre-classified window-shape-changing -> graded on needles+self-repro+same-config cross-boot identity, NOT B0 hash; no --draft-vocab in M9-A); arms e684.1/e684.2/P1/P2.1-3/§389/P3/gather_indexer-audit; kill bar §524 verbatim + combined auto-pass PRIME>=2200 AND 12/12 AND 0 C4 vram-floor AND 0 flood OOM AND 0 BCO refusals; M8 pattern (offline impl -> review -> arms). Counter 382.
+
+<!-- entry:end -->
 
 ---
 
@@ -314,17 +328,5 @@ Ruling grounded in live2 artifacts + static audit of 6ef16d45:composition.cpp (a
 
 ---
 
-<!-- entry:start id=entry-508 label=§508 -->
-<a id="entry-508"></a>
-## §508 — M7-Cert ARM 1 GATE 2 FAIL
-
-FAST_COMBINE=1 x pingpong control leg (HIT_PLAN=0) unstable - intermittent empty completions + non-self-identical; HIT_PLAN=1 deterministic; ARM 2/3 unrun; Architect ruling asked
-
-Worker ctx_1a68517334d7 executed ARM 1 (server.py HTTP C=4 greedy temp=0 seed=42 max_new=128, PINGPONG=1 RES_ASYNC=1 FAST_COMBINE=1, HIT_PLAN 1 vs 0) on frozen b112777f with full ceremony (boot ea653ca2, clamp 260 W, per-launch md5, lock/quiesce/port-clean, m9s restored f9fc8156 md5-verified). Clause table 5 PASS / 1 FAIL: identity byte-identical across legs FAIL (4/4 slots differ: r1s0 195v94, r1s1 49v145, r1s2 197v0, r1s3 127v116 chars). Determinism matrix (NEW disclosed probes m7_c1_identity.py/diag_leg.sh/cmp_arm1.py, separate processes): HIT_PLAN=1 leg byte-identical across runs (deterministic, dev_plan_active=1 layers=6432 all_hit_skips=1702); HIT_PLAN=0 leg NOT self-identical - 3 diffs incl INTERMITTENT EMPTY COMPLETIONS (ct=128 content="") - control-leg instability. Census clean both legs (hookB ran: replays 5424 res_refreshes 357/356, 0 spin/eager/leaks/refused, repatch_failures 0) - not resource pressure. COORD READING: defect lives in FAST_COMBINE=1 x pingpong/2-lane path when HIT_PLAN=0; single-stream parity battery a1 could not expose it (graph_b never runs there); empty-128-token completions smell like res-buffer/KV race under RES_ASYNC=1 + fast combine on graph B. Inversion noted: HIT_PLAN=1 is the STABLE leg. ARM 2 kill bar + ARM 3 C4 NOT RUN (meaningless pre-resolution). 1-strike hard stop correct; HOLD stands (no flip/commits/merge). M7-Cert live tally: a1+bsol certified, ARM 1 FAIL, 3 unrun. Asks to Architect: (a) static review vs targeted bisect arms (FAST_COMBINE=1 PINGPONG=1 RES_ASYNC=0; FAST_COMBINE=0 PINGPONG=1 RES_ASYNC=1) ~10 min to localize; (b) concurrency clause addition to M7-A certification pre-arm; (c) lane status call. Evidence /var/tmp/m7-logs/live2/ (arm1-report.md, arm1-leg{-A,A2,-B,B2}-*.json, arm1-clauses.txt, diag-ceremony.txt). Host clean, lock free. Counter 357.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

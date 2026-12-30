@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 7 of 13)
 
-> Entries on this page: **25** (`§456 → §432`)
+> Entries on this page: **25** (`§457 → §433`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-457 label=§457 -->
+<a id="entry-457"></a>
+## §457 — M7-B Full CUDA-Graph Integration (§363) WORKER COMPLETE at feat/m7-decode-v020-362 tip 4e00dafc (3 commits on 587544f5)
+
+W1-Rel + W2-Audit + zero-CUDA probe ALL PASS, pushed, worker released; HANDOFF to Architect live --unit + Gate 2 bit-exact parity (HG_DEV_HIT_PLAN=1 vs 0, 0.000e+00) + perf benchmark on quiet GPU; §364 dispatch unblocked and launched
+
+COORDINATION VERIFICATION at origin: 332a804a (device hit-plan inside DEC_GRAPH/SPEC_GRAPH behind HG_DEV_HIT_PLAN default OFF: plan kernel + hadamard/quantize in execute_pre_body, eager grouped launch in post_publish, fetch() publish-suppression + all-hit pool-skip, res_dev_ gate widened to knob, begin_window mirror force for forbidden-file tier sites, graph_shape dev-plan mix, dev_plan_layers/dev_plan_all_hit_skips census, [m7b integration_invariants] unit) -> 9342de86 (plan fixture sized to shipped h_plan_ extent d2_off + 2*64 per composition.cpp:445) -> 4e00dafc (report-m7b-integration.md). 5 files +638/-23, inside the 6-file authorized set (dev_hit_plan.hpp not needed); forbidden grep 0. FROZEN CONFIRMED: feat/m6-v010-release-357 = fe0012dc, hydragen-v2 = af06395f, m6 worktree clean.
+PRE-CODE VERIFICATIONS ALL QUOTED with one contract-premise correction (deviation 1, accepted): composition.cpp:616-617 at base is the window-buffer chain and the res_dev_ alloc at 670-673 is gated on route_prior_ ONLY not hits_on - gate widened per the architecture ensure-allocated mandate (widened site 701). native_expert_grouped has NO host-side cnt[0]==0 early-exit: kernels retire on device-side *n_groups guards (iq_kernels.cu 1951/1982/2218/2247/2861 quoted) - zero-group safety is device-side, equivalent. publish==nullptr clean (expert_source.cpp:5202 null-check, kind[] walk skips resident rows). slot_offsets() element type uint64_t (expert_cache.hpp:102). res_dirty_ audit table: 11 sites + 7 forbidden bulk_prefill sites covered by window-front force.
+W1-Rel PASS: clean Release+AVX2 151/151, 0 errors, 0 hydragen-TU source warnings, dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,401,536 B SHA256 266cadcef2fe0409ee6f3790740f67be5973d6ec44bfc9b1893626e278405608; hydragen_v2_core_test.exe 54,772,736 B SHA256 67d52ce32efd6c39ee42e966eec1edb0b021d2663ea3c86c83671c0c19001f52 in build-m7-win-rel. OPEN GATES (Architect, quiet GPU): live --unit incl [m7b integration_invariants]; Gate 2 bit-exact parity HG_DEV_HIT_PLAN=1 vs 0 at 0.000e+00; perf benchmark. Counter 307.
+
+<!-- entry:end -->
 
 ---
 
@@ -385,20 +399,5 @@ EXECUTION (GO issued to dispatch): recovery law (re-pin boot-id.txt + driver con
 
 ---
 
-<!-- entry:start id=entry-432 label=§432 -->
-<a id="entry-432"></a>
-## §432 — M5-B (§356) SECOND POWER EVENT on boot db384d69 mid-Step-3a (~6 min in, during pp2x2 capture/first replay)
-
-Step 3a preview LOST (evidence on dead box), all gates stand on banked evidence, campaign STOPPED per power law - owner-side PSU/outlet assessment now the gate
-
-COORDINATION-CONFIRMED DOWN: .181 no ARP entry, ping fails, port 22 dead; agentserver01 .145:22 answers (LAN healthy). Worker's confirmation matches (DNS correct to .181, ports 22/8080 dead, re-probe at 60 s still dead). POWER-LAW STOP EXECUTED: worker did NOT relaunch/re-arm/WOL/wait-loop - correct per standing rule (one more death = stop, report, owner-side).
-LOST: Step 3a preview run (frozen binary 284ac164 verified at launch, driver g356_probe3a.sh md5 fbfbc8086f9b35920024582be33d5891, pid 574928, launched 17:01, dropped ~17:07). All probe3a-*.log / m5b_trace_pp.txt / m5b_trace_u4.txt / status / run.out on the dead box, unreadable. NO telemetry table produced. Step 3a INCOMPLETE - kill-bar decision NOT made.
-STANDING: Gate 1 PASS (99f204ef), Gate 2A PASS (bit-exact), Gate 2B PASS (accepted verbatim §431 on frozen evidence) - all unaffected. Step 3a driver written+validated (fresh-process capture-once, per-arm fresh pinned replay, 288+8 windows, RES_ASYNC=1, quiesce per launch, boot-id breaker, lock for series, rc asserted, DONE sentinel on FAIL) and runs on frozen 284ac164 with ZERO rebuild - ready to re-run on GO.
-PATTERN FOR OWNER DECISION (facts, not diagnosis): boot 42ceeb65 died mid-Gate-2B (~09:40Z, under pinned-replay load); boot db384d69 booted 15:16:34Z died ~6 min into Step 3a (~17:07Z, bulk-prefill/decode load). Two deaths on TWO boots, both within minutes of sustained GPU bench load starting, mitigations (prewarm, settle pauses, 260 W + 210-1650 clamp verified active) in place both times. Dec 15 mains outage exonerated once; this pattern returns to the load-trip theory (transient current beyond the average power limit on aging PSU/power delivery is a candidate consistent with nvidia-smi limits not preventing it). Boarded Architect; owner decision needed before any further rig cycle: PSU/outlet assessment, or lower bench power limit (changes kill-bar conditions - Architect call), or bank Phase-1 as inconclusive-with-G2B-PASS and advance to M6, or keep paused. Counter 282.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)

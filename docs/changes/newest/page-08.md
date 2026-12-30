@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§431 → §407`)
+> Entries on this page: **25** (`§432 → §408`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-432 label=§432 -->
+<a id="entry-432"></a>
+## §432 — M5-B (§356) SECOND POWER EVENT on boot db384d69 mid-Step-3a (~6 min in, during pp2x2 capture/first replay)
+
+Step 3a preview LOST (evidence on dead box), all gates stand on banked evidence, campaign STOPPED per power law - owner-side PSU/outlet assessment now the gate
+
+COORDINATION-CONFIRMED DOWN: .181 no ARP entry, ping fails, port 22 dead; agentserver01 .145:22 answers (LAN healthy). Worker's confirmation matches (DNS correct to .181, ports 22/8080 dead, re-probe at 60 s still dead). POWER-LAW STOP EXECUTED: worker did NOT relaunch/re-arm/WOL/wait-loop - correct per standing rule (one more death = stop, report, owner-side).
+LOST: Step 3a preview run (frozen binary 284ac164 verified at launch, driver g356_probe3a.sh md5 fbfbc8086f9b35920024582be33d5891, pid 574928, launched 17:01, dropped ~17:07). All probe3a-*.log / m5b_trace_pp.txt / m5b_trace_u4.txt / status / run.out on the dead box, unreadable. NO telemetry table produced. Step 3a INCOMPLETE - kill-bar decision NOT made.
+STANDING: Gate 1 PASS (99f204ef), Gate 2A PASS (bit-exact), Gate 2B PASS (accepted verbatim §431 on frozen evidence) - all unaffected. Step 3a driver written+validated (fresh-process capture-once, per-arm fresh pinned replay, 288+8 windows, RES_ASYNC=1, quiesce per launch, boot-id breaker, lock for series, rc asserted, DONE sentinel on FAIL) and runs on frozen 284ac164 with ZERO rebuild - ready to re-run on GO.
+PATTERN FOR OWNER DECISION (facts, not diagnosis): boot 42ceeb65 died mid-Gate-2B (~09:40Z, under pinned-replay load); boot db384d69 booted 15:16:34Z died ~6 min into Step 3a (~17:07Z, bulk-prefill/decode load). Two deaths on TWO boots, both within minutes of sustained GPU bench load starting, mitigations (prewarm, settle pauses, 260 W + 210-1650 clamp verified active) in place both times. Dec 15 mains outage exonerated once; this pattern returns to the load-trip theory (transient current beyond the average power limit on aging PSU/power delivery is a candidate consistent with nvidia-smi limits not preventing it). Boarded Architect; owner decision needed before any further rig cycle: PSU/outlet assessment, or lower bench power limit (changes kill-bar conditions - Architect call), or bank Phase-1 as inconclusive-with-G2B-PASS and advance to M6, or keep paused. Counter 282.
+
+<!-- entry:end -->
 
 ---
 
@@ -320,21 +335,5 @@ EXECUTION: re-bank g355_clauses.py md5 + this amendment, run Round-2 G4 ONLY (pa
 
 ---
 
-<!-- entry:start id=entry-407 label=§407 -->
-<a id="entry-407"></a>
-## §407 — M2-C (§355) §406 fixes staged at tip f5c997af404f174753c25ccec221435deceec642 + G1/G2/G3 all PASS + armB-hybrid SPOT BOARD done
-
-every bar moved hard right, 1/5 paired bars met, zero refusals, residency ~halved, COLD-PRIME NVMe FLOOR ISOLATED; Round-2 G4 vs PIN_MIB vs cold-PRIME ruling boarded
-
-MD5s (binary-md5-406.txt / harness-md5-406.txt): serve 9ea01a43e7ad169c8eea562102f32186, core_test c9f31ff0709bf292cecf1b45ca89b18a; clauses f11917576f779a6989990cc099dcac71 (§406(e), old acc6632d kept a-w as .402), spot-launcher a0aeb17217eef4ea5621b16c624a6df6; rest unchanged per §404. Comparator untouched 5afb601e.
-G1 PASS 23:44:04Z wall 118 s (failing set exact, UNIT/NM/ENGAGE PASS). G2 PASS 23:53:14Z (serve changed so re-run per ruling): both banks byte-identical ctl==cand0==cand1, CENSUS-VERDICT PASS, identity 8/8 distinct=1; arena live disclosed rss_anon 41,673. G3 PASS 00:11:30Z all phases 0 failures: g3.1 hybrid pinned 16,383 rss_anon 1,285 file_reads=2,633 (no file_reads==0 anomaly) bit-exact 0.000e+00, arena contrast rss_anon 41,408 swap 494; g3.2 rss_anon 1,285 file_read_mib 57,499.3; g3.3 65 epochs 3,467 swaps verify_bad=0. Frozen g3-pass406-freeze-manifest.txt sha256 ee0f74cd...; prior PASS set relocated frozen-g3-pass-406/ 4/4 sha256-OK.
-SPOT (armB-hybrid PIN_MIB=24576 waves 1,4 fixed-512, slug g355-armB-spot, vs frozen G4 armA-ctl agfix): FIX LEG PRIME 1222.2 vs gate 1911.7 (was 554.2, +120 pct); C1 dec 47.1 vs 46.5 PASS (was 42.3); C4 dec 70.1 vs 73.8; C4 fleet 63.0 vs 69.3 (was 56.2); C4 wall 130.0 vs <=117.8 (was 145.7). MAIN LEG natural PRIME 611.9 C1 44.0 C4 dec 51.1 fleet 58.6 wall 135.7 fill 0.97. REFUSALS ZERO both legs (G4 refused_bulk did not recur). Census fix leg: pinned 24,575 rss_anon 1,329 peak_rss 49,818 pages_released 24,408 file_read_mib 678,259.5. RESIDENCY fix leg: warm 5194.4->1121.2 stage 11234.9->5805.6 issue 2736.6->2149.5 total 20404.7->10306.6 ms; bulk_close mean 747.2->289.4 (main 785.2->252.7). drop_file_cache did NOT fire at boot (pages_released = §401 drop only).
-COLD-PRIME FLOOR (static analysis on two measured legs): fix-leg PRIME TTFT 13.715 s (page cache pre-warmed by main leg) vs main-leg 27.394 s same 16,763-token prompt; cold tail = 44.5 GiB pack - 24 GiB pinned ~= 20 GiB, hot prefix released from cache by design; NVMe-order floors PRIME ~10-13 s warm / ~27 s cold; arena has no such floor (pinned RAM source). PRIME>=1911.7 likely needs PIN_MIB or cold-PRIME bar ruling, not more copy-path work.
-DISCLOSED: first spot arm died on a-w frozen G4 status path (no GPU work), 14/14 sha256-OK verified then relocated to frozen-g4-406/ both trees with RELOCATION-406.txt, half-state runner killed + lock cleared by worker, re-armed clean. accept.txt FIXED-LEG-BROKEN (8/28 completion lengths differ vs ctl, §297) + acceptance TypeError - identical pattern in frozen G4 armB accept.txt, pre-existing on this harness shape; boarded for G4 acceptance-clause adjudication. Spot evidence frozen spot-freeze-manifest.txt sha256 c862d04e... 13 artifacts a-w. Worker HOLD: no Round-2 G4, no report, no PIN_MIB sweep. Counter 257.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)

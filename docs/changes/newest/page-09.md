@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§406 → §382`)
+> Entries on this page: **25** (`§407 → §383`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-407 label=§407 -->
+<a id="entry-407"></a>
+## §407 — M2-C (§355) §406 fixes staged at tip f5c997af404f174753c25ccec221435deceec642 + G1/G2/G3 all PASS + armB-hybrid SPOT BOARD done
+
+every bar moved hard right, 1/5 paired bars met, zero refusals, residency ~halved, COLD-PRIME NVMe FLOOR ISOLATED; Round-2 G4 vs PIN_MIB vs cold-PRIME ruling boarded
+
+MD5s (binary-md5-406.txt / harness-md5-406.txt): serve 9ea01a43e7ad169c8eea562102f32186, core_test c9f31ff0709bf292cecf1b45ca89b18a; clauses f11917576f779a6989990cc099dcac71 (§406(e), old acc6632d kept a-w as .402), spot-launcher a0aeb17217eef4ea5621b16c624a6df6; rest unchanged per §404. Comparator untouched 5afb601e.
+G1 PASS 23:44:04Z wall 118 s (failing set exact, UNIT/NM/ENGAGE PASS). G2 PASS 23:53:14Z (serve changed so re-run per ruling): both banks byte-identical ctl==cand0==cand1, CENSUS-VERDICT PASS, identity 8/8 distinct=1; arena live disclosed rss_anon 41,673. G3 PASS 00:11:30Z all phases 0 failures: g3.1 hybrid pinned 16,383 rss_anon 1,285 file_reads=2,633 (no file_reads==0 anomaly) bit-exact 0.000e+00, arena contrast rss_anon 41,408 swap 494; g3.2 rss_anon 1,285 file_read_mib 57,499.3; g3.3 65 epochs 3,467 swaps verify_bad=0. Frozen g3-pass406-freeze-manifest.txt sha256 ee0f74cd...; prior PASS set relocated frozen-g3-pass-406/ 4/4 sha256-OK.
+SPOT (armB-hybrid PIN_MIB=24576 waves 1,4 fixed-512, slug g355-armB-spot, vs frozen G4 armA-ctl agfix): FIX LEG PRIME 1222.2 vs gate 1911.7 (was 554.2, +120 pct); C1 dec 47.1 vs 46.5 PASS (was 42.3); C4 dec 70.1 vs 73.8; C4 fleet 63.0 vs 69.3 (was 56.2); C4 wall 130.0 vs <=117.8 (was 145.7). MAIN LEG natural PRIME 611.9 C1 44.0 C4 dec 51.1 fleet 58.6 wall 135.7 fill 0.97. REFUSALS ZERO both legs (G4 refused_bulk did not recur). Census fix leg: pinned 24,575 rss_anon 1,329 peak_rss 49,818 pages_released 24,408 file_read_mib 678,259.5. RESIDENCY fix leg: warm 5194.4->1121.2 stage 11234.9->5805.6 issue 2736.6->2149.5 total 20404.7->10306.6 ms; bulk_close mean 747.2->289.4 (main 785.2->252.7). drop_file_cache did NOT fire at boot (pages_released = §401 drop only).
+COLD-PRIME FLOOR (static analysis on two measured legs): fix-leg PRIME TTFT 13.715 s (page cache pre-warmed by main leg) vs main-leg 27.394 s same 16,763-token prompt; cold tail = 44.5 GiB pack - 24 GiB pinned ~= 20 GiB, hot prefix released from cache by design; NVMe-order floors PRIME ~10-13 s warm / ~27 s cold; arena has no such floor (pinned RAM source). PRIME>=1911.7 likely needs PIN_MIB or cold-PRIME bar ruling, not more copy-path work.
+DISCLOSED: first spot arm died on a-w frozen G4 status path (no GPU work), 14/14 sha256-OK verified then relocated to frozen-g4-406/ both trees with RELOCATION-406.txt, half-state runner killed + lock cleared by worker, re-armed clean. accept.txt FIXED-LEG-BROKEN (8/28 completion lengths differ vs ctl, §297) + acceptance TypeError - identical pattern in frozen G4 armB accept.txt, pre-existing on this harness shape; boarded for G4 acceptance-clause adjudication. Spot evidence frozen spot-freeze-manifest.txt sha256 c862d04e... 13 artifacts a-w. Worker HOLD: no Round-2 G4, no report, no PIN_MIB sweep. Counter 257.
+
+<!-- entry:end -->
 
 ---
 
@@ -376,17 +392,5 @@ ARCHITECT RULING (pre-ARM, Option 2): comparator identity binds on (a) git pin 3
 
 ---
 
-<!-- entry:start id=entry-382-2 label=§382 -->
-<a id="entry-382-2"></a>
-## §382 — 353 spot 2 trio PASS but two-spot C4 is ONE measurement (wall identical to 0.1s across spots); Round-3 ARM GO issued on pair 3150e938/fbcfd56b, full Gates 1-4 n=1 bars verbatim
-
-SPOT 2 (g353r9b, DONE-M2B-R9B-SPOT 04:30:45Z, archive-r9b-spot-pass-20261215T043225Z 25/25): TRIO C4 dec 78.5 vs 77.503 PASS, fleet 73.6 vs 73.4 PASS, wall 111.3 vs 111.8 PASS; residency bulk_rows ctl 41,949 vs bk 42,425 (+1.13 pct), expert_rate -0.40 pp. Clone g353r9b_spot.sh c72f3b5d (4 named changes from frozen board, needle dropped per scope, scorer not run, table read-only), diff banked 31 lines, frozen board+scorer untouched 15/15.
-TWO-SPOT META (worker, accepted): C4 trio figures IDENTICAL to the last digit across spots (ctl 79.9/74.9/109.3, bk 78.5/73.6/111.3 both) - fleet is comp/wall so the trio is one wall number, and it repeated exactly, while C1 rows moved (ctl 51.4/43.9/46.6 -> 52.5/44.8/45.7) and ctl bulk_rows moved 45,159->41,949 (-7 pct) WITHOUT moving ctl wall. Reading: C4 wall is insensitive to expert residency at this shape; the bk wall +2.0 s is the kernel tax (consistent with ~+0.9 ms/step T=2). Paired n=2 does not sample trio variance; the lever if variance must matter is residency matching or a different C4 metric - banked for reboard, gate shape unchanged (Architect's ruling: n=1 bars verbatim). T=1 tax unresolvable at sample size (ctl swung 18.71->18.36 on untouched path); T=2 tax consistent ~+0.9 ms. Codegen settled: 1/28 instantiations moved, ld.global 32->24, REG 40->39.
-ROUND-3 ARM GO (Coordination, per §380 order): full Gates 1-4 on pair hydragen_v2_serve 3150e9387e7189231a8f536ad6864708 / core_test fbcfd56b8d545928bd4ca10d5cb94b65 at 0a9cd4b0192ec871c0a1ad8711dcaa292931a18e, frozen harness AGG a463fa05 (15/15), order Gate 1 -> Gate 3 core -> buildctl (comparator 3a5abea0 unchanged, purity 353-strings=0) -> Gate 2 parity (pinned 8c14097c / unset 5994c3dc byte-identity + N4 census) -> frozen board Option A slugs g353r1-* under /var/tmp/opt353 (r8 g353r1-* artifacts MOVED to archive first, disclosed; spot g353r9*/r9b* entries stay, no collision); R1 quiesce before every launch, noclobber lock, md5 asserts at every lock-take, boot id 6614ca70 pin holds (no reboot); hard stop on any binding FAIL; HOLD ALL PUSHES once full PASS board is in; merge stays Coordination-side on strict zero-fail.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

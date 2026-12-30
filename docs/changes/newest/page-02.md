@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§582 → §558`)
+> Entries on this page: **25** (`§583 → §559`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-583 label=§583 -->
+<a id="entry-583"></a>
+## §583 — v0.2.2 PHASE 1b COMPLETE & GATED OFFLINE ON WINDOWS (U1 sharded-pages fix + I1-I3 install/update/configs/README; ZERO ms01 touch; HOLD FOR FINAL REVIEW)
+
+Completed Phase 1b on origin/feat/v022-monitor-ui-fixes (code+scripts+configs+tests 46395304b3ee67726cd508388e4ac859c3a0f32e 13 files +1554/-674, report 456b5cf6f390f60d155b3a2a85d3a12f2275c066; total vs v0.2.1 f1be6b88: 20 files +2279/-749): (1) U1 fixup in server.py ParkDiskLog._scan_dir descends 1 level into StateIOService 2-hex sharded pages/<hh>/*.bin subdirs (follow_symlinks=False) while keeping flat ckpt/*.bin & flat pages/*.bin supported, verified by sharded assertions in test_hydragen_monitor_v022.py; (2) I1 replaced legacy v0.0.2 install.{sh,ps1} with clean T=16 Release builders (self-contained .venv cmake+ninja, auto GPU VRAM/compute_cap/RAM sizing across Profiles A/B/C, --model-dir/--model/--download-models/--host/--port/--lan/--config/--overwrite-config/--install-service/--dry-run, zero banned v0.0.2 tokens, pure LF + git 100755 on .sh); (3) I2 added executable update.{sh,ps1} (latest v* semantic tag default, --main/--tag/--force-rebuild/--no-restart/--dry-run, dirty tracked-file safety abort, up-to-date short-circuit, preserves STRATA_WINDOW_MAX_T=16 & CMAKE_CUDA_ARCHITECTURES from CMakeCache.txt, builds before restarting active hydragen.service and polls /health loaded=true); (4) I3 removed legacy v0.0.2 configs/ files, added configs/hydragen-12gb-iq3xxs.json & configs/hydragen-24gb-iq3s.json, confirmed no stale root setup.sh exists, updated README.md Quick Start (install/update + manual Linux/Windows -DSTRATA_WINDOW_MAX_T=16 -DGGML_AVX=ON -DGGML_AVX2=ON), and added test_hydragen_install_update_v022.py (10 tests: LF/.gitattributes, zero banned tokens, configs JSON, bash -n, PowerShell AST 0 errors, --dry-run/-DryRun Profiles A/B/C + update). Gates: Windows W1-Rel incremental ninja no-op (BUILD_RC=0, identical MD5s 5465DEDCF001AFE1CA6883650FBA98F4 / 44648930A06D475F571DE48B1049C7F0, --unit UNIT_RC=0, :8080 PID 8656 untouched); Python targeted suite 47/47 PASS (RC=0, 12.35s); full discovery 1,573 run (1,524 pass, 39 skip, 4 fail, 6 err) exact parity vs v0.2.1 (NEW=[] GONE=[], 0 regressions). ZERO ms01 touches. Holding for final Architect sign-off before Phase 2. Counter 432.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ _c135cbae1db2 on worktree m9b): L1 (B1 18.2x-35.8x D2H, 3.99x peak host), L2 (B2
 
 ---
 
-<!-- entry:start id=entry-558 label=§558 -->
-<a id="entry-558"></a>
-## §558 — M9-B PHASE 3 BREAKDOWN TABLE COMPLETE + EXACT B3 RESTORE-VETO ROOT CAUSE FOUND + BOARDED (origin/feat/m9b-basinkv-v020-374 @ 1b1f1925 report-only comm
-
-it, zero engine diffs vs 56d26831; 24 stage boots on single frozen binary hydragen_serve md5 3cb057c4194aacfb389f7dc8beed768f, md5_before==md5_after every boot, boot-id ea653ca2 held, 0 leaks all 3 pools, 0 clearing/A-GI/#481/SIO-RESTORE-FAIL/cublasCreate/spin/split on ALL 24 boots; Architect boarded msg_72fda99e8c2f): L1 B1 SOLO PASS: bytes_d2h_mib 35.8x (32.5K) / 18.2x (65K) / 22.9x (126K) / 29.8x (3-width); peak_host 3.99x / 2.99x (OFF arena-capped) / 1.46x (OFF saturated 2047.5/2048); exact pages_spilled(OFF)-pages_spilled(B1)==dup_avoided==hits. L2 B2 SOLO + B1+B2 DECISIVE PASS: basin_ckpt_refused 102/140/366/491 -> 0 on all 4 L2 boots; 126K warm follow-up adoption 17.06 pct -> 99.96 pct (1,971 pg / 126,144 cells); 126K follow-up wall 136.4 s -> 2.6 s (52x speedup); C=1 32.5K warm==cold exact (91281669d3cb), 65K/126K showed predicted residency_break(0) swap drift (worker ran L2-L4 before msg_c1e13e8cd5ee arrived; fast C=1 >24K OFF-vs-B1 pair + --residency-swaps 0 check queued). L4 COMBINED B1+B2+B3 ON B0 BOARD PASS: PRIME 1,972.8/1,962.6/1,962.9 vs B0 1,971.8 (-0.05 to -0.47 pct), TTFT 8,497/8,541/8,540 vs 8,501 ms, C=4 sustained 67.62/69.89/75.59 (spread 7.97 inside B0 8.86), needles 12/12, 128K canary 5/5 + 20/20 tiny QAs, refused 0/0/0/0, non-empty thinking-off HG_RES_ASYNC=0 anchor f40692b77ee78676 EXACT across OFF/B1/B1+B2+B3 (C=16 stretch omitted, disclosed). L3 B3 HYBRID SPILL+RESTORE: spill side WORKED (spilled_direct_host 29,520/54,528/74,376 = 2.0-5.1 GiB, disk_write 3.3-7.4 GiB, 28 manifests + 42,192 page files = 4.7 GiB on --park disk); restore side NEVER engaged (restored_host_arena=0, restores_disk=0, disk_read_mib=0.0 including fresh boot l3b-fresh). EXACT ROOT CAUSE (coord source audit): hydragen_serve.cpp:1813 calls bulk_prefill.cpp:384-388 v2_sio_restore_fundable_bytes(need, pool_free_bytes, driver_free_mib) which requires if (pool_free_bytes < need_bytes) return false — but pool_free_bytes (ps.free_chunks*chunk_bytes) is 0 on EVERY fresh boot (lazy mint) AND 0 after HG_VRAM_ELASTIC=1 end_slot / basin_spill release_free() hands parked chunks back to the CUDA driver! So 0 < 210 MiB unconditionally vetoes state_io_adopt BEFORE restore_pages/fetch_packed_page ever runs. Fixable cleanly inside hydragen_serve.cpp:1808-1815 (zero bulk_prefill.cpp edits) by checking deficit = max(0, need - pool_free_bytes) against VramPool budget + driver_free_mib >= deficit_mib + 512. Boarded Architect Option A (coord lean: fix B3 fundability in hydragen_serve.cpp + fold populated_=false + verify L3/C=1-B1-pair/Win-terminal-parity -> flip B1+B2+B3 default-ON) vs Option B (ship B1+B2 default-ON now, hold/drop B3). Counter 407.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

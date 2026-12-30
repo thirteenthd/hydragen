@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§557 → §533`)
+> Entries on this page: **25** (`§558 → §534`)
 
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-558 label=§558 -->
+<a id="entry-558"></a>
+## §558 — M9-B PHASE 3 BREAKDOWN TABLE COMPLETE + EXACT B3 RESTORE-VETO ROOT CAUSE FOUND + BOARDED (origin/feat/m9b-basinkv-v020-374 @ 1b1f1925 report-only comm
+
+it, zero engine diffs vs 56d26831; 24 stage boots on single frozen binary hydragen_serve md5 3cb057c4194aacfb389f7dc8beed768f, md5_before==md5_after every boot, boot-id ea653ca2 held, 0 leaks all 3 pools, 0 clearing/A-GI/#481/SIO-RESTORE-FAIL/cublasCreate/spin/split on ALL 24 boots; Architect boarded msg_72fda99e8c2f): L1 B1 SOLO PASS: bytes_d2h_mib 35.8x (32.5K) / 18.2x (65K) / 22.9x (126K) / 29.8x (3-width); peak_host 3.99x / 2.99x (OFF arena-capped) / 1.46x (OFF saturated 2047.5/2048); exact pages_spilled(OFF)-pages_spilled(B1)==dup_avoided==hits. L2 B2 SOLO + B1+B2 DECISIVE PASS: basin_ckpt_refused 102/140/366/491 -> 0 on all 4 L2 boots; 126K warm follow-up adoption 17.06 pct -> 99.96 pct (1,971 pg / 126,144 cells); 126K follow-up wall 136.4 s -> 2.6 s (52x speedup); C=1 32.5K warm==cold exact (91281669d3cb), 65K/126K showed predicted residency_break(0) swap drift (worker ran L2-L4 before msg_c1e13e8cd5ee arrived; fast C=1 >24K OFF-vs-B1 pair + --residency-swaps 0 check queued). L4 COMBINED B1+B2+B3 ON B0 BOARD PASS: PRIME 1,972.8/1,962.6/1,962.9 vs B0 1,971.8 (-0.05 to -0.47 pct), TTFT 8,497/8,541/8,540 vs 8,501 ms, C=4 sustained 67.62/69.89/75.59 (spread 7.97 inside B0 8.86), needles 12/12, 128K canary 5/5 + 20/20 tiny QAs, refused 0/0/0/0, non-empty thinking-off HG_RES_ASYNC=0 anchor f40692b77ee78676 EXACT across OFF/B1/B1+B2+B3 (C=16 stretch omitted, disclosed). L3 B3 HYBRID SPILL+RESTORE: spill side WORKED (spilled_direct_host 29,520/54,528/74,376 = 2.0-5.1 GiB, disk_write 3.3-7.4 GiB, 28 manifests + 42,192 page files = 4.7 GiB on --park disk); restore side NEVER engaged (restored_host_arena=0, restores_disk=0, disk_read_mib=0.0 including fresh boot l3b-fresh). EXACT ROOT CAUSE (coord source audit): hydragen_serve.cpp:1813 calls bulk_prefill.cpp:384-388 v2_sio_restore_fundable_bytes(need, pool_free_bytes, driver_free_mib) which requires if (pool_free_bytes < need_bytes) return false — but pool_free_bytes (ps.free_chunks*chunk_bytes) is 0 on EVERY fresh boot (lazy mint) AND 0 after HG_VRAM_ELASTIC=1 end_slot / basin_spill release_free() hands parked chunks back to the CUDA driver! So 0 < 210 MiB unconditionally vetoes state_io_adopt BEFORE restore_pages/fetch_packed_page ever runs. Fixable cleanly inside hydragen_serve.cpp:1808-1815 (zero bulk_prefill.cpp edits) by checking deficit = max(0, need - pool_free_bytes) against VramPool budget + driver_free_mib >= deficit_mib + 512. Boarded Architect Option A (coord lean: fix B3 fundability in hydragen_serve.cpp + fold populated_=false + verify L3/C=1-B1-pair/Win-terminal-parity -> flip B1+B2+B3 default-ON) vs Option B (ship B1+B2 default-ON now, hold/drop B3). Counter 407.
+
+<!-- entry:end -->
 
 ---
 
@@ -253,19 +263,5 @@ LANE: feat/m9a-prefill-v020-373 from 664e667f; Commit 1 = 0d2d0595 D0 cherry-pic
 
 ---
 
-<!-- entry:start id=entry-533 label=§533 -->
-<a id="entry-533"></a>
-## §533 — M8 CLOSED CLEAN-NEGATIVE per ruling (alpha) msg_f8880cbb7571
-
-(beta) S2-alone-C4 SKIPPED (S2 not invoked at shipped C=4 non-spec run_window; +0.4/+0 fails measured-reason merge law; pre-reg discipline across M7-B+M8 banked as the win). ARCHIVE EXECUTED: exp/m8-dflash2-lane @ 1d552eb0 pushed (full report + S3/S1 packets intact); bundle C:/DevOps/HydraGen-archive/533-prune/m8-lane-533.bundle (168 KB, v0.1.1..tip); feat/m8-dflash2-v020-372 deleted origin+local; worker ctx_f3b0731a2b77 stopped/released; m8 worktree unregistered (dir C:/DevOps/HydraGen/m8 still device-busy, harmless leftover, retry later); main untouched @ 664e667f. WORKER CORRECTION BANKED: the transient procs=2 pgrep hits were SELF-MATCHES (pattern matched the checking shell's own hydragen-path command line), not teardown lag as I claimed; sound instrument = separate quiesce script whose cmdline is only the script path (pgrep -cx hydragen_serve, pgrep -cf "serve/server[.]py", compute-apps, port)
-
-D0+D7 CARRY: main still carries the live dflash2_drafter.cpp:337 UAF/double-free; D0 (cherry-pick 53d97856) + D7 (composition.cpp pool-banner + comment sweep) = Commit 1 of M9-A, landing under M9-A's gate cycle in v0.2.0.
-ROADMAP PATCHED (§2): 4 M8 closed-negative entries (S1 +3.87 pct C1 dropped on boot-nondeterminism 3 hashes/6 boots; S2 parity-clean +0.4 pct, exposed cs_ tail, not invoked at C=4; S3 window-shape drift + double push_tables 38.41->40.51 ms/win; S4 71.9 regression boot-unstable, C4 -8.6 pct confirms §436) + Substrate Findings (a) window-shape FP sensitivity -> split same-shape bit-exact vs cross-shape grading (b) draft-vocab boot nondeterminism -> --no-residency isolation first + Confirmed Clean Gates (128K BasinKV 769.3 tok/s prefill 0 refused/leak; M7-C wire check live-verified 12 SLA refusals queued 0x503 0 hangs).
-M9-A PRE-REG BOARDED msg_d37bbe7df5db: lane feat/m9a-prefill-v020-373 from 664e667f; Commit 1 = D0+D7; H0 with §528 canonical flags incl -DSTRATA_WINDOW_MAX_T=16 + CMakeCache diff vs m9s tree; B0 same-rig baseline (PRIME, 8K/remainder, TTFT C1/C4, vram-floor refusals, 12/12 needles, BCO refused_bulk); substrate binding (e684.1 pre-classified window-shape-changing -> graded on needles+self-repro+same-config cross-boot identity, NOT B0 hash; no --draft-vocab in M9-A); arms e684.1/e684.2/P1/P2.1-3/§389/P3/gather_indexer-audit; kill bar §524 verbatim + combined auto-pass PRIME>=2200 AND 12/12 AND 0 C4 vram-floor AND 0 flood OOM AND 0 BCO refusals; M8 pattern (offline impl -> review -> arms). Counter 382.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§608)](page-01.md#entry-608) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
