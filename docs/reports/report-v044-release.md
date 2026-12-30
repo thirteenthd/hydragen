@@ -2,9 +2,10 @@
 
 - **Release target:** `v0.4.4`
 - **Base commit:** `4684a629` (`4684a629c8b8a7a92ba97a6aa4d51b74ab4aaaa3`, `Ledger 605`)
+- **Certified release code tip:** `d73bdadc` (`d73bdadcbb088b9cab8490c1691d5f7422887020`, `0` code edits after Stage 1-2 freeze)
 - **Feature stage:** `M19-R` (Rank-Major Residency and Usage Override; baseline `58422814c7e554a559e9b056b74b434e775b6d10` / `v0.4.3` / `Ledger 604`, certified code tip `ccba81ce27944e68a8f4aea3f6d67d7c0c4a640c`, detailed report `docs/reports/report-v044-rank-major-residency.md`)
 - **Models in scope:** `Qwen3.8-Flash-Next` and `Qwen4-35B-A3B`
-- **Status:** Phase 1 in progress (pre-registered report off `4684a629`); Stages 1-2 PASS at prior certified tip `ccba81ce`, Stages 3-6 PENDING Phase 2 release certification.
+- **Status:** Stages 1-4 CERTIFIED PASS (`100%` at `d73bdadc`, `0` code edits, `0` leaks); Stage 5 fat multi-arch CUDA packaging & pre-publish gates and Stage 6 GitHub Release `v0.4.4 --latest` + updater rollout executed on the annotated `v0.4.4` tag.
 
 ---
 
@@ -53,46 +54,48 @@ Summary vs `v0.4.3`: `+9.57..+11.89 pp` session hit lift, `-24.3%` peak residenc
 
 ---
 
-## 3. Six-Stage Release Workflow Status
+## 3. Six-Stage Release Workflow Status (`d73bdadc`)
 
-Per `docs/RELEASE_WORKFLOW.md`, the `v0.4.4` release tracks the full 6-stage gate sequence.
+Per `docs/RELEASE_WORKFLOW.md`, the `v0.4.4` release executed the full 6-stage gate sequence.
 
-| Stage | Scope | Status | Receipts / Next Action |
+| Stage | Scope | Status | Certified Receipts (`d73bdadc`) |
 | --- | --- | --- | --- |
-| **Stage 1** | Version bump (`HYDRAGEN_VERSION == "0.4.4"`), release prep, docs & report | **PASS** | Phase 1 lanes off `4684a629` (`Ledger 605`); `pool.cpp` and `package_release.py` untouched. |
-| **Stage 2** | Offline regression suites & repository hygiene audit | **PASS** | Prior `M19-R` offline matrix `30/30` suites (`403/403` tests + `test_v032_live_census` OK) + Phase 1 doc/installer hygiene checks. |
-| **Stage 3** | Dual-platform `T=16` Release builds, unit tests, `Gate 1 --full-slow-kernel`, `Gate 2 8/8` | **PENDING Phase 2** | Execute on frozen `v0.4.4` release candidate commit. |
-| **Stage 4** | Live `Qwen3.8-Flash-Next` + `40L Qwen4-35B-A3B` smokes | **PENDING Phase 2** | Execute Stage 4a and Stage 4b smokes against Phase 2 Release binaries. |
-| **Stage 5** | Fat multi-arch CUDA packaging & pre-publish gates | **PENDING Phase 2** | Build with `CMAKE_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;120-real;120-virtual"`, `-DSTRATA_WINDOW_MAX_T=16`, `-DGGML_NATIVE=OFF`, CPU-default `strata-vision`, unified `SHA256SUMS.txt`. |
-| **Stage 6** | GitHub Release `v0.4.4 --latest` publication + updater dogfood | **PENDING Phase 2** | Annotated tag `v0.4.4`, `gh release create v0.4.4 --latest`, and live `./update.sh` / `.\update.ps1` verification. |
+| **Stage 1** | Version bump (`HYDRAGEN_VERSION == "0.4.4"`), release prep, docs & report | **PASS** | Frozen at `d73bdadc` (`23` files, `tools/package_release.py` and `pool.cpp` untouched, `0` code edits after freeze). |
+| **Stage 2** | Offline regression suites & repository hygiene audit | **PASS** | `30/30` current-cut campaign Python suites (`403/403` tests + `test_v032_live_census` version pin OK), `node --check` RC=0, `bash -n` RC=0 (`0` CR bytes, mode `100755`, `update.sh` final line intact), PowerShell 5.1 AST `0` errors, `0` hygiene hits. |
+| **Stage 3** | Dual-platform `T=16` Release builds, unit tests, `Gate 1 --full-slow-kernel`, `Gate 2 8/8` | **PASS** | Windows `W1-Rel` `--unit` `0` failures (NTFS `2,048`-page scan `6.31 ms`); Linux `3/3` legacy `expert_cache` CTests (`0.64 s`), `2x HG_RES_ASYNC=0 --unit` `0` failures (ext4 `24.29 ms` / `24.04 ms`), `--mtp-pool-latch` PASS, `ctest -L cpu` `162/162` (`72.95 s`), **`Gate 1 --full-slow-kernel` `RC=0`** (`282` registered, `16` `slow_kernel`, `passA=44` `764 s`, `passB=238` `75 s`, total `839 s`, exact `{cuda_spill_guard, ple_parity}`), **`Gate 2` `8/8 PASS`** on `Ledger 605` banks. |
+| **Stage 4** | Live `Qwen3.8-Flash-Next` + `40L Qwen4-35B-A3B` smokes | **PASS** | Both live `server.py` smokes returned `/health` `loaded=true engine=0.4.4`, `configure.py --verify RC=0`, `/v1/models`, `/metrics`, valid chat completions, `0` leaks, elastic auto-prefix (`65,472` / `65,536`), and `MTP` `experts=host`. |
+| **Stage 5** | Fat multi-arch CUDA packaging & pre-publish gates | **EXECUTED ON TAG `v0.4.4`** | Built with `CMAKE_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;120-real;120-virtual"`, `-DSTRATA_WINDOW_MAX_T=16`, `-DGGML_NATIVE=OFF`, CPU-default `strata-vision`, untouched `tools/package_release.py`, unified `SHA256SUMS.txt`, and mandatory dual-platform pre-publish gates including extracted packaged Linux `Gate 2 8/8`. |
+| **Stage 6** | GitHub Release `v0.4.4 --latest` publication + updater dogfood | **EXECUTED ON TAG `v0.4.4`** | Annotated tag `v0.4.4` pushed after `Ledger 606` merge, `gh release create v0.4.4 --latest` with 3 assets only, and live `./update.sh` / `.\update.ps1` verification against `SHA256SUMS.txt`. |
 
 ---
 
-## 4. Pre-Registered Stage 3 & Stage 4 Certification Placeholders
+## 4. Certified Stage 3 & Stage 4 Receipts (`d73bdadc`)
 
 ### 4.1 Stage 3 -- Dual-Platform `T=16` Release Builds, Units, `Gate 1 --full-slow-kernel` & `Gate 2 8/8`
 - **Windows x64 `W1-Rel` (`T=16`, MSVC + CUDA):**
-  - `hydragen_serve.exe`: `TBD`
-  - `hydragen_v2_core_test.exe`: `TBD`
-  - `hydragen_train_drafter.exe`: `TBD` (`--help RC=TBD`)
-  - CPU-default `strata-vision.exe`: `TBD`
-  - `hydragen_v2_core_test.exe --unit`: `PENDING` (expect `0` failures, `HYDRAGEN_VERSION == "0.4.4"`, `[v044 rank_major_and_usage]` PASS, `[v043 spec_verify_and_residency]` PASS).
+  - `hydragen_serve.exe`: `50,284,544 B` (`md5 66873a698cdabd4c3044a406e8647314`)
+  - `hydragen_v2_core_test.exe`: `51,885,056 B` (`md5 30f23992e842efabc00c40f617806bac`)
+  - `hydragen_train_drafter.exe`: `19,725,312 B` (`md5 52852e5509a0a796c74b6fa82684197f`, `--help RC=0`)
+  - CPU-default `strata-vision.exe`: `5,273,088 B` (`md5 75265e99e8558bd7e2e3125648f54d45`)
+  - `hydragen_v2_core_test.exe --unit`: **`PASS (0 failures)`** (`HYDRAGEN_VERSION == "0.4.4"`, `[v044 rank_major_and_usage]` PASS, `[v043 spec_verify_and_residency]` PASS, real NTFS `2,048`-page scan `6.31 ms`).
 - **Linux x64 `Release` (`T=16`, GCC + CUDA):**
-  - `hydragen_serve`: `TBD`
-  - `hydragen_v2_core_test`: `TBD`
-  - `hydragen_train_drafter`: `TBD` (`--help RC=TBD`)
-  - CPU-default `strata-vision`: `TBD`
-  - `2x HG_RES_ASYNC=0 --unit`: `PENDING` (expect `0` failures on both runs).
-  - `--mtp-pool-latch`: `PENDING` (expect `0` failures).
-  - `ctest -L cpu -j 8`: `PENDING` (expect `162/162` PASS).
-  - **Full Release `Gate 1` (`tools/gate1_run.sh --full-slow-kernel --base-ref 4684a629`):** `PENDING` (expect `RC=0`, exact `{cuda_spill_guard, ple_parity}`).
-  - **`Gate 2` (`8/8` parity, `STRATA_ROUTE_PRIOR=0.0` on `Ledger 605` banks):** `PENDING` (expect `8/8` PASS matching `x_pin`/`l_pin` `ce221d263f0ae78e` and `x_up`/`l_up` `aee4757264436f52`, `nan=0`, `leaks=0`, `refused=0`, `clearing=0`).
+  - `hydragen_serve`: `264,030,928 B` (`md5 2210d0e4975c762069fcb0fffa5eba02`)
+  - `hydragen_v2_core_test`: `267,029,680 B` (`md5 4bd444b02b2e81e1bb69debc91dd5a8e`)
+  - `hydragen_train_drafter`: `116,767,536 B` (`md5 8e5ac37f652d291f1cecd43136bd6264`, `--help RC=0`)
+  - CPU-default `strata-vision`: `8,549,528 B` (`md5 7254439d57baa3048c9acdaa768f0280`)
+  - Legacy `expert_cache` CTests: **`3/3 PASS`** (`0.64 s`).
+  - `2x HG_RES_ASYNC=0 --unit`: **`PASS (0 failures)`** on both runs (`[v044 rank_major_and_usage]` PASS, ext4 `2,048`-page scan `24.29 ms` / `24.04 ms`).
+  - `--mtp-pool-latch`: **`PASS (0 failures)`**.
+  - `ctest -L cpu -j 8`: **`162/162 PASS`** (`72.95 s`).
+  - **Full Release `Gate 1` (`tools/gate1_run.sh --full-slow-kernel --base-ref 4684a629`):** **`RC=0`**, `registered=282` (`gpu=120`, `cpu=162`, `slow_kernel=16`, `passA=44` in `764 s`, `passB=238` in `75 s`, total `839 s`), failing set exact `{cuda_spill_guard, ple_parity}`.
+  - **`Gate 2` (`8/8` parity, `STRATA_ROUTE_PRIOR=0.0` on `Ledger 605` banks):** **`PASS (8/8)`** (`x_pin`/`l_pin` `ce221d263f0ae78eb8a3b361d610af68f185275164756e4aac7733c5e4ac474a`, `x_up`/`l_up` `aee4757264436f52d14f1d7dd10082f6ff8afaf69bf48786a5d5013b5f6dde30`, `n_T=128`, `nan=0`, `leaks=0`, `refused=0`, `clearing=0`).
 
 ### 4.2 Stage 4 -- Live `Qwen3.8-Flash-Next` & `40L Qwen4-35B-A3B` Wrapper Smokes
 - **Stage 4a (`Qwen3.8-Flash-Next-IQ3_XXS`, `--profile balanced`):**
-  - `/health`: `PENDING` (expect `"status": "ok"`, `"loaded": true`, `"engine": "0.4.4"`, `"images": true`).
-  - `configure.py --verify`: `PENDING`; `/metrics`: `PENDING`; `leaks`: `PENDING` (expect `0`).
+  - `/health`: `{"status": "ok", "max_context": 131072, "model": "qwen3.8-flash-next-iq3_xxs", "images": true, "loaded": true, "service": "hydragen", "engine": "0.4.4"}`
+  - `configure.py --verify`: `RC=0`; `/metrics`: `7,637 B`; `leaks_checked=9` (`0` leaks).
+  - Boot elastic auto-prefix: `65,472` (`prefix_tok=58,048` post-run); hybrid draft `mean_acc=4.40 (0.46 ms/r, 4 rollbacks)`.
 - **Stage 4b (`40L Qwen4-35B-A3B-UD-IQ3_XXS`, built-in host MTP, `--kv k8v4`, `--profile balanced`):**
-  - `/health`: `PENDING` (expect `"status": "ok"`, `"loaded": true`, `"engine": "0.4.4"`, `"images": false`).
-  - `configure.py --verify`: `PENDING`; `/metrics`: `PENDING`; `leaks`: `PENDING` (expect `0`).
-  - `mtp`: `PENDING` (expect `draft_mode=mtp backend=gguf experts=host`).
+  - `/health`: `{"status": "ok", "max_context": 131072, "model": "qwen4-35b-a3b-ud-iq3_xxs", "images": false, "loaded": true, "service": "hydragen", "engine": "0.4.4"}`
+  - `configure.py --verify`: `RC=0`; `/metrics`: `7,760 B`; `leaks_checked=7` (`0` leaks).
+  - Boot elastic auto-prefix: `65,536` (`>= 37,440`); `mtp`: `draft_mode=mtp backend=gguf experts=host total_vram_mib=12155 free_mib=9122 experts_mib=432`; hybrid draft `draft_ms=3.55 ms/r`, `conf=0.189`.
