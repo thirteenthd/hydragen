@@ -14,6 +14,8 @@
 // (64 B/token/layer); the blueprint's ~65 B line was right and plan.hpp's constant was the 4x error.
 #include "hydragen/paged_kv.hpp"
 
+#include "strata/kernels/qsa_decode_attn.hpp"
+
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -241,6 +243,19 @@ int64_t PagedKvPool::close() {
         unmap_group_components(layer, group);
         group_mapped_[g] = 0;
     }
+    if (moment_range_) {
+        for (int64_t c = 0; c < moment_chunks_; ++c) {
+            if (c < (int64_t) moment_chunk_mapped_.size() && moment_chunk_mapped_[(size_t) c]) {
+                pool_->unmap(*moment_range_, c, Consumer::Kv);
+                moment_chunk_mapped_[(size_t) c] = 0;
+            }
+        }
+        moment_range_.reset();
+    }
+    moment_chunk_mapped_.clear();
+    moment_n_head_kv_ = 0;
+    moment_page_bytes_ = 0;
+    moment_chunks_ = 0;
     comp_ranges_.clear();
     slot_state_.clear(); refs_.clear(); group_live_.clear(); group_mapped_.clear(); frac_refs_.clear();
     lru_groups_.clear(); in_lru_.clear();
@@ -437,6 +452,118 @@ void* PagedKvPool::arena_base(int layer, KvComp comp) const {
         return nullptr;
     const auto& r = comp_ranges_[(size_t) layer * kCompCount + (size_t) comp];
     return r ? r->base() : nullptr;
+}
+
+bool PagedKvPool::enable_moments(int64_t n_head_kv, std::string& err) {
+    if (!open_ || !pool_) {
+        err = "PagedKvPool::enable_moments: pool is not open";
+        return false;
+    }
+    if (n_head_kv <= 0) {
+        err = "PagedKvPool::enable_moments: n_head_kv must be positive";
+        return false;
+    }
+    if (moments_enabled()) {
+        if (moment_n_head_kv_ == n_head_kv) return true;
+        err = "PagedKvPool::enable_moments: already enabled with a different n_head_kv";
+        return false;
+    }
+    const uint64_t G = VramPool::granularity();
+    if (G == 0) {
+        err = "PagedKvPool::enable_moments: CUDA VMM is unavailable";
+        return false;
+    }
+    const int64_t page_bytes = n_head_kv * (int64_t) sizeof(strata::kernels::QsaHeadMoment);
+    const uint64_t raw_va =
+        (uint64_t) max_slots_per_layer_ * (uint64_t) geo_.n_qsa_layers * (uint64_t) page_bytes;
+    const uint64_t total_va = ((raw_va + G - 1) / G) * G;
+    auto r = std::make_unique<VmmRange>();
+    if (!r->reserve(total_va)) {
+        err = "PagedKvPool::enable_moments: failed to reserve moment virtual address space";
+        return false;
+    }
+    moment_range_ = std::move(r);
+    moment_n_head_kv_ = n_head_kv;
+    moment_page_bytes_ = page_bytes;
+    moment_chunks_ = (int64_t) (total_va / G);
+    moment_chunk_mapped_.assign((size_t) moment_chunks_, 0);
+    return true;
+}
+
+const strata::kernels::QsaHeadMoment* PagedKvPool::moments_base() const {
+    if (!moment_range_) return nullptr;
+    return reinterpret_cast<const strata::kernels::QsaHeadMoment*>(moment_range_->base());
+}
+
+strata::kernels::QsaHeadMoment* PagedKvPool::moment_addr(PageId id) const {
+    if (!moments_enabled() || id < 0 || id >= slots_total()) return nullptr;
+    auto* base = reinterpret_cast<strata::kernels::QsaHeadMoment*>(moment_range_->base());
+    return base + (local_of(id) * geo_.n_qsa_layers + layer_of(id)) * moment_n_head_kv_;
+}
+
+bool PagedKvPool::ensure_moment_mapped(PageId id) {
+    if (!open_ || !moments_enabled() || !pool_ || id < 0 || id >= slots_total()) return false;
+    const int64_t G = (int64_t) VramPool::granularity();
+    if (G <= 0) return false;
+    const int64_t off = (local_of(id) * geo_.n_qsa_layers + layer_of(id)) * moment_page_bytes_;
+    const int64_t c0 = off / G;
+    const int64_t c1 = (off + moment_page_bytes_ - 1) / G;
+    if (c0 < 0 || c1 >= moment_chunks_) return false;
+    std::vector<int64_t> mapped_now;
+    for (int64_t c = c0; c <= c1; ++c) {
+        if (moment_chunk_mapped_[(size_t) c]) continue;
+        if (!pool_->probe(1, Consumer::Kv) || !pool_->map_range(*moment_range_, c, c + 1, Consumer::Kv)) {
+            for (int64_t mc : mapped_now) {
+                pool_->unmap(*moment_range_, mc, Consumer::Kv);
+                moment_chunk_mapped_[(size_t) mc] = 0;
+            }
+            return false;
+        }
+        if (!pool_->zero_mapped(*moment_range_, c, c + 1)) {
+            pool_->unmap(*moment_range_, c, Consumer::Kv);
+            for (int64_t mc : mapped_now) {
+                pool_->unmap(*moment_range_, mc, Consumer::Kv);
+                moment_chunk_mapped_[(size_t) mc] = 0;
+            }
+            return false;
+        }
+        moment_chunk_mapped_[(size_t) c] = 1;
+        mapped_now.push_back(c);
+    }
+    return true;
+}
+
+bool PagedKvPool::compute_page_moment(PageId id, void* stream) {
+    if (!moments_enabled()) return true;
+    if (id < 0 || id >= slots_total() || !is_mapped(id)) return false;
+    if (!ensure_moment_mapped(id)) return false;
+    int kv_mode = 1;
+    switch (geo_.kv_format) {
+        case KvFormat::kInt8: kv_mode = 1; break;
+        case KvFormat::kK8V4: kv_mode = 5; break;
+        case KvFormat::kQ4:   kv_mode = 4; break;
+        default:              kv_mode = 1; break;
+    }
+    const int layer = (int) layer_of(id);
+    strata::kernels::qsa_compute_page_moment(
+        arena_base(layer, kCompK),
+        arena_base(layer, kCompV),
+        reinterpret_cast<const uint16_t*>(arena_base(layer, kCompKS)),
+        reinterpret_cast<const uint16_t*>(arena_base(layer, kCompVS)),
+        kv_mode,
+        local_of(id),
+        geo_.page_tokens,
+        geo_.native_granule,
+        moment_n_head_kv_,
+        moment_addr(id),
+        stream);
+    return true;
+}
+
+int64_t PagedKvPool::moments_chunks_held() const {
+    int64_t n = 0;
+    for (uint8_t m : moment_chunk_mapped_) n += m != 0;
+    return n;
 }
 
 int64_t PagedKvPool::evict_cached(int64_t pages_wanted) {

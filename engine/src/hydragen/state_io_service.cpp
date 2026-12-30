@@ -2072,6 +2072,16 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
         ++census_.pages_restored;
         out_pages.push_back(p);
     }
+    if (kv.moments_enabled()) {
+        for (PageId p : out_pages) {
+            if (!kv.compute_page_moment(p, (void*) dst_stream)) {
+                std::fprintf(stderr, "SIO RESTORE FAIL: branch=moment page=%d\n", (int) p);
+                for (PageId q : out_pages) kv.release_page(q);
+                out_pages.clear();
+                return false;
+            }
+        }
+    }
     // The H2D reads the host blocks AFTER the enqueue: land the stream before any block goes away
     // (the Held guards pin the RAM tier; the temp block is a local).
     if (cudaStreamSynchronize(dst_stream) != cudaSuccess) {

@@ -33,11 +33,18 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "hydragen/paged_kv.hpp"
+
+namespace strata {
+namespace kernels {
+struct QsaHeadMoment;
+}  // namespace kernels
+}  // namespace strata
 
 namespace hydragen {
 
@@ -242,7 +249,15 @@ public:
     void note_stream_spilled();
     void note_kv_chunks(int64_t kv_chunks, int64_t chunk_bytes);
 
+    /// v0.5.0 M20: optional on-demand VMM-backed GPU VRAM shadow moments (0 B until enabled and populated).
+    bool enable_moments(VramPool& pool, int64_t n_head_kv, std::string& err);
+    bool moments_enabled() const { return moment_range_ != nullptr && moment_n_head_kv_ > 0; }
+    const strata::kernels::QsaHeadMoment* moments_base() const;
+    strata::kernels::QsaHeadMoment* moment_addr(long long h, int layer) const;
+    int64_t moments_chunks_held() const;
+
 private:
+    bool ensure_moment_mapped(long long h, int layer);
     int64_t offset(int layer, KvComp comp) const;   ///< byte offset of that arena inside the block
     void unkey_locked(long long h);                 ///< drop a slot's key + generation bump (eviction)
     void lru_push(long long h);                     ///< a keyed refcount==0 slot becomes evictable
@@ -270,6 +285,12 @@ private:
     std::deque<long long> cached_lru_;              ///< evictable slots, oldest touch first
     std::unordered_map<uint64_t, long long> by_key_;
     std::vector<int64_t> off_;                     ///< [layer * kCompCount + comp] -> byte offset in the block
+    VramPool* moment_pool_ = nullptr;
+    std::unique_ptr<strata::core::VmmRange> moment_range_;  ///< v0.5.0 M20: [h][layer][kv_head]
+    std::vector<uint8_t> moment_chunk_mapped_;
+    int64_t moment_n_head_kv_ = 0;
+    int64_t moment_page_bytes_ = 0;
+    int64_t moment_chunks_ = 0;
     Census census_{};
 };
 

@@ -26,6 +26,12 @@
 #include <unordered_map>
 #include <vector>
 
+namespace strata {
+namespace kernels {
+struct QsaHeadMoment;
+}  // namespace kernels
+}  // namespace strata
+
 namespace hydragen {
 
 /// The five component arenas one QSA layer needs.  A page slot is NOT one interleaved region: the engine's
@@ -118,6 +124,16 @@ public:
     /// tables carry SLOT ids into this arena - the paged law, not a per-stream buffer.
     void* arena_base(int layer, KvComp comp) const;
 
+    /// v0.5.0 M20: optional on-demand VMM-backed GPU moment storage (0 B VA and 0 B VRAM unless enabled).
+    bool enable_moments(int64_t n_head_kv, std::string& err);
+    bool moments_enabled() const { return moment_range_ != nullptr && moment_n_head_kv_ > 0; }
+    int64_t moments_n_head_kv() const { return moment_n_head_kv_; }
+    const strata::kernels::QsaHeadMoment* moments_base() const;
+    strata::kernels::QsaHeadMoment* moment_addr(PageId id) const;
+    bool ensure_moment_mapped(PageId id);
+    bool compute_page_moment(PageId id, void* stream);
+    int64_t moments_chunks_held() const;
+
 private:
     /// The backing unit is a CODES group: `pages_per_chunk` slots (`comp_ppc[kCompK]` for every posture shipped
     /// so far - 64 for the real INT8 geometry, exactly one 2 MiB codes chunk per tensor).  Backing a group maps
@@ -162,6 +178,11 @@ private:
     int64_t n_groups_ = 0;              ///< backing groups per layer
     int64_t n_frac_[kCompCount] = {};   ///< chunk count per component (0 for an inactive one)
     int64_t frac_base_ = 0;             ///< frac chunks per layer (the components that are not whole-group)
+    std::unique_ptr<strata::core::VmmRange> moment_range_;  ///< v0.5.0 M20: [slot_local][layer][kv_head]
+    std::vector<uint8_t> moment_chunk_mapped_;
+    int64_t moment_n_head_kv_ = 0;
+    int64_t moment_page_bytes_ = 0;
+    int64_t moment_chunks_ = 0;
     bool open_ = false;
 };
 

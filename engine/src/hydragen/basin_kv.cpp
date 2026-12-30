@@ -2,6 +2,8 @@
 // law, the gate law and the lifetime law; this file is only the arena, the copy and the census.
 #include "hydragen/basin_kv.hpp"
 
+#include "strata/kernels/qsa_decode_attn.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -91,6 +93,22 @@ int64_t BasinKvHostArena::close() {
     if (host_) cudaFreeHost(host_);
     host_ = nullptr;
     dev_ = nullptr;
+    if (moment_range_) {
+        if (moment_pool_) {
+            for (int64_t c = 0; c < moment_chunks_; ++c) {
+                if (c < (int64_t) moment_chunk_mapped_.size() && moment_chunk_mapped_[(size_t) c]) {
+                    moment_pool_->unmap(*moment_range_, c, Consumer::Kv);
+                    moment_chunk_mapped_[(size_t) c] = 0;
+                }
+            }
+        }
+        moment_range_.reset();
+    }
+    moment_chunk_mapped_.clear();
+    moment_pool_ = nullptr;
+    moment_n_head_kv_ = 0;
+    moment_page_bytes_ = 0;
+    moment_chunks_ = 0;
     free_.clear();
     held_.clear();
     refs_.clear();
@@ -290,6 +308,29 @@ bool BasinKvHostArena::populate_layer_page(long long h, int layer, const uint8_t
         std::memcpy(dst, src + off, (size_t) geo_.comp_stride[c]);
         off += geo_.comp_stride[c];
     }
+    if (moments_enabled() && ensure_moment_mapped(h, layer)) {
+        int64_t comp_off[4] = {};
+        int64_t run = 0;
+        for (int c = 0; c < 4; ++c) {
+            comp_off[c] = run;
+            if (geo_.comp_active(c)) run += geo_.comp_stride[c];
+        }
+        int kv_mode = 1;
+        switch (geo_.kv_format) {
+            case KvFormat::kInt8: kv_mode = 1; break;
+            case KvFormat::kK8V4: kv_mode = 5; break;
+            case KvFormat::kQ4:   kv_mode = 4; break;
+            default:              kv_mode = 1; break;
+        }
+        std::vector<strata::kernels::QsaHeadMoment> host_mom((size_t) moment_n_head_kv_);
+        strata::kernels::qsa_compute_page_moment_cpu(
+            src, comp_off, kv_mode, geo_.page_tokens, geo_.native_granule,
+            moment_n_head_kv_, host_mom.data());
+        if (cudaMemcpy(moment_addr(h, layer), host_mom.data(), (size_t) moment_page_bytes_,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+        }
+    }
     // §385 GRAPH-POSTURE CATCH: this page is host-resident without ever having been copied out of VRAM, and
     // the hook arms the HOST=true decode instantiation on ever_spilled().  Arm it here, at the first fill.
     populated_ = true;
@@ -334,6 +375,15 @@ bool BasinKvHostArena::copy_page_from_kv_async(PagedKvPool& kv, const int32_t* p
             }
             bytes += geo_.comp_stride[c];
         }
+        if (moments_enabled() && kv.moments_enabled()) {
+            const strata::kernels::QsaHeadMoment* src_mom = kv.moment_addr(pg);
+            if (src_mom && ensure_moment_mapped(h, (int) l)) {
+                if (cudaMemcpyAsync(moment_addr(h, (int) l), src_mom, (size_t) moment_page_bytes_,
+                                    cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                    cudaGetLastError();
+                }
+            }
+        }
     }
     census_.bytes_d2h += bytes;
     census_.pages_spilled++;
@@ -364,6 +414,99 @@ void BasinKvHostArena::note_stream_spilled() { ++census_.streams_spilled; }
 void BasinKvHostArena::note_kv_chunks(int64_t kv_chunks, int64_t chunk_bytes) {
     census_.chunk_bytes = chunk_bytes;
     if (kv_chunks > census_.peak_kv_chunks) census_.peak_kv_chunks = kv_chunks;
+}
+
+bool BasinKvHostArena::enable_moments(VramPool& pool, int64_t n_head_kv, std::string& err) {
+    if (!on_) {
+        err = "basinkv: arena is not open";
+        return false;
+    }
+    if (n_head_kv <= 0) {
+        err = "basinkv: n_head_kv must be positive";
+        return false;
+    }
+    if (moments_enabled()) {
+        if (moment_pool_ == &pool && moment_n_head_kv_ == n_head_kv) return true;
+        err = "basinkv: moments already enabled with a different pool or n_head_kv";
+        return false;
+    }
+    const uint64_t G = VramPool::granularity();
+    if (G == 0) {
+        err = "basinkv: CUDA VMM is unavailable for shadow moments";
+        return false;
+    }
+    const int64_t page_bytes = n_head_kv * (int64_t) sizeof(strata::kernels::QsaHeadMoment);
+    const uint64_t raw_va =
+        (uint64_t) max_pages_ * (uint64_t) geo_.n_qsa_layers * (uint64_t) page_bytes;
+    const uint64_t total_va = ((raw_va + G - 1) / G) * G;
+    auto r = std::make_unique<strata::core::VmmRange>();
+    if (!r->reserve(total_va)) {
+        err = "basinkv: failed to reserve shadow moment virtual address space";
+        return false;
+    }
+    moment_pool_ = &pool;
+    moment_range_ = std::move(r);
+    moment_n_head_kv_ = n_head_kv;
+    moment_page_bytes_ = page_bytes;
+    moment_chunks_ = (int64_t) (total_va / G);
+    moment_chunk_mapped_.assign((size_t) moment_chunks_, 0);
+    err.clear();
+    return true;
+}
+
+const strata::kernels::QsaHeadMoment* BasinKvHostArena::moments_base() const {
+    if (!moment_range_) return nullptr;
+    return reinterpret_cast<const strata::kernels::QsaHeadMoment*>(moment_range_->base());
+}
+
+strata::kernels::QsaHeadMoment* BasinKvHostArena::moment_addr(long long h, int layer) const {
+    if (!moments_enabled() || h < 0 || h >= max_pages_ || layer < 0 || layer >= geo_.n_qsa_layers) {
+        return nullptr;
+    }
+    auto* base = reinterpret_cast<strata::kernels::QsaHeadMoment*>(moment_range_->base());
+    return base + ((int64_t) h * geo_.n_qsa_layers + (int64_t) layer) * moment_n_head_kv_;
+}
+
+bool BasinKvHostArena::ensure_moment_mapped(long long h, int layer) {
+    if (!on_ || !moments_enabled() || !moment_pool_ || h < 0 || h >= max_pages_ ||
+        layer < 0 || layer >= geo_.n_qsa_layers) {
+        return false;
+    }
+    const int64_t G = (int64_t) VramPool::granularity();
+    if (G <= 0) return false;
+    const int64_t off = ((int64_t) h * geo_.n_qsa_layers + (int64_t) layer) * moment_page_bytes_;
+    const int64_t c0 = off / G;
+    const int64_t c1 = (off + moment_page_bytes_ - 1) / G;
+    if (c0 < 0 || c1 >= moment_chunks_) return false;
+    std::vector<int64_t> mapped_now;
+    for (int64_t c = c0; c <= c1; ++c) {
+        if (moment_chunk_mapped_[(size_t) c]) continue;
+        if (!moment_pool_->probe(1, Consumer::Kv) ||
+            !moment_pool_->map_range(*moment_range_, c, c + 1, Consumer::Kv)) {
+            for (int64_t mc : mapped_now) {
+                moment_pool_->unmap(*moment_range_, mc, Consumer::Kv);
+                moment_chunk_mapped_[(size_t) mc] = 0;
+            }
+            return false;
+        }
+        if (!moment_pool_->zero_mapped(*moment_range_, c, c + 1)) {
+            moment_pool_->unmap(*moment_range_, c, Consumer::Kv);
+            for (int64_t mc : mapped_now) {
+                moment_pool_->unmap(*moment_range_, mc, Consumer::Kv);
+                moment_chunk_mapped_[(size_t) mc] = 0;
+            }
+            return false;
+        }
+        moment_chunk_mapped_[(size_t) c] = 1;
+        mapped_now.push_back(c);
+    }
+    return true;
+}
+
+int64_t BasinKvHostArena::moments_chunks_held() const {
+    int64_t n = 0;
+    for (uint8_t m : moment_chunk_mapped_) n += m != 0;
+    return n;
 }
 
 }  // namespace hydragen
