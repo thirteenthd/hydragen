@@ -17607,7 +17607,7 @@ static void test_v044_rank_major_and_usage() {
 
             {
                 ScopedEnv e_rm("HG_RANK_MAJOR_TIER", nullptr);
-                CHECK(mc.open_expert_tier(partial_budget, 0, err),
+                CHECK(mc.open_expert_tier(partial_budget, 0, err, /*rebalance=*/false, /*min_slots_per_layer=*/2),
                       "v044(b) open_expert_tier failed: %s", err.c_str());
                 CHECK(mc.experts().has_interleaved_layer_slots(),
                       "v044(b) default open_expert_tier must use interleaved rank-major slots");
@@ -17616,7 +17616,7 @@ static void test_v044_rank_major_and_usage() {
                       (long long) mc.experts().layer_slot_count(0),
                       (long long) mc.experts().layer_slot_count(7));
                 for (int64_t l = 0; l < NL; ++l) {
-                    CHECK(mc.experts().layer_slot_count(l) >= 1,
+                    CHECK(mc.experts().layer_slot_count(l) >= 2,
                           "v044(b) layer %lld violated hot-head floor", (long long) l);
                 }
                 CHECK(mc.fill_expert_tier(err), "v044(b) fill_expert_tier failed: %s", err.c_str());
@@ -17634,7 +17634,7 @@ static void test_v044_rank_major_and_usage() {
                 if (lerr.empty()) {
                     CHECK(mc_legacy.seed_ranking_from_usage(sparse, lerr),
                           "v044(b) mc_legacy seed failed: %s", lerr.c_str());
-                    CHECK(mc_legacy.open_expert_tier(partial_budget, 0, lerr),
+                    CHECK(mc_legacy.open_expert_tier(partial_budget, 0, lerr, /*rebalance=*/false, /*min_slots_per_layer=*/2),
                           "v044(b) mc_legacy open_expert_tier failed: %s", lerr.c_str());
                     CHECK(!mc_legacy.experts().has_interleaved_layer_slots(),
                           "v044(b) HG_RANK_MAJOR_TIER=0 must disable interleaved mode");
@@ -17712,7 +17712,7 @@ static void test_v044_rank_major_and_usage() {
                     rcfg.enabled = true;
                     rcfg.adapt_law = 1;
                     rcfg.auto_cadence = false;
-                    rcfg.max_swaps_per_epoch = 64;
+                    rcfg.max_swaps_per_epoch = 1;
 
                     ResidencyService svc;
                     svc.open(rcfg, NL, NE);
@@ -17725,10 +17725,12 @@ static void test_v044_rank_major_and_usage() {
                     std::vector<std::pair<int32_t, int32_t>> fb;
                     fb.emplace_back(0, warm_win);
                     fb.emplace_back(0, cold_bulk);
-                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, &fb, err),
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err, &fb),
                           "v044(c.2) epoch_window_end failed: %s", err.c_str());
                     CHECK(mc.experts().slot_of(0, warm_win) != strata::core::kNotResident,
                           "v044(c.2) warm Window expert (0,%d) was not seated into hole", (int) warm_win);
+                    CHECK(mc.experts().slot_of(0, cold_bulk) == strata::core::kNotResident,
+                          "v044(c.2) cold Bulk expert (0,%d) should not beat warm Window expert", (int) cold_bulk);
                     svc.close();
                 }
             }
