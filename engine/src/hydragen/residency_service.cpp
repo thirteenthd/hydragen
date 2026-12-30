@@ -211,8 +211,9 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     cad_ext_pcie_busy_ = false;
     cad_h_base_ = -1.0;
     cad_quiet_streak_ = 0;
-    eff_epoch_windows_ = std::max<int64_t>(1, cfg_.epoch_windows);
-    eff_max_swaps_ = std::max<int64_t>(1, cfg_.max_swaps_per_epoch);
+    eff_epoch_windows_ = cfg_.auto_cadence ? 12 : std::max<int64_t>(1, cfg_.epoch_windows);
+    eff_max_swaps_ = cfg_.auto_cadence ? std::max<int64_t>(768, 2 * cfg_.max_swaps_per_epoch)
+                                       : std::max<int64_t>(1, cfg_.max_swaps_per_epoch);
     cad_epochs_run_ = 0;
     cad_win_since_eval_ = 0;
     st_.effective_epoch_windows = eff_epoch_windows_;
@@ -450,7 +451,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     // A cadence of 1 decides at every window end, which is what a transition refill wants.  §331d: the exact law
     // FORCES cadence 1 rather than trusting the caller's epoch_windows - a law armed at cadence 32 would silently
     // re-measure the §331c arm and the ledger would not say so.
-    const int64_t cadence = cfg_.adapt_law > 0
+    const int64_t cadence = (cfg_.adapt_law > 0 && !cfg_.auto_cadence)
         ? 1
         : (cfg_.auto_cadence ? eff_epoch_windows_ : cfg_.epoch_windows);
     if (++windows_ < cadence && !force_epoch_) return true;
@@ -544,7 +545,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
             }
         }
         const int64_t left = budget - (int64_t) plan.size();
-        if (left > 0) plan_adapt_law(cache, res, left, plan);
+        if (left > 0) plan_adapt_law(cache, res, left, plan, transition_refill);
     }
     else if (cfg_.global_slots) {
         // §331c: ONE pool, one decision.  The per-layer loop below is the shipped rule and stays byte-identical;
@@ -1293,8 +1294,14 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
 /// path at the top of pass 3 requires, and what the §331c g1 VOID arm learned the hard way.  The slot is the
 /// victim's own, so the swap is size-safe by the §316 spill law without a size-class lookup.
 bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_t>& res,
-                                      int64_t budget, std::vector<Swap>& plan) {
+                                      int64_t budget, std::vector<Swap>& plan,
+                                      bool transition_refill) {
     if (budget <= 0 || usage_.empty()) return true;
+    if (cfg_.auto_cadence && !transition_refill) {
+        const int64_t steady_cap = std::max<int64_t>(
+            16, budget / (2 * (int64_t) std::max(1, active_concurrency_)));
+        budget = std::min(budget, steady_cap);
+    }
     // The comparator's tier is always full, so its rule has no empty-slot case.  A v2 tier can come up short after
     // a bulk release + restore, and this pass deliberately does NOT seat into a hole: seating is the transition
     // refill's job, and a hole filled by a floor-2.0 candidate would spend churn with no gain to price.  Count the
@@ -1323,7 +1330,10 @@ bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_
         for (size_t i = 0; i < nc; ++i) {
             // generate.cpp:14387 - the round stops at the first pair that does not clear the margin.  The lists are
             // sorted, so every later pair is worse on both sides; `break`, not `continue`.
-            if (cand[i].first < vict[i].first + cfg_.adapt_gain) break;
+            const float req = (cfg_.auto_cadence && !transition_refill)
+                ? (1.12f * vict[i].first + cfg_.adapt_gain)
+                : (vict[i].first + cfg_.adapt_gain);
+            if (cand[i].first < req) break;
             pairs.push_back({cand[i].first - vict[i].first, (int32_t) L, vict[i].second, cand[i].second,
                              r[vict[i].second]});
         }

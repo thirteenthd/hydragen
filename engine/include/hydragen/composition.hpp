@@ -706,7 +706,8 @@ public:
                                          bool res_async_pending, double frac_max,
                                          double& cur_frac, double& pool_share_ewma,
                                          double last_pool_ms, double last_win_ms,
-                                         bool update_ewma);
+                                         bool update_ewma,
+                                         bool spec_solo = false);
     bool export_expert_usage(std::vector<float>& scores_out, uint64_t* total_windows_out = nullptr) const;
     void seed_expert_usage(const std::vector<float>& scores, uint64_t prior_windows = 0);
 
@@ -1396,6 +1397,15 @@ private:
     double pcie_win_t0_ = 0.0;
     double pcie_win_pool0_ = 0.0;
     bool pcie_win_eligible_ = false;
+    double pcie_dyn_cap_ = 0.0;
+    double pcie_ms_on_ewma_ = 0.0;
+    double pcie_ms_off_ewma_ = 0.0;
+    int64_t pcie_on_samples_ = 0;
+    int64_t pcie_off_samples_ = 0;
+    int64_t pcie_elig_count_ = 0;
+    bool pcie_win_was_probe_off_ = false;
+    int pcie_win_rows_ = 1;
+    bool pcie_win_spec_solo_ = false;
 
     // ---- §336-C2: three more switches, the same law (env_bool default-ON; =0 restores dc5b2a0e byte for
     // byte, rule #4402).  Resolved once in open(); nothing reads the environment per layer.

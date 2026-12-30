@@ -474,10 +474,20 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // fleet builds the exact ExpertPool(11) it built before.  An explicit pool_threads > 0 still wins
     // verbatim through pool.cpp:793.  detect_cpu_topology(true, affinity) is the same pure read the
     // ExpertPool ctor performs internally (pool.cpp:734); a borrower never runs it.
+    static_assert((int) sk::cpu::PoolAffinity::Auto == 0 && (int) sk::cpu::PoolAffinity::All == 2,
+                  "PoolAffinity enum values must match v2_resolve_hybrid_pool_open");
+    sk::cpu::PoolAffinity eff_aff = cfg_.pool_affinity;
     if (owns_pool_) {
         const sk::cpu::CpuTopology topo = sk::cpu::detect_cpu_topology(true, cfg_.pool_affinity);
-        const int nw = v2_resolve_pool_threads(cfg.pool_threads, topo.is_hybrid, cfg_.pool_affinity);
-        pool_ = new sk::cpu::ExpertPool(nw, true, true, cfg_.pool_affinity);
+        const bool explicit_aff = (cfg_.pool_affinity != sk::cpu::PoolAffinity::Auto) ||
+                                  (hg_env("HG_POOL_AFFINITY") != nullptr);
+        int nw = 0;
+        int eff_aff_i = (int) cfg_.pool_affinity;
+        v2_resolve_hybrid_pool_open(cfg.pool_threads, topo.is_hybrid, topo.p_cores, topo.e_cores,
+                                    (int) cfg_.pool_affinity, explicit_aff, hg_pool_hybrid_ecores_on(),
+                                    11, nw, eff_aff_i);
+        eff_aff = (sk::cpu::PoolAffinity) eff_aff_i;
+        pool_ = new sk::cpu::ExpertPool(nw, true, true, eff_aff);
         const int64_t pool_threads = (int64_t) pool_->workers() + (pool_->host_works() ? 1 : 0);
         pool_->set_auto_task_min_rows(hg_pool_auto_tasks_for_pool_threads(pool_threads));
     } else {
@@ -485,7 +495,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     }
     if (owns_pool_)
         std::fprintf(stderr, "hydragen pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
-                     pool_->workers(), pool_affinity_name(cfg_.pool_affinity), (int) pool_->is_hybrid(),
+                     pool_->workers(), pool_affinity_name(eff_aff), (int) pool_->is_hybrid(),
                      pool_->p_cores(), pool_->e_cores());
     disp_.pool = pool_;
     disp_.src = &model.expert_source();
@@ -688,9 +698,14 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                     std::vector<std::thread> ths;
                     ths.reserve((size_t) nth);
                     std::vector<uint64_t> sums((size_t) nth, 0);
-                    const auto t0 = std::chrono::steady_clock::now();
+                    std::atomic<int> ready{0};
+                    std::atomic<bool> go{false};
                     for (int ti = 0; ti < nth; ++ti) {
                         ths.emplace_back([&, ti]() {
+                            ready.fetch_add(1, std::memory_order_release);
+                            while (!go.load(std::memory_order_acquire)) {
+                                std::this_thread::yield();
+                            }
                             uint64_t acc = 0;
                             for (size_t bi = (size_t) ti; bi < cal_blobs.size(); bi += (size_t) nth) {
                                 const uint8_t* bp = cal_blobs[bi];
@@ -703,6 +718,11 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                             sums[(size_t) ti] = acc;
                         });
                     }
+                    while (ready.load(std::memory_order_acquire) < nth) {
+                        std::this_thread::yield();
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    go.store(true, std::memory_order_release);
                     for (auto& th : ths) th.join();
                     volatile uint64_t total_sink = 0;
                     for (uint64_t s_val : sums) total_sink += s_val;
@@ -712,8 +732,17 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                     bw_cpu = std::max(8.0, total_bytes / (std::max(1e-6, sec) * 1e9));
                 }
                 pcie_frac_max_ = std::max(0.05, std::min(hg_pcie_auto_max_frac(), bw_pcie / (bw_cpu + bw_pcie)));
-                pcie_cur_frac_ = 0.5 * pcie_frac_max_;
+                pcie_cur_frac_ = std::min(0.12, 0.5 * pcie_frac_max_);
                 pcie_pool_share_ewma_ = 0.45;
+                pcie_dyn_cap_ = std::min(0.16, pcie_frac_max_);
+                pcie_ms_on_ewma_ = 0.0;
+                pcie_ms_off_ewma_ = 0.0;
+                pcie_on_samples_ = 0;
+                pcie_off_samples_ = 0;
+                pcie_elig_count_ = 0;
+                pcie_win_was_probe_off_ = false;
+                pcie_win_rows_ = 1;
+                pcie_win_spec_solo_ = false;
                 pcie_auto_active_ = true;
                 disp_.pcie_num = (int32_t) std::max<int64_t>(1, std::min<int64_t>(256, std::llround(pcie_cur_frac_ * 256.0)));
                 st_.pcie_cal_bw_pcie_gbs = bw_pcie;
@@ -1156,6 +1185,15 @@ void CompositionHook::close() {
     pcie_win_t0_ = 0.0;
     pcie_win_pool0_ = 0.0;
     pcie_win_eligible_ = false;
+    pcie_dyn_cap_ = 0.0;
+    pcie_ms_on_ewma_ = 0.0;
+    pcie_ms_off_ewma_ = 0.0;
+    pcie_on_samples_ = 0;
+    pcie_off_samples_ = 0;
+    pcie_elig_count_ = 0;
+    pcie_win_was_probe_off_ = false;
+    pcie_win_rows_ = 1;
+    pcie_win_spec_solo_ = false;
     row_pcie_win_.clear();
     // §366 (350 M5-A): a borrower never frees what it did not build.  The pointers still go null, so a second
     // close() of the same hook stays as inert as it always was, and the owner's pool / RoPE tables / PLE shard
@@ -4312,12 +4350,34 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     if (pcie_auto_active_) {
         pcie_win_t0_ = tele_clock_ms();
         pcie_win_pool0_ = st_.ms_pool;
+        const int wn = (int) rows_.size();
+        const bool spec_solo = (active_c_ <= 1 && win_spec_);
         const bool res_pend = (res_svc_p_ != nullptr && res_svc_p_->async_pending());
-        pcie_win_eligible_ = (active_c_ < 4 && (int) rows_.size() < 4 &&
+        pcie_win_eligible_ = (active_c_ < 4 && (spec_solo ? (wn <= 8) : (wn < 4)) &&
                               !ext_pcie_busy_ && !res_pend && pcie_frac_max_ > 0.0);
-        const int32_t pnum = compute_auto_pcie_num(
-            active_c_, (int) rows_.size(), ext_pcie_busy_, res_pend, pcie_frac_max_,
-            pcie_cur_frac_, pcie_pool_share_ewma_, 0.0, 0.0, false);
+        int32_t pnum = 0;
+        if (pcie_win_eligible_) {
+            ++pcie_elig_count_;
+            if (pcie_dyn_cap_ < 0.02 && (pcie_elig_count_ % 64) == 0) {
+                pcie_dyn_cap_ = std::min(pcie_frac_max_, 0.08);
+            }
+            const double step_max = std::min(pcie_frac_max_, pcie_dyn_cap_);
+            const int64_t probe_mod = (pcie_off_samples_ < 2) ? 4 : 12;
+            if (step_max > 0.02 && (pcie_elig_count_ % probe_mod) == 0) {
+                pnum = 0;
+                pcie_win_was_probe_off_ = true;
+            } else {
+                pnum = compute_auto_pcie_num(
+                    active_c_, wn, ext_pcie_busy_, res_pend, step_max,
+                    pcie_cur_frac_, pcie_pool_share_ewma_, 0.0, 0.0, false, spec_solo);
+                pcie_win_was_probe_off_ = (pnum == 0);
+            }
+        } else {
+            pnum = 0;
+            pcie_win_was_probe_off_ = false;
+        }
+        pcie_win_rows_ = std::max(1, wn);
+        pcie_win_spec_solo_ = spec_solo;
         disp_.pcie_num = pnum;
         st_.pcie_auto_last_num = pnum;
         if (pnum > 0) {
@@ -5924,8 +5984,28 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
         const double win_ms = tele_clock_ms() - pcie_win_t0_;
         const double pool_ms = st_.ms_pool - pcie_win_pool0_;
         (void) compute_auto_pcie_num(
-            active_c_, 1, false, false, pcie_frac_max_,
-            pcie_cur_frac_, pcie_pool_share_ewma_, pool_ms, win_ms, true);
+            active_c_, pcie_win_rows_, false, false, pcie_frac_max_,
+            pcie_cur_frac_, pcie_pool_share_ewma_, pool_ms, win_ms, true, pcie_win_spec_solo_);
+        if (win_ms > 0.0) {
+            const double mpr = win_ms / (double) std::max(1, pcie_win_rows_);
+            if (pcie_win_was_probe_off_) {
+                pcie_ms_off_ewma_ = (pcie_off_samples_++ == 0)
+                    ? mpr
+                    : (0.75 * pcie_ms_off_ewma_ + 0.25 * mpr);
+                if (pcie_on_samples_ >= 3 && pcie_off_samples_ >= 1) {
+                    if (pcie_ms_on_ewma_ > pcie_ms_off_ewma_ * 1.015) {
+                        pcie_dyn_cap_ *= 0.35;
+                        if (pcie_dyn_cap_ < 0.03) pcie_dyn_cap_ = 0.0;
+                    } else if (pcie_ms_on_ewma_ < pcie_ms_off_ewma_ * 0.985) {
+                        pcie_dyn_cap_ = std::min(pcie_frac_max_, std::max(0.08, pcie_dyn_cap_ + 0.06));
+                    }
+                }
+            } else if (disp_.pcie_num > 0) {
+                pcie_ms_on_ewma_ = (pcie_on_samples_++ == 0)
+                    ? mpr
+                    : (0.80 * pcie_ms_on_ewma_ + 0.20 * mpr);
+            }
+        }
         pcie_win_eligible_ = false;
     }
     return true;
@@ -6080,7 +6160,8 @@ int32_t CompositionHook::compute_auto_pcie_num(int active_c, int window_rows, bo
                                                bool res_async_pending, double frac_max,
                                                double& cur_frac, double& pool_share_ewma,
                                                double last_pool_ms, double last_win_ms,
-                                               bool update_ewma) {
+                                               bool update_ewma,
+                                               bool spec_solo) {
     if (update_ewma && last_win_ms > 0.0) {
         const double win_ms = std::max(0.1, last_win_ms);
         const double pool_ms = std::max(0.0, last_pool_ms);
@@ -6092,7 +6173,8 @@ int32_t CompositionHook::compute_auto_pcie_num(int active_c, int window_rows, bo
             cur_frac = std::max(0.0, cur_frac - 0.02);
         }
     }
-    if (active_c >= 4 || window_rows >= 4 || ext_busy || res_async_pending || frac_max <= 0.0) return 0;
+    const bool row_gated = spec_solo ? (window_rows > 8) : (window_rows >= 4);
+    if (active_c >= 4 || row_gated || ext_busy || res_async_pending || frac_max <= 0.0) return 0;
     const double c_scale = (active_c <= 1) ? 1.0 : 0.65;
     const double eff = std::max(0.0, std::min(frac_max, cur_frac * c_scale));
     return (eff > 0.002) ? (int32_t) std::max<int64_t>(1, std::min<int64_t>(256, std::llround(eff * 256.0))) : 0;
