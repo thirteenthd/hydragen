@@ -1545,14 +1545,11 @@ void StateIOService::maybe_recalibrate_host_budget() {
     if (new_bytes == cur_bytes) return;
 
     live_host_budget_bytes_.store(new_bytes, std::memory_order_relaxed);
+    recouple_host_budget(ram_manifest_bytes_held());
     if (new_bytes < cur_bytes) {
-        // Coherently evict oldest whole RamManifests (flushing each + 100% of its pages while pinned,
-        // then unpinning) until total RAM usage fits within new_bytes or no evictable manifests remain.
-        while (host_.bytes_held() + ram_manifest_bytes_held() > new_bytes) {
-            if (!evict_oldest_ram_manifest_for_space(/*protect_key=*/0, /*target_free_bytes=*/0)) break;
-        }
-        recouple_host_budget(ram_manifest_bytes_held());
-    } else {
+        // evict_oldest_ram_manifest_for_space loops internally until pinned + manifest_bytes_held_ <= host_budget
+        // or manifest_lru_ is empty, flushing each evicted manifest + 100% of its pages while pinned, then unpinning.
+        evict_oldest_ram_manifest_for_space(/*protect_key=*/0, /*target_free_bytes=*/0);
         recouple_host_budget(ram_manifest_bytes_held());
     }
 }
@@ -1637,7 +1634,6 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
     // Pin new_pages BEFORE locking manifest_mu_ so shared pages never dip to 0 on replace/supersede/evict.
     const std::vector<Hash64PageKey> new_pages = unique_ckpt_pages(page_keys);
     host_.pin_pages(new_pages);
-    const int64_t host_bytes_snapshot = host_.bytes_held();
 
     struct EvictedManifest {
         uint64_t key = 0;
@@ -1740,8 +1736,7 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
                 : 0;
             while (!manifest_lru_.empty() &&
                    (manifests_.size() > max_ram ||
-                    (host_budget > 0 && manifest_bytes_held_ > manifest_cap) ||
-                    (host_budget > 0 && host_bytes_snapshot + manifest_bytes_held_ > host_budget))) {
+                    (host_budget > 0 && manifest_bytes_held_ > manifest_cap))) {
                 const uint64_t old = manifest_lru_.front();
                 manifest_lru_.pop_front();
                 if (old == key && manifests_.size() <= 1) {
@@ -1793,6 +1788,9 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
 
     // v0.3.6 S1: dynamically couple HostPagePool budget so host_.bytes_held() + manifest_bytes_held_ <= host_budget_bytes.
     recouple_host_budget(held_after);
+    if (host_budget > 0) {
+        evict_oldest_ram_manifest_for_space(/*protect_key=*/key, /*target_free_bytes=*/0);
+    }
 }
 
 bool StateIOService::read_page_file(const std::string& path, uint64_t hash, int32_t layer, uint8_t* packed) {
