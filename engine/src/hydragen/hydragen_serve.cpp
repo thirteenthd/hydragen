@@ -40,6 +40,7 @@
 #include "hydragen/drafter_adapter.hpp"
 #include "hydragen/layer_schedule.hpp"
 #include "hydragen/lora_adapter.hpp"
+#include "hydragen/strata_loop_adapter.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
 #include "hydragen/basin_kv.hpp"
@@ -214,6 +215,11 @@ struct Options {
     int64_t park_budget = 0;             // --park-budget: disk tier bytes, 0 = unbounded
     int64_t park_min_tokens = 1024;      // --park-min-tokens: boundaries below this are never spilled
     std::string loop_schedule;           // M12-A: --loop-schedule <spec> (e.g. "0..5:1,6..17:3,18..23:1")
+    std::string loop_adapter;            // M19-L: --loop-adapter <safetensors>
+    int loop_passes = 2;                 // M19-L: --loop-passes <2|3>
+    std::string loop_coda = "universal"; // M19-L: --loop-coda <universal|compact>
+    int32_t loop_think_end_id = 248069;  // M19-L: --loop-think-end-id <id>
+    int loop_direct_t1 = -1;             // M19-L: --loop-direct-t1 (-1=auto, 0=off, 1=on)
     std::vector<std::string> loras;      // M12-B: --lora <name>=<gguf_path> (repeatable)
     std::string visit_lora;              // M12-B: --visit-lora <spec> (e.g. "0..5:base,6..11:pass1")
     // v0.3.5 Lane 2: `--vision` arms this process's multimodal read - a GENI / BGENI line's SVE1 embeddings
@@ -293,6 +299,7 @@ bool takes_value(const std::string& f) {
         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-min-free-mib",
         "--expert-profile-save", "--adapt-every", "--adapt-decay", "--adapt-async", "--prefill-until",
         "--kv-resident", "--pool-affinity", "--loop-schedule", "--layer-schedule", "--lora", "--visit-lora",
+        "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-think-end-id",
         "--expert-usage",
         "--record-draft-taps", "--tap-capture-budget", "--tap-capture-shard", "--tap-capture-stride"};
     for (const char* k : kv) if (f == k) return true;
@@ -477,6 +484,55 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (a == "--max-new") { if (!take("--max-new")) return false; o.max_new_default = atoll(v.c_str()); i += 1; }
         else if (a == "--loop-schedule" || a == "--layer-schedule") { if (!take(a.c_str())) return false; o.loop_schedule = v; i += 1; }
+        else if (a == "--loop-adapter") { if (!take("--loop-adapter")) return false; o.loop_adapter = v; i += 1; }
+        else if (a == "--loop-passes") {
+            if (!take("--loop-passes")) return false;
+            char* end = nullptr;
+            const long lp = std::strtol(v.c_str(), &end, 10);
+            if (end == v.c_str() || *end != '\0' || (lp != 2 && lp != 3)) {
+                err = "--loop-passes must be 2 or 3";
+                return false;
+            }
+            o.loop_passes = (int) lp;
+            i += 1;
+        }
+        else if (a == "--loop-coda") {
+            if (!take("--loop-coda")) return false;
+            LoopCodaMode cm = LoopCodaMode::kUniversal;
+            if (!parse_loop_coda_mode(v, cm)) {
+                err = "--loop-coda must be universal or compact";
+                return false;
+            }
+            o.loop_coda = loop_coda_mode_name(cm);
+            i += 1;
+        }
+        else if (a == "--loop-think-end-id") {
+            if (!take("--loop-think-end-id")) return false;
+            char* end = nullptr;
+            const long tid = std::strtol(v.c_str(), &end, 10);
+            if (end == v.c_str() || *end != '\0' || tid < 0 || tid > 0x7fffffffL) {
+                err = "--loop-think-end-id must be a non-negative integer";
+                return false;
+            }
+            o.loop_think_end_id = (int32_t) tid;
+            i += 1;
+        }
+        else if (a == "--loop-direct-t1") {
+            if (!v.empty() && v.rfind("--", 0) != 0) {
+                std::string lv = v;
+                for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+                if (lv == "1" || lv == "on" || lv == "true") o.loop_direct_t1 = 1;
+                else if (lv == "0" || lv == "off" || lv == "false") o.loop_direct_t1 = 0;
+                else if (lv == "auto") o.loop_direct_t1 = -1;
+                else {
+                    err = "--loop-direct-t1 must be 0, 1, on, off, or auto";
+                    return false;
+                }
+                i += 1;
+            } else {
+                o.loop_direct_t1 = 1;
+            }
+        }
         else if (a == "--lora") { if (!take("--lora")) return false; o.loras.push_back(v); i += 1; }
         else if (a == "--visit-lora") { if (!take("--visit-lora")) return false; o.visit_lora = v; i += 1; }
         // v0.3.5 Lane 2: the vision arm.  `--vision` takes no value (it stays OUT of takes_value(), so a config
@@ -537,6 +593,8 @@ struct RequestLine {
     uint64_t seed = 0;
     bool ignore_eos = false;
     std::string lora_name;
+    int loop_passes = 0;                 // M19-L: 0 = adapter default, 1 = T=1 bypass, or adapter num_passes
+    bool loop_passes_bad = false;
     // v0.3.5 Lane 2: a GENI / BGENI line (server.py:2930, :3076, :3437) names the encoder's SVE1 embeddings
     // file for the prompt's image pads, and the #2228 `img_keys=` list carries the wrapper's own key for each
     // picture, in prompt order.  Both stay unset on a GEN / BGEN / BCO line.
@@ -572,6 +630,12 @@ RequestLine parse_request(const std::string& line) {
             else if (eq == "seed") r.seed = strtoull(val.c_str(), nullptr, 10);
             else if (eq == "ignore_eos") r.ignore_eos = atoi(val.c_str()) != 0;
             else if (eq == "lora") r.lora_name = val;
+            else if (eq == "loop_passes") {
+                char* end = nullptr;
+                const long lp = std::strtol(val.c_str(), &end, 10);
+                if (end == val.c_str() || *end != '\0' || lp < 0 || lp > 64) r.loop_passes_bad = true;
+                else r.loop_passes = (int) lp;
+            }
             else if (eq == "prefill") { /* prefill=1: prompt only; the answer is the last logit, not a token */ }
             // #2228, read the way the shipped engine reads it (generate.cpp:17876-17887): a comma-separated list of
             // hex keys, one per picture in prompt order.  A malformed list is dropped whole - the cache then matches
@@ -717,6 +781,7 @@ struct Slot {
     bool solo = false;                 // GEN-origin: T/DONE.  BGEN-origin: BT/BDONE.
     int id = 0;
     int32_t lora_id = 0;               // M12-B: active LoRA adapter id (0 = base)
+    int loop_passes = 0;               // M19-L: 0 = default, 1 = T=1 bypass, or active adapter num_passes
     std::vector<int32_t> toks;         // prompt, then every sampled token
     int64_t prompt_tokens = 0;
     int64_t pos = 0;                   // next cell to write
@@ -925,6 +990,9 @@ struct Engine {
     uint64_t schedule_seed = 0;
     GpuLoraAdapter lora;
     bool lora_on = false;
+    bool loop_adapter_on = false;      // M19-L: Strata dual-coda loop adapter active
+    StrataLoopAdapter loop_adapter;
+    StrataLoopMeta loop_meta{};
     std::vector<int64_t> eos_ids;
     // v0.3.5 Lane 2: the id every image-pad run in a prompt is made of, resolved at boot (--vision only; -1 =
     // no usable id known, and then every GENI / BGENI line is refused with that reason).
@@ -1298,10 +1366,24 @@ bool claim_page(Engine& E, Slot& r) {
 // v0.4.0 M14 Lane 2b adds the KvFormat term: a quantized page seals under its own format seed, and at kInt8 that term
 // is 0ull, so the shipped seed is returned verbatim.
 uint64_t slot_prefix_seed(const Engine& E, const Slot& r) {
-    const uint64_t lseed = E.lora_on ? E.lora.prefix_seed(r.lora_id) : 0ull;
+    uint64_t lseed = E.lora_on ? E.lora.prefix_seed(r.lora_id) : 0ull;
+    if (E.loop_adapter_on) {
+        const int eff_p = (r.loop_passes == 1) ? 1 : E.loop_adapter.num_passes();
+        const uint64_t pseed = E.loop_adapter.prefix_seed(eff_p);
+        if (pseed != 0ull) lseed = combine_prefix_seed(lseed, pseed);
+    }
     const uint64_t base = combine_prefix_seed(E.schedule_seed, lseed);
     const uint64_t fseed = kv_format_prefix_seed(E.kv_format);
     return fseed == 0ull ? base : combine_prefix_seed(base, fseed);
+}
+
+bool slot_seen_end_think_before(const Slot& r, int64_t end_excl, int32_t think_end_id) {
+    if (think_end_id < 0 || end_excl <= 0 || r.toks.empty()) return false;
+    const size_t n = std::min<size_t>((size_t) end_excl, r.toks.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (r.toks[i] == think_end_id) return true;
+    }
+    return false;
 }
 
 void seal_pages(Engine& E, Slot& r, int64_t logical) {
@@ -3888,6 +3970,17 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             return true;
         }
     }
+    if (rq.loop_passes_bad ||
+        (E.loop_adapter_on
+             ? (rq.loop_passes != 0 && rq.loop_passes != 1 && rq.loop_passes != E.loop_adapter.num_passes())
+             : (rq.loop_passes != 0 && rq.loop_passes != 1))) {
+        if (v2_line_may_reply(rq.co)) {
+            std::printf("ERR invalid loop_passes\n");
+            std::fflush(stdout);
+            ++E.refused;
+        }
+        return true;
+    }
     int slot = -1;
     if (rq.is_batch) {
         if (rq.slot < 0 || rq.slot >= (int) E.slots.size()) {
@@ -3905,7 +3998,8 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             // pictures (server.py:2901, :3085), so a staged hold has no validated embeddings to hand over and
             // a BGENI landing there takes the busy-slot refusal instead.
             Slot& ar = E.slots[(size_t) rq.slot];
-            if (ar.co_hold && !rq.co && !rq.vision && ar.lora_id == req_lora_id && ar.prompt_tokens == (int64_t) rq.ids.size() &&
+            if (ar.co_hold && !rq.co && !rq.vision && ar.lora_id == req_lora_id && ar.loop_passes == rq.loop_passes &&
+                ar.prompt_tokens == (int64_t) rq.ids.size() &&
                 std::equal(rq.ids.begin(), rq.ids.end(), ar.toks.begin())) {
                 ar.co_hold = false;
                 ar.max_new = rq.max_new > 0 ? rq.max_new
@@ -3999,6 +4093,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     r.active = true;
     r.id = slot;
     r.lora_id = req_lora_id;
+    r.loop_passes = rq.loop_passes;
     // §336-A bug 2: checkpoint ownership is per REQUEST, not per slot.  PRIME, C1 and C4 Agent a3 all ran on
     // slot 0, so ck_trim's owner-based eviction took the fresh Turn-3 checkpoint down with the old C1 entries.
     if (prefix_fix()) r.req_id = E.next_req_id++;
@@ -4570,10 +4665,14 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
             r.df_host_taps = cap.host;
             r.df_taps_first = cap_first;
         }
+        const int seg_loop_passes = (E.loop_adapter_on && r.loop_passes == 1) ? 1 : 0;
+        const bool seg_seen_end_think =
+            E.loop_adapter_on && slot_seen_end_think_before(r, pos, E.loop_adapter.think_end_id());
         if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take + tail, pos, E.ex.stream(), E.err,
                                  0, nullptr, nullptr, (take > 0 && tail > 0) ? take : -1, snap,
                                  cap_on ? &cap : nullptr,
-                                 cv.desc.n_img_spans > 0 ? &cv.desc : nullptr)) {
+                                 cv.desc.n_img_spans > 0 ? &cv.desc : nullptr,
+                                 seg_loop_passes, seg_seen_end_think)) {
             if (snap) ck_retire_block(E, snap, snap_bytes, true);
             emit_slot_err(E, r, "bulk_prefill: %s", E.err.c_str());
             return false;
@@ -4880,6 +4979,9 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         sg.tokens = r.toks.data() + r.pos;
         sg.n = takes[i];
         sg.pos0 = r.pos;
+        sg.loop_passes = (E.loop_adapter_on && r.loop_passes == 1) ? 1 : 0;
+        sg.seen_end_think_before =
+            E.loop_adapter_on && slot_seen_end_think_before(r, sg.pos0, E.loop_adapter.think_end_id());
         // v0.3.5 Lane 2 (V2-4): this segment's clipped slices, null for a segment with no picture.
         if (cvs[i].desc.n_img_spans > 0) sg.vision = &cvs[i].desc;
         bs.push_back(sg);
@@ -5148,7 +5250,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_to
         if (((il_slice && L->pos <= lend) || L->pos == lend) && !L->keys.empty()) {
             ck_save(E, *L, "co-dedup");   // the state at the shared boundary, filed under the deepest page key
             for (Slot* f : pend) {
-                if (f == L || f->lora_id != L->lora_id) continue;
+                if (f == L || f->lora_id != L->lora_id || f->loop_passes != L->loop_passes) continue;
                 const int64_t f_pos0 = f->pos;
                 if (f->pos == 0 && f->keys.empty() && f->cur.empty() && ck_adopt(E, *f) && push_tables(E, *f)) {
                     // v0.3.5 Lane 2 (V2-6): a follower whose adopt matched the leader's pages - digest cells included,
@@ -5522,6 +5624,10 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     std::vector<StepRow> srows;
     wrows.reserve((size_t) kd + 1);
     srows.reserve((size_t) kd + 1);
+    const bool loop_bypass = E.loop_adapter_on && r.loop_passes == 1;
+    const int32_t loop_end_id = E.loop_adapter_on ? E.loop_adapter.think_end_id() : -1;
+    bool loop_seen = E.loop_adapter_on && !loop_bypass &&
+                     slot_seen_end_think_before(r, pos0, loop_end_id);
     {
         CompositionHook::WindowRow w;
         w.stream_id = r.id; w.token = r.toks[(size_t) pos0]; w.pos = pos0; w.first = (pos0 == 0);
@@ -5530,12 +5636,26 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         // speculative run: begin_window validates that the speculative rows start at the stream's
         // pos_next, and row 0 IS that cell.
         w.speculative = true;
+        if (E.loop_adapter_on) {
+            if (loop_bypass) w.loop_flag = -1.0f;
+            else {
+                loop_seen = loop_seen || ((int32_t) w.token == loop_end_id);
+                w.loop_flag = loop_seen ? 1.0f : 0.0f;
+            }
+        }
         wrows.push_back(w);
     }
     for (int j = 0; j < kd; ++j) {
         CompositionHook::WindowRow w;
         w.stream_id = r.id; w.token = drafts[j]; w.pos = pos0 + j + 1; w.first = false;
         w.need_logits = true; w.speculative = true;
+        if (E.loop_adapter_on) {
+            if (loop_bypass) w.loop_flag = -1.0f;
+            else {
+                loop_seen = loop_seen || ((int32_t) w.token == loop_end_id);
+                w.loop_flag = loop_seen ? 1.0f : 0.0f;
+            }
+        }
         wrows.push_back(w);
     }
     // One StepRow for the stream's whole run (the §342 probe's law): k cells starting at pos0, so the
@@ -5989,14 +6109,32 @@ int run_spec_window_multi(Engine& E) {
         const int64_t pos0 = r.pos;
         const int k = dk[i];
         row_of[i] = (int) wrows.size();
+        const bool loop_bypass = E.loop_adapter_on && r.loop_passes == 1;
+        const int32_t loop_end_id = E.loop_adapter_on ? E.loop_adapter.think_end_id() : -1;
+        bool loop_seen = E.loop_adapter_on && !loop_bypass &&
+                         slot_seen_end_think_before(r, pos0, loop_end_id);
         CompositionHook::WindowRow w;
         w.stream_id = r.id; w.token = r.toks[(size_t) pos0]; w.pos = pos0; w.first = (pos0 == 0);
         w.need_logits = true; w.speculative = (k >= 1);
+        if (E.loop_adapter_on) {
+            if (loop_bypass) w.loop_flag = -1.0f;
+            else {
+                loop_seen = loop_seen || ((int32_t) w.token == loop_end_id);
+                w.loop_flag = loop_seen ? 1.0f : 0.0f;
+            }
+        }
         wrows.push_back(w);
         for (int j = 0; j < k; ++j) {
             CompositionHook::WindowRow dr;
             dr.stream_id = r.id; dr.token = dset[i][j]; dr.pos = pos0 + j + 1; dr.first = false;
             dr.need_logits = true; dr.speculative = true;
+            if (E.loop_adapter_on) {
+                if (loop_bypass) dr.loop_flag = -1.0f;
+                else {
+                    loop_seen = loop_seen || ((int32_t) dr.token == loop_end_id);
+                    dr.loop_flag = loop_seen ? 1.0f : 0.0f;
+                }
+            }
             wrows.push_back(dr);
         }
         StepRow sr; sr.stream_id = r.id; sr.tokens = k + 1; sr.prefix_cells = pos0; sr.decode = true;
@@ -6593,6 +6731,15 @@ bool run_window(Engine& E) {
             // finish_window drops those rows from its launch list.  The last prompt cell and every decode cell
             // still emit, so a pure decode window - every window a reply runs in - is untouched.
             w.need_logits = !E.hook.skip_prompt_logits_enabled() || (p + 1 >= r.prompt_tokens);
+            if (E.loop_adapter_on) {
+                if (r.loop_passes == 1) {
+                    w.loop_flag = -1.0f;
+                } else {
+                    const int32_t end_id = E.loop_adapter.think_end_id();
+                    const bool seen = slot_seen_end_think_before(r, p + 1, end_id);
+                    w.loop_flag = seen ? 1.0f : 0.0f;
+                }
+            }
             wrows.push_back(w);
             StepRow sr; sr.stream_id = r.id; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
             srows.push_back(sr);
@@ -7270,6 +7417,14 @@ int main(int argc, char** argv) {
     }
 
     {
+        // M19-L: parse Strata dual-coda loop adapter header early so schedule derivation/validation runs before KV pool sizing.
+        const bool has_loop_adapter = !o.loop_adapter.empty();
+        if (has_loop_adapter) {
+            if (!parse_strata_loop_safetensors_header(o.loop_adapter, E.loop_meta, E.err)) {
+                std::fprintf(stderr, "ERR --loop-adapter: %s\n", E.err.c_str());
+                return 3;
+            }
+        }
         // M12-A: resolve ILayerSchedule (default LinearLayerSchedule; CLI --loop-schedule/--layer-schedule or HG_LOOP_SCHEDULE/HG_LAYER_SCHEDULE).
         std::string lspec = o.loop_schedule;
         if (lspec.empty()) {
@@ -7280,6 +7435,17 @@ int main(int argc, char** argv) {
         if (!lspec.empty()) {
             E.schedule = parse_loop_schedule(E.rg.n_layers, lspec, E.err);
             if (!E.schedule) { std::fprintf(stderr, "ERR --loop-schedule: %s\n", E.err.c_str()); return 3; }
+            if (has_loop_adapter &&
+                !validate_strata_loop_schedule(*E.schedule, E.loop_meta, o.loop_passes, E.err)) {
+                std::fprintf(stderr, "ERR --loop-adapter schedule mismatch: %s\n", E.err.c_str());
+                return 3;
+            }
+        } else if (has_loop_adapter) {
+            E.schedule = build_strata_loop_schedule(E.rg.n_layers, E.loop_meta, o.loop_passes, E.err);
+            if (!E.schedule) {
+                std::fprintf(stderr, "ERR --loop-adapter schedule: %s\n", E.err.c_str());
+                return 3;
+            }
         } else {
             E.schedule = std::make_unique<LinearLayerSchedule>(E.rg.n_layers);
             if (!E.schedule->validate(E.err)) { std::fprintf(stderr, "ERR layer_schedule: %s\n", E.err.c_str()); return 3; }
@@ -7672,6 +7838,48 @@ int main(int argc, char** argv) {
     // passes null, which is the posture every shipped attention pool already carries (four null host fields,
     // the shipped kernel instantiation).
     E.hook.set_basin_kv(E.basin_on ? &E.basin : nullptr);
+    // M19-L: load and attach Strata dual-coda loop adapter when --loop-adapter is given (0 B / 0 stderr when omitted).
+    if (!o.loop_adapter.empty()) {
+        StrataLoopConfig lcfg;
+        lcfg.path = o.loop_adapter;
+        lcfg.num_passes = o.loop_passes;
+        LoopCodaMode cm = LoopCodaMode::kUniversal;
+        if (!parse_loop_coda_mode(o.loop_coda, cm)) {
+            std::fprintf(stderr, "ERR --loop-coda: invalid mode '%s'\n", o.loop_coda.c_str());
+            return 3;
+        }
+        lcfg.coda = cm;
+        lcfg.think_end_id = o.loop_think_end_id;
+        lcfg.direct_t1 = o.loop_direct_t1;
+        if (lcfg.direct_t1 == -1) {
+            const char* ev = hg_env("HG_LOOP_DIRECT_T1");
+            if (ev && *ev) {
+                std::string lv = ev;
+                for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+                if (lv == "1" || lv == "on" || lv == "true") lcfg.direct_t1 = 1;
+                else if (lv == "0" || lv == "off" || lv == "false") lcfg.direct_t1 = 0;
+            }
+        }
+        auto fail_loop = [&]() -> int {
+            E.loop_adapter.close();
+            E.loop_adapter_on = false;
+            if (E.state_io_on) { E.state_io.close(); E.state_io_on = false; }
+            E.ex.close(); E.hook.close();
+            if (E.basin_on) { E.basin.close(); E.basin_on = false; }
+            E.kv.close(); E.states.close(); E.pool.close(); E.mc.close();
+            return 3;
+        };
+        const auto& g = E.mc.geometry();
+        if (!E.loop_adapter.load(lcfg, g.n_layers, g.n_embd, g.hc, E.err)) {
+            std::fprintf(stderr, "ERR --loop-adapter load: %s\n", E.err.c_str());
+            return fail_loop();
+        }
+        if (!E.hook.set_loop_adapter(&E.loop_adapter, E.err)) {
+            std::fprintf(stderr, "ERR hook set_loop_adapter: %s\n", E.err.c_str());
+            return fail_loop();
+        }
+        E.loop_adapter_on = E.loop_adapter.active();
+    }
     // M12-B: open & load pluggable GPU LoRA adapter bank (0 B when no --lora is supplied).
     {
         std::string vspec = o.visit_lora;
@@ -7891,6 +8099,7 @@ int main(int argc, char** argv) {
             E.basin_ev_free_.clear();
             if (E.basin_spill_stream_) { cudaStreamDestroy(E.basin_spill_stream_); E.basin_spill_stream_ = nullptr; }
             E.ex.close(); E.hook.close();
+            if (E.loop_adapter_on) { std::string derr; E.hook.set_loop_adapter(nullptr, derr); E.loop_adapter.close(); E.loop_adapter_on = false; }
             if (E.lora_on) { E.lora.close(); E.lora_on = false; }
             if (E.basin_on) { E.basin.close(); E.basin_on = false; }
             E.kv.close(); E.states.close(); E.pool.close(); E.mc.close();
@@ -7907,6 +8116,10 @@ int main(int argc, char** argv) {
         E.hook_b.set_basin_kv(E.basin_on ? &E.basin : nullptr);
         if (E.lora_on && !E.hook_b.set_lora_adapter(&E.lora, E.err)) {
             std::fprintf(stderr, "ERR hook_b set_lora_adapter: %s\n", E.err.c_str());
+            return fail_pp();
+        }
+        if (E.loop_adapter_on && !E.hook_b.set_loop_adapter(&E.loop_adapter, E.err)) {
+            std::fprintf(stderr, "ERR hook_b set_loop_adapter: %s\n", E.err.c_str());
             return fail_pp();
         }
         if (E.tap_rec_on && !E.hook_b.enable_taps(E.tap_rec_layers, E.err)) {
@@ -8091,6 +8304,15 @@ int main(int argc, char** argv) {
                             " mtp_total_vram_mib=" + std::to_string(mtp_facts.total_vram_mib) +
                             " mtp_free_mib=" + std::to_string(mtp_facts.free_mib) +
                             " mtp_experts_mib=" + std::to_string(mtp_facts.experts_mib);
+        }
+        if (E.loop_adapter_on) {
+            const StrataLoopMeta& lm = E.loop_adapter.meta();
+            mtp_info_tail += " loop_adapter=1 loop_passes=" + std::to_string(E.loop_adapter.num_passes()) +
+                             " loop_coda=" + loop_coda_mode_name(E.loop_adapter.coda_mode()) +
+                             " loop_direct_t1=" + (E.loop_adapter.direct_t1_enabled() ? "1" : "0") +
+                             " loop_core=" + std::to_string(lm.core_start) + ".." + std::to_string(lm.core_end - 1) +
+                             " loop_coda_layers=" + std::to_string(lm.coda_start) + ".." + std::to_string(lm.coda_end - 1) +
+                             " loop_vram_mib=" + std::to_string(E.loop_adapter.device_bytes() >> 20);
         }
         const long long co_n = hg_coalesce_prefill_n();
         std::fprintf(stderr, "hydragen serve: HydraGen engine=%s posture batch_auto=%d pingpong=%d "
@@ -8694,6 +8916,7 @@ int main(int argc, char** argv) {
     // stay owned by hook A and go with the shipped closes below.  With the knob off hook_b_open is false and
     // every handle here is null: the shipped teardown, byte-identical.
     if (E.hook_b_open) {
+        if (E.loop_adapter_on) { std::string derr; E.hook_b.set_loop_adapter(nullptr, derr); }
         step("hook_b");  E.hook_b.close();
         E.hook_b_open = false;
     }
@@ -8720,7 +8943,9 @@ int main(int argc, char** argv) {
         E.tap_rec_on = false;
     }
     step("executor");   E.ex.close();
+    if (E.loop_adapter_on) { std::string derr; E.hook.set_loop_adapter(nullptr, derr); }
     step("hook");       E.hook.close();
+    if (E.loop_adapter_on) { step("loop_adapter"); E.loop_adapter.close(); E.loop_adapter_on = false; }
     step("lora");       E.lora.close();
     step("kv");         E.kv.close();
     step("states");     E.states.close();

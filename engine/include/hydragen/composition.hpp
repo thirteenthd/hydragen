@@ -35,6 +35,7 @@
 
 #include "hydragen/layer_schedule.hpp"
 #include "hydragen/lora_adapter.hpp"
+#include "hydragen/strata_loop_adapter.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
 #include "hydragen/step_executor.hpp"
@@ -294,6 +295,9 @@ public:
     bool set_stream_lora(int64_t stream_id, int32_t lora_id);
     int32_t stream_lora(int64_t stream_id) const;
     int64_t lora_scratch_bytes() const { return lora_scratch_bytes_; }
+    bool set_loop_adapter(const StrataLoopAdapter* adapter, std::string& err);
+    const StrataLoopAdapter* loop_adapter() const { return loop_adapter_; }
+    int64_t loop_scratch_bytes() const { return loop_scratch_bytes_; }
     /// §374 (A): register the probe's host-read proof counter (a device unsigned long long).  serve never calls
     /// this, so the field stays null and the kernels' increment is a null check that never fires.
     void set_basin_reads(unsigned long long* dev_counter) { basin_reads_ = dev_counter; }
@@ -325,6 +329,7 @@ public:
         /// and number 1..8; the state they touch is verified without being written, and the caller then decides
         /// how many of them keep with `commit_speculative`.
         bool speculative = false;
+        float loop_flag = 0.0f;
     };
 
     /// Window prep, OUTSIDE the layer loop and outside any capture: embed the token, broadcast the residual,
@@ -482,7 +487,8 @@ public:
                       /// v0.3.5 V1 (the Architect's public-API ruling): the chunk's vision descriptor (see
                       /// BulkVisionChunk).  Null is the shipped pure-text pass: no M-RoPE table, no Layer-0
                       /// embedding injection, no delta movement.
-                      const BulkVisionChunk* vision_chunk = nullptr);
+                      const BulkVisionChunk* vision_chunk = nullptr,
+                      int loop_passes = 0, bool seen_end_think_before = false);
 
     /// §347 M3-1: coalesced multi-slot bulk prefill.  ONE layer-major sweep reads the chunks of
     /// several bound streams in one pass.  Every token-independent op - embed, the HC reads, all
@@ -510,6 +516,8 @@ public:
         /// v0.3.5 V1 (the Architect's public-API ruling): this segment's vision descriptor (see BulkVisionChunk),
         /// the same law as bulk_prefill's trailing parameter; null is the shipped pure-text segment.
         const BulkVisionChunk* vision = nullptr;
+        int loop_passes = 0;
+        bool seen_end_think_before = false;
     };
     bool bulk_prefill_multi(const std::vector<BulkSegment>& segs, cudaStream_t s, std::string& err,
                             const BulkTapCapture* tap_cap = nullptr);
@@ -1172,6 +1180,18 @@ private:
     float* moe_lora_out_dev_ = nullptr;     ///< device [MT_ * N]: post-routing MoE LoRA delta folded into bo_ in fetch()
     int64_t lora_scratch_bytes_ = 0;
     void free_lora_scratch();
+    const StrataLoopAdapter* loop_adapter_ = nullptr;
+    int64_t loop_scratch_bytes_ = 0;
+    bool win_all_bypass_ = false;
+    float* loop_R_anchor_ = nullptr;
+    float* loop_R_m0_ = nullptr;
+    float* loop_R_mprev_ = nullptr;
+    float* loop_dn_ = nullptr;
+    float* loop_tmp_ = nullptr;
+    float* loop_flag_dev_ = nullptr;
+    float* h_loop_flag_ = nullptr;
+    void free_loop_scratch();
+    bool loop_skip_visit(int layer) const;
     PinnedPageTableStaging table_stage_{}; // M10-A: persistent pinned staging for batched async update_pages
     cudaStream_t table_stream_ = nullptr;  // M10-A: execution stream bound via set_exec_stream()
     unsigned long long* basin_reads_ = nullptr;   // §374 (A): probe-only host-read counter; null in serve
@@ -1218,6 +1238,7 @@ private:
     const ILayerSchedule* sched_ = nullptr;
     int64_t n_visits_ = 0, n_phys_layers_ = 0;
     std::vector<int64_t> visit_phys_;
+    std::vector<int> visit_repeat_;
     std::vector<uint8_t> visit_is_qsa_;
     std::vector<int64_t> visit_qsa_ord_;
     std::vector<int64_t> visit_gdn_ord_;
@@ -1267,6 +1288,7 @@ private:
     int tap_ref_mode_ = 0;                        ///< 0 df2, 1 reference (gr_write + hc_mean_streams), 2 both
     std::vector<int> tap_layers_;                 ///< the layers asked for, in slot order
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_dev_, -1 if not tapped
+    std::vector<int> tap_slot_phys_;              ///< physical layer -> slot in tap_dev_, -1 if not tapped
     float* tap_dev_ = nullptr;                    ///< (MT_, n_taps, n_embd) f32; null until enable_taps
     int64_t tap_bytes_ = 0;                       ///< its size (0 = never allocated)
     float* tap_scratch_ = nullptr;                ///< the reference arm's row scratch (n_embd floats)
@@ -1667,6 +1689,8 @@ private:
                                                  ///< segment (or its snap_at head half): >= 0 and
                                                  ///< idx_block-divisible, which is that kernel's own law
         int32_t mrope_pos_base_snap = 0;         ///< ...and for its snap_at tail half
+        int loop_passes = 0;
+        bool seen_end_think_before = false;
     };
     bool bulk_prefill_multi_range(const std::vector<PfSeg>& segs, cudaStream_t s, std::string& err,
                                   const BulkTapCapture* tap_cap);
@@ -1756,6 +1780,13 @@ private:
         float* lora_tmp = nullptr;                ///< device [pf_rows_ * max_rank]
         float* lora_sh_tmp = nullptr;             ///< device [pf_rows_ * max_rank] on sh_stream_
         float* lora_moe_tmp = nullptr;            ///< device [pf_rows_ * K * max_rank]
+        float* loop_R_anchor = nullptr;           ///< device [pf_rows_ * hc_dim]
+        float* loop_R_m0 = nullptr;               ///< device [pf_rows_ * hc_dim]
+        float* loop_R_mprev = nullptr;            ///< device [pf_rows_ * hc_dim]
+        float* loop_dn = nullptr;                 ///< device [pf_rows_ * hc_dim]
+        float* loop_tmp = nullptr;                ///< device [pf_rows_ * max(r_mix, r_lora)]
+        float* loop_flag_dev = nullptr;           ///< device [pf_rows_]
+        float* h_loop_flag = nullptr;             ///< pinned [pf_rows_]
         void* ple_scratch = nullptr;
         int64_t plan_i32 = 0, ptr_off = 0;
         // §328 B1 anatomy probe (HG_PF_PROBE=1).  Counters and host clocks only: they never change
