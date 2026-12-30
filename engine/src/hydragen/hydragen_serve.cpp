@@ -4422,12 +4422,18 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     if (vram_guard()) {
         int active_non_hold = 0;
         for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_non_hold;
-        if (active_non_hold >= 2) {
+        const bool solo_multichunk = (active_non_hold < 2) && (need + rem > want_open);
+        if (active_non_hold >= 2 || solo_multichunk) {
             std::string gerr;
             const auto ps = E.pool.stats();
             const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
+            const int64_t target_toks = (active_non_hold >= 2)
+                ? std::min<int64_t>(want_open, need + rem)
+                : ((E.basin_on && E.basin_hot_tokens > 0)
+                    ? std::min<int64_t>(need + rem, E.basin_hot_tokens)
+                    : (need + rem));
             const int64_t kv_need = std::max<int64_t>(0,
-                std::min<int64_t>(want_open, need + rem) * E.geo.bytes_per_token_all_layers() - pool_free);
+                target_toks * E.geo.bytes_per_token_all_layers() - pool_free);
             if (!serve_ensure_vram_headroom(E, (512ll << 20) + kv_need, gerr))
                 std::fprintf(stderr, "v2 vram guard (bulk slot wave): shrink failed: %s\n", gerr.c_str());
             pp_refresh_b(E);   // §351 refresh point (c)

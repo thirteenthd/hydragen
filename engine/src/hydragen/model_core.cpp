@@ -371,9 +371,10 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
                 }
             }
 
+            const int64_t wf_want = std::min<int64_t>(want, q * sum);
             int64_t floor_slots = std::min<int64_t>(
                 q, std::max<int64_t>(1, std::max<int64_t>((int64_t) min_slots_per_layer, q / 4)));
-            while (floor_slots > 1 && floor_slots * sum > want) --floor_slots;
+            while (floor_slots > 1 && floor_slots * sum > wf_want) --floor_slots;
             counts.assign((size_t) g_.n_layers, 0);
             std::vector<int32_t> slot_layers;
             int64_t used = 0;
@@ -398,7 +399,7 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
                 const auto top = pq.top();
                 pq.pop();
                 const int64_t l = -(int64_t) top.second;
-                if (used + sbytes[(size_t) l] <= want) {
+                if (used + sbytes[(size_t) l] <= wf_want) {
                     slots.push_back(stride[(size_t) l]);
                     slot_layers.push_back((int32_t) l);
                     counts[(size_t) l]++;
@@ -425,7 +426,7 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
                          "hydragen v2 tier: rank-major waterfill - %zu slots (floor %lld, min/max %d/%d per layer, "
                          "%lld of %lld MiB placed)\n",
                          slots.size(), (long long) floor_slots, min_c, max_c,
-                         (long long) (used >> 20), (long long) (want >> 20));
+                         (long long) (used >> 20), (long long) (wf_want >> 20));
         } else {
             std::vector<int32_t> slot_layers;
             slots.reserve((size_t) q * (size_t) g_.n_layers);
