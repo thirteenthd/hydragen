@@ -319,7 +319,7 @@ class TestStructuralProfileBoundaryMatrix(unittest.TestCase):
         self.assertEqual(_arg_value(cfg_lin["args"], "--vram-reserve-mib"), "512")
         self.assertNotIn("HG_HOST_EXPERT_MODE", cfg_lin["env"])
         self.assertNotIn("HG_HOST_EXPERT_PIN_MIB", cfg_lin["env"])
-        self.assertNotIn("HG_ARENA_PIN_GIB", cfg_lin["env"])
+        self.assertEqual(cfg_lin["env"].get("HG_ARENA_PIN_GIB"), "0")
         self.assertNotIn("HG_POOL_AUTO_TASKS", cfg_lin["env"])
 
         cfg_no_draft = _base_cfg(extra_args=["--drafter", "none"])

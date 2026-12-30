@@ -53,6 +53,7 @@
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/platform/memory.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -214,6 +215,8 @@ struct Options {
     std::string park_dir;
     int64_t park_budget = 0;             // --park-budget: disk tier bytes, 0 = unbounded
     int64_t park_min_tokens = 1024;      // --park-min-tokens: boundaries below this are never spilled
+    bool state_io_host_mib_auto = false; // --state-io-host-mib auto
+    int64_t state_io_host_mib = 0;       // --state-io-host-mib <MiB> (0 = unset)
     std::string loop_schedule;           // M12-A: --loop-schedule <spec> (e.g. "0..5:1,6..17:3,18..23:1")
     std::string loop_adapter;            // M19-L: --loop-adapter <safetensors>
     int loop_passes = 2;                 // M19-L: --loop-passes <2|3>
@@ -290,7 +293,7 @@ bool takes_value(const std::string& f) {
         "--prefill-until", "--pcie-frac", "--adapt-swaps", "--expert-cache-cpu-order", "--mtp-gguf",
         "--draft", "--drafter", "--draft-model", "--dflash2-gguf", "--draft-conf", "--draft-vocab",
         "--prompt-cache", "--conversation-cache",
-        "--park", "--park-budget", "--park-min-tokens", "--epoch-cache", "--gdn-state", "--expert-profile",
+        "--park", "--park-budget", "--park-min-tokens", "--state-io-host-mib", "--epoch-cache", "--gdn-state", "--expert-profile",
         "--pack", "--native", "--gguf", "--ple", "--ple-gguf", "--tokens-file", "--max-new", "--max-tokens",
         "--logits-out", "--threads", "--reserve", "--gpus", "--layer-split", "--vision-engine",
         "--prompt-chunk", "--reserve-vram-mib", "--slot-ckpt-pool", "--dec-batch", "--seed",
@@ -561,6 +564,25 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--park-min-tokens" && state_io_env_on()) {
             if (!take("--park-min-tokens")) return false;
             o.park_min_tokens = atoll(v.c_str());
+            i += 1;
+        }
+        else if (a == "--state-io-host-mib") {
+            if (!take("--state-io-host-mib")) return false;
+            std::string lv = v;
+            for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            if (lv == "auto") {
+                o.state_io_host_mib_auto = true;
+                o.state_io_host_mib = 0;
+            } else {
+                char* end = nullptr;
+                const long long m = std::strtoll(v.c_str(), &end, 10);
+                if (end == v.c_str() || *end != '\0' || m <= 0) {
+                    err = "--state-io-host-mib wants auto or a positive integer MiB, got '" + v + "'";
+                    return false;
+                }
+                o.state_io_host_mib_auto = false;
+                o.state_io_host_mib = (int64_t) m;
+            }
             i += 1;
         }
         else if (a.rfind("--", 0) == 0) {
@@ -1585,11 +1607,17 @@ int count_decoding_slots(Engine& E) {
 // synchronously first, then ask.  The overlap the async spill buys is untouched whenever VRAM is ample, because
 // the reap is inside a `free < need` guard and behind a non-empty-queue guard; the only cost is a wait on a
 // copy that was going to be waited on anyway.
+int64_t reclaim_idle_slot_kv_for_vram(Engine& E, int64_t want_bytes);
+
 bool serve_ensure_vram_headroom(Engine& E, int64_t need_bytes, std::string& gerr) {
-    if (!E.pending_basin_spills.empty()) {
-        size_t fb = 0, tb = 0;
-        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && (int64_t) fb < need_bytes)
+    size_t fb = 0, tb = 0;
+    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && (int64_t) fb < need_bytes) {
+        if (!E.pending_basin_spills.empty()) {
             reap_basin_spills(E, true);
+        }
+        reclaim_idle_slot_kv_for_vram(E, need_bytes - (int64_t) fb);
+        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && (int64_t) fb >= need_bytes)
+            return true;
     }
     return E.hook.ensure_vram_headroom(need_bytes, gerr);
 }
@@ -1890,6 +1918,19 @@ void state_io_reap(Engine& E) {
     if (!E.state_io.take_retired(pages, blocks)) return;
     for (PageId p : pages) if (p != kNoPage) E.kv.release_page(p);
     for (const auto& b : blocks) ck_retire_block(E, b.p, b.bytes, b.pinned);
+}
+
+int64_t reclaim_idle_slot_kv_for_vram(Engine& E, int64_t want_bytes) {
+    if (!E.pending_basin_spills.empty()) reap_basin_spills(E, true);
+    state_io_reap(E);
+    E.radix.prune(E.kv);
+    const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
+    const int64_t free_cached = E.kv.slots_free_cached();
+    const int64_t want_pages = want_bytes > 0 ? (want_bytes + page_bytes - 1) / page_bytes : free_cached;
+    const int64_t ev = E.kv.evict_cached(std::min<int64_t>(free_cached, std::max<int64_t>(want_pages, free_cached)));
+    const auto ps = E.pool.stats();
+    const int64_t rel = E.pool.release_free(ps.free_chunks * ps.chunk_bytes);
+    return ev * page_bytes + rel;
 }
 
 // §358 (d): `spill` marks an EVICTIVE drop - the conversation is gone and a later request may adopt its
@@ -2579,7 +2620,7 @@ void emit_runtime_census(Engine& E, int64_t ck_entries, int64_t ck_pins, int64_t
                              "ram_manifest_bytes_live=%lld ram_convs_live=%lld drops_disk=%lld "
                              "swept_disk=%lld\n",
                      (int) E.state_io_on,
-                     (long long) (E.state_io.config().host_budget_bytes >> 20),
+                     E.state_io_on ? (long long) (E.state_io.host_budget_bytes() >> 20) : 0LL,
                      (int) E.state_io.disk_on(),
                      (long long) E.ck_async_saves,
                      E.ck_save_n ? E.ck_save_ms / (double) E.ck_save_n : 0.0,
@@ -2838,7 +2879,7 @@ static bool v2_card_12gib() {
     return v2_total_is_12gib(total_b);
 }
 
-static bool v2_sio_restore_fundable(Engine& E, const StateIOService::Restore& rs) {
+[[maybe_unused]] static bool v2_sio_restore_fundable(Engine& E, const StateIOService::Restore& rs) {
     const int64_t need = rs.logical_pages * E.n_qsa * E.geo.page_bytes;
     const auto ps = E.pool.stats();
     size_t dfree = 0, dtotal = 0;
@@ -2910,21 +2951,7 @@ static void arm_vision_mrope(Engine& E, Slot& r) {
 // rebinds to the shared slot and the duplicate goes straight back), then load the boundary's state block.
 // The slot ends with exactly the fields the VRAM adoption path would have set; there is no E.ckpt entry, so
 // nothing is entered in the chain - the manifest lives in the service and the pages live in the radix.
-bool state_io_adopt(Engine& E, Slot& r) {
-    r.sio_adopt_attempted = true;   // §472 fix 3: one adopt attempt per request, before any lookup or page mint
-    state_io_reap(E);                                   // §358 (c): pool work first, then the restore claims
-    StateIOService::Restore rs;
-    const uint64_t root_seed = slot_prefix_seed(E, r);
-    // v0.3.5 Lane 2 (V2-6): the lookup runs on the KEY view (Slot::key_vec) - the same vector on a pure-text slot,
-    // the digest cells over a picture run on a vision slot.  A saved boundary in FRONT of a picture is named by text
-    // keys and is found exactly as before; a boundary that reaches into or past a picture is named by that picture's
-    // digest, so a manifest written for a different picture cannot be adopted.
-    if (!E.state_io.lookup_prefix(r.key_vec(), r.prompt_tokens, rs, root_seed)) {
-        if (prefix_trace())
-            std::fprintf(stderr, "prefix sio-refuse lookup: slot %lld prompt %lld disk %d\n",
-                         (long long) r.id, (long long) r.prompt_tokens, (int) E.state_io.disk_on());
-        return false;
-    }
+static bool state_io_adopt_resolved(Engine& E, Slot& r, const StateIOService::Restore& rs, uint64_t root_seed) {
     const int64_t Q = E.n_qsa, P = E.geo.page_tokens;
     if (Q <= 0 || P <= 0 || rs.logical_pages <= 0) {
         if (prefix_trace())
@@ -2992,98 +3019,81 @@ bool state_io_adopt(Engine& E, Slot& r) {
         if (n_host < 0) n_host = 0;
     }
     const int64_t n_vram = rs.logical_pages - n_host;
-    if (n_host == 0) {
-        if (!v2_sio_restore_fundable(E, rs)) {                  // the shipped pre-check, unchanged
-            if (prefix_trace()) {
-                const auto ps0 = E.pool.stats();
-                size_t d0 = 0, t0 = 0;
-                const cudaError_t ce = cudaMemGetInfo(&d0, &t0);
-                std::fprintf(stderr, "prefix sio-refuse shipped-fundable: slot %lld prompt %lld logical_pages "
-                             "%lld need_mib %lld pool_free_mib %lld driver_free_mib %lld card_12gib %d\n",
-                             (long long) r.id, (long long) r.prompt_tokens, (long long) rs.logical_pages,
-                             (long long) ((rs.logical_pages * E.n_qsa * E.geo.page_bytes + (1 << 20) - 1) >> 20),
-                             (long long) ((ps0.free_chunks * ps0.chunk_bytes) >> 20),
-                             (long long) (ce == cudaSuccess ? (d0 >> 20) : 0), (int) v2_card_12gib());
-            }
-            return false;
-        }
-    } else {
-        // M9-B fix 4.  The shipped pricing (`v2_sio_restore_fundable_bytes`) asks `pool_free_bytes >=
-        // need_bytes`, and that is false on EVERY fresh boot: `VramPool::open` mints nothing, so
-        // `free_chunks == 0` until the first `take`, and `end_slot` / `basin_spill` both end with
-        // `release_free()`, which hands the parked chunks back to the DRIVER (vram_pool.hpp: the only way a
-        // parked chunk becomes visible to `cudaMemGetInfo`).  A hybrid restore therefore priced itself out of
-        // existence on exactly the boots it exists for.  The law is the same one the bulk pass pays at :2709
-        // and :3265: what has to be bought is the DEFICIT, out of the driver's free VRAM, with the expert
-        // tier's elastic tail available as the source and the >= 512 MiB driver-headroom floor untouchable.
-        //
-        //  * `kv_cached` is what the KV pool already holds mapped at refcount 0 - free to the restore, and
-        //    `restore_pages` will consume exactly those before minting anything new.
-        //  * `probe` asks the pool's own budget + floor gate, without taking.
-        //  * The reclaim runs ONLY when the driver is short AND `vram_guard()` says the tier may be shrunk,
-        //    and only when the shrinkable bytes above `HG_ADMIT_MIN_TIER_MIB` actually cover the gap, so a
-        //    boot that already has the room (the fresh-boot park case) shrinks nothing at all.
-        const int64_t need = n_vram * Q * E.geo.page_bytes;
-        const auto ps = E.pool.stats();
-        const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
-        const int64_t kv_cached = E.kv.slots_free_cached() * E.geo.page_bytes;
-        const int64_t pool_need = std::max<int64_t>(0, need - kv_cached);
-        const int64_t need_chunks =
+    // Unified M9-B fix 4 fundability law for BOTH n_host == 0 AND n_host > 0:
+    //  * `kv_cached` is what the KV pool already holds mapped at refcount 0 - free to the restore.
+    //  * `probe` asks the pool's own budget + floor gate, retrying once after idle-KV reclaim.
+    //  * Reclaim unpinned idle KV and parked free chunks before shrinking ExpertCache, keeping the
+    //    >= 512 MiB driver-headroom floor untouchable.
+    const int64_t need = n_vram * Q * E.geo.page_bytes;
+    auto ps = E.pool.stats();
+    int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
+    int64_t kv_cached = E.kv.slots_free_cached() * E.geo.page_bytes;
+    int64_t pool_need = std::max<int64_t>(0, need - kv_cached);
+    int64_t need_chunks =
+        ps.chunk_bytes > 0 ? (pool_need + ps.chunk_bytes - 1) / ps.chunk_bytes : 0;
+    if (!E.pool.probe(need_chunks, Consumer::Kv)) {
+        reclaim_idle_slot_kv_for_vram(E, pool_need);
+        ps = E.pool.stats();
+        pool_free = ps.free_chunks * ps.chunk_bytes;
+        kv_cached = E.kv.slots_free_cached() * E.geo.page_bytes;
+        pool_need = std::max<int64_t>(0, need - kv_cached);
+        need_chunks =
             ps.chunk_bytes > 0 ? (pool_need + ps.chunk_bytes - 1) / ps.chunk_bytes : 0;
         if (!E.pool.probe(need_chunks, Consumer::Kv)) {
             if (prefix_trace())
                 std::fprintf(stderr, "prefix sio-refuse pool-probe: slot %lld need %lld kv_cached %lld "
-                             "pool_need %lld need_chunks %lld free_chunks %lld chunk_bytes %lld\n",
+                             "pool_need %lld need_chunks %lld free_chunks %lld chunk_bytes %lld n_host %lld\n",
                              (long long) r.id, (long long) need, (long long) kv_cached,
                              (long long) pool_need, (long long) need_chunks, (long long) ps.free_chunks,
-                             (long long) ps.chunk_bytes);
+                             (long long) ps.chunk_bytes, (long long) n_host);
             return false;
         }
-        const int64_t deficit_bytes = std::max<int64_t>(0, pool_need - pool_free);
-        const int64_t target_free = (512ll << 20) + deficit_bytes;
-        size_t dfree = 0, dtotal = 0;
+    }
+    const int64_t deficit_bytes = std::max<int64_t>(0, pool_need - pool_free);
+    const int64_t target_free = (512ll << 20) + deficit_bytes;
+    size_t dfree = 0, dtotal = 0;
+    if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) return false;
+    if ((int64_t) dfree < target_free) {
+        reclaim_idle_slot_kv_for_vram(E, target_free - (int64_t) dfree);
         if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) return false;
-        bool reclaimed = false;
-        if ((int64_t) dfree < target_free && vram_guard()) {
-            auto& xc = E.mc.experts();
-            const int64_t floor_b = E.admit_min_tier_mib > 0 ? ((int64_t) E.admit_min_tier_mib << 20) : 0;
-            const int64_t shrinkable =
-                (xc.valid() && xc.segmented() && xc.mapped_bytes() > floor_b)
-                ? (xc.mapped_bytes() - floor_b) : 0;
-            if ((int64_t) dfree + shrinkable >= target_free) {
-                // Queued residency copies land before their destinations are retired, then the tier gives
-                // back whole segments, then the KV pool re-reads its mapping - the shipped three-step order.
-                ck_drain_res(E, "sio-hybrid-restore");
-                std::string gerr;
-                if (serve_ensure_vram_headroom(E, target_free, gerr)) {
-                    pp_refresh_b(E);
-                    reclaimed = true;
-                    if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) return false;
-                } else if (prefix_trace()) {
-                    std::fprintf(stderr, "prefix sio-headroom-short: slot %lld target %lld shrinkable %lld "
-                                 "err %s\n", (long long) r.id, (long long) target_free,
-                                 (long long) shrinkable, gerr.c_str());
-                }
+    }
+    bool reclaimed = false;
+    if ((int64_t) dfree < target_free && vram_guard()) {
+        auto& xc = E.mc.experts();
+        const int64_t floor_b = E.admit_min_tier_mib > 0 ? ((int64_t) E.admit_min_tier_mib << 20) : 0;
+        const int64_t shrinkable =
+            (xc.valid() && xc.segmented() && xc.mapped_bytes() > floor_b)
+            ? (xc.mapped_bytes() - floor_b) : 0;
+        if ((int64_t) dfree + shrinkable >= target_free) {
+            ck_drain_res(E, "sio-restore");
+            std::string gerr;
+            if (serve_ensure_vram_headroom(E, target_free, gerr)) {
+                pp_refresh_b(E);
+                reclaimed = true;
+                if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) return false;
             } else if (prefix_trace()) {
-                std::fprintf(stderr, "prefix sio-tier-floor: slot %lld dfree_mib %lld shrinkable %lld "
-                             "target_free %lld floor_mib %lld\n", (long long) r.id, (long long) (dfree >> 20),
-                             (long long) shrinkable, (long long) target_free,
-                             (long long) E.admit_min_tier_mib);
+                std::fprintf(stderr, "prefix sio-headroom-short: slot %lld target %lld shrinkable %lld "
+                             "err %s\n", (long long) r.id, (long long) target_free,
+                             (long long) shrinkable, gerr.c_str());
             }
+        } else if (prefix_trace()) {
+            std::fprintf(stderr, "prefix sio-tier-floor: slot %lld dfree_mib %lld shrinkable %lld "
+                         "target_free %lld floor_mib %lld\n", (long long) r.id, (long long) (dfree >> 20),
+                         (long long) shrinkable, (long long) target_free,
+                         (long long) E.admit_min_tier_mib);
         }
-        // The untouchable line, re-checked after any reclaim: the deficit in whole MiB rounded UP, plus the
-        // 512 MiB driver headroom the shipped guard has always demanded.
-        if ((int64_t) (dfree >> 20) <
-            ((deficit_bytes + (1ll << 20) - 1) >> 20) + 512) {
-            if (prefix_trace())
-                std::fprintf(stderr, "prefix sio-refuse hybrid-fund: slot %lld need %lld kv_cached %lld "
-                             "pool_free %lld pool_need %lld deficit_bytes %lld dfree_mib %lld target_free "
-                             "%lld reclaimed %d\n",
-                             (long long) r.id, (long long) need, (long long) kv_cached,
-                             (long long) pool_free, (long long) pool_need, (long long) deficit_bytes,
-                             (long long) (dfree >> 20), (long long) target_free, (int) reclaimed);
-            return false;
-        }
+    }
+    if ((int64_t) (dfree >> 20) <
+        ((deficit_bytes + (1ll << 20) - 1) >> 20) + 512) {
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix sio-refuse sio-fund: slot %lld need %lld kv_cached %lld "
+                         "pool_free %lld pool_need %lld deficit_bytes %lld dfree_mib %lld target_free "
+                         "%lld reclaimed %d n_host %lld\n",
+                         (long long) r.id, (long long) need, (long long) kv_cached,
+                         (long long) pool_free, (long long) pool_need, (long long) deficit_bytes,
+                         (long long) (dfree >> 20), (long long) target_free, (int) reclaimed,
+                         (long long) n_host);
+        return false;
     }
     std::vector<PageId> fresh;
     if (!E.state_io.restore_pages(E.kv, rs, E.ex.stream(), fresh, n_host)) {
@@ -3239,6 +3249,25 @@ bool state_io_adopt(Engine& E, Slot& r) {
     return true;
 }
 
+[[maybe_unused]] bool state_io_adopt(Engine& E, Slot& r) {
+    r.sio_adopt_attempted = true;   // sec 472 fix 3: one adopt attempt per request, before any lookup or page mint
+    state_io_reap(E);                                   // sec 358 (c): pool work first, then the restore claims
+    StateIOService::Restore rs;
+    const uint64_t root_seed = slot_prefix_seed(E, r);
+    // v0.3.5 Lane 2 (V2-6): the lookup runs on the KEY view (Slot::key_vec) - the same vector on a pure-text slot,
+    // the digest cells over a picture run on a vision slot.
+    const int64_t sio_upto = (E.geo.page_tokens > 0 && r.prompt_tokens > 1)
+        ? ((r.prompt_tokens - 1) / E.geo.page_tokens) * E.geo.page_tokens : 0;
+    if (sio_upto <= 0) return false;
+    if (!E.state_io.lookup_prefix(r.key_vec(), sio_upto, rs, root_seed)) {
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix sio-refuse lookup: slot %lld prompt %lld disk %d\n",
+                         (long long) r.id, (long long) r.prompt_tokens, (int) E.state_io.disk_on());
+        return false;
+    }
+    return state_io_adopt_resolved(E, r, rs, root_seed);
+}
+
 // M9-B B2 (HG_M9B_BASIN_CKPT): acquire a HYBRID boundary's page set for an adopting slot.  The entry record
 // is the authority - the spilled pages left the radix when basin_spill released them, so lookup_prefix cannot
 // hand them over.  Host-backed logical pages take an arena slot ref (generation-checked: a slot recycled for
@@ -3353,6 +3382,29 @@ bool ck_adopt(Engine& E, Slot& r) {
             break;
         }
     }
+    // Deep StateIO lookup can beat a shallow shared-VRAM prefix (or fill take == 0).
+    // If StateIO holds a deeper valid checkpoint (>= 256 tokens deeper when take > 0), adopt it and release
+    // the shallow VRAM claims; otherwise fall through seamlessly to the shallow VRAM boundary (or miss).
+    {
+        const int64_t vram_matched_tok = take * E.geo.page_tokens;
+        const int64_t probe_delta_floor =
+            std::min<int64_t>(512, std::max<int64_t>(256, E.state_io.config().park_min_tokens));
+        if (E.state_io_on && !r.sio_adopt_attempted && cap > 0 &&
+            (take == 0 || (r.prompt_tokens - vram_matched_tok) >= probe_delta_floor)) {
+            r.sio_adopt_attempted = true;
+            state_io_reap(E);
+            StateIOService::Restore rs;
+            if (E.state_io.lookup_prefix(r.key_vec(), cap * E.geo.page_tokens, rs, root_seed) &&
+                rs.logical_pages > 0 && rs.logical_pages <= cap &&
+                rs.pos_next == rs.logical_pages * E.geo.page_tokens &&
+                (take == 0 || (rs.logical_pages - take) * E.geo.page_tokens >= 256)) {
+                if (state_io_adopt_resolved(E, r, rs, root_seed)) {
+                    give_back(0);
+                    return true;
+                }
+            }
+        }
+    }
     if (take == 0) {
         // `radix_pages` high with `present 0` is the eviction story: the pages are still mapped and the walk
         // finds no state at any of them.  `present > 0` with `pos_mismatch` is a keying story.
@@ -3364,13 +3416,7 @@ bool ck_adopt(Engine& E, Slot& r) {
                          (long long) present, (long long) pos_mismatch,
                          (long long) E.ckpt.size(), (long long) E.ck_pages);
         give_back(0);
-        // §352 M2-A: the VRAM tier has nothing adoptable.  Under the StateIOService posture the off-lane tier
-        // may still hold this conversation's boundary - ask it before falling back to a full re-prefill.
-        if (E.state_io_on && !r.sio_adopt_attempted) {
-                    r.sio_adopt_attempted = true;   // §472 fix 3: at most one SIO adopt attempt per request
-                    return state_io_adopt(E, r);
-                }
-                return false;
+        return false;
     }
     if (prefix_trace())
         std::fprintf(stderr, "prefix hit: slot %lld prompt %lld radix_pages %lld adopted_pages %lld adopted_cells "
@@ -3694,31 +3740,10 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     // unpinned cached KV chunks are evicted first: `evict_cached` only ever takes refcount==0 slots, so pinned
     // prefix checkpoints are never touched.  HG_VRAM_ELASTIC=0: this block never runs.
     if (vram_elastic()) {
-            int64_t active_count = 0;
-            for (const auto& s2 : E.slots) if (s2.active) ++active_count;
             auto& xc = E.mc.experts();
-            // §472 fix 2: the grow-back also fires when the mapped tier is under the --batch auto admission floor
-            // (even with several streams still active) - the floor is the admission policy, so growing back to it
-            // is what lets the next request in.  HG_ADMIT_MIN_TIER_MIB=0 keeps the old <=1-active-only law.
-            const bool below_floor = xc.valid() && E.admit_min_tier_mib > 0
-                && xc.mapped_bytes() < ((int64_t) E.admit_min_tier_mib << 20);
-            if (xc.valid() && xc.segmented() && xc.mapped_bytes() < xc.full_bytes()
-                && (active_count <= 1 || below_floor)) {
+            if (xc.valid() && xc.segmented() && xc.mapped_bytes() < xc.full_bytes()) {
                 const int64_t want_bytes = xc.full_bytes() - xc.mapped_bytes();
-                if (active_count == 0) {
-                    const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
-                    E.kv.evict_cached((want_bytes + page_bytes - 1) / page_bytes);
-                } else if (below_floor) {
-                    // §472 fix 2: with a stream live and the tier under the floor, grow only after a refcount-0-only
-                    // reclaim - land retired state-io claims, drop filed keys whose slots are gone, unmap refcount-0
-                    // KV groups, and hand the parked chunks to the driver so the grow sees the driver bytes.  No
-                    // pinned checkpoint page is touched.
-                    state_io_reap(E);
-                    E.radix.prune(E.kv);
-                    E.kv.evict_cached(E.kv.slots_free_cached());
-                    { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }
-                }
-                E.pool.release_free(want_bytes);
+                reclaim_idle_slot_kv_for_vram(E, want_bytes);
                 std::string gerr;
                 // §336-C2 (3): growing the tier moves the slots a residency batch may be writing.  Land it first.
                 ck_drain_res(E, "grow-back");
@@ -4402,6 +4427,13 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     // with HG_PREFILL_INTERLEAVE (the slice width is already in eff_chunk) and with the lever off this never runs.
     if (E.pf_sm_reserve > 0 && E.device_sms > 0)
         eff_chunk = v2_pf_sm_reserve_cap_rows(eff_chunk, E.device_sms, E.pf_sm_reserve, count_decoding_slots(E));
+    {
+        int active_non_hold = 0;
+        for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_non_hold;
+        eff_chunk = hydragen::v2_resolve_concurrent_prefill_chunk(
+            eff_chunk, E.total_vram_mib, active_non_hold,
+            hydragen::hg_concurrent_prefill_chunk_tokens());
+    }
     const int64_t need = std::max<int64_t>(0, boundary - r.pos);
     int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
     // §349 M3-3: the PF_BORROW fit ladder the coalesce wave has run since §347 r6/r7, ported to the per-slot
@@ -5164,6 +5196,15 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_to
     // M13-B Lane 2b: the same SM-reserve cap as the per-slot path - one arithmetic, both wave entries.
     if (E.pf_sm_reserve > 0 && E.device_sms > 0)
         eff_chunk = v2_pf_sm_reserve_cap_rows(eff_chunk, E.device_sms, E.pf_sm_reserve, count_decoding_slots(E));
+    {
+        int active_non_hold = 0;
+        for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_non_hold;
+        if (active_non_hold >= 2) {
+            eff_chunk = hydragen::v2_resolve_concurrent_prefill_chunk(
+                eff_chunk, E.total_vram_mib, active_non_hold,
+                hydragen::hg_concurrent_prefill_chunk_tokens());
+        }
+    }
     int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, total_need));
     ck_drain_res(E, "co-bulk-open");
     // §347 M3-1 round 6 (ruling msg_ab48fcdd24b9): pay for the wave's KV pages BEFORE bulk_open
@@ -7610,12 +7651,36 @@ int main(int argc, char** argv) {
         sc.enabled = E.state_io_on;
         sc.park_dir = o.park_dir;
         int64_t host_mib = 2048;                                   // HG_HOST_KV_MIB default
-        if (const char* m = hg_env("HG_HOST_KV_MIB")) host_mib = atoll(m);
+        bool host_mib_auto = false;
+        if (o.state_io_host_mib_auto) {
+            host_mib_auto = true;
+        } else if (o.state_io_host_mib > 0) {
+            host_mib = o.state_io_host_mib;
+        } else {
+            bool env_auto = false;
+            int64_t env_mib = 0;
+            if (hydragen::hg_state_io_host_mib_env(env_auto, env_mib)) {
+                if (env_auto) host_mib_auto = true;
+                else host_mib = env_mib;
+            } else if (const char* m = hg_env("HG_HOST_KV_MIB")) {
+                host_mib = atoll(m);
+            }
+        }
+        const int64_t host_ram_mib = (int64_t) (strata::platform::total_physical_memory() >> 20);
+        if (host_mib_auto) {
+            int64_t arena_mib = E.mc.host_expert_arena_bytes() >> 20;
+            if (arena_mib <= 0)
+                arena_mib = std::max<int64_t>(0, E.mc.host_expert_census().rss_anon_mib);
+            host_mib = hydragen::v2_compute_auto_state_io_host_mib(host_ram_mib, arena_mib);
+        }
         if (host_mib < 0) host_mib = 0;
         int64_t host_bytes = host_mib * (1ll << 20);
         if (o.park_budget > 0 && o.park_budget < host_bytes) host_bytes = o.park_budget;   // capped by --park-budget
         if (!E.state_io_on) host_bytes = 0;       // inert posture: the echo says 0 B, census stays all-zero
         sc.host_budget_bytes = host_bytes;
+        sc.auto_host_budget = host_mib_auto;
+        sc.total_host_ram_mib = host_ram_mib;
+        sc.min_free_ram_mib = hydragen::hg_state_io_min_free_ram_mib();
         sc.park_budget_bytes = o.park_budget;
         sc.park_min_tokens = o.park_min_tokens;
         sc.write_through = hg_park_write_through();

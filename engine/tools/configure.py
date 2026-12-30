@@ -1273,9 +1273,12 @@ def apply_to_config_dict(
                     env_map[ARENA_PIN_GIB_ENV_KEY] = "0"
                     env_map.pop("HG_HOST_EXPERT_MODE", None)
                     env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
-                elif plat == "linux" and not eff_lock_ok:
-                    env_map["HG_HOST_EXPERT_MODE"] = "mmap"
-                    env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+                elif plat == "linux":
+                    if not eff_lock_ok:
+                        env_map["HG_HOST_EXPERT_MODE"] = "mmap"
+                        env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
+                    elif "HG_HOST_EXPERT_MODE" not in env_map and resolved_ram >= (shard_mib + 16384):
+                        env_map[ARENA_PIN_GIB_ENV_KEY] = "0"
             else:  # high-speed
                 if resolved_ram >= (shard_mib + 12288) and eff_lock_ok:
                     if plat == "windows":
@@ -1285,7 +1288,10 @@ def apply_to_config_dict(
                     else:
                         env_map.pop("HG_HOST_EXPERT_MODE", None)
                         env_map.pop("HG_HOST_EXPERT_PIN_MIB", None)
-                        env_map.pop(ARENA_PIN_GIB_ENV_KEY, None)
+                        if resolved_ram >= (shard_mib + 16384):
+                            env_map[ARENA_PIN_GIB_ENV_KEY] = "0"
+                        else:
+                            env_map.pop(ARENA_PIN_GIB_ENV_KEY, None)
                 else:
                     if plat == "windows" and resolved_ram >= 120000 and eff_lock_ok:
                         env_map[ARENA_PIN_GIB_ENV_KEY] = "0"
@@ -1374,7 +1380,7 @@ def apply_to_config_dict(
         if canonical == "high-precision":
             if cur_drafter is not None and not drafter_explicit_none:
                 args_list = _set_flag_value(args_list, "--draft-conf", "0.25")
-            for fl in ("--specpilot", "--pcie-frac", "--residency-epoch", "--residency-swaps", "--prefix-cache-tokens"):
+            for fl in ("--specpilot", "--pcie-frac", "--residency-epoch", "--residency-swaps", "--prefix-cache-tokens", "--state-io-host-mib"):
                 args_list = _remove_flag_if_value(args_list, fl, "auto")
         else:  # balanced or high-speed
             if not drafter_explicit_none:
@@ -1384,6 +1390,9 @@ def apply_to_config_dict(
             args_list = _set_flag_value(args_list, "--pcie-frac", "auto")
             args_list = _set_flag_value(args_list, "--residency-epoch", "auto")
             args_list = _set_flag_value(args_list, "--prefix-cache-tokens", "auto")
+            cur_sio_host = _arg_value(args_list, "--state-io-host-mib")
+            if cur_sio_host is None or cur_sio_host.strip().lower() == "auto":
+                args_list = _set_flag_value(args_list, "--state-io-host-mib", "auto")
             if canonical == "high-speed" and not drafter_explicit_none:
                 args_list = _set_flag_value(args_list, "--spec", "6")
         cfg["args"] = args_list

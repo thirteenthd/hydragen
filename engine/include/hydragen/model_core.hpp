@@ -102,7 +102,10 @@ public:
     /// full, then a read-back of one slot proves the residency table and the bytes agree).  Call AFTER
     /// open_expert_tier.  Idempotent: a second call fills nothing.
     bool fill_expert_tier(std::string& err);
+    bool fill_expert_tier_with_ranking(const std::vector<std::pair<int32_t, int32_t>>& ranking,
+                                       std::string& err);
     int64_t expert_tier_filled() const { return cache_.resident(); }
+    int64_t host_expert_arena_bytes() const;
 
     /// v0.4.0 M17-1: incremental sliced warmup helpers & usage-seeded ranking.
     bool has_expert_ranking() const { return !ranked_.empty(); }

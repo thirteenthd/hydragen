@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -1688,6 +1689,83 @@ void ResidencyService::seed_usage_scores(const std::vector<float>& scores,
             }
         }
     }
+}
+
+bool ResidencyService::build_live_ranking(const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking,
+                                          std::vector<std::pair<int32_t, int32_t>>& out) const {
+    out.clear();
+    if (n_layers_ <= 0 || n_expert_ <= 0 || cfg_.adapt_law <= 0 || st_.windows_seen <= 0) return false;
+    const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+    std::vector<float> scores(total, 0.0f);
+    float max_s = 0.0f;
+    if (cfg_.adapt_law == 2) {
+        if (fast_ewma_.size() != total || slow_ewma_.size() != total) return false;
+        const float w_fast = cfg_.rerank_fast_weight;
+        const float w_slow = 1.0f - w_fast;
+        for (size_t i = 0; i < total; ++i) {
+            float s = w_fast * fast_ewma_[i] + w_slow * slow_ewma_[i];
+            if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
+            scores[i] = s;
+            if (s > max_s) max_s = s;
+        }
+    } else if (cfg_.adapt_law == 1) {
+        if (usage_.size() != total) return false;
+        for (size_t i = 0; i < total; ++i) {
+            const float sl = (i < slow_ewma_.size()) ? slow_ewma_[i] : 0.0f;
+            float s = 0.70f * usage_[i] + 0.30f * sl;
+            if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
+            scores[i] = s;
+            if (s > max_s) max_s = s;
+        }
+    } else {
+        return false;
+    }
+    if (max_s <= 0.0f) return false;
+
+    const int64_t kNoPrior = std::numeric_limits<int64_t>::max();
+    std::vector<int64_t> prior_rank(total, kNoPrior);
+    if (fallback_ranking && !fallback_ranking->empty()) {
+        for (size_t i = 0; i < fallback_ranking->size(); ++i) {
+            const auto& pr = (*fallback_ranking)[i];
+            if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_) {
+                const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (prior_rank[idx] == kNoPrior) prior_rank[idx] = (int64_t) i;
+            }
+        }
+    }
+
+    struct RankedEntry {
+        bool has_pos;
+        float score;
+        int64_t prior_r;
+        int32_t expert;
+    };
+    std::vector<std::vector<RankedEntry>> by_layer((size_t) n_layers_);
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        auto& bucket = by_layer[(size_t) L];
+        bucket.reserve((size_t) n_expert_);
+        const size_t base = (size_t) L * (size_t) n_expert_;
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t idx = base + (size_t) e;
+            const float s = scores[idx];
+            const bool has_pos = std::isfinite(s) && s > 0.0f;
+            bucket.push_back({has_pos, has_pos ? s : 0.0f, prior_rank[idx], (int32_t) e});
+        }
+        std::sort(bucket.begin(), bucket.end(), [](const RankedEntry& a, const RankedEntry& b) {
+            if (a.has_pos != b.has_pos) return a.has_pos;
+            if (a.has_pos && a.score != b.score) return a.score > b.score;
+            if (a.prior_r != b.prior_r) return a.prior_r < b.prior_r;
+            return a.expert < b.expert;
+        });
+    }
+
+    out.reserve(total);
+    for (int64_t rank = 0; rank < n_expert_; ++rank) {
+        for (int64_t L = 0; L < n_layers_; ++L) {
+            out.emplace_back((int32_t) L, by_layer[(size_t) L][(size_t) rank].expert);
+        }
+    }
+    return true;
 }
 
 /// §331c: the profile's standing claim on capacity, in the same 1024-per-sighting fixed point as `score_`.
