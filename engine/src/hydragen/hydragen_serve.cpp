@@ -2879,7 +2879,7 @@ static bool v2_card_12gib() {
     return v2_total_is_12gib(total_b);
 }
 
-static bool v2_sio_restore_fundable(Engine& E, const StateIOService::Restore& rs) {
+[[maybe_unused]] static bool v2_sio_restore_fundable(Engine& E, const StateIOService::Restore& rs) {
     const int64_t need = rs.logical_pages * E.n_qsa * E.geo.page_bytes;
     const auto ps = E.pool.stats();
     size_t dfree = 0, dtotal = 0;
@@ -3392,6 +3392,7 @@ bool ck_adopt(Engine& E, Slot& r) {
         if (E.state_io_on && !r.sio_adopt_attempted && cap > 0 &&
             (take == 0 || (r.prompt_tokens - vram_matched_tok) >= probe_delta_floor)) {
             r.sio_adopt_attempted = true;
+            state_io_reap(E);
             StateIOService::Restore rs;
             if (E.state_io.lookup_prefix(r.key_vec(), cap * E.geo.page_tokens, rs, root_seed) &&
                 rs.logical_pages > 0 && rs.logical_pages <= cap &&
