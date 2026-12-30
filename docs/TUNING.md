@@ -252,3 +252,44 @@ To specialize a DFlash2 drafter on real serving traffic without downtime or VRAM
 - **Zero-recapture hot-reload:** pass `--watch-draft-model` to poll for updated `DF2P` artifacts, or
   send `RELOAD_DRAFTER` over the serve control channel. Reloads reuse `kring_[0]` in place with
   `0 B` `cudaMalloc` and zero CUDA graph recapture.
+
+---
+
+## 11. Native Strata Dual-Coda Loop Adapter (`v0.4.1`, `M19-L`)
+
+HydraGen `v0.4.1` natively loads `strata_dual_coda_loop_v1` safetensors checkpoints (such as
+`Qwen4-35B-A3B-Loop.safetensors`) with zero offline conversion and zero global mutable device
+scratch:
+
+| Flag / Env | Default | Purpose |
+|---|---|---|
+| `--loop-adapter <safetensors>` | off | Path to a `strata_dual_coda_loop_v1` safetensors checkpoint (BF16 on device, FP32 register accumulation). |
+| `--loop-passes <2\|3>` | `2` | Number of recurrent core passes when the adapter is active (`T=2` or `T=3`). |
+| `--loop-coda <universal\|compact>` | `universal` | Coda modulation mode controlling sticky `</think>` scaling (`cd_omega` clamped to `[0, 1]`). |
+| `--loop-think-end-id <id>` | `248069` | Non-negative token ID that triggers sticky `</think>` coda modulation. |
+| `--loop-direct-t1 <0\|1\|on\|off\|auto>` / `HG_LOOP_DIRECT_T1` | `auto` | Fast-skip recurrent mixer/LoRA launches for homogeneous `T=1` bypass windows (`auto` follows checkpoint metadata `bypass_effort_off`). |
+
+**Per-request routing (`engine/serve/server.py`):**
+
+- `loop_passes`: accepted on `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`. Explicit
+  `loop_passes` wins over `effort=off` auto-routing; invalid types or unsupported pass counts return
+  HTTP `400`.
+- `reasoning_effort: "none"` (as well as `reasoning_effort: "off"`, `reasoning.effort: "none"`,
+  `thinking.type: "disabled"`, or `enable_thinking: false`) automatically routes to `T=1` bypass
+  when `--loop-direct-t1` resolves to ON.
+- `/health` reports `loop_adapter`, `loop_passes`, `loop_coda`, and `loop_direct_t1` only when a
+  loop adapter is active.
+- Prefix-cache entries are automatically isolated across `T=1` vs `T=N`, coda modes, and adapter
+  digests; Ping-Pong dual-stream execution, `DFlash2`, and built-in `MTP` remain compatible.
+
+**Config management (`configure.py`):**
+
+```bash
+# Attach and validate a loop adapter in hydragen.json
+.venv/bin/python engine/tools/configure.py --config hydragen.json \
+  --loop-adapter /path/to/Qwen4-35B-A3B-Loop.safetensors \
+  --loop-passes 2 --loop-coda universal --verify
+
+# Remove the loop adapter configuration
+.venv/bin/python engine/tools/configure.py --config hydragen.json --loop-adapter none --verify
+```

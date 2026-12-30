@@ -1,6 +1,6 @@
 # HydraGen — Autonomous AI-Agent Installation & Verification Playbook
 
-**Target release:** `v0.4.0`.
+**Target release:** `v0.4.1`.
 
 **Audience:** AI coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity, Hermes) installing,
 updating, or verifying HydraGen on a user's host, and the humans supervising them. This is a
