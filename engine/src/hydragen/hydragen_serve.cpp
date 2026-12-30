@@ -1607,24 +1607,14 @@ int count_decoding_slots(Engine& E) {
 // synchronously first, then ask.  The overlap the async spill buys is untouched whenever VRAM is ample, because
 // the reap is inside a `free < need` guard and behind a non-empty-queue guard; the only cost is a wait on a
 // copy that was going to be waited on anyway.
-void state_io_reap(Engine& E);
-
-int64_t reclaim_idle_slot_kv_for_vram(Engine& E, int64_t want_bytes) {
-    if (!E.pending_basin_spills.empty()) reap_basin_spills(E, true);
-    state_io_reap(E);
-    E.radix.prune(E.kv);
-    const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
-    const int64_t free_cached = E.kv.slots_free_cached();
-    const int64_t want_pages = want_bytes > 0 ? (want_bytes + page_bytes - 1) / page_bytes : free_cached;
-    const int64_t ev = E.kv.evict_cached(std::min<int64_t>(free_cached, std::max<int64_t>(want_pages, free_cached)));
-    const auto ps = E.pool.stats();
-    const int64_t rel = E.pool.release_free(ps.free_chunks * ps.chunk_bytes);
-    return ev * page_bytes + rel;
-}
+int64_t reclaim_idle_slot_kv_for_vram(Engine& E, int64_t want_bytes);
 
 bool serve_ensure_vram_headroom(Engine& E, int64_t need_bytes, std::string& gerr) {
     size_t fb = 0, tb = 0;
     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && (int64_t) fb < need_bytes) {
+        if (!E.pending_basin_spills.empty()) {
+            reap_basin_spills(E, true);
+        }
         reclaim_idle_slot_kv_for_vram(E, need_bytes - (int64_t) fb);
         if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && (int64_t) fb >= need_bytes)
             return true;
@@ -1928,6 +1918,19 @@ void state_io_reap(Engine& E) {
     if (!E.state_io.take_retired(pages, blocks)) return;
     for (PageId p : pages) if (p != kNoPage) E.kv.release_page(p);
     for (const auto& b : blocks) ck_retire_block(E, b.p, b.bytes, b.pinned);
+}
+
+int64_t reclaim_idle_slot_kv_for_vram(Engine& E, int64_t want_bytes) {
+    if (!E.pending_basin_spills.empty()) reap_basin_spills(E, true);
+    state_io_reap(E);
+    E.radix.prune(E.kv);
+    const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
+    const int64_t free_cached = E.kv.slots_free_cached();
+    const int64_t want_pages = want_bytes > 0 ? (want_bytes + page_bytes - 1) / page_bytes : free_cached;
+    const int64_t ev = E.kv.evict_cached(std::min<int64_t>(free_cached, std::max<int64_t>(want_pages, free_cached)));
+    const auto ps = E.pool.stats();
+    const int64_t rel = E.pool.release_free(ps.free_chunks * ps.chunk_bytes);
+    return ev * page_bytes + rel;
 }
 
 // §358 (d): `spill` marks an EVICTIVE drop - the conversation is gone and a later request may adopt its
