@@ -15176,9 +15176,14 @@ static void test_m17a_warmup_and_rerank() {
             std::vector<float> s_l1;
             CHECK(svc_l1.export_usage_scores(s_l1),
                   "M17a(d5) adapt_law=1 export_usage_scores failed");
-            CHECK(s_l1[(size_t) (0 * NE + e_win)] > 10.0f,
-                  "M17a(d5) adapt_law=1 slow_ewma_ must retain Window score > 10.0 after 200 windows (got %f)",
-                  s_l1[(size_t) (0 * NE + e_win)]);
+            // Ledger 609 (M19-X Pillar 2) re-anchor: slow_ewma_ is now renormalised to a per-layer max of
+            // 8.0 at every epoch boundary, so a retained score is BOUNDED - the pre-fix "> 10.0" threshold
+            // was an unbounded-magnitude artefact of the very leak this pillar closes.  What this pin must
+            // still guard is retention (Window traffic survives 200 decay windows) and Bulk invisibility.
+            const float s_win = s_l1[(size_t) (0 * NE + e_win)];
+            CHECK(s_win > 1.0f && s_win <= 8.0f + 1e-3f,
+                  "M17a(d5) adapt_law=1 slow_ewma_ must retain Window score in (1.0, 8.0] after 200 windows (got %f)",
+                  s_win);
             CHECK(s_l1[(size_t) (1 * NE + e_blk)] == 0.0f,
                   "M17a(d5) adapt_law=1 slow_ewma_ must ignore Origin::Bulk (got %f)",
                   s_l1[(size_t) (1 * NE + e_blk)]);
@@ -17162,15 +17167,21 @@ static void test_v043_spec_verify_and_residency() {
                     svc.break_epoch();
                     CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
                           "v043(a.3.3) break_epoch window failed: %s", err.c_str());
-                    CHECK(svc.stats().epochs == 1 && svc.stats().evict_swaps == 1,
-                          "v043(a.3.3) break_epoch must bypass 1.12x hysteresis (epochs=%lld swaps=%lld)",
+                    // Ledger 609 (M19-X Pillar 1) re-anchor: break_epoch() on a tier with NO holes no longer
+                    // bypasses the 1.12x steady hysteresis - sync_hole_refill is now (transition_refill &&
+                    // has_holes), which is what stops the unthrottled eviction storm behind the residency
+                    // collapse.  The bypass survives only on the hole-refill path, pinned by
+                    // test_v046_residency_collapse_fix part (b).
+                    CHECK(svc.stats().epochs == 1 && svc.stats().evict_swaps == 0,
+                          "v043(a.3.3) no-hole break_epoch must keep 1.12x hysteresis (epochs=%lld swaps=%lld)",
                           (long long) svc.stats().epochs, (long long) svc.stats().evict_swaps);
                     svc.close();
                 }
             }
 
             // (a.4) steady_cap caps steady-state swaps to max(16, budget / (2 * max(1, active_c))) = 32
-            // when budget == 128, active_c == 2, and 64 pairs qualify; break_epoch() bypasses it.
+            // when budget == 128, active_c == 2, and 64 pairs qualify.  Ledger 609: break_epoch() no longer
+            // bypasses the cap unless the tier actually has holes (sync_hole_refill = refill && has_holes).
             {
                 ResidencyService::Config rcfg;
                 rcfg.enabled = true;
@@ -17230,9 +17241,13 @@ static void test_v043_spec_verify_and_residency() {
                     svc.break_epoch();
                     CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
                           "v043(a.4.2) break_epoch window failed: %s", err.c_str());
+                    // Ledger 609 (M19-X Pillar 1) re-anchor: with NO holes in the tier, a transition refill now
+                    // honours steady_cap (32 swaps, 32 capped) instead of taking the uncapped 64-swap path.
+                    // The uncapped seat_budget = max(budget, hole_count) path fires only with holes present and
+                    // is pinned by test_v046_residency_collapse_fix part (b).
                     CHECK(svc.stats().epochs == 1 && svc.stats().law_pairs == 64 &&
-                          svc.stats().last_epoch_swaps == 64 && svc.stats().law_capped == 0,
-                          "v043(a.4.2) transition refill bypass mismatch (epochs=%lld pairs=%lld swaps=%lld capped=%lld)",
+                          svc.stats().last_epoch_swaps == 32 && svc.stats().law_capped == 32,
+                          "v043(a.4.2) no-hole transition refill must honour steady_cap (epochs=%lld pairs=%lld swaps=%lld capped=%lld)",
                           (long long) svc.stats().epochs, (long long) svc.stats().law_pairs,
                           (long long) svc.stats().last_epoch_swaps, (long long) svc.stats().law_capped);
                     svc.close();
