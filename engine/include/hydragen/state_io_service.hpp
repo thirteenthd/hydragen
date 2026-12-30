@@ -90,13 +90,19 @@ public:
     };
     bool hold_page(const Hash64PageKey& k, Held& h);
 
+    /// Pin/unpin pages referenced by live RamManifests so LRU eviction never removes a page
+    /// out from under an active manifest.
+    void pin_pages(const std::vector<Hash64PageKey>& keys);
+    void unpin_pages(const std::vector<Hash64PageKey>& keys);
+    int64_t unpinned_bytes_held() const;
+
     int64_t pages() const;
     int64_t bytes_held() const;
     int64_t dedups() const { return dedups_; }
     int64_t evictions() const { return evictions_; }
 
 private:
-    struct Entry { uint8_t* data; uint64_t seq; };
+    struct Entry { uint8_t* data; uint64_t seq; int32_t pin_count = 0; };
     void evict_to_budget_locked(std::vector<EvictedPage>* out);
     void release_held(const Hash64PageKey& k);
 
@@ -289,6 +295,7 @@ private:
     void disk_remove_ckpt_locked(uint64_t key, bool unlink_file, bool count_drop);
     void disk_register_ckpt_locked(uint64_t key, int64_t sz, const std::vector<uint64_t>& page_keys);
     void recouple_host_budget(int64_t manifest_bytes_held);
+    bool evict_oldest_ram_manifest_for_space(uint64_t protect_key, int64_t target_free_bytes);
     bool page_present(const Hash64PageKey& k);   // takes disk_mu_ itself: callers must NOT hold it   // RAM or disk file (no read)
     void remember_manifest(uint64_t key, int64_t pos_next, const std::vector<uint64_t>& page_keys,
                            const uint8_t* state, int64_t state_bytes);
@@ -330,6 +337,7 @@ private:
     // RAM manifests (guarded by manifest_mu_).
     mutable std::mutex manifest_mu_;
     std::unordered_map<uint64_t, RamManifest> manifests_;
+    std::unordered_map<uint64_t, std::vector<Hash64PageKey>> ram_ckpt_pages_;
     std::deque<uint64_t> manifest_lru_;
     int64_t manifest_bytes_held_ = 0;
     uint64_t manifest_seq_ = 0;
