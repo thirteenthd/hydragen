@@ -935,7 +935,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         }
         if (res_owner_ && res_svc_.async_pending()) {
             if (!res_svc_.drain_async(xc, res_, err)) return false;
-            if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;
+            if (whole_step_graph_ || route_prior_ > 0.0f) res_dirty_ = true;
         }
         if (!xc.shrink_segments(keep_segs, err)) return false;
         tier_kept_slots_ = xc.slots();
@@ -1168,7 +1168,7 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
     if (keep_segs >= cur_segs) return true;                     // nothing left to give
     if (res_owner_ && res_svc_.async_pending()) {
         if (!res_svc_.drain_async(xc, res_, err)) return false;
-        if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;
+        if (whole_step_graph_ || route_prior_ > 0.0f) res_dirty_ = true;
     }
     if (!xc.shrink_segments(keep_segs, err)) return false;      // waits for the device first (expert_cache.hpp)
     const int64_t live = xc.slots();
@@ -1747,7 +1747,7 @@ bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
     if (keep_slots < 0 || keep_slots >= xc.slots()) return false;   // nothing kept, or nothing to lend
     if (res_owner_ && res_svc_.async_pending()) {
         if (!res_svc_.drain_async(xc, res_, err)) return false;
-        if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;
+        if (whole_step_graph_ || route_prior_ > 0.0f) res_dirty_ = true;
     }
     // No decode kernel may still be reading the slots about to be overwritten.  This is the same device sync the
     // §329 release pays inside shrink_segments(); it is the one cost the borrow cannot avoid.
