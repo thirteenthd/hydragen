@@ -137,7 +137,8 @@ bool SpecPilotCrossoverController::evaluate(int active_c, double w_multi_est_ms)
         if (pp_samples_[active_c] > 0) {
             rate_pp = pp_rate_ewma_[active_c];
         } else {
-            if (w1_solo_ms_ <= 0.5 || sp_acc_ewma_[active_c] >= 0.35) return false;
+            const double acc_guard = high_vram_ ? 0.85 : 0.35;
+            if (w1_solo_ms_ <= 0.5 || sp_acc_ewma_[active_c] >= acc_guard) return false;
             const double pp_win_prior =
                 w1_solo_ms_ * (high_vram_ ? (0.85 + 0.30 * (double) active_c) : (0.60 + 1.00 * (double) active_c));
             rate_pp = (double) active_c / std::max(0.5, pp_win_prior);
