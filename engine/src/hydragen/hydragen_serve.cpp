@@ -5924,7 +5924,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             if (gtopk) log_logit_topk(r, first_val, first_id, 64, best);   // §346: straight from the top-64
             else log_logit_topk(r, first_row.data(), n_vocab, best);   // §334-B3 parity instrument
         }
-        if (r.produced == 1 && E.o.res_break_swaps >= 0)
+        if ((r.produced == 1 || (E.o.res_cadence_auto && r.produced == 4)) && E.o.res_break_swaps >= 0)
             E.hook.residency_break(E.o.res_break_swaps);
         const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
         if (v2_trace()) {
@@ -6403,7 +6403,7 @@ int run_spec_window_multi(Engine& E) {
                 if (gtopk) log_logit_topk(r, first_val, first_id, 64, best);   // §346: straight from the top-64
                 else log_logit_topk(r, first_row.data(), n_vocab, best);
             }
-            if (r.produced == 1 && E.o.res_break_swaps >= 0) E.hook.residency_break(E.o.res_break_swaps);
+            if ((r.produced == 1 || (E.o.res_cadence_auto && r.produced == 4)) && E.o.res_break_swaps >= 0) E.hook.residency_break(E.o.res_break_swaps);
             const bool eos_t = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
             if (v2_trace()) {
                 std::fprintf(stderr, "trace out %s: slot=%d tok=%d fed=%lld produced=%lld specm\n",
@@ -7201,7 +7201,7 @@ bool run_window(Engine& E) {
             // Say so now: the epoch cadence is counted in windows, a decode window is one cell, so left alone
             // the tier's next decision lands `epoch_windows` decoded tokens in - the warm-up transient §320
             // measured at ~30 ms/token over the first ~30-90 tokens of every reply.
-            if (r.produced == 1 && E.o.res_break_swaps >= 0)
+            if ((r.produced == 1 || (E.o.res_cadence_auto && r.produced == 4)) && E.o.res_break_swaps >= 0)
                 E.hook.residency_break(E.o.res_break_swaps);
             const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
             if (v2_trace()) {

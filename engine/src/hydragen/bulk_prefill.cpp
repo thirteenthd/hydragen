@@ -715,7 +715,10 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         max_rows = v ? std::atoll(v) : 7168;
     }
     if (pf_) {
-        if (pf_rows_ >= max_rows) return true;
+        if (pf_rows_ >= max_rows) {
+            if (res_owner_ && res_svc_.enabled()) res_svc_.reset_bulk_counts();
+            return true;
+        }
         bulk_free_buffers();
     }
     // The grouped expert kernel is the pass's FFN and its format law is per layer: a pass that would run a layer
@@ -930,6 +933,10 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
             if (keep_bytes < 0) keep_bytes = 0;
             keep_segs = xc.segments_for(keep_bytes, false);
         }
+        if (res_owner_ && res_svc_.async_pending()) {
+            if (!res_svc_.drain_async(xc, res_, err)) return false;
+            if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;
+        }
         if (!xc.shrink_segments(keep_segs, err)) return false;
         tier_kept_slots_ = xc.slots();
         if (keep_segs > 0) {
@@ -1030,6 +1037,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
                  (pf_->h_ring || (pf_pinring_ && pf_hring)) ? 1 : 0, pf_ring_depth_, (long long) pf_wave_, (long long) pf_wave_entries_,
                  pf_plan_depth_, (long long) pf_sel_batch_, f_open >> 20, t_total >> 20, tier_released_ ? 1 : 0,
                  tier_borrowed_ ? 1 : 0, (pf_pinring_ ? pf_pin_ring_bytes_ : 0) >> 20);
+    if (res_owner_ && res_svc_.enabled()) res_svc_.reset_bulk_counts();
     return true;
 }
 
@@ -1158,6 +1166,10 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
     const int64_t keep_segs = xc.segments_for(target, false);   // round DOWN: the floor can never be overshot
     const int64_t cur_segs = xc.segments_for(before_bytes, true);
     if (keep_segs >= cur_segs) return true;                     // nothing left to give
+    if (res_owner_ && res_svc_.async_pending()) {
+        if (!res_svc_.drain_async(xc, res_, err)) return false;
+        if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;
+    }
     if (!xc.shrink_segments(keep_segs, err)) return false;      // waits for the device first (expert_cache.hpp)
     const int64_t live = xc.slots();
     xc.invalidate_residency_at_or_above(live);
@@ -1733,6 +1745,10 @@ bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
     sc::ExpertCache& xc = model_->experts();
     if (!xc.valid() || !xc.segmented() || xc.slots() <= 0 || xc.bytes() < pf_need_bytes_) return false;
     if (keep_slots < 0 || keep_slots >= xc.slots()) return false;   // nothing kept, or nothing to lend
+    if (res_owner_ && res_svc_.async_pending()) {
+        if (!res_svc_.drain_async(xc, res_, err)) return false;
+        if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;
+    }
     // No decode kernel may still be reading the slots about to be overwritten.  This is the same device sync the
     // §329 release pays inside shrink_segments(); it is the one cost the borrow cannot avoid.
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "bulk borrow: the device sync failed"; return false; }
