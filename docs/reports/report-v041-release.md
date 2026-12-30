@@ -2,9 +2,10 @@
 
 - **Release target:** `v0.4.1`
 - **Base commit:** `770c2bd9` (`770c2bd9fa4863248a371bdb4c09216c7b339b35`, `origin/main` at `Ledger 599`)
+- **Certified release code SHA:** `c7d23a2b` (`c7d23a2bdf8d15e48939b60f68b571421b6be9e9`, `0` code edits after Phase 1 audit)
 - **Feature stage:** `M19-L` (Native `strata_dual_coda_loop_v1` Dual-Coda Loop Adapter; code tip `505a0073`, detailed report `docs/reports/report-v041-strata-loop-adapter.md`)
 - **Models in scope:** `Qwen3.8-Flash-Next` and `Qwen4-35B-A3B`
-- **Status:** Stage 1/2 receipts from `M19-L` (`Ledger 599`) recorded; Phase 1 release branch docs pre-registered; Stages 3-6 PRE-REGISTERED (pending execution)
+- **Status:** Stages 1-4 CERTIFIED PASS (`100%` at `c7d23a2b`, `0` code edits, `0` leaks); Stages 5-6 cleared for fat multi-arch packaging and release publication
 
 ---
 
@@ -49,18 +50,18 @@ Official checkpoint metadata: `format=strata_dual_coda_loop_v1`, `core_layers=12
 
 ---
 
-## 3. Six-Stage Release Workflow Status (Pre-Registered)
+## 3. Six-Stage Release Workflow Status (`c7d23a2b`)
 
-Per `docs/RELEASE_WORKFLOW.md`, the `v0.4.1` release follows a 6-stage gate sequence. No builds, tags, pushes, or releases are executed during Phase 1 documentation prep.
+Per `docs/RELEASE_WORKFLOW.md`, the `v0.4.1` release follows a 6-stage gate sequence.
 
-| Stage | Scope | Status | Pre-Registered Plan / Receipts |
+| Stage | Scope | Status | Certified Receipts / Plan |
 |---|---|---|---|
-| **Stage 1** | Version bump (`HYDRAGEN_VERSION == "0.4.1"`), release prep, docs & report | **IN PROGRESS** | Phase 1 docs branch (`README.md`, `docs/TUNING.md`, `docs/AGENT_INSTALL.md`, `docs/reports/report-v041-release.md`); `tools/package_release.py` untouched. |
-| **Stage 2** | Install/update pin tests & repository hygiene audit | **PENDING** | Offline Python suites (`test_hydragen_install_update_v022.py`, `test_v041_strata_loop_adapter.py`), pure ASCII / zero forbidden tokens / strict model-name hygiene check. |
-| **Stage 3** | Dual-platform `T=16` Release builds, unit tests, Gate 1 & Gate 2 | **PRE-REGISTERED** | Windows & Linux `Release` builds (`-DSTRATA_WINDOW_MAX_T=16`) for `hydragen_serve`, `hydragen_v2_core_test`, `hydragen_train_drafter`, `strata-vision`; `--unit`, `--mtp-pool-latch`, `ctest -L cpu`, Gate 1, and Gate 2 (`8/8`). |
-| **Stage 4** | Live `Qwen3.8-Flash-Next` + `40L Qwen4-35B-A3B` (`--loop-adapter`) smoke | **PRE-REGISTERED** | Live `/health`, `/v1/models`, and chat completion smoke on both `Qwen3.8-Flash-Next` and `40L Qwen4-35B-A3B` with `--loop-adapter`, verifying `effort=none` auto-`T=1` and `0` leaks. |
-| **Stage 5** | Fat multi-arch CUDA packaging & extracted packaged Gate 2 (`8/8`) | **PRE-REGISTERED** | Untouched `tools/package_release.py` with `CMAKE_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;120-real;120-virtual"`, `-DSTRATA_WINDOW_MAX_T=16`, CPU-default `strata-vision`, strict `SHA256SUMS.txt`, and Gate 2 (`8/8`) executed against the extracted packaged Linux binary. |
-| **Stage 6** | GitHub Release `v0.4.1 --latest` & live updater dogfood | **PRE-REGISTERED** | Executed strictly after Stage 5 pre-publish gate exits `0`: `gh release create v0.4.1 --latest` with archives + `SHA256SUMS.txt`, followed by live `./update.sh` / `.\update.ps1` dogfood verification. |
+| **Stage 1** | Version bump (`HYDRAGEN_VERSION == "0.4.1"`), release prep, docs & report | **PASS** | `c7d23a2b` (`21` files, `+157 / -27` vs `770c2bd9`, `tools/package_release.py` untouched, `0` audit defects). |
+| **Stage 2** | Offline regression suites & repository hygiene audit | **PASS** | `22/22` offline Python suites (`309/309` tests OK), `node --check` `RC=0`, `bash -n` `RC=0` (`0` CR bytes, `100755`), PowerShell 5.1 AST `0` errors, `0` CJK / forbidden / non-ASCII hits. |
+| **Stage 3** | Dual-platform `T=16` Release builds, unit tests, `--full-slow-kernel` Gate 1 & Gate 2 | **PASS** | Windows `W1-Rel` (`hydragen_serve.exe` `50,253,824 B` `md5 e31ea3a45986c32cfab1335e6356525f`, `hydragen_v2_core_test.exe` `51,802,112 B` `md5 01c2426c9dd4ebc07940a3df63f74cad`, `hydragen_train_drafter.exe` `19,725,312 B` `md5 43690dbc5a75a249d4a89250950e3956` `--help RC=0`, CPU-default `strata-vision.exe` `5,275,648 B` `md5 ac2a60395bb11a46d57bf80b0c6e7c2b`, `--unit PASS 0 failures`). Linux `Release` (`hydragen_serve` `59,593,048 B` `md5 04730140006d4aa1bb08a89870e1e647`, `hydragen_v2_core_test` `62,297,344 B` `md5 09621a89b06632916b818d9425c464a5`, `hydragen_train_drafter` `25,254,632 B` `md5 53626384ebeaddb90e21195613623979` `--help RC=0`, CPU-default `strata-vision` `8,549,528 B` `md5 3473be696aa217738b0205aeab74d96a`, `2x HG_RES_ASYNC=0 --unit PASS 0 failures`, `--mtp-pool-latch RC=0`, `ctest -L cpu PASS`, `--full-slow-kernel` Gate 1 `RC=0` `registered=282 slow_kernel=16 passA=44 passB=238 827 s` exact `{cuda_spill_guard, ple_parity}`, Gate 2 `8/8 PASS` `8c14097c925655ef`/`5994c3dc0af604fc`, `G2_LOOP_STDERR_LINES=0`). |
+| **Stage 4** | Live `Qwen3.8-Flash-Next` + `40L Qwen4-35B-A3B` (`--loop-adapter`) smoke | **PASS** | Stage 4a `Qwen3.8-Flash-Next`: `configure.py --verify RC=0`, `/health` `loaded=true engine=0.4.1` (`0` `loop_*` keys), `/v1/models`, `/metrics` (`6,759 B`), chat reply `"OK 0.4.1"`, `0` leaks. Stage 4b `40L Qwen4-35B-A3B` + `Qwen4-35B-A3B-Loop.safetensors`: `configure.py --loop-adapter ... --loop-passes 2 --loop-coda universal` + `--verify RC=0`, `/health` `loaded=true engine=0.4.1 loop_adapter=true loop_passes=2 loop_coda=universal loop_direct_t1=true`, `/v1/models`, `/metrics` (`6,268 B`), `reasoning_effort="none"` auto-`T=1` == explicit `loop_passes=1`, explicit `loop_passes=2` != `loop_passes=1` on `reasoning_effort="high"`, `loop_passes=3` -> HTTP `400` on all 3 endpoints, `0` leaks. |
+| **Stage 5** | Fat multi-arch CUDA packaging & extracted packaged Gate 2 (`8/8`) | **READY** | Untouched `tools/package_release.py` with `CMAKE_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;120-real;120-virtual"`, `-DSTRATA_WINDOW_MAX_T=16`, CPU-default `strata-vision`, strict `SHA256SUMS.txt`, and Gate 2 (`8/8`) executed against the extracted packaged Linux binary. |
+| **Stage 6** | GitHub Release `v0.4.1 --latest` & live updater dogfood | **READY** | Executed strictly after Stage 5 pre-publish gate exits `0`: `gh release create v0.4.1 --latest` with archives + `SHA256SUMS.txt`, followed by live `./update.sh` / `.\update.ps1` dogfood verification. |
 
 ---
 
