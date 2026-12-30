@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§401 → §377`)
+> Entries on this page: **25** (`§402 → §378`)
 
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-402 label=§402 -->
+<a id="entry-402"></a>
+## §402 — M2-C (§355) combined-patch staging banked pre-ARM
+
+FINAL TIP 31cded3ddcd18fbd74b88927ec83f84d04c39051 (chain 761d066b -> 13c63410 -> e9ef3aa7 §400 -> 31cded3d §401), Coordination-verified drop_cached_pages present in diff (3 occurrences), Gate 1 PASS 127 s at tip, binary + harness md5s frozen, ARM GO G2 -> G3 -> G4 issued
+
+VERIFIED BY COORDINATION AT ORIGIN: 6 files +774/-21 all inside §396 set; git diff 13c63410..31cded3d contains drop_cached_pages (bounce of the §400-only staging at e9ef3aa7 was correct and is on record). §401 call site: ModelCore::pin_host_expert_tier() immediately after pin_cache_complement success, before #577 recheck, keep = !pinned; pages_released_mib disclosed on serve census + probe arm lines; zero expert_source.cpp edits.
+BINARIES (build-m2c at 31cded3d, binary-md5-401.txt): serve 6f9011ae974d093061c8234961ea4e26; core_test 2d95fe734f54ba8987a1f032c6e897a6; libhydragen_v2_core.a 83945c689079866a7ab4df5d398aa7f2.
+HARNESS: CHANGED g355_gate3_core.sh 92f5ef3b7b0d8ecb981749d80d4f0a32 (NaN scan nan [1-9][0-9]*|nan detected); g355_g3_launch.sh 94b13b8f691edff45565702cf1dd9952; g355_parity_check.py 43b22ed010d4123a021f49ab2b74d50e (new fields disclosed-unbound); g355_clauses.py acc6632de5dba2db43de5d0f1144b7c5 (armB rss_anon_mib<=30,000 pre-close replaces peak_rss<=31,000; >=12,288 MiB saving vs armA own rss_anon). UNCHANGED: build e50a1e11, gate1 51a7f274, buildctl 192fe1fb, quiesce 024729ce, parity 75a7afd8, run 0e4955c2, mkcfg 93fa8fb3, g2_launch 8749c2b3, g4_launch e7bd67ca, mk355 f462500d.
+GATE 1 at 31cded3d: PASS rc=0 wall 127 s fast path; labels 280=118/162 slow_kernel=16; passA=28 passB=236; UNIT-RC=0 [m2c host_experts] incl rss_anon>0 + vm_hwm>=rss_anon; NM 0 forbidden symbols; ENGAGE literals present. Comparator tree untouched at 5afb601e.
+ARM GO: G2 parity (re-run vs fresh comparator at new binaries: pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1, host_experts one mode=arena all-zero + new disclosed fields, CTL none) -> G3 g3.1/g3.2/g3.3 with §400 bars + pages_released_mib disclosed -> G4 paired board (§396 posture, armB §400/§402 bars). Sequential, R1 quiesce + bench.lock, report each verbatim as it closes, refusal = hard stop, power law stands. Counter 252.
+
+<!-- entry:end -->
 
 ---
 
@@ -379,22 +395,5 @@ RESUME: worker GO issued (msg_2a8b6724e51d): archive interrupted parity + PASS r
 
 ---
 
-<!-- entry:start id=entry-377-2 label=§377 -->
-<a id="entry-377-2"></a>
-## §377 — 353 R5
-
-§376 fix APPLIED and Gate 3 core fix-verify PASS (0 clause failures, all three g3 legs green, bit-exact across spill boundary); canonical pair banked; ARM GO Round-2 full Gates 1-4
-
-FIX LANDED: dfd7d698 on feat/m2b-basinkv-353, one file engine/src/kernels/cuda/qsa_prompt_attn.cu (+84/-15), inside the §372 set; engine/sycl untouched. Implementation per §376 law verbatim (row_of kHostRowBit mapping + host_reads atomic; issue() __ldg+uint4 smem staging for host rows, cp_async16 for VRAM, zero-fill rr<0; launch_i8v3<bool HOST=false> with per-instantiation attr[64] + cudaFuncSetAttribute; selection sm_80+ host-arena -> launch_i8v3<true>, V1/pre-sm_80/IMMA=0 -> launch<1,false,true>, non-host untouched).
-FIRST-CUT FAULT (disclosed, archived, not absorbed): tag tested before validity - masked row -1 has bit 40 set, took host arm with stripped row -2^40 -> Xid 13 + IMA in qsa_prompt_attn_batch (v3) under CUDA_LAUNCH_BLOCKING=1. Corrected to the ruling's guard rr >= 0 && (rr & kHostRowBit) (same r >= 0 gate on scale arm). Archives: archive-r5-gate3fail-20261214T225909Z (16 files), archive-r5-diag-20261214T230548Z (7), archive-r5-fixverify-pass-20261214T232831Z (16).
-CANONICAL PAIR (Coordination-verified on rig, built from git reset --hard at dfd7d698 via /var/tmp/m2b_build.sh 26e0da49, source md5 10c395ae58c8df66e6e4433ea4294509): hydragen_v2_serve 75415a89bfcda2376480eb914ae9cc14 / hydragen_v2_core_test 9bda96e0f19f8e9eb4cb3d7e57f79245. CRLF caveat banked: same source with CRLF endings builds a DIFFERENT byte pair (serve 9d9d7cc042b766b800165e5bdcd3e5d9 / core_test dfb96b3b6d08fa5129fd0c3f40af29ff, also PASS); the clean-checkout pair is the banked one. Harness 15/15 md5sum -c OK, AGG-ARMED a463fa05d004802a3591a4ddd617633b stands.
-FIX-VERIFY SCOREBOARD (frozen g353_unit.sh 6c480830 + g353_gate3_core.sh a96da07f, R1 quiesce + noclobber lock; probe log md5 102d03621c0e5019930d679490bd2cd2): UNIT rc=0 PASS (0 failures); GATE3CORE probe rc=0 clause-fail-lines=0 ima-nan-lines=0 SENTINEL DONE-M2B-GATE3CORE 0. g3.1 32/32 0.000e+00, host reads ref 0 / decode 1159156, eager 0. g3.2 last-chunk prefill 0.000e+00 rel_L2 0.000e+00, pf-logsig EQUAL 86bb646c60d04434, indexer 36864 rows / 30528 host / 0 mismatched, dec-sig EQUAL (toks d052e3cea5285f87, logits 2c13a05084d74313 - identical to R4 reference legs), decode 32/32 0.000e+00, host reads prefill 511766896 (counter counts per-warp row resolutions in i8v3, ~4x v1's per-cell count; PCIe bytes unchanged) / decode 1302446, indexer host hits 24192+30528. g3.3 high-water 263 vs 450, census pages_spilled 1953 bytes_d2h 1602.1 MiB peak_host 1366.6 MiB leaks 0.
-PRE-sm_80 POSTURE NOTES (flagged, not fixed; rig is SM86, all gates SM86): (1) Volta launch70 has no HOST instantiation - host-arena call returns false (caller reports prompt attention failed) rather than silently masking spilled granules; BasinKV unsupported pre-sm_75 by design. (2) Turing STRATA_PA_V2T=1 + spill falls through to v1 HOST instantiation (v2 Turing path also cp.async stages); untested on this rig. Boarded to Architect for the record.
-ROUND-2 ARM GO (issued by Coordination per §376 approved sequence): full Gates 1-4 re-run on the frozen canonical pair at dfd7d698, AGG a463fa05, order Gate 1 -> Gate 3 core -> buildctl -> Gate 2 parity -> Gate 4 board (g353r2-* slugs), R1 quiesce before every binary launch, noclobber bench.lock across the sequence, verbatim verdicts, hard stop on any binding FAIL or premise anomaly, merge pre-authorized only on strict zero-fail.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

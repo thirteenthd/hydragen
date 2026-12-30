@@ -1,9 +1,20 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§527 → §503`)
+> Entries on this page: **25** (`§528 → §504`)
 
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-528 label=§528 -->
+<a id="entry-528"></a>
+## §528 — M8 G2 RULING (c') APPROVED (msg_297568f73def): zero-rebuild lock overridden for the one CMake config correction; worker GO msg_27d8feaac032 issued
+
+CANONICAL LINUX BUILD FLAG RECORD (M9-A/M9-B/v0.2.0 must carry it; §519 set + this): -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=flash_next -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_SPLIT=OFF -DSTRATA_BUILD_CONVERSATION_TESTS=OFF -DSTRATA_AMD_COMMUNITY_TUNING=ON -DHYDRAGEN_V2_KERNELS=ON -DSTRATA_WINDOW_MAX_T=16. Rationale banked: re-banking at T=8 severs certified v0.1.0/v0.1.1 lineage comparability (banks, 70.7 baseline, G3.x) and halves batch window width at C>=4.
+SEQUENCE LOCKED: in-place cmake reconfigure + ninja both trees (build-m8-tests @664e667f, build-m8c-tests @fc2d1fc7) -> CMakeCache grep T=16 verify -> append-only MD5S.txt (T=8 entries archived) -> G1 on T=16 branch core_test (failing set {cuda_spill_guard, ple_parity}, [m8 s2]/[m8 s3] pass) -> G2 on T=16 H0 + branch(toggles-off) vs 8c14097c/5994c3dc full-64-hex r1==r2 4/4 (mismatch = hard stop) -> re-freeze pair, LEGS 2-9 unchanged (B0/S2/S3/S4+SPECPILOT-trap/S1/combined/C4+128K/wire-check), HOLD at live breakdown. Worker reports T=16 md5s + G1/G2 clause lines BEFORE LEG 2 for coord-side freeze verification. Counter 377.
+
+<!-- entry:end -->
 
 ---
 
@@ -310,17 +321,5 @@ Live A/B worker ctx_dcbd260139cf (spec m7cert_live_ab_spec.md, frozen binary b11
 
 ---
 
-<!-- entry:start id=entry-503 label=§503 -->
-<a id="entry-503"></a>
-## §503 — M7-Cert ARM M7-G1a + M7-G1b STRICT PASS on 6ef16d45 (worker ctx_57ee8bb6f8f1); M7 binary banked b112777f/02747e8d; live A/B awaiting Architect + quiet-GPU window
-
-G1a: Windows W1-Rel build OK (build-m7-rel.cmd md5 49eec3173cfe3d35742526c414ba12e2, 151/151 rc0); ms01 fresh tree /var/tmp/hydragen-m7 @ 6ef16d45 tests-ON (151/151 then 556/556 rc0); md5s banked MD5S.txt §M7: hydragen_v2_serve b112777f397e729dd1f0361c07491650 + hydragen_v2_core_test 02747e8d21e17f6fbbfa12bd1825a81e; --unit rc 0 0 failures with [m7a combine_guard]/[m7b dev_hit_plan]/[m7b integration_invariants] ok; full 280-label partition failing set EXACTLY {cuda_spill_guard, ple_parity}. WARNING-BASELINE CORRECTION: the '13 pre-existing hydragen-TU warnings' figure does NOT reproduce on either tree - both the certified m9s clean build and the m7 build measure 240 nvcc #177-D warnings across 16 TUs, IDENTICAL sets, and diff 4e00dafc..6ef16d45 vs those TUs is empty, so zero-new holds under the identical-set criterion (the 13 figure likely counted MSVC-only warnings in the fix worker's report; recorded not hidden).
-G1b: banked harness g365_parity.py md5 d786dab4 UNMODIFIED (deviation accepted: harness hardcodes HOLDER=g365-parity, not task's g365-parity-m7 - worker correctly refused to edit away from the md5 gate); M7 binary staged at the harness-hardcoded exe path /var/tmp/hydragen-m9s/build-m9s-tests/hydragen_v2_serve with per-leg md5 b112777f proof, f9fc8156 RESTORED md5-verified post-run (coord re-verified on host). HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0 proven in all 8 legs via 'hydragen v2 composition: 452 M7 switches - M7A_FAST_COMBINE 0 DEV_HIT_PLAN 0' lines (g1b-flagproof.txt). ALL FOUR ARMS x_pin/x_up/l_pin/l_up r1==r2, banks 8c14097c.../5994c3dc... FULL 64 hex, n_T 128 prompts 4 nan 0 errored [], VERDICT: PASS rc 0. Census clean all legs (refused 0 spin 0 split 0 leaks 0, repatch_failures 0 eager_fallbacks 0). Expert line on pin legs reproduces certified lineage exactly (hit 163109 89.42 pct swaps 13875) - confirms ARMJSON lineage restore held. Evidence /var/tmp/m7-logs/ (g2-parity-m7.out/.rc=0, logs-m7/ 16 files, parity-m6b.json, g1a-unit.out, g1a-full.out, g1b-flagproof.txt, g1b-ceremony.txt, build logs). Coord verified host-side: md5s, evidence, flagproof, host clean (lock free, no strays, m9s binary f9fc8156), m7 worktree clean at 6ef16d45, zero source edits.
-NEXT: results sent to Architect per §502 sequencing; live A/B (M7-A/M7-B) arms await his GO + quiet-GPU window on ms01. Counter 352.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

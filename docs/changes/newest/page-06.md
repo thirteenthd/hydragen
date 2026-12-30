@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§476 → §452`)
+> Entries on this page: **25** (`§477 → §453`)
 
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-477 label=§477 -->
+<a id="entry-477"></a>
+## §477 — RACE CONTAINED
+
+Tester PR #7 (canary-hang watchdog) merged to the deleted hydragen-v2 at 16:52:40Z - GitHub resurrected the base ref at d12098f8; ff'd main to d12098f8, re-deleted hydragen-v2, ms01 verified at d12098f8
+
+Architect caught the race. Delta b0c5af8b..d12098f8 verified bench-only: 5 files all under bench/agentic/ (orchestrator.py, report.py, run_suite.py, README.md, tests/test_canary_hang.py), non-bench count 0, zero engine files. main ff'd b0c5af8b->d12098f8 and pushed; origin/hydragen-v2 deleted again (ls-remote: only main + archive + lanes); ms01 ~/hydragen-sync180 main already at d12098f8 (Tester synced during PR work), verified. v0.1.1 merge chain base is now d12098f8. Lesson banked: after deleting a base branch, watch for GitHub resurrection via in-flight PR merges - re-check ls-remote for the deleted name before any later merge-window ancestry proof. Tester FYI'd by Architect that bench PRs target main. Counter 327.
+
+<!-- entry:end -->
 
 ---
 
@@ -329,23 +341,5 @@ W2-Audit PASS + zero-CUDA pure-CPU probe PASS 0 failures. DEVIATIONS BANKED: rea
 
 ---
 
-<!-- entry:start id=entry-452 label=§452 -->
-<a id="entry-452"></a>
-## §452 — OWNER GO ('Start scaffolding... I'm rebuilding ms01') + §362 CONTRACT BANKED PRE-DISPATCH
-
-Stage M7-A + M7-B-Scaffold on NEW branch feat/m7-decode-v020-362 cut from feat/m6-v010-release-357 @ fe0012dc (offline, zero ms01, zero :8080 touch; owner is REBUILDING ms01 hardware)
-
-ISOLATION MANDATE: feat/m6-v010-release-357 @ fe0012dc + worktree C:/DevOps/HydraGen/m6 + build dir C:/DevOps/HydraGen/build-m6-win-rel FROZEN 100 pct untouched as v0.1.0-rc for ms01 Phase-B Linux certification. New branch feat/m7-decode-v020-362 from fe0012dc pushed upstream; top-level worktree C:/DevOps/HydraGen/m7; fresh build dir C:/DevOps/HydraGen/build-m7-win-rel. ZERO merges into hydragen-v2 (af06395f) or feat/m6-v010-release-357 (fe0012dc).
-SAFETY LAWS: OFFLINE zero-ms01 (owner rebuilding); LOCAL-GPU/STRATA-:8080 untouched, worker MUST NOT launch serve against a model or run CUDA --unit (Architect owns live --unit + M7-A benchmark on handoff); ZERO-TAX/BIT-EXACT LAW (doc/designs/v020-throughput-roadmap.md): M7-A must be 0.000e+00 bit-exact, guarded HG_M7A_FAST_COMBINE default ON on the m7 branch (=0 restores exact v0.1.0 path for A/B); M7-B device hit-plan kernel/scaffold stays behind HG_DEV_HIT_PLAN default 0/OFF this stage until execute_pre_body graph integration + ms01 parity.
-AUTHORIZED FILE SET (ONLY 9): engine/include/hydragen/hg_env.hpp; engine/include/hydragen/dev_hit_plan.hpp (NEW); engine/src/hydragen/dev_hit_plan.cu (NEW); engine/cmake/hydragen_v2.cmake; engine/include/hydragen/composition.hpp; engine/src/hydragen/composition.cpp; engine/src/hydragen/hydragen_v2_serve.cpp; engine/src/hydragen/hydragen_v2_core_test.cpp; docs/reports/report-m7-scaffold.md (NEW). FORBIDDEN: all engine/src/kernels/** (incl native_moe.cu, pool.cpp), bulk_prefill.cpp, expert_source.*, vram_pool.*, paged_kv.*, state_io.*, basin_kv.*, server.py, drafting.py.
-DELIVERABLE 1 M7-A (Undrafted Decode Quick-Win, D1, roadmap §1): hg_env.hpp inline bool hg_m7a_fast_combine_on() = hg_env_bool('HG_M7A_FAST_COMBINE', true), latched once in CompositionHook::open() (m7a_fast_combine_). composition.cpp:3597 relax fused_hits guard n>1&&n<=8 -> (m7a_fast_combine_ ? n>=1 : n>1) && n<=8 (native_moe.cu:182 supports n_tok>=1). CRITICAL SOURCE-VERIFIED ALL-HIT COMBINE FIX (native_moe.cu:125-137 combine_k10_vec4_hits computes parts+hits so CANNOT skip copy_rows_from_mapped and still call native_moe_combine_multi_hits_added on stale parts_dev_): when m7a_fast_combine_ && hits_on && dec_fast_ && pub_entries_==(int64_t)n*K && dec_batch_c && n>=1 && n<=8 && sk::native_moe_combine_enabled() (100 pct GPU-hit layer, ALL n*K rows already in hit_out_): SKIP copy_rows_from_mapped AND SKIP moe_hit_add (zero mapped PCIe copy, zero parts_dev_ traffic); wait ev_sh_join_ as usual; call sk::native_moe_combine_multi(hit_out_, w_dev_, shared_, bo_, N, K, (int)n, (void*)s) directly on hit_out_; alignment/support verified (hit_out_ 256B-aligned device alloc, n>=1, k==10, shared_!=nullptr, (N&3)==0); if !all_hit_combine fall through to fused_hits/shipped path verbatim. VERIFY hit_out_ row indexing matches native_moe_combine_multi: native_expert_grouped writes hit_out_ via dst[] (composition.cpp:3408, native_moe.cu:126 combine_k10_vec4_hits reads hits4[expert*n4+c4]) so hit_out_ stores hit rows at row_idx*N, row_idx=tok*K+slot - VERIFY in composition.cpp/expert_source.cpp BEFORE coding and document exact verification in report-m7-scaffold.md. New Stats counters all_hit_combine_layers + fused_t1_combine_layers printed on v2 serve expert:/graph: census or dedicated v2 serve m7: line ONLY when non-zero so existing regexes never break.
-DELIVERABLE 2 M7-B-Scaffold (D2, default OFF HG_DEV_HIT_PLAN=0): hg_env.hpp hg_dev_hit_plan_on()=hg_env_bool('HG_DEV_HIT_PLAN',false). NEW dev_hit_plan.hpp/.cu appended to _hg_extra in engine/cmake/hydragen_v2.cmake: struct DevHitPlanParams + build_dev_hit_plan_cuda(...) taking ids_dev (n_tok*K), res_layer_dev (n_expert, >=0 resident slot index / <0 kNotResident), cache_base_addr=(uint64_t)(uintptr_t)xc.device_slot(0), slot_off_dev (element type matching xc.slot_offsets() - CHECK expert_cache.hpp), n_tok, K, n_expert, cap, plan_dev, ptr_off, all_hit_flag_dev (1 if n_entries==n_tok*K else 0), stream. SINGLE 1-warp (32-thread) deterministic device kernel, 0 spin-waits, 100 pct CUDA-graph capturable, building EXACT plan_dev_ layout consumed by publish_hit_plan/native_expert_grouped (composition.cpp:3402-3409): cnt[0]=n_groups cnt[1]=n_entries cnt[2]=0 cnt[3]=0; gs[0..n_groups] CSR group offsets gs[0]=0 gs[n_groups]=n_entries; dst[0..n_entries-1]=tok*K+slot_in_tok (exact hit_out_ row), tok[0..n_entries-1]=0..n_tok-1; gp[0..n_groups-1]=cache_base_addr+slot_off_dev[res_slot] at (unsigned long long*)(plan_dev+ptr_off). Deterministic grouping = first-appearance order of resident expert_id across r=0..n_tok*K-1 appending all matching (tok,slot) occurrences; zero dynamic memory, zero atomics (single warp/thread), T=1..8 K=10 (n*K<=80). Pure-CPU reference build_host_hit_plan_ref(...) in dev_hit_plan.hpp producing byte-identical plan for unit tests. CompositionHook: latch dev_hit_plan_ at open(), allocate/upload slot_off_dev_ (mirror xc.slot_offsets()) + all_hit_flag_dev_ ONLY when enabled (zero VRAM/behavior change when OFF); log 'v2 serve m7: fast_combine=%d dev_hit_plan=%d all_hit_layers=%lld fused_t1_layers=%lld' on exit.
-UNIT TESTS (core_test): [m7a combine_guard] pure logic (n=1..8 fused_hits + all_hit_combine eligibility + HG_M7A_FAST_COMBINE=0 fallback); [m7b dev_hit_plan] CUDA vs build_host_hit_plan_ref: (i) T=1 0 pct hit (ii) T=1 partial (iii) T=1 100 pct (all_hit_flag==1) (iv) T=4 duplicate experts shared across tokens (CSR gs/gp/dst/tok byte-for-byte) (v) T=8 max width 80 entries (vi) CUDA graph capture+replay 0 capture errors + identical output. Worker runs zero-CUDA pure-CPU probe on build_host_hit_plan_ref + [m7a combine_guard] logic ONLY (NOT --unit per local-GPU law; Architect runs live --unit incl [m7b] GPU + graph capture on RTX 3090).
-GATES (offline, zero GPU): W1-Rel clean Release+AVX2 build in C:/DevOps/HydraGen/build-m7-win-rel (same recipe as §449) targets hydragen_v2_serve + hydragen_v2_core_test: 0 errors, 0 warnings across engine/src/hydragen/ TUs, zero strata_engine/nvcuda static deps (dumpbin). W2-Audit: feat/m6-v010-release-357 + worktree m6 untouched at fe0012dc; zero forbidden files; hit_out_ indexing proof documented in report-m7-scaffold.md; pure-CPU probe PASS. Push origin/feat/m7-decode-v020-362, worker released cleanly, hand off HEAD SHA + build-m7-win-rel exe SHA256s to Architect for live --unit ([m7b] GPU + graph capture) + M7-A A/B benchmark. Counter 302.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

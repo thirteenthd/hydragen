@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§573 → §597`)
 
-[Jump to latest (§602)](../newest/page-01.md#entry-602) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](../newest/page-01.md#entry-603) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)
 
 ---
@@ -367,5 +367,5 @@ Stage 2.1 and Stage 2.2 certification at 5a64fc7f. All 16/16 offline Python suit
 
 ---
 
-[Jump to latest (§602)](../newest/page-01.md#entry-602) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](../newest/page-01.md#entry-603) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)

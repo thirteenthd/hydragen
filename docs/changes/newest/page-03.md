@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§552 → §528`)
+> Entries on this page: **25** (`§553 → §529`)
 
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-553 label=§553 -->
+<a id="entry-553"></a>
+## §553 — M9-B PHASE 1 ACCEPTED + PHASE 2 DISPATCHED + OWNER ROADMAP ADDITION STAGE M9-C (Architect msg_6ac6cb8d4e06; Phase 2 worker ctx_c135cbae1db2 / task_72d
+
+f4e317813 on feat/m9b-basinkv-v020-374 @ f96d6bdc worktree m9b): PHASE 1 ACCEPTED verbatim (H0 361bc1e2/567f0daf WINDOW_MAX_T=16, G1/G2 PASS, B0 PRIME 1971.8 / C1 TTFT 1784 / C4 TTFT 5414 / C4 rep spread 8.86 = 11.6 pct / parity seed ecf23bde, R2 NOT-REPRODUCED, R3 CLEAN 5/5+20/20). B1 DENOMINATOR CONFIRMED: >=3x active-spill host RAM bar grades BasinKvHostArena active-spill peak_host_kv_mib (C=4 concurrently holding active 64K shared prefix across spill band) + bytes_d2h_mib, NOT whole-process VmRSS (~45.1 GiB mmap expert pack). PHASE 2 SPEC INVARIANTS LOCKED (authorized set unchanged: basin_kv/state_io_service/hg_env/hydragen_serve/hydragen_v2_core_test/report; zero touches bulk_prefill/paged_kv/vram_pool/kernels/prefill/CMakeLists/server.py; 1 commit/item B1-B4 default-OFF HG_M9B_*): (i) B1 HG_M9B_BASIN_DEDUP: key by r.keys[i], skip copy_page_from_kv on hit (++dup_avoided, 0 D2H), LRU evict refcount==0 bumping ++slot_gen_, publish key ONLY after copy_page_from_kv succeeds; (ii) CRITICAL §385 GRAPH-POSTURE CATCH (Architect): B3 direct StateIO->BasinKV population MUST mark BasinKvHostArena::ever_spilled() true even on a fresh boot with 0 copy_page_from_kv calls, AND B2 ck_adopt / B3 state_io_adopt MUST set r.basin_spilled = n_host_adopted (>0) BEFORE push_tables(E, r) runs; (iii) COORD B2 ck_adopt WALK CATCH: spilled pages were released from E.radix so E.radix.lookup_prefix can return 0 -> B2 ck_adopt probes E.ckpt via token-chain seal_key up to cap; (iv) :1312 VRAM-only prefix-cache budget law + slot_gen_ checks + clean unpin across ck_drop/ck_trim/supersede/end_slot/shutdown (leaks==0 all 3 pools); batch-end Windows W1-Rel + suite parity vs b076e979 + ms01 T=16 G1 + toggle-OFF G2 -> HOLD line-by-line review. OWNER ROADMAP ADDITION BANKED IN doc/designs/v020-throughput-roadmap.md (2026-12-20, zero code work until M9-B closes): v0.2.1 pulled into v0.2.0 as Stage M9-C immediately after M9-B and BEFORE cutting v0.2.0 — Whole-Step Conditional CUDA Graph (IF (n_misses > 0)) + cuStreamWaitValue32 Decode Fast Path (all 48 layers in 1 graph via M7-B 1-warp build_dev_hit_plan_cuda + CUDA 12.4+ cudaGraphConditionalTypeIf; ~47 pct all-hit layers ~1 us skip 0 host syncs; miss layers mapped-pinned doorbell + cuStreamWaitValue32 0 SM occupancy preserving HG_PINGPONG on Linux; bounded solo fallback on Windows WDDM if CAN_USE_STREAM_MEM_OPS_V1==0; eliminates 10.09 ms/tok 48x cudaEventSynchronize wall at 0 extra VRAM). Counter 402.
+
+<!-- entry:end -->
 
 ---
 
@@ -271,16 +281,5 @@ LIVE CONFIG (coord-approved): arm cfg = §462-lineage posture /var/tmp/opt328/st
 
 ---
 
-<!-- entry:start id=entry-528 label=§528 -->
-<a id="entry-528"></a>
-## §528 — M8 G2 RULING (c') APPROVED (msg_297568f73def): zero-rebuild lock overridden for the one CMake config correction; worker GO msg_27d8feaac032 issued
-
-CANONICAL LINUX BUILD FLAG RECORD (M9-A/M9-B/v0.2.0 must carry it; §519 set + this): -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=flash_next -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_SPLIT=OFF -DSTRATA_BUILD_CONVERSATION_TESTS=OFF -DSTRATA_AMD_COMMUNITY_TUNING=ON -DHYDRAGEN_V2_KERNELS=ON -DSTRATA_WINDOW_MAX_T=16. Rationale banked: re-banking at T=8 severs certified v0.1.0/v0.1.1 lineage comparability (banks, 70.7 baseline, G3.x) and halves batch window width at C>=4.
-SEQUENCE LOCKED: in-place cmake reconfigure + ninja both trees (build-m8-tests @664e667f, build-m8c-tests @fc2d1fc7) -> CMakeCache grep T=16 verify -> append-only MD5S.txt (T=8 entries archived) -> G1 on T=16 branch core_test (failing set {cuda_spill_guard, ple_parity}, [m8 s2]/[m8 s3] pass) -> G2 on T=16 H0 + branch(toggles-off) vs 8c14097c/5994c3dc full-64-hex r1==r2 4/4 (mismatch = hard stop) -> re-freeze pair, LEGS 2-9 unchanged (B0/S2/S3/S4+SPECPILOT-trap/S1/combined/C4+128K/wire-check), HOLD at live breakdown. Worker reports T=16 md5s + G1/G2 clause lines BEFORE LEG 2 for coord-side freeze verification. Counter 377.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
