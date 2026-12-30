@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§551 → §527`)
+> Entries on this page: **25** (`§552 → §528`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-552 label=§552 -->
+<a id="entry-552"></a>
+## §552 — M9-B PHASE 1 COMPLETE + BOARDED FOR PHASE 2 GO (worker ctx_865f39c0396f succeeded+released; lane feat/m9b-basinkv-v020-374 @ f96d6bdc verified on orig
+
+in, docs/reports/report-m9b-basinkv.md only, zero engine diffs vs main b076e979; Architect boarded msg_00b8c83a952f): H0+GATES (ms01 boot pin ea653ca2-4f60-4d21-9244-87ba70c4d001, bench.lock released): /var/tmp/hydragen-m9b/build-m9b-tests tree b361cc06 identical to 222c9bee, WINDOW_MAX_T=16 asserted, CMakeCache diff vs m9acorr 18/72 lines ALL path relocations only, serve md5 361bc1e207a967c35ff017d74ec7424d / core_test md5 567f0daf5a6efa6fc397c780cfdb34a8 appended to /var/tmp/m9b-logs/live1/MD5S.txt; G1 PASS exact set {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0; G2 PASS 8/8 banks 8c14097c/5994c3dc r1==r2 x4 0 refused/leaks/spin_wait/split_violations. B0 ON b076e979 (shipped async=1 perf; async=0 parity): PRIME 3-boot median 1971.8 tok/s (1966.4/1971.8/1974.7) TTFT 8501 ms; C1 TTFT p50 1784 ms (wall 26.85 s); C4 TTFT p50 5414 ms (wall 67.81 s); needles 12/12; canary 5/5 cross_leaks=0; VRAM peak 11,643 MiB; C4 sustained 3 reps 67.72/75.96/76.58 -> rep spread 8.86 tok/s (11.6 pct, §548 law); NEW B0 PARITY BANK SEED (z0==z0b async=0 byte-identical) ecf23bde38df9086eb6d3f1d4b098ecec6a4044272bb226ae762936d1efb564f. R1/R4 CENSUS: BasinKvHostArena has ZERO content keying and ZERO hit/dup counters; shared-prefix C=4 (12 spill sessions/boot) at 32.5K/65K/126K spilled 3,029/9,120/20,561 pages (2.48/7.48/16.87 GiB D2H, peak host KV 207.5/623.4/1,406.0 MiB), basin_ckpt_refused=29/88/184 (starts immediately >24,576), 0 request refusals, duplicate-D2H factor 12.0x; warm-turn reuse at 32.5K/65K/126K = 0 pct (ck_save :1434 refusal + 12 GB >24K pre-check :1626-1627); host VmRSS ~45.1 GiB (host expert arena dominated) -> B1 >=3x bar clarified to grade BasinKV active-spill host KV + D2H bytes. R2 VERDICT: NOT-REPRODUCED at 32.5K/65K/126K (Stage-2 posture, 0 SIO RESTORE FAIL/branch=alloc/cublasCreate/OOM/#481, 1 transient bulk-headroom admission queued per §487) -> bulk_prefill.cpp stays OUT, B3 = direct BasinKV<->StateIO spill + hybrid restore + guards. R3 VERDICT: CLEAN (5/5 128K canaries + 20/20 tiny QAs thinking-off max_tokens=96, 0 errors/watchdogs/leaks) -> paged_kv/vram_pool stay OUT, B4 = end_slot(error)/unwind audit + unit guard. HOLDING on Architect Phase 2 GO (default-OFF HG_M9B_* B1-B4, exact :1312 VRAM-only prefix budget law, single batch-end W1-Rel + ms01 T=16 + G1 + toggle-OFF G2). Counter 401.
+
+<!-- entry:end -->
 
 ---
 
@@ -272,17 +282,5 @@ SEQUENCE LOCKED: in-place cmake reconfigure + ninja both trees (build-m8-tests @
 
 ---
 
-<!-- entry:start id=entry-527 label=§527 -->
-<a id="entry-527"></a>
-## §527 — M8 G2 GATE FAIL at LEG 1 (worker hard-stop, zero perf legs)
-
-frozen M8 builds are STRATA_WINDOW_MAX_T=auto->8 on CUDA vs bank-lineage explicit 16 (m9s cache) - COORD SPEC ERROR (§519 flag set omitted -DSTRATA_WINDOW_MAX_T=16); worker controls airtight: Control A f9fc8156 reproduces §462 banks on this boot (rig/harness/ARMJSON sound), Control B branch binary toggles-off == H0 streams (M8 code innocent); census signature T=16 windows140/mean25.15 vs T=8 156/22.47, decode-graph identical; ruling boarded msg_d6a8326663fb, coord recommends (c') in-place rebuild at T=16 + re-bank md5s + same G2 gate (all historical baselines are T=16 lineage); worker parked, rig clean
-
-PITFALL BANKED: the §519 ms01 toolchain note is INCOMPLETE - certified-lineage Linux builds also require -DSTRATA_WINDOW_MAX_T=16 (auto resolves to 8 on CUDA at engine/CMakeLists.txt:128-148 and silently changes window shape -> token streams -> G2 banks). Any future certified-comparable build must diff its CMakeCache against /var/tmp/hydragen-m9s/build-m9s-tests/CMakeCache.txt before compiling. G2 gate caught exactly what it exists for: harness-identity drift from build config, not code (§500 law vindicated). Counter 376.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

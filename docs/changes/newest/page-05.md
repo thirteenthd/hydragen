@@ -1,9 +1,26 @@
 # HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§501 → §476`)
+> Entries on this page: **25** (`§502 → §477`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-502 label=§502 -->
+<a id="entry-502"></a>
+## §502 — M7-Cert PRE-REGISTRATION TABLE BANKED + Architect APPROVED with 3 locked clarifications; ARM M7-G1a + M7-G1b dispatched
+
+BASE feat/m7-decode-v020-362 @ 6ef16d45 (rebased onto v0.1.1 62252446); baseline = v0.1.1 binary f9fc8156 + §497/§500 board numbers. GATES (bars verbatim from §482 CARD 1, Architect-approved msg_cd53205bf072):
+ARM M7-G1a BUILD (no live-GPU A/B): ms01 Linux tests-ON build of 6ef16d45 (new md5s banked MD5S.txt §M7); Windows W1-Rel zero hydragen-TU warnings; hydragen_v2_core_test --unit rc 0; full-partition failing set stays EXACTLY {cuda_spill_guard, ple_parity}.
+ARM M7-G1b EXPLICIT-OFF PARITY: explicit HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0, restored opt328 ARMJSON harness (g365_parity.py md5 d786dab4, .predrift law), 4 legs x_pin/x_up/l_pin/l_up: banks 8c14097c.../5994c3dc... FULL 64 hex, r1==r2 all arms, n_T 128, 0 NaN, posture census clean.
+ARM M7-A LIVE A/B (FAST_COMBINE, same binary): FAST_COMBINE=1 vs 0 (HIT_PLAN=0 fixed): exact 64-hex sha256_T match 1==0==banks on opt328 battery PLUS multi-T T=1..8 exact 0.000e+00 check; 0 eager_fallbacks / 0 spin_wait_nodes / 0 repatch_failures / 0 leaks both legs; T=1 decode tok/s delta REPORTED (no bar).
+ARM M7-B GATE 2 (HIT_PLAN=1 vs 0, FAST_COMBINE=1): (i) solo parity 64-hex banks match + T=1..8 0.000e+00; (ii) 2-lane HG_PINGPONG=1 HG_RES_ASYNC=1 at C>=4 (hookB executes at T>=4): 0.000e+00 token identity 1 vs 0, hookA/hookB res_dev_ coherent, 0 spin_wait_nodes, 0 eager_fallbacks, 0 leaks; (iii) KILL BAR: undrafted C=1 decode (ignore_eos=1, >=256 tokens, n=3 repeats) HIT_PLAN=1 vs 0 both FAST_COMBINE=1, plus 0/0 reference for total M7 lift; >= +8 pct T=1 decode on 12 GB; full breakdown reported (decode_tok_s, ms/window, gpu_hit ms, pool ms, overlapped/hit_layers, replays); if parity+coherence+C4 clean but lift < +8 pct, HARD STOP to Architect for ruling before any default flip; (iv) C4 zero-regression: fixed-4k-C4 + growth-8k-C4 closed-loop (r=1 warmup=10 min_steady_requests=40) vs v0.1.1 board (0.0 pct refusals, dec/fleet within noise band, 0 leaks).
+FLAG LAW LOCKED (Architect verified 6ef16d45:engine/include/hydragen/hg_env.hpp:141,146): HG_M7A_FAST_COMBINE is ALREADY default-ON (true) on the lane; HG_DEV_HIT_PLAN default-OFF (false). NO extra commit to flip FAST_COMBINE off - explicit env HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0 in G1b all legs + M7-A control leg. Only HIT_PLAN flips default-ON after Gate 2 PASS on Architect sign-off (#4402).
+RIG LAW: ceremony per launch (bench.lock, quiesce load<5+GPU idle, boot-id 046119cf-12b5-4912-9f93-91eb5e55cd34 verbatim, clamp 260.00 W never -pl/-lgc, md5 at ARM line), single runner, robust driver, per-leg filenames, control=self, 1-strike breaker -> bot:Tester. ARMJSON-identity law (§500) applies to every parity arm.
+SEQUENCING: G1a+G1b now (build+parity); results to Architect BEFORE arming live A/B timing (M7-A/M7-B need quiet-GPU window). Counter 351.
+
+<!-- entry:end -->
 
 ---
 
@@ -286,17 +303,5 @@ Architect caught the race. Delta b0c5af8b..d12098f8 verified bench-only: 5 files
 
 ---
 
-<!-- entry:start id=entry-476 label=§476 -->
-<a id="entry-476"></a>
-## §476 — ARCHITECT APPROVED v0.1.1 scope pre-arm
-
-CMakeLists.txt:38 one-line HYDRAGEN_VERSION 0.1.0->0.1.1 authorized (sole build-file edit, STRATA_VERSION untouched); G3.1 clause engine=0.1.1 added; two mandatory in-set catches core_test.cpp:1045 assertion and serve.cpp:4653 fallback define; directive delivered to worker msg_28209346d27d while live and un-armed
-
-Architect verified engine/serve/server.py parses INFO engine= dynamically (zero hardcoded 0.1.0), Python serve tests use fixture dicts - no serve/ edits. Census consequence banked: gated serve binary md5 differs from any pre-bump build; gated binary built only after the bump commit is pushed; post-bump md5 re-banked. All other G1-G4 bars verbatim per §472. Lineage correction to the ruling's point 4: origin/hydragen-v2 was DELETED in the §474 flip - main is the sole landing branch (b0c5af8b), no lockstep ff needed; Tester PRs and the feat/m7-decode-v020-362 rebase target main. v0.1.1 tag chain: strict zero-fail + Architect review -> merge-window law -> --no-ff into main -> annotated tag v0.1.1 on merge commit -> ff-sync ms01 -> prune feat/v020-stability-m9s-365 -> m7 rebase. Counter 326.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

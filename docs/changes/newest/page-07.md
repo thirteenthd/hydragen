@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 7 of 13)
 
-> Entries on this page: **25** (`§450 → §426`)
+> Entries on this page: **25** (`§451 → §427`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-451 label=§451 -->
+<a id="entry-451"></a>
+## §451 — M6-Win4 (§361) LIVE RTX 3090 VERIFICATION PASS (Architect, SHA256-pinned exes 276949fb..b227 / 362bc5fc..1dbd; Strata
+
+8080 restored loaded=true): 7-P-core auto pool sizing CERTIFIED verbatim in boot log; feat/m6-v010-release-357 @ fe0012dc stays v0.1.0-rc; holding for owner decision on Item 1
+
+LIVE --unit: PASS 0 failures incl [m6win4 pool_threads] ok, clean stderr. BOOT LOG VERIFIED VERBATIM all three runs: 'hydragen v2 pool: workers=7 affinity=auto hybrid=1 (p=8 e=12)'; pool latency 0.124 ms/call (11 workers) -> 0.111-0.113 ms/call (7 pure P-cores).
+TIER-1 SCOREBOARD (RTX 3090 24 GiB, i7-14700K, Qwen3.8-Flash-Next-IQ3_S): All-ON 7P auto tier 18454 MiB/9456 slots --vram-reserve-mib 640: PRIME 1417.7 tok/s (5558 ms), C=1 41.1, C=4 hit 1 refused_bulk under tight 578 MiB WDDM headroom (state_io spilled 4 entries/407.7 MiB cleanly 0 leaks 0 checksum_fails). All-ON + DFlash2 --spec 6 --draft-conf 0.50 (8784 slots, reserve 1280): PRIME 1460.1 (5397 ms), C=1 55.8 tok/s wall 6.07 s (rollbacks 100/126 -> 38/102, replay rows 2431 -> 884 -64 pct; SPEC_GRAPH 5/4896 0 fail; 1 refused_bulk C=4). All-ON + DFlash2 --spec 6 --draft-conf 0.35 (--tier-mib 16384 reserve 1536, 8352 slots): PRIME 1483.3 (5312 ms), C=1 52.7 wall 6.37 s, C=4 fleet 57.5 agg_dec 62.6 avg_ttft 5235 ms canary 4/4 refused 0 leaks 0 pingpong 1/218 DEC_GRAPH 3/13632 SPEC_GRAPH 5/5520 0 fail.
+ARCHITECT RECOMMENDED WINDOWS 24 GB POSTURE: --tier-mib 16384 --vram-reserve-mib 1536 --draft dflash2 --spec 6 --draft-conf 0.50 (zero C=4 refusals + peak 55.8 tok/s C=1). Cumulative Windows-path gain vs 13cf4f4a: C=1 28.7 -> 55.8 tok/s (+94 pct). Producer: Architect (measured on this box). Counter 301.
+
+<!-- entry:end -->
 
 ---
 
@@ -367,18 +381,5 @@ CONFIRMED RECOVERY & RE-ARM SEQUENCE (ONLY AFTER OWNER GO ON ITEM 1): (1) post-o
 
 ---
 
-<!-- entry:start id=entry-426 label=§426 -->
-<a id="entry-426"></a>
-## §426 — M5-B (§356) §422(b) PIN DEFECT ROOT-CAUSED (static, arithmetic closes exactly)
-
-the §337 CUDA-graph decode path returns before execute_pre_body, so the host pin block runs only during graph capture - 1920/138240 = 0.0139 = measured oracle_route_match; two fix directions BOARDED to Architect
-
-EVIDENCE CHAIN (composition.cpp, worker static read, runtime confirmation pending rig return): execute() opens :2658; when win_graph_ok_ and the (T,layer) graph is valid it runs launch_graph_layer + post_publish + RETURN at :2723-2725, skipping execute_pre_body (called :2729 only on the eager path). The §422 pin block sits inside execute_pre_body at :3223 (after router, before publish) => never runs on graphed windows. Graph captured once per (T,layer) per hook (capture_graph_key :2702) wrapping the block front; during that single capture the pin cudaMemcpyAsync fires exactly once per layer per hook: 48 layers x 2 hooks x n*K=20 = 1920 entries; 1920/138,240 = 0.0139 EXACTLY the measured match. pin_over==0 because the cursor never approaches pin_total_. The baked graph memcpy keeps a fixed source pointer (pin_ids_ + pin_pos_at_capture) so every replayed window re-copies the same capture-time slice; teacher-forcing forces tokens independently, hence determinism EXACT 0/292 while the routing pin is frozen at one window. Mechanism-design incompatibility: a host-side cursor advanced inside execute_pre_body cannot work under shipped graph-replay decode.
-FIX DIRECTIONS (worker asked for Architect ruling rather than picking unilaterally, kill-bar timing implication): (1) EAGER-FOR-REPLAY: force win_graph_ok_ false while pin armed - fast, proves pin end-to-end, but graphs are part of the shipped decode path so decode_tok_s without graphs is NOT shipped posture, diagnostic only. (2) GRAPH-COMPATIBLE PIN: graph bakes the POINTER not the data - point the graph's pin memcpy at a fixed pinned staging buffer whose contents the harness refills with the current window's captured slice before each window's graph launches; cursor advances per window in the harness; graphs stay ON so Step 3a remains shipped posture; needs a rig cycle to validate. Both inside the §416 5-file set (composition.cpp). Gate 2A unaffected (no-pin path, PASSED bit-exact); Gate 2B untrusted until pin fixed + re-run. Rig still down (owner power pending); tip a06df57b chain already banked §425. Counter 276.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)

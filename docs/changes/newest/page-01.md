@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 1 of 13)
 
-> Entries on this page: **25** (`§601 → §577`)
+> Entries on this page: **25** (`§602 → §578`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-602 label=§602 -->
+<a id="entry-602"></a>
+## §602 — HYDRAGEN v0.4.2 RELEASE CUT AND DUAL-PLATFORM HARDWARE CERTIFICATION ON QWEN3.8-FLASH-NEXT AND 40L QWEN4-35B-A3B
+
+HydraGen v0.4.2 landed as --no-ff merge 02113eeb of feat/v042-release (ef8cfb34, certified code deab2848 with 0 code edits after Phase 1 audit) onto main from 1bf95b86 (exact 21-file fence, +134 / -36): stamps HYDRAGEN_VERSION == "0.4.2" across engine/CMakeLists.txt, engine/src/hydragen/hydragen_serve.cpp, engine/src/hydragen/hydragen_v2_core_test.cpp, install.{sh,ps1}, update.{sh,ps1}, and the 10 current-cut offline Python version pins while leaving tools/package_release.py untouched; updates README.md, docs/TUNING.md, and docs/AGENT_INSTALL.md for Stage M19-H (§601: elastic --prefix-cache-tokens auto, active-pool-thread HG_POOL_AUTO_TASKS=auto gate, solo --specpilot auto / DraftConfAutotuner / high-VRAM crossover / HG_MTP_MAX_STEPS hotfixes, metadata-first StateIOService::index_park_dir(), and UTF-8-BOM-tolerant configure.py); and pins docs/reports/report-v042-release.md (pure ASCII, host-agnostic). Offline Stage 2 verification passed 23/23 Python suites (323/323 tests OK, plus test_v032_live_census version pin OK), node --check engine/serve/web/app.js RC=0, bash -n tuneup.sh install.sh update.sh RC=0 (0 CR bytes, mode 100755, update.sh final line preserved verbatim), PowerShell 5.1 AST 0 errors on tuneup.ps1/install.ps1/update.ps1, and 0 hygiene hits.
+
+Dual-platform Stage 3 and Stage 4 certification at deab2848 (STRATA_ROUTE_PRIOR=0.0, 0 leaks). Windows x64 W1-Rel (T=16, sm_86, 24 GB GPU): hydragen_serve.exe (50,260,992 B, md5 51712d22fa5f8da4513a86f5fddef9f3), hydragen_v2_core_test.exe (51,823,616 B, md5 a70ef89dbe5348f765b202fa3bb6898d), hydragen_train_drafter.exe (19,725,312 B, md5 50acb01fc0e75b75d3353b5370b33498, --help RC=0), and CPU-default strata-vision.exe (5,273,088 B, md5 f926285123c17704b042ce2e8a3ddf13) passed --unit with 0 failures (verifying HYDRAGEN_VERSION == "0.4.2" and [v042 autotune_and_park] real NTFS 2,048-page index_park_dir scan in 10.06 ms). Linux x64 Release (T=16, sm_86, 12 GB GPU): hydragen_serve (264,005,232 B, md5 01ad91329f8e7739529f8aa0a3b6de19), hydragen_v2_core_test (266,939,944 B, md5 ca7450081ea9462cdc137998af185fe7), hydragen_train_drafter (116,767,536 B, md5 002ae6d9f9743c62eaf0340e07ee4441, --help RC=0), and CPU-default strata-vision (8,549,528 B, md5 1dab4fca0ad462eef72022d1367ea439) passed 2x HG_RES_ASYNC=0 --unit (0 failures on both runs; ext4 2,048-page index_park_dir scan 24.25 ms / 24.10 ms), --mtp-pool-latch (PASS), ctest -L cpu -j 8 (162/162 PASS, 74.19 s), mandatory --full-slow-kernel Gate 1 vs 1bf95b86 (RC=0, registered=282, gpu=120, cpu=162, slow_kernel=16, passA=44 in 753 s, passB=238 in 77 s, total=830 s, failing set exact {cuda_spill_guard, ple_parity}), and Gate 2 (8/8 PASS, x_pin/l_pin 8c14097c925655ef, x_up/l_up 5994c3dc0af604fc, nan=0, leaks=0, refused=0, clearing=0). Live Stage 4a Qwen3.8-Flash-Next (--profile balanced) passed configure.py --verify RC=0, server.py /health (loaded=true, engine=0.4.2, images=true), /v1/models, /metrics (7,697 B), elastic boot prefix=65,472 (post-run 58,624), hybrid draft mean_acc=3.63 (0.54 ms/r), and 0 leaks (leaks_checked=11). Live Stage 4b 40L Qwen4-35B-A3B built-in host MTP (--kv k8v4, --profile balanced) passed configure.py --verify RC=0, server.py /health (loaded=true, engine=0.4.2), /v1/models, /metrics (7,658 B), elastic boot prefix=65,536 (>= 37,440), MTP experts=host (432 MiB), hybrid draft mean_acc=2.00 (4.12 ms/r), and 0 leaks (leaks_checked=7). Cut annotated tag v0.4.2 for fat multi-arch CUDA packaging and GitHub Release publication.
+
+<!-- entry:end -->
 
 ---
 
@@ -371,15 +383,5 @@ Archived F4b (HG_V021_C4_COALESCE, 1922c283) to origin/exp/v021-f4b-c4-coalesce 
 
 ---
 
-<!-- entry:start id=entry-577 label=§577 -->
-<a id="entry-577"></a>
-## §577 — FRESH STRATA 7c98495a 4K-128K COMPLETE + v0.2.1 PHASE 2 MS01 LIVE VERIFICATION & A/B COMPLETE (HOLD FOR ARCHITECT DISPOSITION)
-
-bot:Tester completed fresh upstream Strata (7c98495a, engine 0.1.89, md5 0e5631f2) 4K-128K bench/agentic/ comparison on ms01 (6/6 stages rc=0, 6,134 reqs, 2/80 SLO pass vs HydraGen v0.2.0 8/80, 930/930 canaries, 0/64 128k C16 invariance, 116 fixed-128k 400s, Strata 64k/128k C1 prefill 1,765/1,859 tok/s; ms01 clean & lock released). Executed pre-authorized v0.2.1 Phase 2 on ms01 at frozen 7757d24b (build-v021-tests, T=16, hydragen_serve md5 5f743fed8aac89fd120e0cd1fa1edbde / sha256 b5edb7b3..., hydragen_v2_core_test md5 c374e1efdb9cc61ac3b8d9944dcf8633, clamp 260.00 W read-only, boot-id ea653ca2, RES_VERIFY unset verified in /proc/*/environ, 0 source edits; report 1922c283 on origin/feat/v021-post-bench-fixes): (1) G1 PASS RC=0 exact {cuda_spill_guard, ple_parity}, --unit r1=r2=0 rep-diff 0 ([v021 f4_f5] bit-exact 0.000e+00 on ms01); G2 PASS 8/8 exact vs 8c14097c/5994c3dc. (2) Leg A (F1-F4a) ALL PASS: F4a prefix_cache_entries=16 under --batch auto; F2 /v1/models context_length=131072, fixed-128k-C1 context_guard_stops=1 errors=0 (vs 42.9% v0.2.0 / 88.5% Strata) needle=1/1; F1+F3 growth-16k-C4 cache_hit_rate=73.14% (vs 0.0% v0.2.0), physical prefill_tok_s=1,396.42, pure active decode_tok_s=18.40, 0 leaks. (3) Leg B (F5 HG_V021_PF_STAGE_BASIN) STRONG PASS: HG_RES_ASYNC=0 64K & 126K greedy parity 0-bit diff (e4a9fb1c / f968e75d), +0 MiB peak VRAM delta (11,907 vs 11,907 MiB), 0 leaks; shipped HG_RES_ASYNC=1 64K cold pure prefill 1,631.8->2,131.8 tok/s (+30.6%, +20.8% vs Strata 1,765), 64K warm ~2.8K-delta TTFT 3.371->2.036 s (-39.6%), 126K cold pure prefill 1,341.6->2,014.8 tok/s (+50.2%, +8.4% vs Strata 1,859), 18K-128K needles 12/12 FOUND (128K walls 69/40/39s vs 109/100/100s). (4) Leg C (F4b HG_V021_C4_COALESCE) MIXED/FAILS BAR: BCO engaged 2x (4x bco_adopted_full/coprefill_dedup_tokens) and won growth-4k-C4 (tpot_p50 -16.8%, tok/s +10.2%, ttft_p50 +2.2%), but failed <= +10% TTFT p50 bar on growth-16k-C4 (+29.0% r0 / +22.5% r1, cache_hit_rate -4.9/-7.4 pp). ms01 verified clean. Boarded Architect (reply to msg_62f096cc272b) recommending: flip F5 default-ON, keep F1-F4a, archive+prune F4b to exp/v021-f4b-c4-coalesce (zero dead lever code on main), bump 0.2.0->0.2.1, re-gate & tag v0.2.1. Holding. Counter 426.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)

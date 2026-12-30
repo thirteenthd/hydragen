@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 11 of 13)
 
-> Entries on this page: **25** (`§386 → §362`)
+> Entries on this page: **25** (`§387 → §363`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-387 label=§387 -->
+<a id="entry-387"></a>
+## 387. §351 CLOSED AND MERGED: hydragen-v2 tip b68aa22bc245 (merge of feat/m5a2-pingpong-serve-351 @ 2d32b827, --no-ff); both §350/§351 branches pruned local+origin; ms01 ~/hydragen-sync180 ff-synced; M5-A2 certified
+
+Merge window executed per §384 pre-authorization on the Round-3 strict zero-fail PASS (§386). Report commit scope verified before merge: 2d32b82729c3d79a02ae1e6aafdbd3d9adfd25d3, parent d8b6e4f0, single file docs/reports/report-m5a2.md 212+/0-, blob md5 9e3a15558d2fccaa96eed76e51912690 matching the disclosed value; report spot-checked for honesty (dec median 80.2 does NOT clear 85.0 stated plainly; not-measured list present; all numbers cited to record md5s). hydragen-v2: b8ffec2b -> b68aa22bc245 (--no-ff merge commit, message carries the R1/R2/R3 disclosure and the paired-delta re-anchor basis). Branches pruned local + origin: feat/m5a2-pingpong-serve-351 (tip 2d32b827) and exp/m5a-pingpong-probe-350 (tip c3886d07); worktrees m5a and m5a2 removed. ms01 acceptance tree ~/hydragen-sync180 ff-only synced b8ffec2b -> b68aa22b. §351 shipped surface: HYDRAGEN_V2_PINGPONG (default 0, byte-identical serve at OFF proven vs b8ffec2b comparator, pinned family 8c14097c / unset family 5994c3dc), HYDRAGEN_V2_PINGPONG_MIN_T (default 4, clamped >= 2), two-lane graphed ping-pong decode with zero-copy shared_streams borrow, hook_b 0 B when OFF, plus the §379 2-line engine fix (bulk_prefill.cpp:1496-1497 streams_ -> sm()) and probe print-atomicity repairs. Measured at ON, n=3 paired medians: C4 dec ratio 1.0525, C4 fleet +3.5, C4 wall -5.3 s, PRIME ratio 1.0000, C1 delta +0.1; +22.6 pct at C8 (Arm C STAND); v007 absolutes fleet 75.1 and wall 109.0 clear, dec 80.2 does not clear 85.0 (report-only per §384). Worker ctx_e77134425fb9 released with all records preserved on the rig (/var/tmp/m5a2-logs, /var/tmp/opt351). §351 CLOSED. counter 345.
+
+<!-- entry:end -->
 
 ---
 
@@ -393,17 +403,5 @@ ARM GO ISSUED: swap staged set, rotate predecessors, run Gate 1 C++ (updated [m3
 
 ---
 
-<!-- entry:start id=entry-362 label=§362 -->
-<a id="entry-362"></a>
-## 362. 349 Architect rules sequence-first on the C6 predicate; worker corrections to 359/360 numbers banked
-
-SEQUENCE-FIRST RULING (Architect): no predicate bar change now. Keep s3b (d4606fa7) unchanged and run the 360 BCO-fix rebuild + full R1 re-gate (Gate 1 -> Gate 2 -> Gate 3 g349r3-p3-calib/q429 -> Gate 4 g349r2-coal / g349r2-auto-scale / g349-auto-flood). With the BCO stdout-desync fixed, refusals land cleanly on the real BGEN before streaming starts, so s3b may clear wave-C6/C8 outright as designed. ONLY IF g349r2-auto-scale on the fixed binary still logs fill < 1.0 with errs == 0 and census refused_vram + refused_bulk > 0 (confirming how the rig bench tallies refusals in-stream), hard-stop and board the raw bench wave output for a read-only rescore ruling with zero extra GPU spend.
-
-WORKER CORRECTIONS TO COORDINATION NUMBERS (accepted, pinned before the wedge ruling leans on them): (1) guard lines in strata-g349-auto-scale-fix.log are 44, not 45 (grep -c v2 vram guard = 44, v2 vram guard (336-A) = 44, shrank expert tier = 44; grow-back 16 matches; boot log carries 0 guard lines; snapshot 436ffc0a prints 44). (2) LOCATION FIX to 360: hydragen_v2_serve.cpp:665 is a COMMENT (above the HYDRAGEN_V2_VRAM_GUARD env reader), not the guard body; CompositionHook::ensure_vram_headroom is DEFINED at engine/src/hydragen/bulk_prefill.cpp:711, DECLARED at engine/include/hydragen/composition.hpp:184, and only CALLED from hydragen_v2_serve.cpp at :1606, :2165, :3821 - the shrink arithmetic and tier-floor comparison live in the bulk_prefill.cpp body. This affects only the superseded clamp-hypothesis geography; the ORDERED 360 fix (BCO stdout invariant in handle_line :1523-1635 + co_chunk pend rule) is in hydragen_v2_serve.cpp as ruled. Both files are in the authorized 349 set. Packet 5l at 2b05ff82 carries s3b d4606fa7 staged-not-armed and the zero-GPU rescore 8596be87 (still 4 failing, bench errs counter blind to in-stream refusals). counter 320.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
