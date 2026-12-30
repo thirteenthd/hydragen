@@ -39,6 +39,9 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/f16_bits.hpp"  // §590 M14: [m14 kv_split_planes] dequantizes the planes with the same bits the kernels stored
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 
 #include <cuda_runtime_api.h>
@@ -18570,6 +18573,929 @@ static void test_v045_stateio_and_tier_retention() {
     }
 }
 
+static void test_v050_m20_qsa_tail_residual() {
+    std::printf("[v050_m20 qsa_tail_residual]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    using namespace strata::kernels;
+    constexpr int64_t kPageTokens = 64;
+    constexpr int64_t kGranule = 4;
+    constexpr int64_t kGpp = kPageTokens / kGranule;  // 16
+    constexpr int64_t kNHead = 24;
+    constexpr int64_t kNHeadKv = 2;
+    constexpr int64_t kHeadDim = 256;
+    constexpr int64_t kIdxBlock = 4;
+    constexpr int64_t kIdxDim = 128;
+
+    auto make_qsa_shapes = [&]() {
+        QsaShapes s;
+        s.n_head = kNHead;
+        s.n_head_kv = kNHeadKv;
+        s.head_dim = kHeadDim;
+        s.n_rot = 64;
+        s.idx_n_head = 4;
+        s.idx_dim = kIdxDim;
+        s.idx_block = kIdxBlock;
+        s.idx_top_k = 2048;
+        s.page_size = kGranule;
+        return s;
+    };
+
+    auto make_kv_spec = [&](KvFormat fmt) {
+        KvPageSpec sp;
+        sp.n_kv_layers = 1;
+        sp.page_tokens = kPageTokens;
+        sp.native_granule = kGranule;
+        sp.has_indexer = true;
+        sp.kv_format = fmt;
+        const int64_t kv_cells = kNHeadKv * kHeadDim;  // 512
+        sp.idx_key_bytes = kGpp * kIdxDim * 2;         // 4096
+        if (fmt == KvFormat::kInt8) {
+            sp.k_codes_bytes = kPageTokens * kv_cells;
+            sp.v_codes_bytes = kPageTokens * kv_cells;
+            sp.k_scale_bytes = kPageTokens * (kv_cells / 64) * 2;
+            sp.v_scale_bytes = kPageTokens * (kv_cells / 64) * 2;
+        } else if (fmt == KvFormat::kK8V4) {
+            sp.k_codes_bytes = kPageTokens * kv_cells;
+            sp.v_codes_bytes = kPageTokens * (kv_cells / 2);
+            sp.k_scale_bytes = kPageTokens * (kv_cells / 64) * 2;
+            sp.v_scale_bytes = kPageTokens * (kv_cells / 32) * 2;
+        } else {
+            sp.k_codes_bytes = kPageTokens * (kv_cells / 2);
+            sp.v_codes_bytes = kPageTokens * (kv_cells / 2);
+            sp.k_scale_bytes = kPageTokens * (kv_cells / 32) * 2;
+            sp.v_scale_bytes = kPageTokens * (kv_cells / 32) * 2;
+        }
+        sp.kv_codes_bytes = sp.k_codes_bytes + sp.v_codes_bytes;
+        sp.kv_scale_bytes = sp.k_scale_bytes + sp.v_scale_bytes;
+        sp.page_bytes = sp.kv_codes_bytes + sp.kv_scale_bytes + sp.idx_key_bytes;
+        return sp;
+    };
+
+    auto fmt_name = [](KvFormat fmt) -> const char* {
+        if (fmt == KvFormat::kInt8) return "int8";
+        if (fmt == KvFormat::kK8V4) return "k8v4";
+        return "q4";
+    };
+
+    auto kv_mode_of = [](KvFormat fmt) -> int {
+        if (fmt == KvFormat::kInt8) return 1;
+        if (fmt == KvFormat::kK8V4) return 5;
+        return 4;
+    };
+
+    auto kv_split_of = [](KvFormat fmt) -> uint8_t {
+        if (fmt == KvFormat::kK8V4) return 2;
+        if (fmt == KvFormat::kQ4) return 3;
+        return 0;
+    };
+
+    auto f16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = (uint32_t) (h >> 15) << 31;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x3FFu;
+        uint32_t out = 0;
+        if (exp == 0) {
+            if (mant == 0) {
+                out = sign;
+            } else {
+                exp = 127 - 15 + 1;
+                while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+                mant &= 0x3FFu;
+                out = sign | (exp << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            out = sign | 0x7F800000u | (mant << 13);
+        } else {
+            out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &out, sizeof(f));
+        return f;
+    };
+
+    auto deq_q4_split = [&](const int8_t* codes, const uint16_t* scales, int64_t row, int d) -> float {
+        const int b = d / QK4_0;
+        const int rem = d % QK4_0;
+        const float sc = f16_to_f32(scales[row * (kHeadDim / QK4_0) + b]);
+        const int j = rem < 16 ? rem : rem - 16;
+        const uint8_t byte = (uint8_t) codes[row * (kHeadDim / 2) + b * (QK4_0 / 2) + j];
+        const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+        return (float) nibble * sc;
+    };
+
+    auto make_pools = [&](PagedKvPool& kv, KvFormat fmt, const int32_t* d_pt,
+                          const int32_t* d_slot_tab, bool with_vram_mom,
+                          const QsaHeadMoment* basin_mom, float beta) {
+        QsaAttnPools p{};
+        p.k_q = static_cast<const int8_t*>(kv.arena_base(0, kCompK));
+        p.v_q = static_cast<const int8_t*>(kv.arena_base(0, kCompV));
+        p.k_scale = static_cast<const uint16_t*>(kv.arena_base(0, kCompKS));
+        p.v_scale = static_cast<const uint16_t*>(kv.arena_base(0, kCompVS));
+        p.page_table = d_pt;
+        p.kv_q4_split = kv_split_of(fmt);
+        if (with_vram_mom) {
+            p.tail_vram_moments = kv.moments_base();
+            p.tail_basin_moments = basin_mom;
+            p.tail_slot_tab = d_slot_tab;
+            p.tail_n_qsa_layers = 1;
+            p.tail_qsa_layer = 0;
+            p.tail_page_tokens = (int32_t) kPageTokens;
+            p.tail_beta = beta;
+        }
+        return p;
+    };
+
+    auto populate_pages = [&](PagedKvPool& kv, KvFormat fmt, const QsaShapes& s,
+                              int64_t n_pages, const std::vector<float>& k_host,
+                              const std::vector<float>& v_host,
+                              std::vector<PageId>& pages_out,
+                              std::vector<int32_t>& pt_host_out,
+                              std::vector<int32_t>& slot_tab_out,
+                              int32_t* d_pt, int32_t* d_step, float* d_k, float* d_v,
+                              cudaStream_t stream) -> bool {
+        const int64_t kv_dim = kNHeadKv * kHeadDim;
+        pages_out.clear();
+        pt_host_out.assign((size_t) (n_pages * kGpp), 0);
+        slot_tab_out.assign((size_t) n_pages, -1);
+        for (int64_t pg = 0; pg < n_pages; ++pg) {
+            const PageId pid = kv.alloc_page(0);
+            if (pid == kNoPage) return false;
+            pages_out.push_back(pid);
+            const int64_t loc = kv.local_of(pid);
+            slot_tab_out[(size_t) pg] = (int32_t) loc;
+            for (int64_t g = 0; g < kGpp; ++g) {
+                pt_host_out[(size_t) (pg * kGpp + g)] = (int32_t) (loc * kGpp + g);
+            }
+        }
+        if (cudaMemcpyAsync(d_pt, pt_host_out.data(), pt_host_out.size() * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+
+        int8_t* k_q = static_cast<int8_t*>(kv.arena_base(0, kCompK));
+        int8_t* v_q = static_cast<int8_t*>(kv.arena_base(0, kCompV));
+        uint16_t* k_sc = static_cast<uint16_t*>(kv.arena_base(0, kCompKS));
+        uint16_t* v_sc = static_cast<uint16_t*>(kv.arena_base(0, kCompVS));
+        const int64_t total_tok = n_pages * kPageTokens;
+        for (int64_t t = 0; t < total_tok; ++t) {
+            int32_t st[kStepCount] = {
+                (int32_t) t,
+                (int32_t) (t + 1),
+                (int32_t) ((t + 1) / kIdxBlock),
+                (int32_t) std::min<int64_t>(t + 1, s.idx_top_k + kIdxBlock - 1)
+            };
+            if (cudaMemcpyAsync(d_step, st, sizeof(st), cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(d_k, k_host.data() + t * kv_dim, (size_t) kv_dim * sizeof(float),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(d_v, v_host.data() + t * kv_dim, (size_t) kv_dim * sizeof(float),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+            if (fmt == KvFormat::kInt8) {
+                kv_append_q8_step(k_q, v_q, k_sc, v_sc, d_pt, d_step, d_k, d_v, s, stream, nullptr);
+            } else if (fmt == KvFormat::kK8V4) {
+                fwht256_inplace_cuda(d_v, kNHeadKv, stream);
+                kv_append_k8v4_split_step(k_q, v_q, k_sc, v_sc, d_pt, d_step, d_k, d_v, s, stream, nullptr);
+            } else {
+                fwht256_inplace_cuda(d_k, kNHeadKv, stream);
+                fwht256_inplace_cuda(d_v, kNHeadKv, stream);
+                kv_append_q4_split_step(k_q, v_q, k_sc, v_sc, d_pt, d_step, d_k, d_v, s, stream, nullptr);
+            }
+        }
+        for (int64_t pg = 0; pg < n_pages; ++pg) {
+            if (!kv.compute_page_moment(pages_out[(size_t) pg], (void*) stream)) return false;
+        }
+        return cudaStreamSynchronize(stream) == cudaSuccess;
+    };
+
+    const QsaShapes shapes = make_qsa_shapes();
+    const float attn_scale = 1.0f / std::sqrt((float) kHeadDim);
+
+    cudaStream_t stream = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
+          "v050_m20 cudaStreamCreateWithFlags");
+
+    // ---------------------------------------------------------------- Part (a) & (b)
+    const KvFormat fmts[3] = {KvFormat::kInt8, KvFormat::kK8V4, KvFormat::kQ4};
+    for (int fi = 0; fi < 3; ++fi) {
+        const KvFormat fmt = fmts[fi];
+        const char* fn = fmt_name(fmt);
+        std::string err;
+        const KvPageGeometry geo = KvPageGeometry::from_spec(make_kv_spec(fmt), err);
+        CHECK(err.empty(), "v050_m20(%s) geo: %s", fn, err.c_str());
+        if (!err.empty()) continue;
+
+        VramPool pool;
+        CHECK(pool.open(64ll << 20, 0, err), "v050_m20(%s) pool open: %s", fn, err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 128, err), "v050_m20(%s) kv open: %s", fn, err.c_str());
+        CHECK(kv.enable_moments(kNHeadKv, err), "v050_m20(%s) enable_moments: %s", fn, err.c_str());
+
+        const int64_t n_pages_b = 32;
+        const int64_t total_tok_b = n_pages_b * kPageTokens;  // 2048
+        const int64_t kv_dim = kNHeadKv * kHeadDim;
+        const int64_t q_dim = kNHead * kHeadDim;
+        const int64_t n_q = (fmt == KvFormat::kInt8) ? 7 : 4;
+        const int64_t cap_a = 512;
+        const int64_t cap_b = 512;
+
+        std::mt19937 rng(0x50A0u + (uint32_t) fi * 97u);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> k_host((size_t) (total_tok_b * kv_dim));
+        std::vector<float> v_host((size_t) (total_tok_b * kv_dim));
+        for (float& x : k_host) x = dist(rng);
+        for (float& x : v_host) x = dist(rng);
+        std::vector<float> q_host((size_t) (n_q * q_dim));
+        for (float& x : q_host) x = dist(rng) * 0.5f;
+
+        int32_t* d_pt = nullptr;
+        int32_t* d_step = nullptr;
+        int32_t* d_steps = nullptr;
+        int32_t* d_ids = nullptr;
+        int32_t* d_slot_tab = nullptr;
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        float* d_q = nullptr;
+        float* d_out_base = nullptr;
+        float* d_out_m20 = nullptr;
+        float* d_scratch = nullptr;
+        const uint64_t scr_f = qsa_decode_attn_scratch_floats(cap_b, shapes) * (uint64_t) n_q;
+
+        CHECK(cudaMalloc(&d_pt, (size_t) (n_pages_b * kGpp) * sizeof(int32_t)) == cudaSuccess, "v050_m20 alloc d_pt");
+        CHECK(cudaMalloc(&d_step, kStepCount * sizeof(int32_t)) == cudaSuccess, "v050_m20 alloc d_step");
+        CHECK(cudaMalloc(&d_steps, (size_t) (n_q * kStepCount) * sizeof(int32_t)) == cudaSuccess, "v050_m20 alloc d_steps");
+        CHECK(cudaMalloc(&d_ids, (size_t) (n_q * cap_b) * sizeof(int32_t)) == cudaSuccess, "v050_m20 alloc d_ids");
+        CHECK(cudaMalloc(&d_slot_tab, (size_t) n_pages_b * sizeof(int32_t)) == cudaSuccess, "v050_m20 alloc d_slot_tab");
+        CHECK(cudaMalloc(&d_k, (size_t) kv_dim * sizeof(float)) == cudaSuccess, "v050_m20 alloc d_k");
+        CHECK(cudaMalloc(&d_v, (size_t) kv_dim * sizeof(float)) == cudaSuccess, "v050_m20 alloc d_v");
+        CHECK(cudaMalloc(&d_q, (size_t) (n_q * q_dim) * sizeof(float)) == cudaSuccess, "v050_m20 alloc d_q");
+        CHECK(cudaMalloc(&d_out_base, (size_t) (n_q * q_dim) * sizeof(float)) == cudaSuccess, "v050_m20 alloc d_out_base");
+        CHECK(cudaMalloc(&d_out_m20, (size_t) (n_q * q_dim) * sizeof(float)) == cudaSuccess, "v050_m20 alloc d_out_m20");
+        CHECK(cudaMalloc(&d_scratch, (size_t) scr_f * sizeof(float)) == cudaSuccess, "v050_m20 alloc d_scratch");
+
+        std::vector<PageId> pages;
+        std::vector<int32_t> pt_host;
+        std::vector<int32_t> slot_tab_host;
+        CHECK(populate_pages(kv, fmt, shapes, n_pages_b, k_host, v_host,
+                             pages, pt_host, slot_tab_host, d_pt, d_step, d_k, d_v, stream),
+              "v050_m20(%s) populate_pages", fn);
+        CHECK(cudaMemcpy(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t),
+                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s) copy d_slot_tab", fn);
+        CHECK(cudaMemcpy(d_q, q_host.data(), q_host.size() * sizeof(float),
+                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s) copy d_q", fn);
+        if (fmt == KvFormat::kQ4) {
+            fwht256_inplace_cuda(d_q, n_q * kNHead, stream);
+            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(%s) sync q fwht", fn);
+        }
+
+        // Part (a) Test 1: P = empty short context (n_kv = 512, width = 512, ids = [0..511])
+        {
+            std::vector<int32_t> ids_a((size_t) cap_a);
+            std::iota(ids_a.begin(), ids_a.end(), 0);
+            int32_t st_a[kStepCount] = {511, 512, 512 / kIdxBlock, 512};
+            CHECK(cudaMemcpy(d_ids, ids_a.data(), ids_a.size() * sizeof(int32_t),
+                             cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s)(a1) ids", fn);
+            CHECK(cudaMemcpy(d_steps, st_a, sizeof(st_a), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "v050_m20(%s)(a1) steps", fn);
+            QsaAttnPools p_base = make_pools(kv, fmt, d_pt, d_slot_tab, false, nullptr, 1.0f);
+            QsaAttnPools p_m20 = make_pools(kv, fmt, d_pt, d_slot_tab, true, nullptr, 1.0f);
+            qsa_decode_attn_batch(d_q, p_base, d_ids, d_steps, cap_a, shapes, d_scratch, d_out_base, 1, stream);
+            qsa_decode_attn_batch(d_q, p_m20, d_ids, d_steps, cap_a, shapes, d_scratch, d_out_m20, 1, stream);
+            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(%s)(a1) sync", fn);
+            std::vector<float> h_base((size_t) q_dim), h_m20((size_t) q_dim);
+            CHECK(cudaMemcpy(h_base.data(), d_out_base, (size_t) q_dim * sizeof(float),
+                             cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(%s)(a1) d2h base", fn);
+            CHECK(cudaMemcpy(h_m20.data(), d_out_m20, (size_t) q_dim * sizeof(float),
+                             cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(%s)(a1) d2h m20", fn);
+            const bool exact = (std::memcmp(h_base.data(), h_m20.data(), (size_t) q_dim * sizeof(float)) == 0);
+            CHECK(exact, "v050_m20(%s)(a1) short-context P=empty must be bit-identical (memcmp==0)", fn);
+        }
+
+        // Part (a) Test 2: flag-off at long context (n_kv = 2048, K_sel = 8 -> width = 512)
+        {
+            std::vector<int32_t> ids_a2((size_t) cap_b);
+            std::iota(ids_a2.begin(), ids_a2.end(), 0);
+            int32_t st_a2[kStepCount] = {2047, 2048, 2048 / kIdxBlock, 512};
+            CHECK(cudaMemcpy(d_ids, ids_a2.data(), ids_a2.size() * sizeof(int32_t),
+                             cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s)(a2) ids", fn);
+            CHECK(cudaMemcpy(d_steps, st_a2, sizeof(st_a2), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "v050_m20(%s)(a2) steps", fn);
+            QsaAttnPools p_null_mom = make_pools(kv, fmt, d_pt, d_slot_tab, false, nullptr, 1.0f);
+            QsaAttnPools p_null_tab = make_pools(kv, fmt, d_pt, nullptr, true, nullptr, 1.0f);
+            qsa_decode_attn_batch(d_q, p_null_mom, d_ids, d_steps, cap_b, shapes, d_scratch, d_out_base, 1, stream);
+            qsa_decode_attn_batch(d_q, p_null_tab, d_ids, d_steps, cap_b, shapes, d_scratch, d_out_m20, 1, stream);
+            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(%s)(a2) sync", fn);
+            std::vector<float> h_base((size_t) q_dim), h_m20((size_t) q_dim);
+            CHECK(cudaMemcpy(h_base.data(), d_out_base, (size_t) q_dim * sizeof(float),
+                             cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(%s)(a2) d2h base", fn);
+            CHECK(cudaMemcpy(h_m20.data(), d_out_m20, (size_t) q_dim * sizeof(float),
+                             cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(%s)(a2) d2h m20", fn);
+            const bool exact = (std::memcmp(h_base.data(), h_m20.data(), (size_t) q_dim * sizeof(float)) == 0);
+            CHECK(exact, "v050_m20(%s)(a2) flag-off long-context must be bit-identical (memcmp==0)", fn);
+        }
+
+        // Part (b): CPU moment parity for page 0 + CPU/GPU fused residual parity for multi-row T=4..7
+        {
+            const int kv_mode = kv_mode_of(fmt);
+            // Copy all 32 pages of stored planes from device to host for CPU reference + page 0 CPU moment check.
+            std::vector<uint8_t> k_raw((size_t) (n_pages_b * geo.comp_stride[kCompK]));
+            std::vector<uint8_t> v_raw((size_t) (n_pages_b * geo.comp_stride[kCompV]));
+            std::vector<uint8_t> ks_raw((size_t) (n_pages_b * geo.comp_stride[kCompKS]));
+            std::vector<uint8_t> vs_raw((size_t) (n_pages_b * geo.comp_stride[kCompVS]));
+            for (int64_t pg = 0; pg < n_pages_b; ++pg) {
+                const int64_t loc = slot_tab_host[(size_t) pg];
+                CHECK(cudaMemcpy(k_raw.data() + pg * geo.comp_stride[kCompK],
+                                 static_cast<const uint8_t*>(kv.arena_base(0, kCompK)) + loc * geo.comp_stride[kCompK],
+                                 (size_t) geo.comp_stride[kCompK], cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "v050_m20(%s)(b) d2h k", fn);
+                CHECK(cudaMemcpy(v_raw.data() + pg * geo.comp_stride[kCompV],
+                                 static_cast<const uint8_t*>(kv.arena_base(0, kCompV)) + loc * geo.comp_stride[kCompV],
+                                 (size_t) geo.comp_stride[kCompV], cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "v050_m20(%s)(b) d2h v", fn);
+                CHECK(cudaMemcpy(ks_raw.data() + pg * geo.comp_stride[kCompKS],
+                                 static_cast<const uint8_t*>(kv.arena_base(0, kCompKS)) + loc * geo.comp_stride[kCompKS],
+                                 (size_t) geo.comp_stride[kCompKS], cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "v050_m20(%s)(b) d2h ks", fn);
+                CHECK(cudaMemcpy(vs_raw.data() + pg * geo.comp_stride[kCompVS],
+                                 static_cast<const uint8_t*>(kv.arena_base(0, kCompVS)) + loc * geo.comp_stride[kCompVS],
+                                 (size_t) geo.comp_stride[kCompVS], cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "v050_m20(%s)(b) d2h vs", fn);
+            }
+
+            // Pack page 0 and verify qsa_compute_page_moment_cpu vs GPU moment
+            std::vector<uint8_t> packed0((size_t) geo.page_bytes, 0);
+            int64_t comp_off[4] = {};
+            int64_t run = 0;
+            for (int c = 0; c < 4; ++c) {
+                comp_off[c] = run;
+                run += geo.comp_stride[c];
+            }
+            std::memcpy(packed0.data() + comp_off[0], k_raw.data(), (size_t) geo.comp_stride[kCompK]);
+            std::memcpy(packed0.data() + comp_off[1], v_raw.data(), (size_t) geo.comp_stride[kCompV]);
+            std::memcpy(packed0.data() + comp_off[2], ks_raw.data(), (size_t) geo.comp_stride[kCompKS]);
+            std::memcpy(packed0.data() + comp_off[3], vs_raw.data(), (size_t) geo.comp_stride[kCompVS]);
+            QsaHeadMoment mom_cpu0[kNHeadKv] = {};
+            QsaHeadMoment mom_gpu0[kNHeadKv] = {};
+            qsa_compute_page_moment_cpu(packed0.data(), comp_off, kv_mode, kPageTokens, kGranule, kNHeadKv, mom_cpu0);
+            CHECK(cudaMemcpy(mom_gpu0, kv.moment_addr(pages[0]), sizeof(mom_gpu0),
+                             cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(%s)(b) d2h mom0", fn);
+            int max_lsb = 0;
+            float max_sc_diff = 0.0f;
+            for (int kvh = 0; kvh < kNHeadKv; ++kvh) {
+                CHECK(mom_gpu0[kvh].n_tok == kPageTokens && mom_cpu0[kvh].n_tok == kPageTokens,
+                      "v050_m20(%s)(b) mom0 n_tok", fn);
+                max_sc_diff = std::max(max_sc_diff, std::fabs(mom_gpu0[kvh].k_scale - mom_cpu0[kvh].k_scale));
+                max_sc_diff = std::max(max_sc_diff, std::fabs(mom_gpu0[kvh].v_scale - mom_cpu0[kvh].v_scale));
+                for (int d = 0; d < kHeadDim; ++d) {
+                    max_lsb = std::max(max_lsb, std::abs((int) mom_gpu0[kvh].k_mu_q[d] - (int) mom_cpu0[kvh].k_mu_q[d]));
+                    max_lsb = std::max(max_lsb, std::abs((int) mom_gpu0[kvh].v_bar_q[d] - (int) mom_cpu0[kvh].v_bar_q[d]));
+                }
+            }
+            CHECK(max_lsb <= 1 && max_sc_diff < 1e-6f,
+                  "v050_m20(%s)(b) page0 cpu/gpu moment diff lsb=%d sc=%.3e", fn, max_lsb, (double) max_sc_diff);
+
+            // Download all GPU moments (for checking exact stored-plane CPU reference) and q_eff (rotated for q4)
+            std::vector<float> q_eff((size_t) (n_q * q_dim));
+            CHECK(cudaMemcpy(q_eff.data(), d_q, q_eff.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(%s)(b) d2h q_eff", fn);
+
+            // Compute CPU moments for all 32 pages directly from packed stored planes
+            std::vector<QsaHeadMoment> all_mom_cpu((size_t) (n_pages_b * kNHeadKv));
+            std::vector<uint8_t> packed_pg((size_t) geo.page_bytes, 0);
+            for (int64_t pg = 0; pg < n_pages_b; ++pg) {
+                std::memcpy(packed_pg.data() + comp_off[0], k_raw.data() + pg * geo.comp_stride[kCompK], (size_t) geo.comp_stride[kCompK]);
+                std::memcpy(packed_pg.data() + comp_off[1], v_raw.data() + pg * geo.comp_stride[kCompV], (size_t) geo.comp_stride[kCompV]);
+                std::memcpy(packed_pg.data() + comp_off[2], ks_raw.data() + pg * geo.comp_stride[kCompKS], (size_t) geo.comp_stride[kCompKS]);
+                std::memcpy(packed_pg.data() + comp_off[3], vs_raw.data() + pg * geo.comp_stride[kCompVS], (size_t) geo.comp_stride[kCompVS]);
+                qsa_compute_page_moment_cpu(packed_pg.data(), comp_off, kv_mode, kPageTokens, kGranule, kNHeadKv,
+                                            all_mom_cpu.data() + pg * kNHeadKv);
+            }
+
+            // Build per-row varied selection of K_sel = 8 pages (512 tokens, 24 pruned pages)
+            std::vector<int32_t> ids_b((size_t) (n_q * cap_b));
+            std::vector<int32_t> steps_b((size_t) (n_q * kStepCount));
+            for (int64_t z = 0; z < n_q; ++z) {
+                steps_b[(size_t) (z * kStepCount + kStepPos)] = (int32_t) (total_tok_b - 1);
+                steps_b[(size_t) (z * kStepCount + kStepNKv)] = (int32_t) total_tok_b;
+                steps_b[(size_t) (z * kStepCount + kStepNBid)] = (int32_t) (total_tok_b / kIdxBlock);
+                steps_b[(size_t) (z * kStepCount + kStepWidth)] = (int32_t) cap_b;
+                int64_t wpos = 0;
+                for (int64_t kp = 0; kp < 8; ++kp) {
+                    const int64_t pg = (z * 3 + kp * 4) % n_pages_b;
+                    for (int64_t off = 0; off < kPageTokens; ++off) {
+                        ids_b[(size_t) (z * cap_b + wpos++)] = (int32_t) (pg * kPageTokens + off);
+                    }
+                }
+            }
+            CHECK(cudaMemcpy(d_ids, ids_b.data(), ids_b.size() * sizeof(int32_t),
+                             cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s)(b) copy d_ids", fn);
+            CHECK(cudaMemcpy(d_steps, steps_b.data(), steps_b.size() * sizeof(int32_t),
+                             cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s)(b) copy d_steps", fn);
+
+            const float betas[2] = {1.0f, 0.5f};
+            for (float beta : betas) {
+                QsaAttnPools p_b = make_pools(kv, fmt, d_pt, d_slot_tab, true, nullptr, beta);
+                qsa_decode_attn_batch(d_q, p_b, d_ids, d_steps, cap_b, shapes, d_scratch, d_out_m20, n_q, stream);
+                CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(%s)(b) sync beta=%.2f", fn, (double) beta);
+                std::vector<float> h_gpu((size_t) (n_q * q_dim));
+                CHECK(cudaMemcpy(h_gpu.data(), d_out_m20, h_gpu.size() * sizeof(float),
+                                 cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(%s)(b) d2h beta=%.2f", fn, (double) beta);
+
+                double max_err = 0.0;
+                const int64_t heads_per_kv = kNHead / kNHeadKv;
+                const double log_beta = std::log((double) beta);
+                for (int64_t z = 0; z < n_q; ++z) {
+                    std::vector<int> sel_cnt((size_t) n_pages_b, 0);
+                    for (int64_t i = 0; i < cap_b; ++i) {
+                        const int32_t cell = ids_b[(size_t) (z * cap_b + i)];
+                        if (cell >= 0) sel_cnt[(size_t) (cell / kPageTokens)]++;
+                    }
+                    for (int64_t h = 0; h < kNHead; ++h) {
+                        const int64_t kvh = h / heads_per_kv;
+                        const float* qv = q_eff.data() + (z * kNHead + h) * kHeadDim;
+                        double m_max = -1e300;
+                        double s_sum = 0.0;
+                        double acc[kHeadDim] = {};
+
+                        // Selected exact tokens
+                        for (int64_t i = 0; i < cap_b; ++i) {
+                            const int32_t cell = ids_b[(size_t) (z * cap_b + i)];
+                            const int64_t pg = cell / kPageTokens;
+                            const int64_t t = cell % kPageTokens;
+                            const int64_t g = t / kGranule;
+                            const int64_t off = t % kGranule;
+                            const int64_t row = (g * kNHeadKv + kvh) * kGranule + off;
+                            const int8_t* kp = reinterpret_cast<const int8_t*>(k_raw.data() + pg * geo.comp_stride[kCompK]);
+                            const int8_t* vp = reinterpret_cast<const int8_t*>(v_raw.data() + pg * geo.comp_stride[kCompV]);
+                            const uint16_t* ksp = reinterpret_cast<const uint16_t*>(ks_raw.data() + pg * geo.comp_stride[kCompKS]);
+                            const uint16_t* vsp = reinterpret_cast<const uint16_t*>(vs_raw.data() + pg * geo.comp_stride[kCompVS]);
+
+                            double dot = 0.0;
+                            double k_val[kHeadDim], v_val[kHeadDim];
+                            for (int d = 0; d < kHeadDim; ++d) {
+                                if (fmt == KvFormat::kInt8) {
+                                    k_val[d] = (double) kp[row * kHeadDim + d] * (double) f16_to_f32(ksp[row * (kHeadDim / KV_Q8_GROUP) + d / KV_Q8_GROUP]);
+                                    v_val[d] = (double) vp[row * kHeadDim + d] * (double) f16_to_f32(vsp[row * (kHeadDim / KV_Q8_GROUP) + d / KV_Q8_GROUP]);
+                                } else if (fmt == KvFormat::kK8V4) {
+                                    k_val[d] = (double) kp[row * kHeadDim + d] * (double) f16_to_f32(ksp[row * (kHeadDim / KV_Q8_GROUP) + d / KV_Q8_GROUP]);
+                                    v_val[d] = (double) deq_q4_split(vp, vsp, row, d);
+                                } else {
+                                    k_val[d] = (double) deq_q4_split(kp, ksp, row, d);
+                                    v_val[d] = (double) deq_q4_split(vp, vsp, row, d);
+                                }
+                                dot += (double) qv[d] * k_val[d];
+                            }
+                            const double ell = (double) attn_scale * dot;
+                            const double m_new = std::max(m_max, ell);
+                            const double w_old = (m_max < -1e290) ? 0.0 : std::exp(m_max - m_new);
+                            const double w_cur = std::exp(ell - m_new);
+                            s_sum = s_sum * w_old + w_cur;
+                            for (int d = 0; d < kHeadDim; ++d) acc[d] = acc[d] * w_old + w_cur * v_val[d];
+                            m_max = m_new;
+                        }
+
+                        // Pruned pages via empirical moment virtual slots
+                        for (int64_t pg = 0; pg < n_pages_b; ++pg) {
+                            const int n_rem = (int) kPageTokens - sel_cnt[(size_t) pg];
+                            if (n_rem <= 0) continue;
+                            const QsaHeadMoment& m = all_mom_cpu[(size_t) (pg * kNHeadKv + kvh)];
+                            double dot = 0.0;
+                            for (int d = 0; d < kHeadDim; ++d) {
+                                const double kd = (double) m.k_mu_q[d] * (double) m.k_scale;
+                                dot += (double) qv[d] * kd;
+                            }
+                            const double ell = (double) attn_scale * dot + std::log((double) n_rem) + log_beta;
+                            const double m_new = std::max(m_max, ell);
+                            const double w_old = (m_max < -1e290) ? 0.0 : std::exp(m_max - m_new);
+                            const double w_cur = std::exp(ell - m_new);
+                            s_sum = s_sum * w_old + w_cur;
+                            for (int d = 0; d < kHeadDim; ++d) {
+                                const double vd = (double) m.v_bar_q[d] * (double) m.v_scale;
+                                acc[d] = acc[d] * w_old + w_cur * vd;
+                            }
+                            m_max = m_new;
+                        }
+
+                        for (int d = 0; d < kHeadDim; ++d) {
+                            const double ref = s_sum > 0.0 ? (acc[d] / s_sum) : 0.0;
+                            const double got = (double) h_gpu[(size_t) ((z * kNHead + h) * kHeadDim + d)];
+                            max_err = std::max(max_err, std::fabs(got - ref));
+                        }
+                    }
+                }
+                CHECK(max_err < 2e-3,
+                      "v050_m20(%s)(b) n_q=%lld beta=%.2f cpu/gpu max_abs_err=%.3e (want < 2e-3)",
+                      fn, (long long) n_q, (double) beta, max_err);
+                std::printf("  [%s] T=%lld beta=%.2f max_abs_err=%.3e mom0_lsb=%d\n",
+                            fn, (long long) n_q, (double) beta, max_err, max_lsb);
+            }
+        }
+
+        cudaFree(d_pt); cudaFree(d_step); cudaFree(d_steps); cudaFree(d_ids); cudaFree(d_slot_tab);
+        cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_out_base); cudaFree(d_out_m20); cudaFree(d_scratch);
+        for (PageId p : pages) kv.release_page(p);
+        CHECK(kv.close() == 0, "v050_m20(%s) kv.close() leaks=0", fn);
+        CHECK(pool.close() == 0, "v050_m20(%s) pool.close() leaks=0", fn);
+    }
+
+    // ---------------------------------------------------------------- Part (c): Diffuse-tail error reduction >= 40%
+    {
+        std::string err;
+        const KvPageGeometry geo = KvPageGeometry::from_spec(make_kv_spec(KvFormat::kInt8), err);
+        CHECK(err.empty(), "v050_m20(c) geo: %s", err.c_str());
+        VramPool pool;
+        CHECK(pool.open(64ll << 20, 0, err), "v050_m20(c) pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 128, err), "v050_m20(c) kv open: %s", err.c_str());
+        CHECK(kv.enable_moments(kNHeadKv, err), "v050_m20(c) enable_moments: %s", err.c_str());
+
+        const int64_t n_pages_c = 64;
+        const int64_t total_tok_c = n_pages_c * kPageTokens;  // 4096
+        const int64_t kv_dim = kNHeadKv * kHeadDim;
+        const int64_t q_dim = kNHead * kHeadDim;
+        const int64_t cap_full = total_tok_c;
+        const int64_t cap_sel = 512;
+
+        std::mt19937 rng(0xC050u);
+        std::uniform_real_distribution<float> kj(-0.05f, 0.05f);
+        std::uniform_real_distribution<float> vj(-0.02f, 0.02f);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+
+        std::vector<float> q_host((size_t) q_dim, 0.0f);
+        for (int64_t h = 0; h < kNHead; ++h) {
+            double norm2 = 0.0;
+            for (int d = 0; d < kHeadDim; ++d) {
+                const float x = nd(rng);
+                q_host[(size_t) (h * kHeadDim + d)] = x;
+                norm2 += (double) x * (double) x;
+            }
+            const float inv = (float) (std::sqrt((double) kHeadDim) / std::sqrt(norm2));
+            for (int d = 0; d < kHeadDim; ++d) q_host[(size_t) (h * kHeadDim + d)] *= inv;
+        }
+
+        std::vector<float> k_host((size_t) (total_tok_c * kv_dim), 0.0f);
+        std::vector<float> v_host((size_t) (total_tok_c * kv_dim), 0.0f);
+        for (int64_t pg = 0; pg < n_pages_c; ++pg) {
+            // Moderate query alignment q.k_mu / sqrt(256) in [-0.5, +1.5]
+            const float align = (pg < 8) ? 1.5f : (-0.5f + 1.4f * (float) (pg - 8) / (float) (n_pages_c - 8));
+            for (int64_t kvh = 0; kvh < kNHeadKv; ++kvh) {
+                std::vector<float> k_mu((size_t) kHeadDim, 0.0f);
+                const float* q0 = q_host.data() + (kvh * (kNHead / kNHeadKv)) * kHeadDim;
+                double qn2 = 0.0;
+                for (int d = 0; d < kHeadDim; ++d) qn2 += (double) q0[d] * (double) q0[d];
+                const float k_coeff = (float) (align * std::sqrt((double) kHeadDim) / std::max(1.0, qn2));
+                for (int d = 0; d < kHeadDim; ++d) {
+                    k_mu[(size_t) d] = q0[d] * k_coeff + 0.05f * std::sin((float) (pg * 13 + d * 3 + kvh));
+                }
+                std::vector<float> v_bar((size_t) kHeadDim, 0.0f);
+                const int blk = (int) ((pg + kvh * 3) % 16);
+                for (int j = 0; j < 16; ++j) {
+                    v_bar[(size_t) (blk * 16 + j)] = (pg < 8) ? 1.0f : 0.85f;
+                }
+                for (int64_t off = 0; off < kPageTokens; ++off) {
+                    const int64_t t = pg * kPageTokens + off;
+                    for (int d = 0; d < kHeadDim; ++d) {
+                        k_host[(size_t) (t * kv_dim + kvh * kHeadDim + d)] = k_mu[(size_t) d] + kj(rng);
+                        v_host[(size_t) (t * kv_dim + kvh * kHeadDim + d)] = v_bar[(size_t) d] + vj(rng);
+                    }
+                }
+            }
+        }
+
+        int32_t* d_pt = nullptr;
+        int32_t* d_step = nullptr;
+        int32_t* d_steps = nullptr;
+        int32_t* d_ids_full = nullptr;
+        int32_t* d_ids_sel = nullptr;
+        int32_t* d_slot_tab = nullptr;
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        float* d_q = nullptr;
+        float* d_out_full = nullptr;
+        float* d_out_drop = nullptr;
+        float* d_out_m20 = nullptr;
+        float* d_scratch = nullptr;
+        const uint64_t scr_f = qsa_decode_attn_scratch_floats(cap_full, shapes);
+
+        CHECK(cudaMalloc(&d_pt, (size_t) (n_pages_c * kGpp) * sizeof(int32_t)) == cudaSuccess, "v050_m20(c) alloc d_pt");
+        CHECK(cudaMalloc(&d_step, kStepCount * sizeof(int32_t)) == cudaSuccess, "v050_m20(c) alloc d_step");
+        CHECK(cudaMalloc(&d_steps, kStepCount * sizeof(int32_t)) == cudaSuccess, "v050_m20(c) alloc d_steps");
+        CHECK(cudaMalloc(&d_ids_full, (size_t) cap_full * sizeof(int32_t)) == cudaSuccess, "v050_m20(c) alloc d_ids_full");
+        CHECK(cudaMalloc(&d_ids_sel, (size_t) cap_sel * sizeof(int32_t)) == cudaSuccess, "v050_m20(c) alloc d_ids_sel");
+        CHECK(cudaMalloc(&d_slot_tab, (size_t) n_pages_c * sizeof(int32_t)) == cudaSuccess, "v050_m20(c) alloc d_slot_tab");
+        CHECK(cudaMalloc(&d_k, (size_t) kv_dim * sizeof(float)) == cudaSuccess, "v050_m20(c) alloc d_k");
+        CHECK(cudaMalloc(&d_v, (size_t) kv_dim * sizeof(float)) == cudaSuccess, "v050_m20(c) alloc d_v");
+        CHECK(cudaMalloc(&d_q, (size_t) q_dim * sizeof(float)) == cudaSuccess, "v050_m20(c) alloc d_q");
+        CHECK(cudaMalloc(&d_out_full, (size_t) q_dim * sizeof(float)) == cudaSuccess, "v050_m20(c) alloc d_out_full");
+        CHECK(cudaMalloc(&d_out_drop, (size_t) q_dim * sizeof(float)) == cudaSuccess, "v050_m20(c) alloc d_out_drop");
+        CHECK(cudaMalloc(&d_out_m20, (size_t) q_dim * sizeof(float)) == cudaSuccess, "v050_m20(c) alloc d_out_m20");
+        CHECK(cudaMalloc(&d_scratch, (size_t) scr_f * sizeof(float)) == cudaSuccess, "v050_m20(c) alloc d_scratch");
+
+        std::vector<PageId> pages;
+        std::vector<int32_t> pt_host, slot_tab_host;
+        CHECK(populate_pages(kv, KvFormat::kInt8, shapes, n_pages_c, k_host, v_host,
+                             pages, pt_host, slot_tab_host, d_pt, d_step, d_k, d_v, stream),
+              "v050_m20(c) populate_pages");
+        CHECK(cudaMemcpy(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t),
+                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) copy slot_tab");
+        CHECK(cudaMemcpy(d_q, q_host.data(), q_host.size() * sizeof(float),
+                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) copy q");
+
+        std::vector<int32_t> ids_full((size_t) cap_full), ids_sel((size_t) cap_sel);
+        std::iota(ids_full.begin(), ids_full.end(), 0);
+        std::iota(ids_sel.begin(), ids_sel.end(), 0);
+        CHECK(cudaMemcpy(d_ids_full, ids_full.data(), ids_full.size() * sizeof(int32_t),
+                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) copy ids_full");
+        CHECK(cudaMemcpy(d_ids_sel, ids_sel.data(), ids_sel.size() * sizeof(int32_t),
+                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) copy ids_sel");
+
+        QsaAttnPools p_drop = make_pools(kv, KvFormat::kInt8, d_pt, d_slot_tab, false, nullptr, 1.0f);
+        QsaAttnPools p_m20 = make_pools(kv, KvFormat::kInt8, d_pt, d_slot_tab, true, nullptr, 1.0f);
+
+        int32_t st_full[kStepCount] = {(int32_t) (total_tok_c - 1), (int32_t) total_tok_c, (int32_t) (total_tok_c / kIdxBlock), (int32_t) cap_full};
+        CHECK(cudaMemcpy(d_steps, st_full, sizeof(st_full), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) st_full");
+        qsa_decode_attn_batch(d_q, p_drop, d_ids_full, d_steps, cap_full, shapes, d_scratch, d_out_full, 1, stream);
+
+        int32_t st_sel[kStepCount] = {(int32_t) (total_tok_c - 1), (int32_t) total_tok_c, (int32_t) (total_tok_c / kIdxBlock), (int32_t) cap_sel};
+        CHECK(cudaMemcpy(d_steps, st_sel, sizeof(st_sel), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) st_sel");
+        qsa_decode_attn_batch(d_q, p_drop, d_ids_sel, d_steps, cap_sel, shapes, d_scratch, d_out_drop, 1, stream);
+        qsa_decode_attn_batch(d_q, p_m20, d_ids_sel, d_steps, cap_sel, shapes, d_scratch, d_out_m20, 1, stream);
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(c) sync");
+
+        std::vector<float> h_full((size_t) q_dim), h_drop((size_t) q_dim), h_m20((size_t) q_dim);
+        CHECK(cudaMemcpy(h_full.data(), d_out_full, (size_t) q_dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(c) d2h full");
+        CHECK(cudaMemcpy(h_drop.data(), d_out_drop, (size_t) q_dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(c) d2h drop");
+        CHECK(cudaMemcpy(h_m20.data(), d_out_m20, (size_t) q_dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(c) d2h m20");
+
+        double l2_drop = 0.0, l2_m20 = 0.0, cos_err_drop = 0.0, cos_err_m20 = 0.0;
+        for (int64_t h = 0; h < kNHead; ++h) {
+            double nf = 0.0, ndr = 0.0, nm = 0.0, ddr = 0.0, dm = 0.0, e2_dr = 0.0, e2_m = 0.0;
+            for (int d = 0; d < kHeadDim; ++d) {
+                const double f = (double) h_full[(size_t) (h * kHeadDim + d)];
+                const double dr = (double) h_drop[(size_t) (h * kHeadDim + d)];
+                const double m = (double) h_m20[(size_t) (h * kHeadDim + d)];
+                nf += f * f; ndr += dr * dr; nm += m * m;
+                ddr += f * dr; dm += f * m;
+                e2_dr += (dr - f) * (dr - f);
+                e2_m += (m - f) * (m - f);
+            }
+            l2_drop += std::sqrt(e2_dr);
+            l2_m20 += std::sqrt(e2_m);
+            cos_err_drop += 1.0 - (ddr / std::max(1e-12, std::sqrt(nf * ndr)));
+            cos_err_m20 += 1.0 - (dm / std::max(1e-12, std::sqrt(nf * nm)));
+        }
+        l2_drop /= (double) kNHead;
+        l2_m20 /= (double) kNHead;
+        cos_err_drop /= (double) kNHead;
+        cos_err_m20 /= (double) kNHead;
+        std::printf("  [diffuse_tail] l2_drop=%.4e l2_m20=%.4e (ratio=%.3f) cos_drop=%.4e cos_m20=%.4e (ratio=%.3f)\n",
+                    l2_drop, l2_m20, l2_m20 / std::max(1e-12, l2_drop),
+                    cos_err_drop, cos_err_m20, cos_err_m20 / std::max(1e-12, cos_err_drop));
+        CHECK(l2_drop > 1e-3, "v050_m20(c) l2_drop=%.4e must be > 1e-3", l2_drop);
+        CHECK(l2_m20 <= 0.60 * l2_drop, "v050_m20(c) l2_m20=%.4e must be <= 0.60 * l2_drop=%.4e", l2_m20, l2_drop);
+        CHECK(cos_err_m20 <= 0.60 * cos_err_drop,
+              "v050_m20(c) cos_err_m20=%.4e must be <= 0.60 * cos_err_drop=%.4e", cos_err_m20, cos_err_drop);
+
+        cudaFree(d_pt); cudaFree(d_step); cudaFree(d_steps); cudaFree(d_ids_full); cudaFree(d_ids_sel);
+        cudaFree(d_slot_tab); cudaFree(d_k); cudaFree(d_v); cudaFree(d_q);
+        cudaFree(d_out_full); cudaFree(d_out_drop); cudaFree(d_out_m20); cudaFree(d_scratch);
+        for (PageId p : pages) kv.release_page(p);
+        CHECK(kv.close() == 0, "v050_m20(c) kv.close() leaks=0");
+        CHECK(pool.close() == 0, "v050_m20(c) pool.close() leaks=0");
+    }
+
+    // ---------------------------------------------------------------- Part (d): StateIO restore, BasinKV shadow moments, hg_env truth tables
+    {
+        namespace fs = std::filesystem;
+        const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp = fs::temp_directory_path() / ("hg-v050-m20-" + std::to_string(stamp));
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+
+        std::string err;
+        const KvPageGeometry geo = KvPageGeometry::from_spec(make_kv_spec(KvFormat::kInt8), err);
+        CHECK(err.empty(), "v050_m20(d) geo: %s", err.c_str());
+
+        VramPool pool;
+        CHECK(pool.open(64ll << 20, 0, err), "v050_m20(d) pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 64, err), "v050_m20(d) kv open: %s", err.c_str());
+        CHECK(kv.enable_moments(kNHeadKv, err), "v050_m20(d) kv enable_moments: %s", err.c_str());
+
+        const int64_t n_pages_d = 16;
+        const int64_t total_tok_d = n_pages_d * kPageTokens;  // 1024
+        const int64_t kv_dim = kNHeadKv * kHeadDim;
+        const int64_t q_dim = kNHead * kHeadDim;
+        const int64_t cap_d = 4 * kPageTokens;  // 256
+
+        std::mt19937 rng(0xD050u);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> k_host((size_t) (total_tok_d * kv_dim));
+        std::vector<float> v_host((size_t) (total_tok_d * kv_dim));
+        std::vector<float> q_host((size_t) q_dim);
+        for (float& x : k_host) x = dist(rng);
+        for (float& x : v_host) x = dist(rng);
+        for (float& x : q_host) x = dist(rng) * 0.5f;
+
+        int32_t* d_pt = nullptr;
+        int32_t* d_step = nullptr;
+        int32_t* d_steps = nullptr;
+        int32_t* d_ids = nullptr;
+        int32_t* d_slot_tab = nullptr;
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        float* d_q = nullptr;
+        float* d_out = nullptr;
+        float* d_scratch = nullptr;
+        const uint64_t scr_f = qsa_decode_attn_scratch_floats(cap_d, shapes);
+
+        CHECK(cudaMalloc(&d_pt, (size_t) (n_pages_d * kGpp) * sizeof(int32_t)) == cudaSuccess, "v050_m20(d) alloc d_pt");
+        CHECK(cudaMalloc(&d_step, kStepCount * sizeof(int32_t)) == cudaSuccess, "v050_m20(d) alloc d_step");
+        CHECK(cudaMalloc(&d_steps, kStepCount * sizeof(int32_t)) == cudaSuccess, "v050_m20(d) alloc d_steps");
+        CHECK(cudaMalloc(&d_ids, (size_t) cap_d * sizeof(int32_t)) == cudaSuccess, "v050_m20(d) alloc d_ids");
+        CHECK(cudaMalloc(&d_slot_tab, (size_t) n_pages_d * sizeof(int32_t)) == cudaSuccess, "v050_m20(d) alloc d_slot_tab");
+        CHECK(cudaMalloc(&d_k, (size_t) kv_dim * sizeof(float)) == cudaSuccess, "v050_m20(d) alloc d_k");
+        CHECK(cudaMalloc(&d_v, (size_t) kv_dim * sizeof(float)) == cudaSuccess, "v050_m20(d) alloc d_v");
+        CHECK(cudaMalloc(&d_q, (size_t) q_dim * sizeof(float)) == cudaSuccess, "v050_m20(d) alloc d_q");
+        CHECK(cudaMalloc(&d_out, (size_t) q_dim * sizeof(float)) == cudaSuccess, "v050_m20(d) alloc d_out");
+        CHECK(cudaMalloc(&d_scratch, (size_t) scr_f * sizeof(float)) == cudaSuccess, "v050_m20(d) alloc d_scratch");
+
+        std::vector<PageId> pages;
+        std::vector<int32_t> pt_host, slot_tab_host;
+        CHECK(populate_pages(kv, KvFormat::kInt8, shapes, n_pages_d, k_host, v_host,
+                             pages, pt_host, slot_tab_host, d_pt, d_step, d_k, d_v, stream),
+              "v050_m20(d) populate_pages");
+        CHECK(cudaMemcpy(d_q, q_host.data(), q_host.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy q");
+        CHECK(cudaMemcpy(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy slot_tab");
+        std::vector<int32_t> ids_d((size_t) cap_d);
+        std::iota(ids_d.begin(), ids_d.end(), 0);
+        int32_t st_d[kStepCount] = {(int32_t) (total_tok_d - 1), (int32_t) total_tok_d, (int32_t) (total_tok_d / kIdxBlock), (int32_t) cap_d};
+        CHECK(cudaMemcpy(d_ids, ids_d.data(), ids_d.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy ids");
+        CHECK(cudaMemcpy(d_steps, st_d, sizeof(st_d), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy steps");
+
+        QsaAttnPools p_before = make_pools(kv, KvFormat::kInt8, d_pt, d_slot_tab, true, nullptr, 1.0f);
+        qsa_decode_attn_batch(d_q, p_before, d_ids, d_steps, cap_d, shapes, d_scratch, d_out, 1, stream);
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(d) sync before");
+        std::vector<float> out_before((size_t) q_dim);
+        CHECK(cudaMemcpy(out_before.data(), d_out, (size_t) q_dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(d) d2h before");
+
+        // Spill to StateIOService and close original PagedKvPool
+        StateIOService sio;
+        StateIOService::Config sc;
+        sc.enabled = true;
+        sc.park_dir = (tmp / "park").string();
+        sc.host_budget_bytes = 32ll << 20;
+        sc.park_budget_bytes = 64ll << 20;
+        sc.park_min_tokens = 1;
+        sc.write_through = true;
+        CHECK(sio.open(geo, sc, err), "v050_m20(d) sio open: %s", err.c_str());
+
+        const std::vector<int32_t> toks = make_tokens(total_tok_d, 0x50D0ull);
+        std::vector<uint64_t> keys;
+        uint64_t parent = 0;
+        for (int64_t pg = 0; pg < n_pages_d; ++pg) {
+            parent = PrefixRadixIndex::seal_key(parent, toks.data() + pg * kPageTokens, kPageTokens);
+            keys.push_back(parent);
+        }
+        CHECK(sio.spill_checkpoint(kv, stream, pages, keys, total_tok_d, nullptr, 0, false, total_tok_d),
+              "v050_m20(d) spill_checkpoint");
+        sio.drain();
+        {
+            std::vector<PageId> rpages;
+            std::vector<StateIOService::RetiredBlock> rblocks;
+            if (sio.take_retired(rpages, rblocks)) {
+                for (PageId rp : rpages) kv.release_page(rp);
+                for (const auto& b : rblocks) {
+                    if (b.pinned) cudaFreeHost(b.p); else std::free(b.p);
+                }
+            }
+        }
+        for (PageId p : pages) kv.release_page(p);
+        CHECK(kv.close() == 0, "v050_m20(d) kv.close() leaks=0");
+
+        // Reopen fresh kv2, restore_pages, verify moment recomputation parity
+        PagedKvPool kv2;
+        CHECK(kv2.open(geo, pool, 64, err), "v050_m20(d) kv2 open: %s", err.c_str());
+        CHECK(kv2.enable_moments(kNHeadKv, err), "v050_m20(d) kv2 enable_moments: %s", err.c_str());
+        StateIOService::Restore rs;
+        CHECK(sio.lookup_prefix(toks, total_tok_d, rs, 0), "v050_m20(d) lookup_prefix");
+        std::vector<PageId> restored;
+        CHECK(sio.restore_pages(kv2, rs, stream, restored, 0), "v050_m20(d) restore_pages");
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(d) restore sync");
+        CHECK((int64_t) restored.size() == n_pages_d, "v050_m20(d) restored size=%zu", restored.size());
+
+        std::vector<int32_t> pt2((size_t) (n_pages_d * kGpp)), st2((size_t) n_pages_d);
+        for (int64_t pg = 0; pg < n_pages_d; ++pg) {
+            const int64_t loc = kv2.local_of(restored[(size_t) pg]);
+            st2[(size_t) pg] = (int32_t) loc;
+            for (int64_t g = 0; g < kGpp; ++g) pt2[(size_t) (pg * kGpp + g)] = (int32_t) (loc * kGpp + g);
+        }
+        CHECK(cudaMemcpy(d_pt, pt2.data(), pt2.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy pt2");
+        CHECK(cudaMemcpy(d_slot_tab, st2.data(), st2.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy st2");
+        QsaAttnPools p_after = make_pools(kv2, KvFormat::kInt8, d_pt, d_slot_tab, true, nullptr, 1.0f);
+        qsa_decode_attn_batch(d_q, p_after, d_ids, d_steps, cap_d, shapes, d_scratch, d_out, 1, stream);
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(d) sync after");
+        std::vector<float> out_after((size_t) q_dim);
+        CHECK(cudaMemcpy(out_after.data(), d_out, (size_t) q_dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(d) d2h after");
+        float max_diff_sio = 0.0f;
+        for (size_t i = 0; i < out_before.size(); ++i) {
+            max_diff_sio = std::max(max_diff_sio, std::fabs(out_before[i] - out_after[i]));
+        }
+        CHECK(max_diff_sio < 1e-5f, "v050_m20(d) StateIO restore moment parity max_err=%.3e", (double) max_diff_sio);
+
+        // BasinKV shadow moment coherence: spill half of the pruned pages (pg 4..9)
+        BasinKvHostArena basin;
+        CHECK(basin.open(geo, 16ll << 20, err), "v050_m20(d) basin open: %s", err.c_str());
+        CHECK(basin.enable_moments(pool, kNHeadKv, err), "v050_m20(d) basin enable_moments: %s", err.c_str());
+        std::vector<long long> bh;
+        std::vector<int32_t> st_basin = st2;
+        for (int64_t pg = 4; pg < 10; ++pg) {
+            const long long h = basin.alloc();
+            CHECK(h >= 0, "v050_m20(d) basin alloc pg=%lld", (long long) pg);
+            const int32_t pid = restored[(size_t) pg];
+            CHECK(basin.copy_page_from_kv(kv2, &pid, h, (void*) stream, err),
+                  "v050_m20(d) basin copy_page_from_kv pg=%lld: %s", (long long) pg, err.c_str());
+            st_basin[(size_t) pg] = (int32_t) (-(h + 2));
+            bh.push_back(h);
+        }
+        CHECK(cudaMemcpy(d_slot_tab, st_basin.data(), st_basin.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+              "v050_m20(d) copy st_basin");
+        QsaAttnPools p_basin = make_pools(kv2, KvFormat::kInt8, d_pt, d_slot_tab, true, basin.moments_base(), 1.0f);
+        qsa_decode_attn_batch(d_q, p_basin, d_ids, d_steps, cap_d, shapes, d_scratch, d_out, 1, stream);
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(d) sync basin");
+        std::vector<float> out_basin((size_t) q_dim);
+        CHECK(cudaMemcpy(out_basin.data(), d_out, (size_t) q_dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "v050_m20(d) d2h basin");
+        float max_diff_basin = 0.0f;
+        for (size_t i = 0; i < out_before.size(); ++i) {
+            max_diff_basin = std::max(max_diff_basin, std::fabs(out_before[i] - out_basin[i]));
+        }
+        CHECK(max_diff_basin < 1e-5f, "v050_m20(d) BasinKV shadow moment parity max_err=%.3e", (double) max_diff_basin);
+
+        for (long long h : bh) basin.release(h);
+        CHECK(basin.close() == 0, "v050_m20(d) basin.close() leaks=0");
+        cudaFree(d_pt); cudaFree(d_step); cudaFree(d_steps); cudaFree(d_ids); cudaFree(d_slot_tab);
+        cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_out); cudaFree(d_scratch);
+        for (PageId p : restored) kv2.release_page(p);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "v050_m20(d) sio close leaks=0");
+        CHECK(kv2.close() == 0, "v050_m20(d) kv2.close() leaks=0");
+        CHECK(pool.close() == 0, "v050_m20(d) pool.close() leaks=0");
+        fs::remove_all(tmp, ec);
+
+        // hg_env truth tables
+        {
+            ScopedEnv e_hg("HG_QSA_TAIL_RESIDUAL", nullptr);
+            ScopedEnv e_st("STRATA_QSA_TAIL_RESIDUAL", nullptr);
+            CHECK(hydragen::hg_qsa_tail_residual_on() == true, "v050_m20(d) HG_QSA_TAIL_RESIDUAL unset -> true");
+            for (const char* onv : {"1", "true", "on", "yes", "auto"}) {
+                setenv("HG_QSA_TAIL_RESIDUAL", onv, 1);
+                CHECK(hydragen::hg_qsa_tail_residual_on() == true, "v050_m20(d) HG_QSA_TAIL_RESIDUAL=%s -> true", onv);
+            }
+            for (const char* offv : {"0", "false", "off", "no"}) {
+                setenv("HG_QSA_TAIL_RESIDUAL", offv, 1);
+                CHECK(hydragen::hg_qsa_tail_residual_on() == false, "v050_m20(d) HG_QSA_TAIL_RESIDUAL=%s -> false", offv);
+            }
+            unsetenv("HG_QSA_TAIL_RESIDUAL");
+            setenv("STRATA_QSA_TAIL_RESIDUAL", "0", 1);
+            CHECK(hydragen::hg_qsa_tail_residual_on() == false, "v050_m20(d) STRATA_QSA_TAIL_RESIDUAL=0 fallback -> false");
+            setenv("HG_QSA_TAIL_RESIDUAL", "1", 1);
+            CHECK(hydragen::hg_qsa_tail_residual_on() == true, "v050_m20(d) HG_QSA_TAIL_RESIDUAL=1 beats STRATA=0");
+        }
+        {
+            ScopedEnv e_b("HG_QSA_TAIL_BETA", nullptr);
+            CHECK(std::fabs(hydragen::hg_qsa_tail_beta() - 1.0f) < 1e-6f, "v050_m20(d) beta unset -> 1.0");
+            for (const char* bad : {"bad", "0", "-0.5"}) {
+                setenv("HG_QSA_TAIL_BETA", bad, 1);
+                CHECK(std::fabs(hydragen::hg_qsa_tail_beta() - 1.0f) < 1e-6f, "v050_m20(d) beta=%s -> 1.0", bad);
+            }
+            setenv("HG_QSA_TAIL_BETA", "0.01", 1);
+            CHECK(std::fabs(hydragen::hg_qsa_tail_beta() - 0.05f) < 1e-6f, "v050_m20(d) beta=0.01 -> 0.05");
+            setenv("HG_QSA_TAIL_BETA", "5.0", 1);
+            CHECK(std::fabs(hydragen::hg_qsa_tail_beta() - 2.0f) < 1e-6f, "v050_m20(d) beta=5.0 -> 2.0");
+            setenv("HG_QSA_TAIL_BETA", "0.75", 1);
+            CHECK(std::fabs(hydragen::hg_qsa_tail_beta() - 0.75f) < 1e-6f, "v050_m20(d) beta=0.75 -> 0.75");
+        }
+    }
+
+    CHECK(cudaStreamDestroy(stream) == cudaSuccess, "v050_m20 cudaStreamDestroy");
+    if (g_failures == f0) {
+        OK("v0.5.0 M20: QSA tail residual bit-exactness, CPU/GPU parity (int8/k8v4/q4), diffuse-tail error reduction, StateIO/BasinKV moments, and hg_env truth tables verified");
+    }
+}
+
 static void test_v041_strata_loop_adapter(int& fail) {
     std::printf("[v041 strata_loop_adapter]\n");
     const int f0 = fail;
@@ -19233,6 +20159,7 @@ int unit_tests() {
     test_v043_spec_verify_and_residency();     // v0.4.3 M19-P: residency auto_cadence/hysteresis, spec_solo PCIe, hybrid E-core pool
     test_v044_rank_major_and_usage();          // v0.4.4 M19-R: interleaved ExpertCache, full-tail usage ranking, water-fill, slow_ewma_
     test_v045_stateio_and_tier_retention();    // v0.4.5 M19-S: deep StateIO restore, manifest coherence, live-EWMA refill, RAM elasticity
+    test_v050_m20_qsa_tail_residual();         // v0.5.0 M20: QSA pruned-tail value moment residual parity, diffuse-tail proof, StateIO/BasinKV moments, hg_env
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
