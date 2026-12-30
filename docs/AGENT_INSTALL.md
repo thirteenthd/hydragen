@@ -1,6 +1,6 @@
 # HydraGen — Autonomous AI-Agent Installation & Verification Playbook
 
-**Target release:** `v0.4.2`.
+**Target release:** `v0.4.3`.
 
 **Audience:** AI coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity, Hermes) installing,
 updating, or verifying HydraGen on a user's host, and the humans supervising them. This is a
@@ -194,17 +194,20 @@ Then execute:
 
 **In-place update** of an existing checkout (newest `v*` release tag by default; builds before
 restarting any running service and never overwrites `hydragen.json`, `park-disk/`, or `models/`).
-In `v0.4.2`, `engine/tools/configure.py` tolerates UTF-8-BOM (`utf-8-sig`) config reads when updating,
-verifying, or running `--check-env`, and `StateIOService::index_park_dir()` uses metadata-first
-scanning (`0`-`fopen` page scan + 1-page manifest spot-check) for fast `--park` startup on both
-Windows NTFS and Linux ext4:
+In `v0.4.3`, Stage `M19-P` ships residency auto-cadence and steady-state hysteresis (`-55%` to
+`-72%` PCIe swap churn), solo speculative-verify PCIe offload with an empirical `ms/row` IMC
+contention guard and barrier-synced `bw_cpu` calibration, true `SpecPilot` `plan_solo` pricing on
+hybrid host-expert MoEs, and automatic hybrid CPU E-core pool recruitment (`HG_POOL_HYBRID_ECORES`).
+The `v0.4.2` UTF-8-BOM-tolerant `configure.py` reads (`utf-8-sig`) and metadata-first
+`StateIOService::index_park_dir()` scan (`0`-`fopen` page scan + 1-page manifest spot-check) are
+retained:
 
 ```bash
 # Linux:  [--tag vX.Y.Z | --main] [--no-restart] [--force-rebuild] [--profile balanced] [--os-tuneup print|skip|auto]
-./update.sh --tag v0.4.2
+./update.sh --tag v0.4.3
 
 # Windows (PowerShell):  [-Tag vX.Y.Z | -Main] [-NoRestart] [-ForceRebuild] [-Profile balanced] [-OsTuneup print|skip|auto]
-.\update.ps1 -Tag v0.4.2
+.\update.ps1 -Tag v0.4.3
 ```
 
 ---
