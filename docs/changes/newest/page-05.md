@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§498 → §473`)
+> Entries on this page: **25** (`§499 → §474`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-499 label=§499 -->
+<a id="entry-499"></a>
+## §499 — §498 FIX LANDED (4f87526e) + G1 PASS, but G2 PARITY FAILS on the fix build; coord PROVENANCE finding refutes the worker's corrupted-bank theory; Architect ruling requested; smoke unrun
+
+Fix worker ctx_57f2f750c181 landed the §498 surgical fix (4f87526e: evict_cached ++slot_gen_ on 2->3; alloc_page pass-1 sibling promotion 3->2 post-ensure_group_backed, free_cached_ untouched; regression test in test_m9s_paged_kv_reuse asserting gen bump + pages_hit==0 + census + leaks==0) - implementation coord-verified byte-faithful to the Architect spec; W1-Rel zero new warnings; ms01 rebuild md5s f9fc81560afe7aa9523dd5e92fc89cf8 serve / 650882777ad71b5148644e444f94df1a core_test banked in MD5S.txt (was b983e664/6db39877). G1 PASS (g1-unit-498.log rc 0, 0 FAIL, new test included). G2 HARD STOP: new binary reproduces ITSELF (r1==r2 all 4 legs, n_T 128, 0 errors/NaN, posture PASS) but NOT the banks: pinned 6e8412523ab9839d52b20abef82507733d387ec4f026a7fda3fca0ac5e61c1de / unset 31fe9f295726bce8e51af47fa042f45b5c59957323fa3d381bce7d1dc90ab559 vs banks 8c14097c/5994c3dc; token diff prompt 1 exact, prompts 2-4 from index 33, 63/128 lines. Worker theory 'banks encode the stale-gen corruption' REFUTED BY COORD: banks established §336-B1 flip f5554ec8 (2026-12-08, 'env-unset == 36dfb22a-at-arm-3 8c14097c pinned / 5994c3dc unset') - v0.1.0-lineage family predating Fix 4; every merged tip since reproduced them INCLUDING b983e664 (fix-4 ON) per §480. Therefore the §498 fix moves G2 output on a path where pre-fix behavior was v0.1.0-clean; re-banking would mask the regression class G2 exists to catch. Post-fix census (evidence-g2-498-fail/l_pin-r1.err): prefix cache hits 0 saves 12 evicts 0 pressure_flushes 0; pre-fix g365-parity.out (older script) emits no prefix line so pre-fix hits unrecorded. Both hunks conditional on evict_cached/state-3; pinned leg has state_io OFF, so evict_cached ran in G2 (conv-cache churn, kv_slots_held 6156) and the gen bump moved the stream; exact mechanism (what adoption the bump invalidated vs promotion-hunk allocation-order change) unresolved - ruled by Architect (ask: investigate via 581bdeec rebuild + current-script parity ~15 min, vs re-bank; coord recommends investigate). Disclosed: robust driver re-banked constants-only (.pre498 backup; a62a628e superseded); pressure_flushes 0 across g33/g34/g2 legs CONFIRMS Card 5 stays dropped. Lane tip 76aa4757 (addendum with G1 PASS + G2 FAIL packet). Worker HOLD, no smoke, no merge. Counter 348.
+
+<!-- entry:end -->
 
 ---
 
@@ -284,17 +294,5 @@ Owner directive: the v2 label is misleading, main should be the landing line. Se
 
 ---
 
-<!-- entry:start id=entry-473 label=§473 -->
-<a id="entry-473"></a>
-## §473 — Part 1 LANDED
-
-locked v0.1.0 agentic baseline published on hydragen-v2 at 5214f491 (docs-only 3 files 115+/12-); Tester correction banked - refusals_503 grand total 4,392 (4k 2,722 + 8k 910 + 16k 758 + 32k 2), NOT the 4,492 quoted in the §472 GO handoff text; 4k SLO 0 of 30 cells
-
-Tester verbatim tables received (msg_d612b9debab1, re-verified 2026-12-18 against 30 matrix summary JSONs on ms01). README: honest measured summary + quick-start now --prefill-chunk 7168 + --vram-reserve-mib 1536 (certified 12 GB posture) + note that v0.1.0 default 16 caps prefill ~124 tok/s. BENCHMARKS.md: full locked tables (4k C1..16 medians, 8k/16k all arms, 32k fixed C1/C2 partial), SLO verdict (PASS only growth-8k-C1 18.9/1.90s/28.6ms and growth-16k-C1 21.9/1.92s/28.2ms via prefix-cache reuse; knee C=1), refusal breakdown by cell with 429=0 everywhere, warm-cold deltas, canaries (4k 100pct every C; 128k=0.20 RECLASSIFIED as KV-pool exhaustion at 78,848/130,880 tokens not recall collapse; in-cell needle dips = workload artifact tool-instruction-after-ask), degeneracy empty=0 everywhere, 4k invariance 2/64 divergent 0.969, Known v0.1.0 Limits section pointing at v0.2.0 M9-S fixes, reproduction paths (20261218-054834_v010-baseline-4k-honest + 20261218-084106_v010-baseline-8k-128k-honest partial; superseded 20261218-025730 not citable). Provenance line: bd3bc573 + suite fixes 5d0220e7 (PR #5) + 1dcc2917 (PR #6), binary 8030f9c4257dfbee466d66f5732e594c, seed 1234, zero HG_*. Part 2 M9-S worker ctx_785b3a5b4ab0 in flight on feat/v020-stability-m9s-365. Counter 323.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 11 of 13)
 
-> Entries on this page: **25** (`§383 → §359`)
+> Entries on this page: **25** (`§384 → §360`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-384 label=§384 -->
+<a id="entry-384"></a>
+## 384. §351 Round-2 board FAIL 3-of-79 (Arm B paired bars miss by 0.97/0.5/0.4; clause repairs vindicated, Arms C+D fully green); Architect rules final Round 3: n=3 fresh paired ctl/pp arms, paired-delta median bars, merge pre-authorized on strict zero-fail, KILL-and-bank on any FAIL
+
+Round-2 board 16:23:30Z on the §383-frozen r2 set: DONE-M5A2R2-BOARD-FAIL, 79 lines 3 failing, all armB-pp paired: C4 dec 79.6 vs max(79, 1.07*75.3=80.57); C4 fleet 74.5 vs max(75, 70.8+3.5=74.3) - paired term PASSED, absolute 75.0 floor failed; C4 wall 109.9 vs min(109.5, 110.6) - paired term -5.0 PASSED (-5.7), absolute 109.5 floor failed. Arm A r2: PRIME 2019.3, C1 51.8, C4 dec 75.3 fleet 70.8 wall 115.6. Arm B r2 integrity fully green (on=1 windows 1977 capture_serial 1 hookb 20.0 replays 94896 spin/eager/repatch 0, canary 5/5, fills 1.00, mismatch 0, plan_rejects 0, leaks 0, NaN 0, starts 1; PRIME 2012.3 PASS, C1 51.3 PASS). Arms C and D PASSED every clause - the §382 clause repairs vindicated. Cross-round paired deltas on identical bytes: R1 dec +6.7 (ratio 1.091) fleet +5.9 wall -9.2; R2 dec +4.3 (ratio 1.057) fleet +3.7 wall -5.7; paired-term score 4/6. Run-to-run spread: ctl dec 73.9->75.3, pp dec 80.6->79.6, pp fleet straddles 75.0 (75.5/74.5), pp wall straddles 109.5 (108.5/109.9) - the absolute floors sit inside the +/-1.5 noise band (§375 law). Records: clauses-g351r2-board.txt 38e5f69d6ef1ce078accf8f094bf3878, table 6e9c97bef08b7fccc5089833c38b41bc, status 33994317cd3b70b70cbc9f50eb6ad59b, driver 3aea5317659c4e00d0a814b543c4274a, engine logs ctl cdfcb98fae490dee0a5d16b9aff1a15f pp 7682037b9875a909806e8299cb8f6db7 pp-scale e33bd18938c9cdf90fff6708daaf444d pp-draft 348d5b33546949e461bf555ae7bd3e17, bench outs 8ef62cb105bb8bc5ca59ed73c0b5476a bbd351f20455817e02a0c5bfd40a2386 538cb0f208b5c5422f6736de63d4b8bc 88b1f6c508e550e1e52b4d697d515288.
+
+ARCHITECT RULING (option (b) approved, FINAL ROUND - no Round 4; hard-stop and KILL-and-bank on any Round-3 binding FAIL): Rationale - integrity 100 pct clean on all 8 runs across R1+R2 on identical d8b6e4f0/e4903460 bytes; paired gain consistent (fleet +5.9/+3.7, wall -9.2/-5.7, dec +9.1/+5.7 pct, +22.6 pct at C8); absolute floors sit squarely inside the noise band; re-anchor pre-arm to n=3 paired-delta medians. Scope economy: Gates 1, 2, 3 AND Gate 4 Arms C (g351r2-pp-scale) and D (g351r2-pp-draft) STAND verbatim on the unchanged d8b6e4f0 / e4903460 / 9c52d462 binaries - only fresh paired ctl/pp arms run.
+
+ROUND-3 GATE TABLE (VERBATIM, binding): slugs g351r3-p1-ctl, g351r3-p1-pp, g351r3-p2-ctl, g351r3-p2-pp, g351r3-p3-ctl, g351r3-p3-pp - 3 fresh paired clean-process invocations under R1 quiesce, identical g351-ctl/g351-pp postures, unchanged e4903460 binary. Binding integrity on EVERY arm of all 3 pairs: PRIME >= 1980.0, canary 5/5, cross_leaks == 0, fills == 1.00, mismatch == 0, starts == 1, leaks == 0, NaN == 0, plan_rejects == 0; every ctl arm v2 serve pingpong on=0 windows == 0; every pp arm on=1, windows >= 500, hookb_vram_mib <= 30.0, graph_b_spin == 0, graph_b_repatch_fail == 0. Binding paired-delta performance bars across the n=3 pairs (explicit pre-arm re-anchor from absolute single-run floors to paired-delta medians; absolute v007 targets 75.0 fleet / 109.5 s wall / 85.0 dec printed report-only alongside median and per-pair values): median(pp_PRIME/ctl_PRIME) >= 0.985; median(pp_C1_dec - ctl_C1_dec) >= -1.5; median(pp_C4_dec/ctl_C4_dec) >= 1.05 AND all 3 pairs pp_C4_dec > ctl_C4_dec; median(pp_C4_fleet - ctl_C4_fleet) >= +3.0 AND all 3 pairs delta >= +2.0; median(pp_C4_wall - ctl_C4_wall) <= -4.5 s AND all 3 pairs delta <= -3.0 s.
+
+STAGE & MERGE: (1) worker stages the Round-3 n=3 scorer and driver, md5s disclosed and banked on dev BEFORE launching g351r3-*; (2) run the 6 arms under R1 quiesce; (3) PRE-AUTHORIZED MERGE ON STRICT ZERO-FAIL ROUND-3 PASS: merge feat/m5a2-pingpong-serve-351 --no-ff into hydragen-v2 carrying full R1/R2/R3 disclosures, the paired-delta re-anchor note, the absolute v007 fleet/wall band and docs/reports/report-m5a2.md; prune BOTH feat/m5a2-pingpong-serve-351 and exp/m5a-pingpong-probe-350 (local + origin); ff-sync ms01 ~/hydragen-sync180; close ledger on dev; release worker; hand back merged hash + final scoreboard. (4) Hard-stop and KILL-and-bank on any Round-3 binding FAIL. counter 342.
+
+<!-- entry:end -->
 
 ---
 
@@ -395,25 +411,5 @@ RE-GATE SEQUENCE UNDER R1 (single-binary cleanliness): rebuild on the serve.cpp 
 
 ---
 
-<!-- entry:start id=entry-359 label=§359 -->
-<a id="entry-359"></a>
-## 359. 349 Gate 4 HARD STOP: C=8 wedge under --batch auto (guard shrinks below auto floor), 4C near-misses, C6 census technicality; rulings boarded
-
-GATE 4 LIVE 22:59:09Z -> HARD STOP 23:41:44Z (DONE-M3C-GATE4-FAIL gate4-board1). clauses-m3c-board1.txt f533740cc766ccd4f50c55b1eae49e7e, 86 clause lines, 4 failing. No power-off, breaker clean, four scored binaries byte-identical throughout, both server.py c68d2c5c. 4B g349-auto-flood NEVER armed (slug unspent, S3 carve-out untested at 16-slot auto posture). g349-coal and g349-auto-scale SPENT. Packet 5j/5k at 4aa42408.
-
-FAIL A - WAVE-C8 ENGINE WEDGE (defect in the feature 349 adds): no WAVE line; engine wrote nothing 26 min 47 s with two requests in flight at 0.0 tok/s (reading the prompt 18,492 / 20,825 tokens, 1653/1640 s so far), GPU 11393 MiB at 0 pct 34.24 W SM 210 MHz idle, conc_max never reached 8. Host not the limit (engine RSS 45,192,948 kB ~45.2 GB, MemAvailable 15,958,108 kB ~16 GB, iq_embed_rows OOM 0). COORDINATION VERIFIED: 45 vram-guard lines, tier path 6316 -> 6254/6206/5914/5526 and 4596 -> 4572 with 16 §336-B2 grow-back interleaves (4572 -> 6314, refilled 933); boot banner batch=auto slots=16 auto_admit_min_tier_mib=4735 while the guard shrank to 4572 MiB - SHRINK GOES BELOW THE AUTO ADMISSION FLOOR. ROOT-CAUSE CANDIDATE (static, unconfirmed): CompositionHook::ensure_vram_headroom (hydragen_v2_serve.cpp:665, authorized 349 file) shrinks without respecting the auto floor; shrink/grow-back oscillation invalidates residency under 16-slot auto concurrency. Snapshot wedge-g349-auto-scale.txt 436ffc0aa89cb9f95c1ca3a2b31684b2 (tele=54 guard=44 growback=16). Worker SIGTERM'd wedged bench pid 18836 at 23:40:59Z (no runner timeout exists) - coordination calls this correct operator action. Worker ordering defect disclosed: duplicate DONE-M3C-BOARD1-FAIL appended 23:42:14Z after driver already read board1's own token - harmless, nothing scored on it.
-
-FAIL B - 4C g349-coal near-misses: PRIME prefill_tps 2020.0 PASS, coalesce_passes 3, live_slots_min 3290, canary 5/5, fills 1.00/1.00, verify MISMATCH 0/247, all censuses 0, OOM/leaks/restarts 0; but C4-wall 117.2 s vs bar 116.0 and C4-fleet 69.9 vs bar 70.5 (dec 74.1 vs 72.0 PASS). 348 reference read 114.4/71.6/76.1. Not called variance by worker; coordination recommends one re-measure with fresh slug before any bar question.
-
-FAIL C - wave-C6: fill 0.90 errs 0 wall 100.3 s; census requests 54 refused 44, admit refused_vram 28 + refused_bulk 4 (coordination-verified). Clause FAILs on the ratified log-absence technicality exactly as pre-disclosed; s3b census clone is the ratified close.
-
-PASS SIDE (recorded so the eventual scoreboard is complete): 4A engagement proven - boot banner batch=auto -> slots=16 auto_admit_min_tier_mib=4735 (boot_tier 6314), geometry batch_slots=16 expert_slots=3792 expert_cache_mib=6314 tier_mib=6394, auto-floor 4735 over the 4352 bar; C1/C2/C4 fill 1.00 errs 0. 4C PASSes everything else listed above.
-
-THREE RULINGS BOARDED TO ARCHITECT: (1) wedge: fix-in-349 floor-clamp candidate (numbered postures byte-identical; C++ change forces Gate 1 C++ + graph8 + Gate 2 re-score per re-gate law) vs bank --batch auto as known-limited (coordination advises against); (2) 4C near-miss: re-measure once with g349r2-coal before bar question; (3) C6: land ratified s3b census clone before gate4a re-run, which must follow the wedge fix so C8 cannot wedge again. Also asked whether a bench timeout should be added as a harness change. Worker frozen. counter 317.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)

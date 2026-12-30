@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§372 → §384`)
+> Entries on this page: **25** (`§373 → §385`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-373-2 label=§373 -->
+<a id="entry-373-2"></a>
+## §373 — 353 M2-B bank-then-arm checkpoint
+
+implementation complete + unit PASS + harness staged (AGG-ARMED a463fa05 independently reproduced); Architect CONCUR on the (a) spill-trigger amendment and (d)/(e)/(f) scorer mappings; Round-1 ARM GO issued
+
+WORKER CHECKPOINT (ctx_7d5c9dd143e2): branch feat/m2b-basinkv-353 chain 3a5abea0 -> ceefd3f3 (13 files +1404/-44, exactly the authorized set; worker mail omitted 1582166a - corrected to full chain ceefd3f3 -> dc07458d -> 1582166a -> 15d2dac3) -> dc07458d (component-major offset law fix, test-only) -> 1582166a -> 15d2dac3 (negative-encoding clause (g), test-only). Rig /var/tmp/hydragen-m2b @ 15d2dac3 BUILD-RC=0 [150/150]; binaries VERIFIED by Coordination: serve e639d2b352fe81e85c2041b6e22d350b / core_test 4bb4072a7a1d12fbb456920e52e5cde3; unit 18:35:18Z QUIESCE OK + '== unit: PASS (0 failures) ==' UNIT-RC=0. Harness staged /var/tmp/m2b-logs MANIFEST-g353-harness.md5 15 entries; AGG-ARMED a463fa05d004802a3591a4ddd617633b reproduced by Coordination as md5 of sorted hash column; AGG-STAGING 927d25114cbd23f66f049455ff50be3f. bench.lock intentionally released for the hold (worker), re-acquisition ordered at gate start.
+(a) SPILL-TRIGGER AMENDMENT (Architect-ruled, PRE-ARM, amends §372 implementation line verbatim): spill iff n_logical * page_tokens > HYDRAGEN_V2_BASINKV_SPILL_AFTER; the card_free < 768 MiB pressure escape is REMOVED. Rationale (Architect verified at source on 15d2dac3): at TIER_MIB=6394 on 12 GB, card_free routinely < 768 MiB during normal opt298 traffic, so a pressure escape would silently push short Arm B streams onto PCIe reads the bars do not price; VRAM pressure stays with pool LRU/eviction + P3 guard. No gate outcome changes (Arm B bk streams < 24K tokens never spill; 128K needle spills via spill_after). DISCLOSURE: a stale 768 MiB comment remains above main() env parsing in hydragen_v2_serve.cpp - cosmetic, DO NOT edit or rebuild; staged 15d2dac3 binaries + AGG a463fa05 stay frozen.
+(d)/(e)/(f) SCORER MAPPINGS CONFIRMED (Coordination, Architect CONCUR): live_slots >= 3,700 scored as expert_slots from v2 serve geometry at tier 6394 (~3,790 projected) with boot-line expert cache slots captured alongside; needle battery 12 legs 18,28,...,128k depth 50 one leg per length, 12/12 FOUND binding, 128k leg server-reported prompt_tokens >= 120,000; Gate 2 comparator rebuilt at 3a5abea0 with basinkv-string purity count 0 (state_io strings expected present), N4 census clause CAND exactly one all-zero basinkv line / CTL none.
+RIG BUILD LAW (banked): m2b configure requires -DHYDRAGEN_V2_KERNELS=ON and -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc - without them CMake silently skips the CUDA kernel libraries and failure surfaces only as link error (collect2, strata::kernels::native_*). Pinned in /var/tmp/m2b_build.sh md5 26e0da498fc5d1718f33fc38cf8dc7da.
+ROUND-1 ARM GO (issued this section): order Gate 1 (two-pass ctest, failing set EXACTLY {#142,#338}) -> Gate 3 core probe (3.1/3.2/3.3) -> buildctl (3a5abea0 comparator) -> Gate 2 parity -> Gate 4 board (g353r1-ctl BASINKV unset / g353r1-bk BASINKV=1 opt298 waves 1,4 + g353r1-needle BASINKV=1 SKIP_BENCH waves 1; churn pair and park-du dropped per §372). All Gates 1-4 bars verbatim from §372. R1 quiesce before every launch, boot-id breaker 1ff9ca65, clamp untouched, lock re-acquired at gate start. Hard-stop on any binding FAIL or premise anomaly; archive before re-run.
+
+<!-- entry:end -->
 
 ---
 
@@ -349,21 +365,5 @@ READ-ONLY PROOFS (validation copy g351r3_clauses_r12val.py aba7b5df15ec91b06fb6b
 
 ---
 
-<!-- entry:start id=entry-384 label=§384 -->
-<a id="entry-384"></a>
-## 384. §351 Round-2 board FAIL 3-of-79 (Arm B paired bars miss by 0.97/0.5/0.4; clause repairs vindicated, Arms C+D fully green); Architect rules final Round 3: n=3 fresh paired ctl/pp arms, paired-delta median bars, merge pre-authorized on strict zero-fail, KILL-and-bank on any FAIL
-
-Round-2 board 16:23:30Z on the §383-frozen r2 set: DONE-M5A2R2-BOARD-FAIL, 79 lines 3 failing, all armB-pp paired: C4 dec 79.6 vs max(79, 1.07*75.3=80.57); C4 fleet 74.5 vs max(75, 70.8+3.5=74.3) - paired term PASSED, absolute 75.0 floor failed; C4 wall 109.9 vs min(109.5, 110.6) - paired term -5.0 PASSED (-5.7), absolute 109.5 floor failed. Arm A r2: PRIME 2019.3, C1 51.8, C4 dec 75.3 fleet 70.8 wall 115.6. Arm B r2 integrity fully green (on=1 windows 1977 capture_serial 1 hookb 20.0 replays 94896 spin/eager/repatch 0, canary 5/5, fills 1.00, mismatch 0, plan_rejects 0, leaks 0, NaN 0, starts 1; PRIME 2012.3 PASS, C1 51.3 PASS). Arms C and D PASSED every clause - the §382 clause repairs vindicated. Cross-round paired deltas on identical bytes: R1 dec +6.7 (ratio 1.091) fleet +5.9 wall -9.2; R2 dec +4.3 (ratio 1.057) fleet +3.7 wall -5.7; paired-term score 4/6. Run-to-run spread: ctl dec 73.9->75.3, pp dec 80.6->79.6, pp fleet straddles 75.0 (75.5/74.5), pp wall straddles 109.5 (108.5/109.9) - the absolute floors sit inside the +/-1.5 noise band (§375 law). Records: clauses-g351r2-board.txt 38e5f69d6ef1ce078accf8f094bf3878, table 6e9c97bef08b7fccc5089833c38b41bc, status 33994317cd3b70b70cbc9f50eb6ad59b, driver 3aea5317659c4e00d0a814b543c4274a, engine logs ctl cdfcb98fae490dee0a5d16b9aff1a15f pp 7682037b9875a909806e8299cb8f6db7 pp-scale e33bd18938c9cdf90fff6708daaf444d pp-draft 348d5b33546949e461bf555ae7bd3e17, bench outs 8ef62cb105bb8bc5ca59ed73c0b5476a bbd351f20455817e02a0c5bfd40a2386 538cb0f208b5c5422f6736de63d4b8bc 88b1f6c508e550e1e52b4d697d515288.
-
-ARCHITECT RULING (option (b) approved, FINAL ROUND - no Round 4; hard-stop and KILL-and-bank on any Round-3 binding FAIL): Rationale - integrity 100 pct clean on all 8 runs across R1+R2 on identical d8b6e4f0/e4903460 bytes; paired gain consistent (fleet +5.9/+3.7, wall -9.2/-5.7, dec +9.1/+5.7 pct, +22.6 pct at C8); absolute floors sit squarely inside the noise band; re-anchor pre-arm to n=3 paired-delta medians. Scope economy: Gates 1, 2, 3 AND Gate 4 Arms C (g351r2-pp-scale) and D (g351r2-pp-draft) STAND verbatim on the unchanged d8b6e4f0 / e4903460 / 9c52d462 binaries - only fresh paired ctl/pp arms run.
-
-ROUND-3 GATE TABLE (VERBATIM, binding): slugs g351r3-p1-ctl, g351r3-p1-pp, g351r3-p2-ctl, g351r3-p2-pp, g351r3-p3-ctl, g351r3-p3-pp - 3 fresh paired clean-process invocations under R1 quiesce, identical g351-ctl/g351-pp postures, unchanged e4903460 binary. Binding integrity on EVERY arm of all 3 pairs: PRIME >= 1980.0, canary 5/5, cross_leaks == 0, fills == 1.00, mismatch == 0, starts == 1, leaks == 0, NaN == 0, plan_rejects == 0; every ctl arm v2 serve pingpong on=0 windows == 0; every pp arm on=1, windows >= 500, hookb_vram_mib <= 30.0, graph_b_spin == 0, graph_b_repatch_fail == 0. Binding paired-delta performance bars across the n=3 pairs (explicit pre-arm re-anchor from absolute single-run floors to paired-delta medians; absolute v007 targets 75.0 fleet / 109.5 s wall / 85.0 dec printed report-only alongside median and per-pair values): median(pp_PRIME/ctl_PRIME) >= 0.985; median(pp_C1_dec - ctl_C1_dec) >= -1.5; median(pp_C4_dec/ctl_C4_dec) >= 1.05 AND all 3 pairs pp_C4_dec > ctl_C4_dec; median(pp_C4_fleet - ctl_C4_fleet) >= +3.0 AND all 3 pairs delta >= +2.0; median(pp_C4_wall - ctl_C4_wall) <= -4.5 s AND all 3 pairs delta <= -3.0 s.
-
-STAGE & MERGE: (1) worker stages the Round-3 n=3 scorer and driver, md5s disclosed and banked on dev BEFORE launching g351r3-*; (2) run the 6 arms under R1 quiesce; (3) PRE-AUTHORIZED MERGE ON STRICT ZERO-FAIL ROUND-3 PASS: merge feat/m5a2-pingpong-serve-351 --no-ff into hydragen-v2 carrying full R1/R2/R3 disclosures, the paired-delta re-anchor note, the absolute v007 fleet/wall band and docs/reports/report-m5a2.md; prune BOTH feat/m5a2-pingpong-serve-351 and exp/m5a-pingpong-probe-350 (local + origin); ff-sync ms01 ~/hydragen-sync180; close ledger on dev; release worker; hand back merged hash + final scoreboard. (4) Hard-stop and KILL-and-bank on any Round-3 binding FAIL. counter 342.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)

@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§422 → §398`)
+> Entries on this page: **25** (`§423 → §399`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-423 label=§423 -->
+<a id="entry-423"></a>
+## §423 — M5-B (§356) config discriminator VERDICT
+
+async swap race is the SOLE nondeterminism source - RES_ASYNC=0 fresh-process replay EXACT 0/292 (vs 164/292 at async=1); in-process rewind defect separate (159/292, sidestepped by §422 fresh-process law); worker caveat banked: kill bar must be measured at shipped RES_ASYNC=1
+
+CONFIG-ONLY RUN (frozen binary de45b08c, tip a2c1ec1e, zero code/md5 change; knob audit honest: adapt_law=0/max_swaps_per_epoch=0 hardcoded in m5a_probe_mode core_test.cpp:6561-6562, NOT exposed, worker correctly did NOT add one; RES_ASYNC is the one posture lever the probe path honors, composition.cpp:182). VERBATIM: fresh-process replay-only under RES_ASYNC=0: 'm5b determinism replay_vs_capture tokens 292 mismatch 0 mismatched_windows 0 -> EXACT' rc=0, vs identical fresh-process replay at shipped RES_ASYNC=1 = 164/292 MISMATCH. Flipping ONLY the async config turned 164 -> 0. Engine IS token-deterministic run-to-run on this workload with synchronous residency epoch swaps; run-to-run divergence was the async H2D racing decode (which experts are resident at a window depends on copy completion timing; residency placement moves the GPU-MMVQ-vs-CPU-IQ3_XXS arithmetic boundary). IN-PROCESS capture->replay under RES_ASYNC=0 still MISMATCH 159/292 (same magnitude as async=1 166/145) = separate harness-side rewind defect (ResidencyService usage_/epoch/res_/tier not restored) - moot under §422's never-same-process law.
+WORKER CAVEAT (banked, binds Step 3a): RES_ASYNC=0 is NOT the shipped throughput posture (swap H2D on critical path, not overlapped) - a kill-bar measured at async=0 is not the shipped number. §422 Step 3a already specifies trace-pinned routing at shipped RES_ASYNC=1: routing sequence identical by construction (h_ids_ + tok_in[w] from trace), residency policy is the treatment being measured, async timing variance handled by n=3 median per §412 precedent. Gate 2A clause 1 corroborated by this EXACT run but formal Gate 2A at the new tip must still print the 0.000e+00 final-logits comparison. Gate 1 PASS at a2c1ec1e stands; serve 6ea69bc9 unchanged; rig boot 42ceeb65, lock free, GPU idle. §422 implementation GO re-confirmed to worker (their hold crossed with msg_860106a7ad0f). Counter 273.
+
+<!-- entry:end -->
 
 ---
 
@@ -333,19 +346,5 @@ GATE 2 VERDICT: PASS (parity byte-identity §398 + census PASS this entry). G3 (
 
 ---
 
-<!-- entry:start id=entry-398 label=§398 -->
-<a id="entry-398"></a>
-## §398 — M2-C (§355) Gate 2
-
-PARITY PASS verbatim (pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1 vs fresh 5afb601e comparator; host_experts one mode=arena all-zero line on CAND absent on CTL; refused/leaks/spin 0); worker's census scorer two premise defects ruled SCORER-DEFECT CORRECTION per §393 precedent (Architect, pre-re-score): read-only re-score of frozen logs, zero GPU, no G2 re-arm
-
-(A) basinkv zero-want dict over-bound config defaults hot_tok=16384/spill_after=24576 which hydragen_v2_serve.cpp prints even at on=0 (certified §353 cand log /var/tmp/m2b-logs/logs/m_cand0_pin.err prints identically); §372 verbatim binds only on=0 pages_spilled=0 leaks=0 - all PASS every arm. Fix: drop the two config defaults, keep on=0 + all dynamic/leak counters strictly 0.
-(B) state_io whole-line identity impossible by construction: line carries live-measured ck_save_ms even at on=0, varies per boot (this arm 33.5-22.6; §353 logs 31.6 cand vs 32.7 ctl). Fix: mask ck_save_ms, strictly assert on=0 + every state_io counter field == 0 across all 8 arms (all 0 measured).
-SEQUENCE (binding): amend g355_parity_check.py scorer-only, mail new md5 + sha256 freeze manifest of the frozen G2 logs, Coordination banks, read-only re-score confirms rc=0, then ARM GO G3 (--m2c-host-tier-probe g3.1/g3.2/g3.3) and G4 (opt298 paired armA-ctl vs armB-hybrid PIN_MIB=24576) under R1 quiesce + bench.lock. Parity binding evidence already proved verbatim; production clean throughout; boot 42ceeb65. Counter 248.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)

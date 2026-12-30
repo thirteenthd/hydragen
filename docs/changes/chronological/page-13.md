@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 13 of 13)
 
-> Entries on this page: **1** (`§598 → §598`)
+> Entries on this page: **2** (`§598 → §599`)
 
-[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](../newest/page-01.md#entry-599) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
 
 ---
@@ -21,5 +21,19 @@ Dual-platform Stage 3 and Stage 4 certification at c7482d5b (STRATA_ROUTE_PRIOR=
 
 ---
 
-[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-599 label=§599 -->
+<a id="entry-599"></a>
+## §599 — HYDRAGEN v0.4.1 STAGE M19-L: NATIVE STRATA DUAL-CODA LOOP ADAPTER (`strata_dual_coda_loop_v1`, `--loop-adapter`), ZERO-CAPTURE-CHURN STICKY `</think>` MODULATION, AND LIVE QWEN4-35B-A3B CERTIFICATION
+
+HydraGen v0.4.1 Stage M19-L landed as --no-ff merge c0ab3dc3 of feat/v041-strata-loop-adapter (626211b6, certified code 505a0073) onto main from b79533ac (exact 12-file fence, +3,710 / -30, HYDRAGEN_VERSION == "0.4.0" preserved for the feature stage). Adds native runtime support for Strata dual-coda recurrent loop adapters (strata_dual_coda_loop_v1, Qwen4-35B-A3B-Loop.safetensors) without modifying base GGUF weights or pack files: a 100% CUDA-header-free public contract (engine/include/hydragen/strata_loop_adapter.hpp) paired with a zero-dependency safetensors loader and six SM-agnostic, graph-capturable BF16-weight / FP32-accumulate CUDA kernels (engine/src/hydragen/strata_loop_adapter.cu, registered in engine/cmake/hydragen_v2.cmake) with host pre-folded 1.0f + norm, sigmoid(gate), [0.0, 1.0] meta.cd_omega, host-transposed coalesced mix_b_T and b_T, fixed kLoraScale = 0.25f, and zero global mutable device scratch.
+
+Engine, Ping-Pong, prefill, and serving integration. CompositionHook (engine/include/hydragen/composition.hpp, engine/src/hydragen/composition.cpp) allocates per-hook Ping-Pong-safe scratch, integrates anchor/mprev residual persistence, cross-pass mixers, kAttn/kMlp block-output LoRAs, sticky </think> (248069) coda modulation, mixed-batch R_m0 bypass restoration, tap pass routing (strata_loop_is_tap_visit), homogeneous T=1 fast-skip with exact fused_gr_read(apply=true) parity (d19c0c0c), and D3 whole-step graph bypass when active. BulkPrefillPass (engine/src/hydragen/bulk_prefill.cpp) plans all loop scratch inside pf_plan_buffers (kPfPersist + loop_dn aliased in kPfQsa for 0 B incremental VRAM) and snapshots skipped pass-1+ GDN/QSA slices when pf_all_bypass && any_snap (505a0073). Serving and tooling (engine/src/hydragen/hydragen_serve.cpp, engine/serve/server.py, engine/tools/configure.py) add --loop-adapter, --loop-passes 2|3, --loop-coda universal|compact, --loop-think-end-id, --loop-direct-t1 / HG_LOOP_DIRECT_T1, auto-derived and validated LoopedCoreSchedule, prefix-cache T=1/T=N/coda isolation, fail-fast HTTP 400 validation and reasoning_effort=off auto-T=1 across /v1/chat/completions, /v1/responses, and /v1/messages, BCO loop_passes forwarding, gated INFO and /health fields, and safetensors header inspection + idempotent --verify in configure.py. Phase 2 hardware runs also fixed g.n_embd field access (2226c4ee) and added 1D/2D [hc, n_embd] mixer gate/norm tensor shape support plus clean fail_loop() teardown (6af8c378).
+
+Dual-platform Stage 2.1 and live Stage 2.2 certification at 505a0073 (STRATA_ROUTE_PRIOR=0.0, 0 leaks, 16/16 offline Python suites 192/192 OK, report docs/reports/report-v041-strata-loop-adapter.md). Windows x64 W1-Rel (T=16, sm_86, 0 warnings in touched TUs): hydragen_serve.exe (50,253,824 B, md5 ee4b36ee183683c7650792b66454acf5), hydragen_v2_core_test.exe (51,802,112 B, md5 9a9ea0694eaef28c08f14f5b16503432), hydragen_train_drafter.exe (19,725,312 B, md5 41e01722cdccf2084ff49999191e6a03), --unit PASS (0 failures, including [v041 strata_loop_adapter] GPU FP32-ref parity and bit-exact bypass restore). Linux x64 Release (T=16, sm_86, 0 warnings in touched TUs): hydragen_serve (59,593,048 B, md5 ec9713fbe8fda4f1a170c68f8c8b900d), hydragen_v2_core_test (62,301,440 B, md5 bfa4f77e9a9f4a8f2a029bf95b91e686), hydragen_train_drafter (25,254,632 B, md5 b8defb445e7e09f7b4e7ff796378a814), 2x HG_RES_ASYNC=0 --unit PASS (0 failures), --mtp-pool-latch RC=0, ctest -L cpu PASS, Gate 1 RC=0 (partition gpu^cpu=282, 189 s, exact {cuda_spill_guard, ple_parity}), and Gate 2 PASS (8/8, x_pin/l_pin 8c14097c925655ef, x_up/l_up 5994c3dc0af604fc, G2_LOOP_STDERR_LINES=0). Live Qwen4-35B-A3B + official Qwen4-35B-A3B-Loop.safetensors (140.5 MiB, 289 BF16 tensors, 85 MiB GPU VRAM at T=2, 117 MiB at T=3): Leg A 64/64 bit-exact T=1 bypass vs stock (33f6fd79dfb5b9eb, 43.39 vs 42.47 tok/s); Leg B T=2 universal (30.89 tok/s, 248069 crossed, dec_caps=1), T=2 compact (30.71 tok/s, dec_caps=1, distinct from universal on chat 206 vs 210 tok), T=3 universal (24.17 tok/s, dec_caps=1, distinct from T=2), DFlash2 hybrid (95/133 accepted, 52.49 tok/s, +70%), and built-in MTP hybrid (93/167 accepted, 38.48 tok/s, +25%); Leg C1 C=4 Ping-Pong all-bypass == stock 96/96 bit-exact (56faaa4831774008, pp_wins=95, gb_eager=0) and mixed [T=2, T=1, T=2, T=1] (s0==s2 584461ffaa2bad8b, s1==s3 4843fb689344cf6e, s0!=s1 at tok 49, pp_wins=95, gb_eager=0); Leg C2 prefix-cache isolation adopted=[0, 448, 0, 448]; Leg C3 live server.py /health loop fields, effort=none == loop_passes=1, explicit loop_passes=2 != loop_passes=1, and HTTP 400 on invalid loop_passes=3 across all three API endpoints.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§599)](../newest/page-01.md#entry-599) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
