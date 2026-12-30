@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§554 → §530`)
+> Entries on this page: **25** (`§555 → §531`)
 
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-555 label=§555 -->
+<a id="entry-555"></a>
+## §555 — M9-B PHASE 2 LINE-BY-LINE REVIEW PASSED ZERO BLOCKERS + PHASE 3 LIVE ARMS GO DISPATCHED (Architect msg_9f39db33be65; handoff msg_f9981935784f to live
+
+worker ctx_c135cbae1db2 on single frozen binary hydragen_serve md5 3cb057c4194aacfb389f7dc8beed768f @ 56d26831): AUDIT VERDICT: all 7 authorized engine files audited line-by-line b076e979..56d26831, ZERO blocking defects; all 5 coord pre-review catches + all 3 pre-code invariants (B1 publish-after-copy/skip D2H/tombstone LRU/inert double-release; B2 :1312 VRAM-only budget/chain walk/unwind/r.basin_spilled before push_tables; B3 ever_spilled()=pages_spilled||populated_ §385 graph posture + direct host spill/restore; B4 kNoPage+unwind) verified sound. TWO NON-BLOCKING NOTES BANKED FOR POST-A/B FLIP/MERGE CHAIN (DO NOT UNFREEZE 3cb057c4194aacfb389f7dc8beed768f NOW): (1) reset populated_ = false in BasinKvHostArena::close() (basin_kv.cpp:277); (2) record Windows terminal-suite failure-set parity (36/36 vs b076e979 control, alongside serve-suite parity) before final merge. PHASE 3 LIVE ARMS SPEC (Stages L1-L4, md5_before==md5_after==3cb057c4194aacfb389f7dc8beed768f every leg, HG_RES_ASYNC=0 parity / shipped async=1 perf, 0 clearing/A-GI/watchdog/SIO-FAIL/cublasCreate/leaks all 3 pools, HOLD at breakdown table): L1 B1 solo (concurrent C=4 active-spill 64K >=3x peak_host_kv_mib+bytes_d2h_mib vs OFF, 126K D2H, async=0 parity vs ecf23bde & OFF); L2 B2 solo + B1+B2 (32.5K/65K/126K warm resume, basin_ckpt_refused==0, >95 pct reuse vs 0 pct, async=0 warm-vs-cold parity); L3 B1+B2+B3+STATE_IO+--park (direct host spill spilled_direct_host>0 -> hybrid restore restored_host_arena>0 >95 pct reuse + FRESH-BOOT --park restore proving §385 ever_spilled() with pages_spilled==0 + async=0 parity); L4 combined winners full B0 comparison (PRIME 3-boot median, C1/C4 TTFT, opt298 C4 x3 with §548 rep-spread law, 12/12 18K-128K needles, 128K C=1 canary 5/5 + 20/20 tiny QAs, guarded C=16 stretch leg, async=0 B0 parity). Counter 404.
+
+<!-- entry:end -->
 
 ---
 
@@ -264,18 +274,5 @@ S3 DEFERRAL PACKET ADDENDA: divergence signature = fluent + verbatim match until
 
 ---
 
-<!-- entry:start id=entry-530 label=§530 -->
-<a id="entry-530"></a>
-## §530 — M8 LIVE BOARD LEG 4
-
-S3 (HG_M8_LOOKAHEAD_KV=1) LIVE-PATH PARITY FAIL - greedy stream diverges 3/4 prompts 20-30 tok in, lengths differ both directions; worker hard-stopped, coord ruled (b) DROP per §524 pre-registered rule (no goalpost move; (c) re-scope refused); LEGS 5-9 resume S3-OFF, combined = S2+S4-winner(+S1); S3 DEFECT DISPOSITION boarded msg_c3564d720fb1 (lean: follow-up lane, not in-M8 fix)
-
-ATTRIBUTION CLEAN: fixture sha256 over 4 greedy completions; B0 hash 035d46b29eb0 on 3 boots, S3 hash a83d1f233ea3 on 2 boots - divergence is the lever. Engine bookkeeping healthy (leaks 0, split_violations 0, refused 0, +84 spec rows, mean_acc 3.06->3.04) but committed token stream changes -> greedy speculative decoding must be lossless -> real live-path defect; [m8 s3_lookahead_kv] unit arm passes (page mechanics fine) so defect is in how the live window/verify path consumes r.la (candidates: run_spec_window_multi interaction, la rows visible to verify pre-seal). Architect's 3-site predicate audit missed a fourth interaction. Evidence /var/tmp/m8-logs/live1/ legs-diag.out + D1-par-b0/D2-par-s3 .parity.txt.
-B0/S2 BANKED (T=16 fixture): B0 74.9 tok/s median, mean_acc 3.13, draft 0.52 ms/r, launches 543 @0.44 ms, census 588w/2402r refused 0 leaks 0, vram peak 11259 MiB. S2 parity identical, 75.2 tok/s (+0.4 pct, under +0.5 net rule = probation), draft 1.24 ms/r 2.4x worse, graph replays 4032 repatches 576 failures 0 eager_fallbacks 0, spec_commit_graph_replays still not census-emitted. Harness md5s: m8_live_arms.py 7166c871 m8_live_legs.sh a2537b9f m8_quiesce.sh 6a830532. Crash history banked (legs-seq.crash1/legs-live.crash1 log-flush TypeError, L0-smoke ceremony boot); no scored arm re-burned. Counter 379.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

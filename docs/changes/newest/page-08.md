@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§428 → §404`)
+> Entries on this page: **25** (`§429 → §405`)
 
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-429 label=§429 -->
+<a id="entry-429"></a>
+## §429 — M5-B (§356) §427 Option (2) RE-BANKED at tip 99f204ef34c3a2d739e91d6057541652cc4e842d + recovery law EXECUTED on boot db384d69 + ARM GO issued for fast Gate 1 -> Gate 2B from scratch -> Step 3a preview
+
+RECOVERY LAW DONE (worker, new boot): boot-id.txt re-pinned db384d69; driver audit - no g356_* driver hardcodes old boot id or .131 (all read boot-id.txt + DNS hostname, lease move transparent); stale ~/g9/bench.lock (holder g356-gate2, mtime 09:33:31Z, from mid-G2B drop) cleared with disclosure; git fsck --full rc=0 DAMAGE census 0; clamp re-verified (gpu-management active, 260.00 W, driver 595.112.07 pkg==/proc); partial Gate 2 evidence sha256-verified then relocated to /var/tmp/m5b-logs/frozen-g2-partial-428/ (SHA256MANIFEST.txt ALL OK post-move, RELOCATION-428.txt inside).
+OPTION (2) AS RULED: per-hook FIXED pinned host staging (cudaMallocHost, n_layers*MT*topk pairs ~60 KB/hook); graph-captured memcpy reads hook staging + layer*(n*K) fixed address baked at capture; harness refills CONTENTS per window (arm_m5b_window: lane A trace.win[w][L][0,nkA), lane B [nkA,nkA+nkB)); fetch() verifies GPU-published h_ids_ vs staging slice per layer per window => oracle_route_match NON-VACUOUS; pin_stage_ids_==nullptr default (shipped paths zero-allocation, one never-taken branch). DISCLOSED DEVIATION ACCEPTED: staging buffers held in process-static std::map keyed by hook instance (this) instead of literal instance members - instance members would grow sizeof(CompositionHook) and move serve .text (the §422(c) ctor-shift trap); buffers remain per-hook (each hook's graph memcpy reads its own fixed address, no shared cursor), map is static. Deviation forced by the byte-identity clause, inside the 5-file set.
+COORDINATION-VERIFIED at origin: 99f204ef delta a06df57b..99f204ef = 3 files +132/-41 (composition.hpp 50, composition.cpp 88, core_test 35); full diff af06395f..99f204ef = exactly 5 authorized files +1202/-23; forbidden grep 0. MD5s on rig: core_test 284ac1649d6ef02f55bed631d31852e4; serve binary 4d99938211c46486bdf93a0882a8f2af (legit inert link shift via libhydragen_v2_core.a); serve.cpp.o c1a95a484dd1214e049311a1ab35d1b6 UNCHANGED; composition.cpp.o 237026617b315ae72ed682e52f829b39. SERVE IDENTITY PROOF (measurement): whole-object serve.cpp compile at af06395f vs tip - .text 146,791 B identical, .rodata 20 B identical, whole object md5 30dada529ab817274701cfd03190632f both sides; serve.cpp diff empty. GATE 2A PASS STANDS (nullptr/unpinned RES_ASYNC=0 branch untouched: set_route_pin(0)/pin_armed_any_==false leaves shipped + --m5b-no-pin paths byte-identical). ARM GO: fast Gate 1 at 99f204ef -> Gate 2B from scratch (oracle_route_match==1.0000 non-vacuous, pin_over==0, plan_rejects==0, live_slots equal, l3_prefetched_blobs>0 l3/both, victims+bonus>0 res arms, rel_L2 <= 2e-2 disclosed verbatim) -> Step 3a preview (288 windows, RES_ASYNC=1, trace-pinned, 5 pp2x2 arms + u4 base/both) -> HOLD with full telemetry table for Architect kill-bar ruling. Power law + R1 quiesce + refusal + any-FAIL-hard-stop stand. Counter 279.
+
+<!-- entry:end -->
 
 ---
 
@@ -323,17 +335,5 @@ DISCLOSED: arena leg vm_swap_mib 0 this run vs 530 in the §402 run (boot-stable
 
 ---
 
-<!-- entry:start id=entry-404 label=§404 -->
-<a id="entry-404"></a>
-## §404 — M2-C (§355) §403 amendment staged + verified
-
-tip 744958a1f7a989b1a416276cc19243f2d3f4505e (exactly 1 line: g3.2 clause mm.cen.file_read_bytes > 0, Coordination-verified diff 31cded3d..744958a1), core_test-only rebuild, SERVE MD5 UNCHANGED 6f9011ae974d093061c8234961ea4e26 -> GATE 2 PARITY STANDS (not re-run), new core_test md5 055c690a32ed3e240b3792bd36349ae3 banked, archive unchanged 83945c689079866a7ab4df5d398aa7f2, fast Gate 1 PASS 127 s at 744958a1, frozen G3 set relocated to frozen-g3-402/ 5/5 sha256-OK before move; full G3 + G4 running per §403(5) pre-authorized chain
-
-Frozen md5 set now binding for G3/G4: binaries serve 6f9011ae / core_test 055c690a / archive 83945c68; harness unchanged from §402 (g355_gate3_core.sh 92f5ef3b, g355_g3_launch.sh 94b13b8f, g355_g2_launch.sh 8749c2b3, g355_g4_launch.sh e7bd67ca, g355_clauses.py acc6632d, g355_parity_check.py 43b22ed0, rest per §402). Counter 254.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)

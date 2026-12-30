@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 11 of 13)
 
-> Entries on this page: **25** (`§353 → §365`)
+> Entries on this page: **25** (`§354 → §366`)
 
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-354-2 label=§354 -->
+<a id="entry-354-2"></a>
+## 354. §352 Gates 1-3 GREEN at 01819b26 (Gate 1 failing set exactly {#142,#338}; Gate 3 probe rc=0 zero clause-fails incl the §353 two-re-prefill control; Gate 2 parity substance PASS); worker hard-stop ruled: §351-cloned checker carries an invalid CTL pingpong-absence premise vs the b68aa22b comparator - harness defect, amended pre-arm to pingpong-line identity
+
+Gate 1 PASS (gate1-status.txt: CTEST-CLAUSE PASS, failing set exactly {#142 ple_parity, #338 cuda_spill_guard} by registered number/name across both passes, DONE-M2A-GATE1). Gate 3 official PASS at core_test 272e9cb276c157b93e61141e7093512b: GATE3CORE probe rc=0, clause-fail-lines=0, verdict-pass-line=1, DONE-M2A-GATE3CORE 0 at 22:39:10Z - the §353 amended 3.4 control (second clean cold re-prefill bit-identical to the corrupt-fallback re-prefill, 16/16 + 0.000e+00) PASSED: the rejected corrupt file left zero state contamination. Gate 2 parity run DONE-M2A-PARITY-LAUNCH 0 at 22:53:04Z: pinned family ctl==cand0==cand1 byte-identical matching 8c14097c, unset family matching 5994c3dc, shipped-posture clauses green, §352 binding state_io census clause PASS on all three CAND arms (on=0, all counters 0, ck_save_ms report-only 22.1-32.6 ms) with the line absent on all CTL arms (b68aa22b has no state_io print - correct opt-in proof).
+
+HARD STOP ruled by Coordination (premise anomaly, worker correctly refused self-amend): g352_parity_check.py 6dc58265 (byte-clone of the §351 checker + N1/N2) printed CENSUS-VERDICT FAIL ctl-carries-pingpong-line on all three CTL legs. That clause asserts CTL carries NO v2 serve pingpong: line - true in §351 where the comparator b8ffec2b predated pingpong, FALSE BY CONSTRUCTION in §352 where the comparator IS b68aa22b, the §351 merge itself, which ships the pingpong census with pingpong default OFF. Rig-verified by Coordination: all 8 parity arms print the pingpong line BYTE-IDENTICAL (on=0 min_t=4 windows=0 capture_serial=0 rows_a=0 rows_b=0 hookb_vram_mib=0.0 graph_b_captures=0 graph_b_replays=0 graph_b_eager=0 graph_b_repatch_fail=0 graph_b_spin=0 res_refreshes=0). RULING: harness defect (stale §351 premise inside the clone), NOT a gate-table change - §352 Gate 2 text never required CTL pingpong-absence; the §351 clause encoded the opt-in proof against a pre-pingpong comparator. AMENDMENT (pre-arm, read-only rescore of the SAME existing arm logs, no GPU re-arm, binaries stay core_test 272e9cb276c157b93e61141e7093512b / serve ee83971776f7c5b641cc907897e470b2 at branch tip 01819b26): replace ctl-carries-pingpong-line-missing with pingpong-line identity - exactly one v2 serve pingpong: line on every CTL and CAND arm, byte-identical across CTL and CAND, all fields zero; CAND-side all-zero checks unchanged; state_io census clause unchanged. Before/after checker md5s disclosed (6dc58265 -> new). Disclosed to Architect as a record (status, not a ruling request): no numeric bar moves; the amended clause binds the same opt-in safety property against the correct comparator. counter 348.
+
+<!-- entry:end -->
 
 ---
 
@@ -383,19 +395,5 @@ Hard-stop and board on ANY Gate 1-3 failure or Gate 4 verdict; no auto-merge. Ne
 
 ---
 
-<!-- entry:start id=entry-365 label=§365 -->
-<a id="entry-365"></a>
-## 365. 349 post-merge addendum: packet tip 91bdc145 cherry-picked to hydragen-v2 (b8ffec2b); orphan-watchdog hygiene finding banked
-
-PACKET TIP CORRECTION: the final packet tip is 91bdc14519fa255e0f5d71f1c8515275415f7731 (section 7 item 7 added after the merge-window fetch), not 84bd88b9. Coordination merge a946b239 carried the origin tip 84bd88b9; 91bdc145 (docs-only, report-m3c.md +10) was cherry-picked onto hydragen-v2 as b8ffec2b, pushed, and ms01 ~/hydragen-sync180 ff-synced to b8ffec2b. hydragen-v2 TIP is now b8ffec2b.
-
-HYGIENE FINDING (post-chain probe, no scored result affected, no re-run): m3c_run.sh watch_restarts() launches its restart watcher as a background subshell (while :; do sleep 10; done) that breaks only when engine started: exceeds 1, so a HEALTHY arm leaves it orphaned to PID 1 after the runner exits - found pid 613670 alive post-chain from the 4B arm (runner ALL-DONE failed=0 at 01:46:07Z). Earlier survivors were absorbed by board1 ARM STRAY-RUNNER-KILLED. It cannot corrupt a completed arm (only adds RESTART-FAIL lines) but it dirties the no-live-runner precondition that the swap driver and arm() contract rely on. Killed 02:00Z; box clean (runners 0, zero hydragen_v2_ procs, lock absent, ramwatch 4071 alive, boot id unchanged). Named fix if ever armed: break the watcher when the leg bench exits, not only on restart. Banked as harness debt for the next campaign using this rig.
-
-counter 323.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)

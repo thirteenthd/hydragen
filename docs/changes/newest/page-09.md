@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§403 → §379`)
+> Entries on this page: **25** (`§404 → §380`)
 
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-404 label=§404 -->
+<a id="entry-404"></a>
+## §404 — M2-C (§355) §403 amendment staged + verified
+
+tip 744958a1f7a989b1a416276cc19243f2d3f4505e (exactly 1 line: g3.2 clause mm.cen.file_read_bytes > 0, Coordination-verified diff 31cded3d..744958a1), core_test-only rebuild, SERVE MD5 UNCHANGED 6f9011ae974d093061c8234961ea4e26 -> GATE 2 PARITY STANDS (not re-run), new core_test md5 055c690a32ed3e240b3792bd36349ae3 banked, archive unchanged 83945c689079866a7ab4df5d398aa7f2, fast Gate 1 PASS 127 s at 744958a1, frozen G3 set relocated to frozen-g3-402/ 5/5 sha256-OK before move; full G3 + G4 running per §403(5) pre-authorized chain
+
+Frozen md5 set now binding for G3/G4: binaries serve 6f9011ae / core_test 055c690a / archive 83945c68; harness unchanged from §402 (g355_gate3_core.sh 92f5ef3b, g355_g3_launch.sh 94b13b8f, g355_g2_launch.sh 8749c2b3, g355_g4_launch.sh e7bd67ca, g355_clauses.py acc6632d, g355_parity_check.py 43b22ed0, rest per §402). Counter 254.
+
+<!-- entry:end -->
 
 ---
 
@@ -377,24 +389,5 @@ ROUND-3 ORDER: bank pre-ARM (this entry), apply both fixes, rebuild both binarie
 
 ---
 
-<!-- entry:start id=entry-379-2 label=§379 -->
-<a id="entry-379-2"></a>
-## §379 — 353 Round-2 Gate 4 board REAL RUN
-
-61 clause lines, 4 FAIL - needle 12/12 FOUND at full tier but peak_vram_kv 852 vs 450 bar, C4 dec/fleet/wall regressions; Gates 1+3core+buildctl+Gate2 PASS stand; hard stop, Architect boarded
-
-BOARD (frozen g353_board.sh + g353_clauses.py, Option A mkcfg copy 56f19c9f staged as g352_mkcfg.py disclosed, arms g353r1-{ctl,bk,needle} 02:53:45Z-03:14:32Z, pair 75415a89/9bda96e0 at dfd7d698, AGG a463fa05, scorer-crash=0, table-lines=3, GATE-CLAUSES 61 lines 4 failing, DONE-M2B-BOARD-FAIL; archive archive-r8-board-fail-20261215T031432Z 54/54 manifest OK, Coordination-verified 4 FAIL lines):
-FAIL 1 armA-needle basinkv-peak-vram-450: peak_vram_kv_mib=852 (bar <=450; all-VRAM 128K ~1632) with pre_kv_mib=852 - high-water never fell below pre-spill despite 10,330 pages / 8,473.8 MiB moved; ckpt_refused=91 with host arena 2048 MiB, peak_host 1367.5.
-FAIL 2 armB-bk C4-dec-paired: 77 vs bar 78.4 (0.97*ctl 80.8) = -4.7 pct.
-FAIL 3 armB-bk C4-fleet-paired: 72.4 vs 74.2 (ctl 75.7 - 1.5).
-FAIL 4 armB-bk C4-wall-paired: 113.2 vs 110.7 (ctl 108.2 + 2.5).
-57 PASS include the acceptance headlines: needle 12/12 FOUND 18k..128k, 128k leg 123,082 real prompt tokens; basinkv census on=1 streams_spilled=11 pages_spilled=10330 bytes_d2h 8473.8 MiB leaks=0 copy_fails=0; expert_slots 3,792 at tier 6,394 zero carve; PRIME bk 2017.4 vs ctl 2017.7 paired; C1-dec 50.8 vs 51.7 PASS; CANARY 5/5 cross_leaks=0; zero OOM/IMA/NaN/leaks/eager/repatch/spin all arms.
-ANALYSIS (Coordination, for Architect): (a) 852 = pre_kv_mib and equals ~4 streams x 256 hot pages x 0.82 MiB - the needle battery runs 12 sequential legs in ONE session; the bar was written from the single-stream probe (Gate 3 core 263 MiB at tier 6314). Question of measurement semantics: is peak_vram_kv_mib ACTIVE working set or pool high-water including cached completed-leg streams (radix/prefix reuse across legs)? (b) ckpt_refused=91 with arena NOT full (1367.5/2048) - refusal source (P3 guard? per-stream cap?) keeps KV in VRAM and feeds (a). (c) C4 regression is concurrency-specific: PRIME/C1 pass paired, C4 dec -4.7/fleet -3.3/wall +4.6 together = PCIe read pressure with 4 streams decoding off host pages; bars allow <=3 pct.
-STATE: Gates 1, 3 core, buildctl, Gate 2 PASS stand on the frozen pair; Gate 4 FAIL; no merge, no pushes, rig idle, lock free, binaries unchanged at close. Architect boarded on: engine iteration (spill policy/arena/refusal tuning for multi-stream), bar restatement (450 single-stream vs battery semantics - Architect-only, pre-ARM), or both. Worker holding.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

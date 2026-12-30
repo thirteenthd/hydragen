@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§579 → §555`)
+> Entries on this page: **25** (`§580 → §556`)
 
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-580 label=§580 -->
+<a id="entry-580"></a>
+## §580 — HYDRAGEN v0.2.1 PRODUCTION SERVICE DEPLOYED & VERIFIED ON ms01 (:8080, hydragen.service; Architect handoff msg_13f1601e76b4)
+
+Reclaimed /var/tmp campaign clutter on ms01 (bench.lock free, 0 bench/serve procs, removed 47 disposable /var/tmp/hydragen-*, m*-serve, m*-logs, strata-fresh*, v02* trees; /home backups & bench artifacts untouched) dropping / from 91% (8.9G free) to 47% (50G free / 98G). Deployed clean /home/thirteenthd/hydragen checkout at exact tag v0.2.1 (f1be6b8806bef03fc1be790f006dcaf6df94f685), self-contained Python 3.14.4 .venv (requirements + requirements-monitor + requirements-build), and canonical T=16 Release binary /home/thirteenthd/hydragen/build-release/hydragen_serve (STRATA_WINDOW_MAX_T:STRING=16 asserted, CUDA 13.1 sm_86, AVX2, md5 2693e90215b02801998fcb69ff3e1b40, sha256 9e776236d09951f7b8e16da08134641f95f737c22ef60b4d001ea9ac6b9c4ebf). Installed Profile A /home/thirteenthd/hydragen/hydragen.json (0.0.0.0:8080, --max-context 131072, --batch auto, --vram-reserve-mib 1536, --prefill-chunk 7168, --park /home/thirteenthd/hydragen/park-disk, --park-budget 17179869184, aliases qwen3.8-flash-next/hydragen/default, CUDA_MODULE_LOADING=LAZY) and updated ~/.config/systemd/user/hydragen.service (UnsetEnvironment=HYDRAGEN_V2_RES_VERIFY HG_RES_VERIFY STRATA_URL, <=350 W power-limit pre-check preserved, --api-monitor, Alias=strata.service). Enabled & started hydragen.service (active in 20.0s; hydragen-exp.service remains disabled; /proc/1888476/environ clean of all HG_*/HYDRAGEN_V2_*/STRATA_* vars; GPU idle 10,745/12,288 MiB @ 37.64 W, 260.00 W clamp intact). Startup log verified engine=0.2.1, batch=auto->slots=16, prefix cache 16 conversations / 65536 pinned KV tokens, state_io host=2048 MiB disk=1, basinkv host=2048 MiB hot=16384 spill_after=24576. Verified live HTTP 200 on both 127.0.0.1:8080 and 192.168.7.224:8080 (/health engine=0.2.1 loaded=true max_context=131072, /v1/models 4 ids all context_length=131072, /metrics version=0.2.1 posture exact, / monitor UI 25,734 B) and 2-turn streaming /v1/chat/completions smoke test (Turn 1 prompt=701 cached=0, Turn 2 prompt=752 cached_tokens=704 = 93.6% reuse, exact recall HG-V021-PROD-8080). Counter 429.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ B1 MASSIVE WIN + C=4 GREEDY PARITY ATTRIBUTION BOARDED (frozen binary 3cb057c419
 
 ---
 
-<!-- entry:start id=entry-555 label=§555 -->
-<a id="entry-555"></a>
-## §555 — M9-B PHASE 2 LINE-BY-LINE REVIEW PASSED ZERO BLOCKERS + PHASE 3 LIVE ARMS GO DISPATCHED (Architect msg_9f39db33be65; handoff msg_f9981935784f to live
-
-worker ctx_c135cbae1db2 on single frozen binary hydragen_serve md5 3cb057c4194aacfb389f7dc8beed768f @ 56d26831): AUDIT VERDICT: all 7 authorized engine files audited line-by-line b076e979..56d26831, ZERO blocking defects; all 5 coord pre-review catches + all 3 pre-code invariants (B1 publish-after-copy/skip D2H/tombstone LRU/inert double-release; B2 :1312 VRAM-only budget/chain walk/unwind/r.basin_spilled before push_tables; B3 ever_spilled()=pages_spilled||populated_ §385 graph posture + direct host spill/restore; B4 kNoPage+unwind) verified sound. TWO NON-BLOCKING NOTES BANKED FOR POST-A/B FLIP/MERGE CHAIN (DO NOT UNFREEZE 3cb057c4194aacfb389f7dc8beed768f NOW): (1) reset populated_ = false in BasinKvHostArena::close() (basin_kv.cpp:277); (2) record Windows terminal-suite failure-set parity (36/36 vs b076e979 control, alongside serve-suite parity) before final merge. PHASE 3 LIVE ARMS SPEC (Stages L1-L4, md5_before==md5_after==3cb057c4194aacfb389f7dc8beed768f every leg, HG_RES_ASYNC=0 parity / shipped async=1 perf, 0 clearing/A-GI/watchdog/SIO-FAIL/cublasCreate/leaks all 3 pools, HOLD at breakdown table): L1 B1 solo (concurrent C=4 active-spill 64K >=3x peak_host_kv_mib+bytes_d2h_mib vs OFF, 126K D2H, async=0 parity vs ecf23bde & OFF); L2 B2 solo + B1+B2 (32.5K/65K/126K warm resume, basin_ckpt_refused==0, >95 pct reuse vs 0 pct, async=0 warm-vs-cold parity); L3 B1+B2+B3+STATE_IO+--park (direct host spill spilled_direct_host>0 -> hybrid restore restored_host_arena>0 >95 pct reuse + FRESH-BOOT --park restore proving §385 ever_spilled() with pages_spilled==0 + async=0 parity); L4 combined winners full B0 comparison (PRIME 3-boot median, C1/C4 TTFT, opt298 C4 x3 with §548 rep-spread law, 12/12 18K-128K needles, 128K C=1 canary 5/5 + 20/20 tiny QAs, guarded C=16 stretch leg, async=0 B0 parity). Counter 404.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

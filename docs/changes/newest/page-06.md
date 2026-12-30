@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§478 → §454`)
+> Entries on this page: **25** (`§479 → §455`)
 
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-479 label=§479 -->
+<a id="entry-479"></a>
+## §479 — LEDGER BRANCH RENAMED: dev/v0.0.3-pipeline-rewrite -> dev/campaign-ledger (owner: stale v0.0.3 label); pushed, old remote ref deleted, ms01 pruned
+
+Same-day follow-on to the §474 flip. Root worktree branch renamed, upstream set to origin/dev/campaign-ledger (tip 0537ba00 at rename), origin/dev/v0.0.3-pipeline-rewrite deleted, ms01 acceptance tree fetch --prune dropped the stale tracking ref. All future ledger commits land on dev/campaign-ledger. Counter 329.
+
+<!-- entry:end -->
 
 ---
 
@@ -326,17 +336,5 @@ GATES (offline, zero GPU): W1-Rel clean Release+AVX2 build in build-m7-win-rel t
 
 ---
 
-<!-- entry:start id=entry-454 label=§454 -->
-<a id="entry-454"></a>
-## §454 — M7-A + M7-B-Scaffold (§362) ACCEPTED by Architect at feat/m7-decode-v020-362 @ 587544f5
-
-live RTX 3090 --unit PASS 0 failures incl [m7a combine_guard] + [m7b dev_hit_plan] (1-warp kernel byte-exact vs host reference across 0/partial/100 pct, shared experts, T=1..8; CUDA graph capture/replay 0 wait nodes); live M7-A serve A/B DEFERRED (Hermes gateway auto-reloaded Strata :8080; Architect's :8088 serve stopped immediately, :8080 verified healthy loaded=true); Architect advancing to Stage M7-B full integration (§363) offline via separate handoff
-
-STATE: feat/m7-decode-v020-362 @ 587544f5 scaffold certified on GPU; M7-A A/B bit-exactness gate (HG_M7A_FAST_COMBINE=1 vs 0, 0.000e+00) still OPEN - must run before any v0.2.0 merge decision, needs a quiet-GPU window (same :8080 auto-reload friction as the M6-Win2 pause; owner-side window decision). Frozen refs unchanged (m6 @ fe0012dc, hydragen-v2 @ af06395f). Awaiting §363 contract handoff for ledger banking before any dispatch. Counter 304.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

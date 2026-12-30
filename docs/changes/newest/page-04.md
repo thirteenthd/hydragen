@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§529 → §505`)
+> Entries on this page: **25** (`§530 → §506`)
 
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-530 label=§530 -->
+<a id="entry-530"></a>
+## §530 — M8 LIVE BOARD LEG 4
+
+S3 (HG_M8_LOOKAHEAD_KV=1) LIVE-PATH PARITY FAIL - greedy stream diverges 3/4 prompts 20-30 tok in, lengths differ both directions; worker hard-stopped, coord ruled (b) DROP per §524 pre-registered rule (no goalpost move; (c) re-scope refused); LEGS 5-9 resume S3-OFF, combined = S2+S4-winner(+S1); S3 DEFECT DISPOSITION boarded msg_c3564d720fb1 (lean: follow-up lane, not in-M8 fix)
+
+ATTRIBUTION CLEAN: fixture sha256 over 4 greedy completions; B0 hash 035d46b29eb0 on 3 boots, S3 hash a83d1f233ea3 on 2 boots - divergence is the lever. Engine bookkeeping healthy (leaks 0, split_violations 0, refused 0, +84 spec rows, mean_acc 3.06->3.04) but committed token stream changes -> greedy speculative decoding must be lossless -> real live-path defect; [m8 s3_lookahead_kv] unit arm passes (page mechanics fine) so defect is in how the live window/verify path consumes r.la (candidates: run_spec_window_multi interaction, la rows visible to verify pre-seal). Architect's 3-site predicate audit missed a fourth interaction. Evidence /var/tmp/m8-logs/live1/ legs-diag.out + D1-par-b0/D2-par-s3 .parity.txt.
+B0/S2 BANKED (T=16 fixture): B0 74.9 tok/s median, mean_acc 3.13, draft 0.52 ms/r, launches 543 @0.44 ms, census 588w/2402r refused 0 leaks 0, vram peak 11259 MiB. S2 parity identical, 75.2 tok/s (+0.4 pct, under +0.5 net rule = probation), draft 1.24 ms/r 2.4x worse, graph replays 4032 repatches 576 failures 0 eager_fallbacks 0, spec_commit_graph_replays still not census-emitted. Harness md5s: m8_live_arms.py 7166c871 m8_live_legs.sh a2537b9f m8_quiesce.sh 6a830532. Crash history banked (legs-seq.crash1/legs-live.crash1 log-flush TypeError, L0-smoke ceremony boot); no scored arm re-burned. Counter 379.
+
+<!-- entry:end -->
 
 ---
 
@@ -308,20 +321,5 @@ Owner states the 2026-12-19T01:31:52Z reboot was NOT them. Journal forensics (co
 
 ---
 
-<!-- entry:start id=entry-505 label=§505 -->
-<a id="entry-505"></a>
-## §505 — Architect power-event rulings banked
-
-clamp intact (see §504 retraction); resume gated ONLY on owner ack of the 01:31:52Z event; PIN_BOOT re-pin approved; m7_multit_probe RETIRED, remaining M7 arms re-scoped
-
-(1) RE-ARM SEQUENCE: honor 1-strike law - HOLD GPU arms until owner acknowledges the 2026-12-19T01:31:52Z power event; then proceed on boot ea653ca2 with ZERO rebuild; do NOT re-run certified M7-A a1 (FAST_COMBINE=1) or M7-B solo bsol (HIT_PLAN=1) - both proven full-64-hex banks with dev_plan_layers=5952 dev_plan_all_hit_skips=2695.
-(2) PIN_BOOT RE-PIN APPROVED (post owner-ack): /var/tmp/opt365/g365_clamp.sh:8 046119cf... -> ea653ca2-4f60-4d21-9244-87ba70c4d001, before/after md5 disclosed (before b34982a48ee29341ad1ff7dbaa08e7b5).
-(3) MULTI-T METHOD: m7_multit_probe.py (572b9fd7) RETIRED COMPLETELY (~50 min burned, 16+ launches, BADM 0 1 errors pre-reboot). Kernel/graph bit-exactness T=1..8 ALREADY proven by core_test --unit suites ([m7a combine_guard]/[m7b dev_hit_plan]/[m7b integration_invariants] in G1a); solo end-to-end 64-hex identity ALREADY proven by a1+bsol. Remaining M7-B (ii) becomes ONE standard HTTP test via server.py: C=4 concurrent greedy temperature=0 seed=42 with HG_PINGPONG=1 HG_RES_ASYNC=1, HIT_PLAN=1 vs 0: exact token identity, graph_b_replays>0, res_refreshes>0, dev_plan_active=1, 0 spin/eager/leaks. Then ONLY B-perf (undrafted C=1 ignore_eos=1 >=256 tokens n=3, shipped RES_ASYNC=1 BULK_TAIL=1, configs 1/1 vs 1/0 vs 0/0, full gpu_hit/pool/overlapped/ms-per-window breakdown, kill bar >= +8 pct vs 1/0, hard-stop with breakdown if short) and B-C4 (fixed-4k-C4 + growth-8k-C4 closed-loop via run_suite.py under robust driver). No custom raw-BGEN scripts, no T=8 stress storm.
-Counter 354.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

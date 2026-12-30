@@ -1,9 +1,28 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§378 → §354`)
+> Entries on this page: **25** (`§379 → §355`)
 
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-379-2 label=§379 -->
+<a id="entry-379-2"></a>
+## §379 — 353 Round-2 Gate 4 board REAL RUN
+
+61 clause lines, 4 FAIL - needle 12/12 FOUND at full tier but peak_vram_kv 852 vs 450 bar, C4 dec/fleet/wall regressions; Gates 1+3core+buildctl+Gate2 PASS stand; hard stop, Architect boarded
+
+BOARD (frozen g353_board.sh + g353_clauses.py, Option A mkcfg copy 56f19c9f staged as g352_mkcfg.py disclosed, arms g353r1-{ctl,bk,needle} 02:53:45Z-03:14:32Z, pair 75415a89/9bda96e0 at dfd7d698, AGG a463fa05, scorer-crash=0, table-lines=3, GATE-CLAUSES 61 lines 4 failing, DONE-M2B-BOARD-FAIL; archive archive-r8-board-fail-20261215T031432Z 54/54 manifest OK, Coordination-verified 4 FAIL lines):
+FAIL 1 armA-needle basinkv-peak-vram-450: peak_vram_kv_mib=852 (bar <=450; all-VRAM 128K ~1632) with pre_kv_mib=852 - high-water never fell below pre-spill despite 10,330 pages / 8,473.8 MiB moved; ckpt_refused=91 with host arena 2048 MiB, peak_host 1367.5.
+FAIL 2 armB-bk C4-dec-paired: 77 vs bar 78.4 (0.97*ctl 80.8) = -4.7 pct.
+FAIL 3 armB-bk C4-fleet-paired: 72.4 vs 74.2 (ctl 75.7 - 1.5).
+FAIL 4 armB-bk C4-wall-paired: 113.2 vs 110.7 (ctl 108.2 + 2.5).
+57 PASS include the acceptance headlines: needle 12/12 FOUND 18k..128k, 128k leg 123,082 real prompt tokens; basinkv census on=1 streams_spilled=11 pages_spilled=10330 bytes_d2h 8473.8 MiB leaks=0 copy_fails=0; expert_slots 3,792 at tier 6,394 zero carve; PRIME bk 2017.4 vs ctl 2017.7 paired; C1-dec 50.8 vs 51.7 PASS; CANARY 5/5 cross_leaks=0; zero OOM/IMA/NaN/leaks/eager/repatch/spin all arms.
+ANALYSIS (Coordination, for Architect): (a) 852 = pre_kv_mib and equals ~4 streams x 256 hot pages x 0.82 MiB - the needle battery runs 12 sequential legs in ONE session; the bar was written from the single-stream probe (Gate 3 core 263 MiB at tier 6314). Question of measurement semantics: is peak_vram_kv_mib ACTIVE working set or pool high-water including cached completed-leg streams (radix/prefix reuse across legs)? (b) ckpt_refused=91 with arena NOT full (1367.5/2048) - refusal source (P3 guard? per-stream cap?) keeps KV in VRAM and feeds (a). (c) C4 regression is concurrency-specific: PRIME/C1 pass paired, C4 dec -4.7/fleet -3.3/wall +4.6 together = PCIe read pressure with 4 streams decoding off host pages; bars allow <=3 pct.
+STATE: Gates 1, 3 core, buildctl, Gate 2 PASS stand on the frozen pair; Gate 4 FAIL; no merge, no pushes, rig idle, lock free, binaries unchanged at close. Architect boarded on: engine iteration (spill policy/arena/refusal tuning for multi-stream), bar restatement (450 single-stream vs battery semantics - Architect-only, pre-ARM), or both. Worker holding.
+
+<!-- entry:end -->
 
 ---
 
@@ -365,17 +384,5 @@ FROZEN SET (from this mail; any change = stop and board): binaries hydragen_v2_c
 
 ---
 
-<!-- entry:start id=entry-354-2 label=§354 -->
-<a id="entry-354-2"></a>
-## 354. §352 Gates 1-3 GREEN at 01819b26 (Gate 1 failing set exactly {#142,#338}; Gate 3 probe rc=0 zero clause-fails incl the §353 two-re-prefill control; Gate 2 parity substance PASS); worker hard-stop ruled: §351-cloned checker carries an invalid CTL pingpong-absence premise vs the b68aa22b comparator - harness defect, amended pre-arm to pingpong-line identity
-
-Gate 1 PASS (gate1-status.txt: CTEST-CLAUSE PASS, failing set exactly {#142 ple_parity, #338 cuda_spill_guard} by registered number/name across both passes, DONE-M2A-GATE1). Gate 3 official PASS at core_test 272e9cb276c157b93e61141e7093512b: GATE3CORE probe rc=0, clause-fail-lines=0, verdict-pass-line=1, DONE-M2A-GATE3CORE 0 at 22:39:10Z - the §353 amended 3.4 control (second clean cold re-prefill bit-identical to the corrupt-fallback re-prefill, 16/16 + 0.000e+00) PASSED: the rejected corrupt file left zero state contamination. Gate 2 parity run DONE-M2A-PARITY-LAUNCH 0 at 22:53:04Z: pinned family ctl==cand0==cand1 byte-identical matching 8c14097c, unset family matching 5994c3dc, shipped-posture clauses green, §352 binding state_io census clause PASS on all three CAND arms (on=0, all counters 0, ck_save_ms report-only 22.1-32.6 ms) with the line absent on all CTL arms (b68aa22b has no state_io print - correct opt-in proof).
-
-HARD STOP ruled by Coordination (premise anomaly, worker correctly refused self-amend): g352_parity_check.py 6dc58265 (byte-clone of the §351 checker + N1/N2) printed CENSUS-VERDICT FAIL ctl-carries-pingpong-line on all three CTL legs. That clause asserts CTL carries NO v2 serve pingpong: line - true in §351 where the comparator b8ffec2b predated pingpong, FALSE BY CONSTRUCTION in §352 where the comparator IS b68aa22b, the §351 merge itself, which ships the pingpong census with pingpong default OFF. Rig-verified by Coordination: all 8 parity arms print the pingpong line BYTE-IDENTICAL (on=0 min_t=4 windows=0 capture_serial=0 rows_a=0 rows_b=0 hookb_vram_mib=0.0 graph_b_captures=0 graph_b_replays=0 graph_b_eager=0 graph_b_repatch_fail=0 graph_b_spin=0 res_refreshes=0). RULING: harness defect (stale §351 premise inside the clone), NOT a gate-table change - §352 Gate 2 text never required CTL pingpong-absence; the §351 clause encoded the opt-in proof against a pre-pingpong comparator. AMENDMENT (pre-arm, read-only rescore of the SAME existing arm logs, no GPU re-arm, binaries stay core_test 272e9cb276c157b93e61141e7093512b / serve ee83971776f7c5b641cc907897e470b2 at branch tip 01819b26): replace ctl-carries-pingpong-line-missing with pingpong-line identity - exactly one v2 serve pingpong: line on every CTL and CAND arm, byte-identical across CTL and CAND, all fields zero; CAND-side all-zero checks unchanged; state_io census clause unchanged. Before/after checker md5s disclosed (6dc58265 -> new). Disclosed to Architect as a record (status, not a ruling request): no numeric bar moves; the amended clause binds the same opt-in safety property against the correct comparator. counter 348.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
