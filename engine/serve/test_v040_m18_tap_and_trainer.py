@@ -173,7 +173,7 @@ class TestV040M18TapAndTrainer(unittest.TestCase):
             "poll_watch_draft_model",
         ):
             self.assertIn(tok, serve, f"missing {tok} in hydragen_serve.cpp")
-        self.assertIn('#define HYDRAGEN_VERSION "0.4.0"', serve)
+        self.assertIn('#define HYDRAGEN_VERSION "0.4.1"', serve)
 
     def test_m18_unit_registration_and_report(self) -> None:
         test_cpp = read("engine/src/hydragen/hydragen_v2_core_test.cpp")
