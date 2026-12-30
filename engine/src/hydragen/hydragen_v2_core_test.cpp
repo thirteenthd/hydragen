@@ -16575,6 +16575,337 @@ static void test_m19a_runtime_autotuners() {
     if (g_failures == f0) OK("M19a: all 6 zero-recapture runtime auto-tuners and env truth tables verified");
 }
 
+static void test_v042_autotune_and_park() {
+    std::printf("[v042 autotune_and_park]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    // Part (a): elastic-tier-aware v2_resolve_serve_auto_prefix_tokens(...).
+    {
+        const int64_t slot_bytes = 256LL * 1024LL;
+        const int64_t kv_bpt = 16384LL;
+
+        const int64_t p24_c1 = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, kv_bpt, 24576, 1, 8931, 9168, slot_bytes, 0, 0);
+        const int64_t p24_c2 = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, kv_bpt, 24576, 2, 8931, 9168, slot_bytes, 0, 0);
+        CHECK(p24_c1 >= 98304 && p24_c1 <= 131072 && (p24_c1 & 63) == 0 && p24_c1 != 16384,
+              "v042(a) 24GB C=1 auto prefix=%lld", (long long) p24_c1);
+        CHECK(p24_c2 >= 98304 && p24_c2 <= 131072 && (p24_c2 & 63) == 0 && p24_c2 != 16384,
+              "v042(a) 24GB C=2 auto prefix=%lld", (long long) p24_c2);
+
+        const int64_t p12_c1 = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            12288, kv_bpt, 37440, 1, 3950, 4080, slot_bytes, 0, 0);
+        CHECK(p12_c1 >= 37440 && p12_c1 <= 65536 && (p12_c1 & 63) == 0,
+              "v042(a) 12GB k8v4 C=1 auto prefix=%lld", (long long) p12_c1);
+
+        const int64_t p24_c3 = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, kv_bpt, 24576, 3, 8931, 9168, slot_bytes, 0, 0);
+        const int64_t p12_c3 = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            12288, kv_bpt, 24576, 3, 3950, 4080, slot_bytes, 0, 0);
+        CHECK(p24_c3 >= 65536 && (p24_c3 & 63) == 0,
+              "v042(a) 24GB C=3 auto prefix=%lld", (long long) p24_c3);
+        CHECK(p12_c3 >= 32768 && (p12_c3 & 63) == 0,
+              "v042(a) 12GB C=3 auto prefix=%lld", (long long) p12_c3);
+
+        // Pressure band: C=4 and live_expert_slots < admit_floor_slots = (alloc * 3) / 4.
+        const int64_t p24_c4 = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, kv_bpt, 24576, 4, 8931, 9168, slot_bytes, 0, 0);
+        const int64_t p24_low = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, kv_bpt, 24576, 1, 6000, 9168, slot_bytes, 0, 0);
+        const int64_t p12_c4 = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            12288, kv_bpt, 37440, 4, 3950, 4080, slot_bytes, 0, 0);
+        const int64_t p12_low = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            12288, kv_bpt, 37440, 1, 2000, 4080, slot_bytes, 0, 0);
+        CHECK(p24_c4 >= 16384 && p24_c4 <= 65536 && (p24_c4 & 63) == 0,
+              "v042(a) 24GB C=4 pressure prefix=%lld", (long long) p24_c4);
+        CHECK(p24_low >= 16384 && p24_low <= 65536 && (p24_low & 63) == 0,
+              "v042(a) 24GB low-slots pressure prefix=%lld", (long long) p24_low);
+        CHECK(p12_c4 >= 16384 && p12_c4 <= 32768 && (p12_c4 & 63) == 0,
+              "v042(a) 12GB C=4 pressure prefix=%lld", (long long) p12_c4);
+        CHECK(p12_low >= 16384 && p12_low <= 32768 && (p12_low & 63) == 0,
+              "v042(a) 12GB low-slots pressure prefix=%lld", (long long) p12_low);
+    }
+
+    // Part (b): hg_pool_auto_tasks_for_pool_threads(int64_t pool_threads).
+    {
+        ScopedEnv e_pa("HG_POOL_AUTO_TASKS", nullptr);
+        CHECK(hg_pool_auto_tasks_min_rows() == 0, "v042(b) unset min_rows==0");
+        for (int64_t t : {8LL, 12LL, 16LL, 32LL}) {
+            CHECK(hg_pool_auto_tasks_for_pool_threads(t) == 0,
+                  "v042(b) unset threads=%lld -> 0", (long long) t);
+        }
+
+        for (const char* off_val : {"0", "off"}) {
+            setenv("HG_POOL_AUTO_TASKS", off_val, 1);
+            for (int64_t t : {8LL, 12LL, 16LL, 32LL}) {
+                CHECK(hg_pool_auto_tasks_for_pool_threads(t) == 0,
+                      "v042(b) %s threads=%lld -> 0", off_val, (long long) t);
+            }
+        }
+
+        for (const char* on_val : {"auto", "1", "on"}) {
+            setenv("HG_POOL_AUTO_TASKS", on_val, 1);
+            CHECK(hg_pool_auto_tasks_for_pool_threads(8) == 0,
+                  "v042(b) %s threads=8 -> 0", on_val);
+            CHECK(hg_pool_auto_tasks_for_pool_threads(12) == 0,
+                  "v042(b) %s threads=12 -> 0", on_val);
+            CHECK(hg_pool_auto_tasks_for_pool_threads(16) == 32,
+                  "v042(b) %s threads=16 -> 32", on_val);
+            CHECK(hg_pool_auto_tasks_for_pool_threads(32) == 32,
+                  "v042(b) %s threads=32 -> 32", on_val);
+        }
+
+        setenv("HG_POOL_AUTO_TASKS", "auto", 1);
+        CHECK(hg_pool_auto_tasks_min_rows() == 32, "v042(b) auto min_rows==32");
+
+        setenv("HG_POOL_AUTO_TASKS", "32", 1);
+        CHECK(hg_pool_auto_tasks_for_pool_threads(8) == 32, "v042(b) explicit 32 on 8 threads -> 32");
+        setenv("HG_POOL_AUTO_TASKS", "128", 1);
+        CHECK(hg_pool_auto_tasks_for_pool_threads(8) == 128, "v042(b) explicit 128 on 8 threads -> 128");
+    }
+
+    // Part (c): SpecPilotScheduler context-jump reset & residency slope, DraftConfAutotuner cum floor,
+    // SpecPilotCrossoverController high_vram C=2 probe, and hg_mtp_max_steps_cap.
+    {
+        hydragen::SpecPilotScheduler sp(6, 0.12f);
+        sp.set_solo_miss_rate(0.12);
+        CHECK(std::fabs(sp.eff_solo_slope() - 0.0568) < 1e-4,
+              "v042(c) eff_solo_slope(0.12)=%.5f", sp.eff_solo_slope());
+        sp.note_solo_context_pos(56);
+        sp.note_window(1, 1, 15.0);
+        sp.note_solo_context_pos(83394);
+        for (int i = 0; i < 6; ++i) sp.note_window(1, 4, 38.0);
+        CHECK(sp.W_solo()[1] > 25.0 && sp.W_solo()[1] < sp.W_solo()[4],
+              "v042(c) context-jump back-prop W_solo[1]=%.2f W_solo[4]=%.2f",
+              sp.W_solo()[1], sp.W_solo()[4]);
+        const float probs[5] = {0.85f, 0.85f, 0.85f, 0.85f, 0.85f};
+        const int kd = sp.plan_solo(probs, 5, 6);
+        CHECK(kd >= 3 && kd <= 5, "v042(c) plan_solo after jump offered %d drafts (want 3..5)", kd);
+
+        hydragen::DraftConfAutotuner dc;
+        dc.configure(true, 0.45f);
+        CHECK(dc.scheduler_cum_conf() <= 0.25f && std::fabs(dc.scheduler_cum_conf() - 0.249f) < 1e-3f,
+              "v042(c) cum_conf(0.45)=%.4f", (double) dc.scheduler_cum_conf());
+        dc.configure(true, 0.10f);
+        CHECK(dc.scheduler_cum_conf() >= 0.12f && std::fabs(dc.scheduler_cum_conf() - 0.12f) < 1e-4f,
+              "v042(c) cum_conf(0.10)=%.4f", (double) dc.scheduler_cum_conf());
+        dc.configure(true, 0.25f);
+        CHECK(std::fabs(dc.scheduler_cum_conf() - 0.165f) < 1e-3f,
+              "v042(c) cum_conf(0.25)=%.4f", (double) dc.scheduler_cum_conf());
+        dc.configure(false, 0.45f);
+        CHECK(std::fabs(dc.scheduler_cum_conf() - 0.45f) < 1e-6f,
+              "v042(c) disabled cum_conf returns cur_conf verbatim (%.4f)",
+              (double) dc.scheduler_cum_conf());
+
+        hydragen::SpecPilotCrossoverController xhi;
+        xhi.configure(true, 4, false, 4);
+        xhi.set_high_vram(true);
+        xhi.note_solo_w1(18.0);
+        for (int w = 0; w < 16; ++w) {
+            xhi.note_specpilot_multi(2, 0.50, 45.0);
+            (void) xhi.evaluate(2, 45.0);
+        }
+        CHECK(xhi.should_use_pingpong(2), "v042(c) high_vram=true C=2 acc=0.50 flips to pingpong");
+
+        hydragen::SpecPilotCrossoverController xlo;
+        xlo.configure(true, 4, false, 4);
+        xlo.note_solo_w1(18.0);
+        for (int w = 0; w < 16; ++w) {
+            xlo.note_specpilot_multi(2, 0.50, 45.0);
+            (void) xlo.evaluate(2, 45.0);
+        }
+        CHECK(!xlo.should_use_pingpong(2), "v042(c) high_vram=false C=2 acc=0.50 stays SpecPilot");
+
+        ScopedEnv e_ms("HG_MTP_MAX_STEPS", nullptr);
+        CHECK(hg_mtp_max_steps_cap(false) == 2, "v042(c) mtp cap unset host==2");
+        CHECK(hg_mtp_max_steps_cap(true) == 3, "v042(c) mtp cap unset vram==3");
+        setenv("HG_MTP_MAX_STEPS", "auto", 1);
+        CHECK(hg_mtp_max_steps_cap(false) == 2, "v042(c) mtp cap auto host==2");
+        CHECK(hg_mtp_max_steps_cap(true) == 3, "v042(c) mtp cap auto vram==3");
+        setenv("HG_MTP_MAX_STEPS", "5", 1);
+        CHECK(hg_mtp_max_steps_cap(false) == 5, "v042(c) mtp cap 5==5");
+        setenv("HG_MTP_MAX_STEPS", "99", 1);
+        CHECK(hg_mtp_max_steps_cap(false) == 7, "v042(c) mtp cap 99 clamped to 7");
+        setenv("HG_MTP_MAX_STEPS", "0", 1);
+        CHECK(hg_mtp_max_steps_cap(true) == 1, "v042(c) mtp cap 0 clamped to 1");
+    }
+
+    // Part (d): StateIOService::index_park_dir() fast metadata scan & 1-page spot-check.
+    {
+        namespace fs = std::filesystem;
+        std::string err;
+        const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+        CHECK(err.empty(), "v042(d) geometry: %s", err.c_str());
+        if (err.empty()) {
+            const int64_t packed = geo.page_bytes;
+            const int64_t expected_page_sz = 32LL + packed + 8LL; // PageFileHdr(32) + packed + fnv64(8)
+            const int32_t n_qsa = geo.n_qsa_layers;
+            const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+            const fs::path park = fs::temp_directory_path() / ("hg-v042-park-" + std::to_string(stamp));
+            std::error_code ec;
+            fs::remove_all(park, ec);
+
+            StateIOService::Config c;
+            c.enabled = true;
+            c.park_dir = park.string();
+            c.host_budget_bytes = 8 * packed;
+            c.park_budget_bytes = 0;
+            c.park_min_tokens = 1;
+
+            std::vector<uint8_t> blk((size_t) packed, 0x3C);
+            std::vector<uint8_t> state(512, 0x5A);
+
+            // (d.1) Coherent multi-page manifest survives reopen with swept_disk==0.
+            const uint64_t m1_key = 0x1111000000000001ull;
+            std::vector<uint64_t> m1_pages;
+            const int n_m1 = std::max(2, std::min<int>(4, n_qsa));
+            for (int i = 0; i < n_m1; ++i) {
+                m1_pages.push_back(0xa100000000000000ull + (uint64_t) i);
+            }
+            std::string m1_ckpt_path;
+            {
+                StateIOService sio;
+                CHECK(sio.open(geo, c, err), "v042(d.1) open: %s", err.c_str());
+                for (int i = 0; i < n_m1; ++i) {
+                    const Hash64PageKey pk{m1_pages[(size_t) i], (int32_t) (i % n_qsa)};
+                    CHECK(sio.write_page_file(pk, blk.data()), "v042(d.1) write page %d", i);
+                }
+                CHECK(sio.write_manifest_file(m1_key, 4096, m1_pages, state.data(), (int64_t) state.size()),
+                      "v042(d.1) write manifest m1");
+                m1_ckpt_path = sio.ckpt_file_path(m1_key);
+                sio.close();
+            }
+            {
+                StateIOService sio;
+                CHECK(sio.open(geo, c, err), "v042(d.1) reopen: %s", err.c_str());
+                CHECK(sio.census().swept_disk == 0,
+                      "v042(d.1) coherent manifest swept_disk=%lld (want 0)",
+                      (long long) sio.census().swept_disk);
+                CHECK(fs::exists(m1_ckpt_path, ec), "v042(d.1) m1 survived reopen");
+                sio.close();
+            }
+
+            // (d.2) Orphan valid-named page, malformed filename, and manifest with corrupted first-page magic.
+            std::string orphan_path;
+            std::string badname_path;
+            std::string m2_ckpt_path;
+            {
+                StateIOService sio;
+                CHECK(sio.open(geo, c, err), "v042(d.2) open: %s", err.c_str());
+                const Hash64PageKey orphan_k{0xb200000000000001ull, 0};
+                CHECK(sio.write_page_file(orphan_k, blk.data()), "v042(d.2) write orphan");
+                orphan_path = sio.page_file_path(orphan_k.hash, orphan_k.layer);
+
+                const fs::path bad_dir = park / "pages" / "ab";
+                fs::create_directories(bad_dir, ec);
+                const fs::path bad_file = bad_dir / "badname.bin";
+                badname_path = bad_file.string();
+                {
+                    std::FILE* bf = std::fopen(badname_path.c_str(), "wb");
+                    CHECK(bf != nullptr, "v042(d.2) create badname.bin");
+                    if (bf) {
+                        const uint32_t z = 0;
+                        std::fwrite(&z, 1, sizeof z, bf);
+                        std::fclose(bf);
+                    }
+                }
+
+                const uint64_t m2_key = 0x2222000000000002ull;
+                const uint64_t bad_hash = 0xc300000000000001ull;
+                const Hash64PageKey bad_pk{bad_hash, 0};
+                CHECK(sio.write_page_file(bad_pk, blk.data()), "v042(d.2) write m2 page");
+                const std::string bad_pk_path = sio.page_file_path(bad_pk.hash, bad_pk.layer);
+                const std::vector<uint64_t> m2_pages = {bad_hash};
+                CHECK(sio.write_manifest_file(m2_key, 4096, m2_pages, state.data(), (int64_t) state.size()),
+                      "v042(d.2) write manifest m2");
+                m2_ckpt_path = sio.ckpt_file_path(m2_key);
+                sio.close();
+
+                std::FILE* cf = std::fopen(bad_pk_path.c_str(), "r+b");
+                CHECK(cf != nullptr, "v042(d.2) open m2 page to corrupt magic");
+                if (cf) {
+                    const uint32_t bad_magic = 0xDEADBEEFu;
+                    std::fwrite(&bad_magic, 1, sizeof bad_magic, cf);
+                    std::fclose(cf);
+                }
+            }
+            {
+                StateIOService sio;
+                CHECK(sio.open(geo, c, err), "v042(d.2) reopen sweep: %s", err.c_str());
+                CHECK(sio.census().swept_disk >= 3,
+                      "v042(d.2) swept_disk=%lld (want >= 3)",
+                      (long long) sio.census().swept_disk);
+                CHECK(fs::exists(m1_ckpt_path, ec), "v042(d.2) coherent m1 survived sweep");
+                CHECK(!fs::exists(orphan_path, ec), "v042(d.2) orphan page swept");
+                CHECK(!fs::exists(badname_path, ec), "v042(d.2) badname.bin swept");
+                CHECK(!fs::exists(m2_ckpt_path, ec), "v042(d.2) corrupt-page manifest m2 swept");
+                sio.close();
+            }
+
+            // (d.3) Timing benchmark on 2,048 valid-named/sized page files referenced by one valid manifest.
+            fs::remove_all(park, ec);
+            {
+                constexpr int kBenchPages = 2048;
+                std::vector<uint64_t> bench_keys;
+                bench_keys.reserve((size_t) kBenchPages);
+                for (int i = 0; i < kBenchPages; ++i) {
+                    bench_keys.push_back(0xd400000000000000ull + (uint64_t) i);
+                }
+                {
+                    StateIOService sio;
+                    CHECK(sio.open(geo, c, err), "v042(d.3) open setup: %s", err.c_str());
+                    CHECK(sio.write_page_file({bench_keys[0], 0}, blk.data()),
+                          "v042(d.3) write spot-check page 0");
+                    for (int i = 1; i < kBenchPages; ++i) {
+                        const int32_t layer = (int32_t) (i % n_qsa);
+                        const fs::path pp(sio.page_file_path(bench_keys[(size_t) i], layer));
+                        fs::create_directories(pp.parent_path(), ec);
+                        std::FILE* pf = std::fopen(pp.string().c_str(), "wb");
+                        if (pf) std::fclose(pf);
+                        fs::resize_file(pp, (uintmax_t) expected_page_sz, ec);
+                    }
+                    CHECK(sio.write_manifest_file(0x3333000000000003ull, 8192, bench_keys,
+                                                  state.data(), (int64_t) state.size()),
+                          "v042(d.3) write bench manifest");
+                    sio.close();
+                }
+                {
+                    StateIOService sio;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    CHECK(sio.open(geo, c, err), "v042(d.3) open timed: %s", err.c_str());
+                    const double elapsed_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    CHECK(sio.census().swept_disk == 0,
+                          "v042(d.3) bench swept_disk=%lld (want 0)",
+                          (long long) sio.census().swept_disk);
+                    CHECK(elapsed_ms < 500.0,
+                          "v042(d.3) 2048-page index_park_dir took %.2f ms (want < 500 ms)",
+                          elapsed_ms);
+                    sio.close();
+                }
+            }
+            fs::remove_all(park, ec);
+        }
+    }
+
+    if (g_failures == f0) OK("v0.4.2 M19-H: elastic auto prefix, pool auto tasks gate, specpilot/conf/crossover/mtp cap, and metadata-first park scan verified");
+}
+
 static void test_v041_strata_loop_adapter(int& fail) {
     std::printf("[v041 strata_loop_adapter]\n");
     const int f0 = fail;
@@ -17234,6 +17565,7 @@ int unit_tests() {
     test_m18_tap_recorder_and_trainer();       // v0.4.0 M18: HGTD v1 recorder, quantizers/merge, zero-recapture reload_weights
     test_m19a_runtime_autotuners();            // v0.4.0 M19-1: 6 closed-loop runtime auto-tuners & env truth tables
     test_v041_strata_loop_adapter(g_failures); // v0.4.1 M19-L: dual-coda loop adapter contract & GPU parity
+    test_v042_autotune_and_park();             // v0.4.2 M19-H: elastic auto prefix, pool gate, specpilot/mtp cap, metadata park scan
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
