@@ -3253,7 +3253,10 @@ bool state_io_adopt(Engine& E, Slot& r) {
     const uint64_t root_seed = slot_prefix_seed(E, r);
     // v0.3.5 Lane 2 (V2-6): the lookup runs on the KEY view (Slot::key_vec) - the same vector on a pure-text slot,
     // the digest cells over a picture run on a vision slot.
-    if (!E.state_io.lookup_prefix(r.key_vec(), r.prompt_tokens, rs, root_seed)) {
+    const int64_t sio_upto = (E.geo.page_tokens > 0 && r.prompt_tokens > 1)
+        ? ((r.prompt_tokens - 1) / E.geo.page_tokens) * E.geo.page_tokens : 0;
+    if (sio_upto <= 0) return false;
+    if (!E.state_io.lookup_prefix(r.key_vec(), sio_upto, rs, root_seed)) {
         if (prefix_trace())
             std::fprintf(stderr, "prefix sio-refuse lookup: slot %lld prompt %lld disk %d\n",
                          (long long) r.id, (long long) r.prompt_tokens, (int) E.state_io.disk_on());
@@ -3383,11 +3386,11 @@ bool ck_adopt(Engine& E, Slot& r) {
         const int64_t vram_matched_tok = take * E.geo.page_tokens;
         const int64_t probe_delta_floor =
             std::min<int64_t>(512, std::max<int64_t>(256, E.state_io.config().park_min_tokens));
-        if (E.state_io_on && !r.sio_adopt_attempted &&
+        if (E.state_io_on && !r.sio_adopt_attempted && cap > 0 &&
             (take == 0 || (r.prompt_tokens - vram_matched_tok) >= probe_delta_floor)) {
             r.sio_adopt_attempted = true;
             StateIOService::Restore rs;
-            if (E.state_io.lookup_prefix(r.key_vec(), r.prompt_tokens, rs, root_seed) &&
+            if (E.state_io.lookup_prefix(r.key_vec(), cap * E.geo.page_tokens, rs, root_seed) &&
                 rs.logical_pages > 0 && rs.logical_pages <= cap &&
                 rs.pos_next == rs.logical_pages * E.geo.page_tokens &&
                 (take == 0 || (rs.logical_pages - take) * E.geo.page_tokens >= 256)) {
