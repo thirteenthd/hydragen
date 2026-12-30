@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§404 → §380`)
+> Entries on this page: **25** (`§405 → §381`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-405 label=§405 -->
+<a id="entry-405"></a>
+## §405 — M2-C (§355) GATE 3 PASS verbatim
+
+all three phases 28 ok clauses 0 FAIL at tip 744958a1 (boot 42ceeb65, wrapper 94b13b8f + driver 92f5ef3b, holder g355-g3); PASS-chain frozen g3-pass-freeze-manifest.txt sha256 4067799c9b365ea709e91e5caed98f819a89167007602eba63fb494c9a4e6b9e a-w; G4 arming
+
+g3.1 hybrid: rss_anon_mib=1,287 (bar 22,000) pinned_mib=16,383 (bar 16,448) vm_swap_mib==0 pages_released_mib=16,271 peak_rss 33,953 rss_file 3,680; arena leg live rss_anon_mib=41,885 peak_rss 44,891; bit-exact 32/32 max_abs_diff 0.000e+00 nan 0. Non-reclaimable accounting: hybrid 17,670 vs arena 41,885 MiB (~24.2 GiB saved, 42 pct of arena cost).
+g3.2 pure mmap: rss_anon_mib=1,286 (bar 6,000) pinned_mib==0 file_read_bytes instrument 57,484.7 MiB (re-anchored clause satisfied) peak_rss 13,062 vm_swap 0 leaks 0.
+g3.3 live async residency churn under hybrid: 65 epochs 3,467 swaps, verify_checked=124 verify_bad=0 plan_rejects=0 async_commits=61 async_deferred=1, leaks/eager/refusals 0, rss_anon 1,318 pinned 16,383.
+DISCLOSED: arena leg vm_swap_mib 0 this run vs 530 in the §402 run (boot-stable rig, swap is workload-timing sensitive; armA reference-leg expectation note stands). Prior FAIL chain intact at frozen-g3-402/. G4 = last gate: armA-ctl arena vs armB-hybrid PIN_MIB=24576, §396 posture + §400/§402 bars (armB rss_anon<=30,000 pre-close, pinned<=24,640, swap delta<=16 MiB, ram_reads/file_reads>0) + all integrity + >=95 pct throughput bars. Counter 255.
+
+<!-- entry:end -->
 
 ---
 
@@ -375,19 +390,5 @@ DECISION (Coordination): margins + board n=1 + §380-named residency variance = 
 
 ---
 
-<!-- entry:start id=entry-380-2 label=§380 -->
-<a id="entry-380-2"></a>
-## §380 — 353 Architect ruling on the 4 board FAILs
-
-ZERO bar relaxations, ZERO file-set expansion; two in-set fixes mandated - census semantics (active-stream peak_vram_kv_mib + pool_kv_mib disclosure) and decode-kernel kHostRowBit tagging; Round-3 order approved
-
-(a)+(b) NEEDLE 852 MiB ROOT-CAUSED (raw strata-g353r1-needle-fix.log): ckpt_refused=91 is HEALTHY by design (hydragen_v2_serve.cpp:1328 ck_save declines saving checkpoints on already-spilled slots; not P3, not admission, does not pin VRAM). The 852 = 550 MiB idle pinned prefix-cache checkpoints (prefix cache hits 11 saves 8 evicts 0 pinned_kv_tokens 42,944; vram pool kv 336 chunks = 672 MiB still mapped at exit with 0 live streams) + 210 MiB active hot window (16,384 tok) + 92 MiB bulk chunk (7,168 tok) EXACT. hydragen_v2_serve.cpp:746 basin_kv_mib(E) sums slots_live + slots_cached_mapped (whole pool incl. idle checkpoints) - spilling pages still pinned by E.ckpt only drops refcount 2->1, hence pre == post == 852. MANDATED FIX (hydragen_v2_serve.cpp, in-set): measure peak_vram_kv_mib over ACTIVE streams' VRAM-resident pages (sum over active E.slots of non-kNoPage entries in sealed + cur x E.geo.page_bytes / MiB) after basin_spill lands, matching Gate 3 core active-stream semantics; print whole-pool figure as separate disclosure field pool_kv_mib on the v2 serve basinkv: census line. Bar <=450 verbatim.
-(c) C4 -4.7 pct WAS NOT PCIe: armB-bk streams_spilled=0 pages_spilled=0 bytes_d2h=0.0 - zero host reads. Two verified causes: (i) REAL kernel overhead of HOST=true decode wired unconditionally by §374(A): T=1 gpu 18.63->18.93 ms (+0.30), T=2 Lane B 38.39->40.79 (+2.40) - qsa_decode_attn.cu:265,:296,:349 re-read p.page_table[ids[c0+c]/page_size] <= -2 from GLOBAL memory inside BOTH K and V inner loops for every cell (256 threads x 64 cells x 2 loops = 32,768 redundant global loads per block per QSA layer) keeping ids/page_table/page_size/c0 live, instead of tagging srow[t] once with kHostRowBit = 1ll << 40 as qsa_prompt_attn.cu:225 does. (ii) compounded by single-run opt298 residency variance: bk 45,001 bulk rows vs ctl 41,981, Lane B hit 81.88 vs 83.67 pct (-1.79 pp), ctl 80.8 at TOP of the §351 79.6-80.8 band. MANDATED FIX (qsa_decode_attn.cu, in-set): tag srow[t] once at :245 with constexpr kHostRowBit when HOST && page <= -2; replace the three global reloads at :265/:296/:349 with bit-tests (ch = HOST && (raw_r & kHostRowBit); rv = HOST ? (raw_r & ~kHostRowBit) : raw_r). Zero extra global loads/registers; HOST=false byte-untouched (Gate 2 safe). Bars verbatim.
-ROUND-3 ORDER: bank pre-ARM (this entry), apply both fixes, rebuild both binaries, fix-verify (unit + Gate 3 core bit-exact + cheap T=1/C4 spot confirming the +0.30 ms T=1 tax gone), re-bank new pair + AGG, ARM GO full Gates 1-4 Round-3 n=1 bars verbatim under R1 quiesce + bench.lock. SLUG NOTE (Coordination): the ruling's g353r3-* slug line collides with the standing Option A ruling - the frozen board/scorer hardcode g353r1-* and editing them voids AGG a463fa05; board arms KEEP g353r1-* slugs, Round-3 identity rides the r9+ driver/archive names and this ledger. Disclosed to Architect.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

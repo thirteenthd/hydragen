@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§505 → §480`)
+> Entries on this page: **25** (`§506 → §481`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-506 label=§506 -->
+<a id="entry-506"></a>
+## §506 — POWER EVENT FORENSICS
+
+UNEXPLAINED hard cut under load - owner did NOT touch the box; journal mid-stream death, zero software markers; GPU arms HOLD pending owner hardware check
+
+Owner states the 2026-12-19T01:31:52Z reboot was NOT them. Journal forensics (coord, boot -1 = 046119cf): last entry 01:27:00Z 'Started session-1126.scope' (worker ssh session establishing, multi-T BGEN probe stage under GPU+CPU load) then SILENCE mid-stream; no shutdown/reboot/panic/MCE/thermal/watchdog/NVIDIA-Xid entries anywhere in boot -1; cold kernel boot 01:31:53Z (gap 4m53s = PSU protection trip + recovery or AC interruption). The only kernel fault trace in boot -1 (Dec 18 19:31:13Z exc_page_fault) is the OOM killer of the KNOWN starvation episode (bash invoked oom-killer, systemd-resolved/journald memory-pressure flushes - the two orphaned 16 GB-tier serves), unrelated to the death. Pattern matches the standing Dec law: hard cuts, no MCE/Xid markers. Rig: 5900X + 3080 Ti FTW3 on 750 W SFX PSU - multi-T T=8 probe = simultaneous GPU+CPU transient spike, classic degraded-PSU OCP trip scenario. POWER LAW ESCALATION TRIGGERED: 'another death = stop for owner PSU/outlet' - GPU arms HOLD beyond owner-ack; §505 resume gate now = owner hardware clearance (outlet/PDU/UPS line, PSU health/RMA, BIOS restore-on-AC state; apt-mark hold STILL unset owner-side). Architect boarded. Counter 355.
+
+<!-- entry:end -->
 
 ---
 
@@ -296,17 +308,5 @@ Bundles (permanent copies) at C:/DevOps/HydraGen-archive/481-prune/: hydra-stale
 
 ---
 
-<!-- entry:start id=entry-480 label=§480 -->
-<a id="entry-480"></a>
-## §480 — M9-S follow-up session (ctx_675a8d19574a, silent follow-up spawn of ctx_785b3a5b4ab0)
-
-v0.1.1 bump landed 6aa252bb (3 files 5+/5-: CMakeLists:38, core_test:1048, serve:4765), G1+G2 re-run GREEN on post-bump binary serve b983e664a3921bc616d30ed2259aca91, banner engine=0.1.1, both banked hashes full 64 hex; board GO sent
-
-.a md5 deviation root-caused better than session 1's explanation: HYDRAGEN_VERSION is a GLOBAL compile definition, the bump recompiled 434 TUs, so libstrata_kernels.a/libstrata_prefill.a legitimately moved (cab27aee/6b138094 vs banked cdae88d0/d17545a8) with ZERO kernel/prefill source change (coord-verified empty diff). Coord verification: branch tip 6aa252bb, ms01 pinned same, MD5S.txt has b983e664 twice, LOCK_FREE, zero serve procs, only untracked item is build-m9s-tests/. Board GO msg to ctx_675a8d19574a: rebase onto origin/main d12098f8 first (PR #7 canary-hang watchdog makes G3.2/G3.3 hang accounting report instead of n/a; bench-only delta, engine tree byte-identical proof required, no rebuild, force-with-lease own tip), then G3.1 (7168 default + engine=0.1.1 clause) G3.2 G3.3 G3.4 + G4, strict zero-fail, report-m9s-stability.md, HOLD. Counter 330.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

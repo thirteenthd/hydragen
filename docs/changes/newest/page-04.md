@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§530 → §506`)
+> Entries on this page: **25** (`§531 → §507`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-531 label=§531 -->
+<a id="entry-531"></a>
+## §531 — M8 S3 DISPOSITION RULED (i) (msg_79564469e992)
+
+S3 dropped from M8, frozen 30c0d04a closed, evidence packet banked for deferred exp/ revisit (non-blocking); S2 REINTERPRETATION + combined-arm directive relayed to worker msg_753058283c4a
+
+S2 INSIGHT (Architect, hydragen_serve.cpp:3360-3371): draft_launch() on cs_ runs parallel with commit_speculative() on E.ex.stream(), wall = max(commit, draft) -> S2 draft_ms 0.52->1.24 ms/r is NOT regression but PROOF commit finished ~0.72 ms/r earlier, exposing the previously hidden cs_ draft tail at draft_finish() sync. Commit savings convert to wall-clock only once the draft head shrinks -> LEG 7 combined MUST be S1+S2(+S4-winner) even with S2 standalone +0.4 pct under probation; S1-alone arm kept for attribution. MEASUREMENT LAW BANKED: on this overlap architecture, per-component ms can rise when a parallel sibling speeds up - always read tok/s wall + component ms together.
+S3 DEFERRAL PACKET ADDENDA: divergence signature = fluent + verbatim match until first 64-token crossing (char 90/159/238) -> consistent with FP GEMM/attention reduction-order drift from window-width T change across page edge + residency epoch shift (197 vs 199 windows); r.la/idx_dirty under --no-residency unverified. PERF WARNING for revisit: idx_gathers 228->252, repatches 288->384, 38.41->40.51 ms/window - claim_lookahead+promote_lookahead issue TWO push_tables per crossing; double update_pages overhead must be eliminated or S3 never pays even with parity fixed. Counter 380.
+
+<!-- entry:end -->
 
 ---
 
@@ -309,17 +322,5 @@ Owner directive 'Go ahead and try again' = explicit clearance to resume GPU arms
 
 ---
 
-<!-- entry:start id=entry-506 label=§506 -->
-<a id="entry-506"></a>
-## §506 — POWER EVENT FORENSICS
-
-UNEXPLAINED hard cut under load - owner did NOT touch the box; journal mid-stream death, zero software markers; GPU arms HOLD pending owner hardware check
-
-Owner states the 2026-12-19T01:31:52Z reboot was NOT them. Journal forensics (coord, boot -1 = 046119cf): last entry 01:27:00Z 'Started session-1126.scope' (worker ssh session establishing, multi-T BGEN probe stage under GPU+CPU load) then SILENCE mid-stream; no shutdown/reboot/panic/MCE/thermal/watchdog/NVIDIA-Xid entries anywhere in boot -1; cold kernel boot 01:31:53Z (gap 4m53s = PSU protection trip + recovery or AC interruption). The only kernel fault trace in boot -1 (Dec 18 19:31:13Z exc_page_fault) is the OOM killer of the KNOWN starvation episode (bash invoked oom-killer, systemd-resolved/journald memory-pressure flushes - the two orphaned 16 GB-tier serves), unrelated to the death. Pattern matches the standing Dec law: hard cuts, no MCE/Xid markers. Rig: 5900X + 3080 Ti FTW3 on 750 W SFX PSU - multi-T T=8 probe = simultaneous GPU+CPU transient spike, classic degraded-PSU OCP trip scenario. POWER LAW ESCALATION TRIGGERED: 'another death = stop for owner PSU/outlet' - GPU arms HOLD beyond owner-ack; §505 resume gate now = owner hardware clearance (outlet/PDU/UPS line, PSU health/RMA, BIOS restore-on-AC state; apt-mark hold STILL unset owner-side). Architect boarded. Counter 355.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

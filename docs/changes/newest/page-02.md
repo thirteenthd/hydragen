@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§580 → §556`)
+> Entries on this page: **25** (`§581 → §557`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-581 label=§581 -->
+<a id="entry-581"></a>
+## §581 — v0.3.0 M10-A ROADMAP ADDITION BANKED ON dev/campaign-ledger (Architect handoff msg_9ad7de661a0c, docs-only)
+
+Banked StateIOService --park SSD-wear minimization (engine/src/hydragen/state_io_service.cpp) into doc/designs/v030-modular-architecture.md under M10-A alongside RuntimeGeometry and batched async pinned update_pages: (1) >24K BasinKV host_blocks disk-dedup skip (lines 394-402, 586) matching VRAM line 407 disk_on_ && disk_pages_.count(k); (2) cross-boot park-disk boot index on open() & skip-if-exists with header/checksum sanity in write_page_file (line 640) so immutable <hash>_L<layer>.bin blobs are never overwritten across restarts; (3) lazy write-back default on HostPagePool 2 GiB RAM eviction + graceful StateIOService::close() flush on SIGTERM/SIGINT with opt-in HG_PARK_WRITE_THROUGH=1 for crash-first operators (0 B SSD TBW on transient VRAM->RAM->VRAM evictions). Zero touches to ms01 :8080 production or main @ v0.2.1. Counter 430.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ cbae1db2 on frozen 3cb057c4194aacfb389f7dc8beed768f @ 56d26831): STAGE L1 B1 SOL
 
 ---
 
-<!-- entry:start id=entry-556 label=§556 -->
-<a id="entry-556"></a>
-## §556 — M9-B PHASE 3 STAGE L1 COMPLETE
-
-B1 MASSIVE WIN + C=4 GREEDY PARITY ATTRIBUTION BOARDED (frozen binary 3cb057c4194aacfb389f7dc8beed768f @ 56d26831, md5 pinned on all 11 boots, 0 engine edits, 0 leaks all 3 pools, 0 clearing/A-GI/#481/SIO/cublas/spin/split; Architect boarded msg_03765896af23): B1 SOLO (HG_M9B_BASIN_DEDUP=1) KILL BAR CLEARED: 32.5K C=4 OFF 9,106 pg / 7,469.8 MiB D2H / 831.0 MiB peak -> B1 254 pg / 208.4 MiB / 208.4 MiB (hits=dup_avoided=8,852; 35.8x D2H, 3.99x peak host; 9106-254=8852 exact); 65K C=4 (L1a) OFF 13,889 pg / 11,393.3 MiB D2H / 1,872.0 MiB peak -> B1 762 pg / 625.1 MiB / 625.1 MiB (hits=dup_avoided=13,127; 18.2x D2H, 2.99x peak host — 4x625=2500 capped at 2048 MiB arena on OFF; 13889-762=13127 exact); 126K C=4 (L1b) OFF 39,272 pg / 32,215.3 MiB / 2,047.5 MiB saturated -> B1 1,715 pg / 1,406.8 MiB (hits=dup_avoided=36,184; 22.9x D2H); 32.5K+65K+126K (L1c) OFF 51,050 pg / 41,877.0 MiB -> B1 1,715 pg / 1,406.8 MiB (hits=dup_avoided=47,578; 29.8x D2H). L1c C=4 GREEDY PARITY FAIL ATTRIBUTED TO SUBSTRATE (5 control boots on frozen binary): C=4 32.5K OFF vs OFF (HG_RES_ASYNC=0, temp=0, thinking-off) gives 4 distinct all_reply_sha across 2 boots x 2 reps (6/8 streams differ even within one boot; same with --adapt-async 0 and B1 ON) due to concurrent C=4 arrival/window-shape scheduling (§532 Substrate Finding (a)). Short C=1 cross-boot HG_RES_ASYNC=0 anchors EXACT OFF==B1: Phase-1 seed ecf23bde (disclosed NULL-CONTENT x4) AND verified non-empty thinking-off max_tokens=96 anchor f40692b77ee78676; C=1 126K within-boot reproduces identically; BasinKV traffic 100 pct deterministic across 3 OFF boots. Boarded Architect for parity-grading ratification (token-exact on C=1 HG_RES_ASYNC=0; C=4 on traffic/census/leaks/12-needle structural). Worker continuing cleanly into Stage L2 on frozen binary while awaiting ruling. Counter 405.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

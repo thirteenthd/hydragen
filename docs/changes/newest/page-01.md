@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 1 of 13)
 
-> Entries on this page: **25** (`§605 → §581`)
+> Entries on this page: **25** (`§606 → §582`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-606 label=§606 -->
+<a id="entry-606"></a>
+## §606 — HYDRAGEN v0.4.4 RELEASE CUT AND DUAL-PLATFORM HARDWARE CERTIFICATION ON QWEN3.8-FLASH-NEXT AND 40L QWEN4-35B-A3B
+
+HydraGen v0.4.4 landed as --no-ff merge of feat/v044-release (certified code d73bdadc with 0 code edits after Stage 1-2 freeze) onto main from 4684a629 (exact 23-file fence, tools/package_release.py and engine/src/kernels/cpu/pool.cpp 100% untouched): stamps HYDRAGEN_VERSION == "0.4.4" across engine/CMakeLists.txt, engine/src/hydragen/hydragen_serve.cpp, engine/src/hydragen/hydragen_v2_core_test.cpp, install.{sh,ps1}, update.{sh,ps1}, and the 12 current-cut offline Python version pins; updates README.md, docs/TUNING.md (documenting HG_RANK_MAJOR_TIER, HG_USAGE_OVERRIDE_PROFILE, HG_USAGE_OVERRIDE_MIN_WINDOWS, HG_PCIE_WDDM_AUTO, and Stage M19-R upgrades), and docs/AGENT_INSTALL.md for Stage M19-R (§605); and pins docs/reports/report-v044-release.md (pure ASCII, host-agnostic). Offline Stage 2 verification passed 30/30 current-cut campaign Python suites (403/403 tests + test_v032_live_census version pin OK), node --check engine/serve/web/app.js RC=0, bash -n tuneup.sh install.sh update.sh RC=0 (0 CR bytes, mode 100755, update.sh final line preserved verbatim), PowerShell 5.1 AST 0 errors on tuneup.ps1/install.ps1/update.ps1, and 0 hygiene hits.
+
+Dual-platform Stage 3 and Stage 4 certification at d73bdadc (STRATA_ROUTE_PRIOR=0.0, 0 leaks). Windows x64 W1-Rel (T=16, sm_86, 24 GB GPU): hydragen_serve.exe (50,284,544 B, md5 66873a698cdabd4c3044a406e8647314), hydragen_v2_core_test.exe (51,885,056 B, md5 30f23992e842efabc00c40f617806bac), hydragen_train_drafter.exe (19,725,312 B, md5 52852e5509a0a796c74b6fa82684197f, --help RC=0), and CPU-default strata-vision.exe (5,273,088 B, md5 75265e99e8558bd7e2e3125648f54d45) passed --unit with 0 failures (verifying HYDRAGEN_VERSION == "0.4.4", [v044 rank_major_and_usage] PASS, [v043 spec_verify_and_residency] PASS, and real NTFS 2,048-page index_park_dir scan in 6.31 ms). Linux x64 Release (T=16, fat multi-arch, 12 GB GPU): hydragen_serve (264,030,928 B, md5 2210d0e4975c762069fcb0fffa5eba02), hydragen_v2_core_test (267,029,680 B, md5 4bd444b02b2e81e1bb69debc91dd5a8e), hydragen_train_drafter (116,767,536 B, md5 8e5ac37f652d291f1cecd43136bd6264, --help RC=0), and CPU-default strata-vision (8,549,528 B, md5 7254439d57baa3048c9acdaa768f0280) passed 3/3 legacy expert_cache CTests (0.64 s), 2x HG_RES_ASYNC=0 --unit (0 failures both runs; ext4 2,048-page scan 24.29 ms / 24.04 ms), --mtp-pool-latch (PASS), ctest -L cpu -j 8 (162/162 PASS, 72.95 s), mandatory --full-slow-kernel Gate 1 vs 4684a629 (RC=0, registered=282, gpu=120, cpu=162, slow_kernel=16, passA=44 in 764 s, passB=238 in 75 s, total 839 s, failing set exact {cuda_spill_guard, ple_parity}), and Gate 2 (8/8 PASS on §605 banks: x_pin/l_pin ce221d263f0ae78eb8a3b361d610af68f185275164756e4aac7733c5e4ac474a, x_up/l_up aee4757264436f52d14f1d7dd10082f6ff8afaf69bf48786a5d5013b5f6dde30, n_T=128, nan=0, leaks=0, refused=0, clearing=0). Live Stage 4a Qwen3.8-Flash-Next (--profile balanced) passed configure.py --verify RC=0, server.py /health (loaded=true, engine=0.4.4, images=true), /v1/models, /metrics (7,637 B), elastic boot prefix=65,472 (post-run 58,048), hybrid draft mean_acc=4.40 (0.46 ms/r, 4 rollbacks), and 0 leaks (leaks_checked=9). Live Stage 4b 40L Qwen4-35B-A3B built-in host MTP (--kv k8v4, --profile balanced) passed configure.py --verify RC=0, server.py /health (loaded=true, engine=0.4.4), /v1/models, /metrics (7,760 B), elastic boot prefix=65,536 (>= 37,440), MTP experts=host (432 MiB), hybrid draft 3.55 ms/r (conf=0.189), and 0 leaks (leaks_checked=7). Cut annotated tag v0.4.4 for fat multi-arch CUDA packaging and GitHub Release publication.
+
+<!-- entry:end -->
 
 ---
 
@@ -383,15 +395,5 @@ Implemented v0.2.2 U1-U3 + version bump (0.2.1->0.2.2) on origin/feat/v022-monit
 
 ---
 
-<!-- entry:start id=entry-581 label=§581 -->
-<a id="entry-581"></a>
-## §581 — v0.3.0 M10-A ROADMAP ADDITION BANKED ON dev/campaign-ledger (Architect handoff msg_9ad7de661a0c, docs-only)
-
-Banked StateIOService --park SSD-wear minimization (engine/src/hydragen/state_io_service.cpp) into doc/designs/v030-modular-architecture.md under M10-A alongside RuntimeGeometry and batched async pinned update_pages: (1) >24K BasinKV host_blocks disk-dedup skip (lines 394-402, 586) matching VRAM line 407 disk_on_ && disk_pages_.count(k); (2) cross-boot park-disk boot index on open() & skip-if-exists with header/checksum sanity in write_page_file (line 640) so immutable <hash>_L<layer>.bin blobs are never overwritten across restarts; (3) lazy write-back default on HostPagePool 2 GiB RAM eviction + graceful StateIOService::close() flush on SIGTERM/SIGINT with opt-in HG_PARK_WRITE_THROUGH=1 for crash-first operators (0 B SSD TBW on transient VRAM->RAM->VRAM evictions). Zero touches to ms01 :8080 production or main @ v0.2.1. Counter 430.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)

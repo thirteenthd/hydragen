@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§379 → §355`)
+> Entries on this page: **25** (`§380 → §356`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-380-2 label=§380 -->
+<a id="entry-380-2"></a>
+## §380 — 353 Architect ruling on the 4 board FAILs
+
+ZERO bar relaxations, ZERO file-set expansion; two in-set fixes mandated - census semantics (active-stream peak_vram_kv_mib + pool_kv_mib disclosure) and decode-kernel kHostRowBit tagging; Round-3 order approved
+
+(a)+(b) NEEDLE 852 MiB ROOT-CAUSED (raw strata-g353r1-needle-fix.log): ckpt_refused=91 is HEALTHY by design (hydragen_v2_serve.cpp:1328 ck_save declines saving checkpoints on already-spilled slots; not P3, not admission, does not pin VRAM). The 852 = 550 MiB idle pinned prefix-cache checkpoints (prefix cache hits 11 saves 8 evicts 0 pinned_kv_tokens 42,944; vram pool kv 336 chunks = 672 MiB still mapped at exit with 0 live streams) + 210 MiB active hot window (16,384 tok) + 92 MiB bulk chunk (7,168 tok) EXACT. hydragen_v2_serve.cpp:746 basin_kv_mib(E) sums slots_live + slots_cached_mapped (whole pool incl. idle checkpoints) - spilling pages still pinned by E.ckpt only drops refcount 2->1, hence pre == post == 852. MANDATED FIX (hydragen_v2_serve.cpp, in-set): measure peak_vram_kv_mib over ACTIVE streams' VRAM-resident pages (sum over active E.slots of non-kNoPage entries in sealed + cur x E.geo.page_bytes / MiB) after basin_spill lands, matching Gate 3 core active-stream semantics; print whole-pool figure as separate disclosure field pool_kv_mib on the v2 serve basinkv: census line. Bar <=450 verbatim.
+(c) C4 -4.7 pct WAS NOT PCIe: armB-bk streams_spilled=0 pages_spilled=0 bytes_d2h=0.0 - zero host reads. Two verified causes: (i) REAL kernel overhead of HOST=true decode wired unconditionally by §374(A): T=1 gpu 18.63->18.93 ms (+0.30), T=2 Lane B 38.39->40.79 (+2.40) - qsa_decode_attn.cu:265,:296,:349 re-read p.page_table[ids[c0+c]/page_size] <= -2 from GLOBAL memory inside BOTH K and V inner loops for every cell (256 threads x 64 cells x 2 loops = 32,768 redundant global loads per block per QSA layer) keeping ids/page_table/page_size/c0 live, instead of tagging srow[t] once with kHostRowBit = 1ll << 40 as qsa_prompt_attn.cu:225 does. (ii) compounded by single-run opt298 residency variance: bk 45,001 bulk rows vs ctl 41,981, Lane B hit 81.88 vs 83.67 pct (-1.79 pp), ctl 80.8 at TOP of the §351 79.6-80.8 band. MANDATED FIX (qsa_decode_attn.cu, in-set): tag srow[t] once at :245 with constexpr kHostRowBit when HOST && page <= -2; replace the three global reloads at :265/:296/:349 with bit-tests (ch = HOST && (raw_r & kHostRowBit); rv = HOST ? (raw_r & ~kHostRowBit) : raw_r). Zero extra global loads/registers; HOST=false byte-untouched (Gate 2 safe). Bars verbatim.
+ROUND-3 ORDER: bank pre-ARM (this entry), apply both fixes, rebuild both binaries, fix-verify (unit + Gate 3 core bit-exact + cheap T=1/C4 spot confirming the +0.30 ms T=1 tax gone), re-bank new pair + AGG, ARM GO full Gates 1-4 Round-3 n=1 bars verbatim under R1 quiesce + bench.lock. SLUG NOTE (Coordination): the ruling's g353r3-* slug line collides with the standing Option A ruling - the frozen board/scorer hardcode g353r1-* and editing them voids AGG a463fa05; board arms KEEP g353r1-* slugs, Round-3 identity rides the r9+ driver/archive names and this ledger. Disclosed to Architect.
+
+<!-- entry:end -->
 
 ---
 
@@ -370,19 +384,5 @@ COORDINATION RAILS for the pass: probes run in a SEPARATE tree (/var/tmp/hydrage
 
 ---
 
-<!-- entry:start id=entry-355-2 label=§355 -->
-<a id="entry-355-2"></a>
-## 355. §352 Gates 1-3 CLOSED at 01819b26 (amended census scorer PASS, both halves independently re-proven by Coordination); full 20-file g352_* harness + binary set FROZEN; Gate 4 ARM GO issued
-
-Gate 1 PASS 22:36:14Z (DONE-M2A-GATE1-RUN 0): partition passA=48 passB=291 total=339, failing set exactly {#142 ple_parity, #338 cuda_spill_guard} by name-mapping across both passes, UNIT/NM/ENGAGE PASS. Gate 3 PASS 22:39:10Z (DONE-M2A-GATE3CORE 0): M2A STATEIO PROBE PASS clause failures 0 at core_test 272e9cb276c157b93e61141e7093512b - g3.1/g3.2/g3.3 bit-exact 16/16 0.000e+00 nan 0; g3.4 checksum_fails==1 clean-miss 0 crash/NaN/leaks, fallback 16/16 exact tokens vs g3.3 reference, §353 control g3.4-control 16/16 max_abs_diff 0.000e+00 nan 0 (zero state contamination proven). Gate 2 PASS 22:53:04Z (DONE-M2A-PARITY + DONE-M2A-PARITY-LAUNCH 0): pinned bank ctl==cand0==cand1 byte-identical matching 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d, unset matching 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae, shipped-posture clauses green both GPU_TOPK families, state_io census on=0 all-zero on all three CAND arms + line absent on all CTL arms.
-
-§354 amendment implemented: g352_parity_check.py 6dc58265bf5444c656fb43026ba03363 -> ef7334890ed933e8785a2b7217a98962 (old kept as g352_parity_check_6dc5.py.bak). Coordination INDEPENDENTLY re-ran the read-only checker on the rig (zero GPU): real logs census-check-final.txt CENSUS-VERDICT PASS rc=0 pingpong-line-identity arms=8 distinct=1 (md5 5a34cf8b7dbde169fd3a32ca2b7589a5); tampered copy census-check-tamper.txt CENSUS-VERDICT FAIL pingpong-line-identity rc=1 distinct=2 (md5 461627d303d8ba9d9295feb9859023fa). Both halves of the amended clause proven at Coordination level, not just worker console.
-
-FROZEN SET (from this mail; any change = stop and board): binaries hydragen_v2_core_test 272e9cb276c157b93e61141e7093512b + hydragen_v2_serve ee83971776f7c5b641cc907897e470b2 built at code tip 01819b26 (branch tip 48498625 = 3 docs-only commits to report-m2a.md, verified by git diff --stat); harness 20 files /var/tmp/m2a-logs: board 3de1eae2b0061f0c42ab2a5ab5d299be, build1 35cacad681bad2808833aec8942f4bbb, buildctl 015300e184bbda393e0ea90b7293acbb, churn.py 882da5e55f6d73c3da825d88e4b80633, churn.sh 9b1792137126adf5f12c05b87d21b044, clauses 6c8f443a93542f4a6e410b04cbd4253c, gate1 260c87c81289f1b671265d4136ca1936, gate1_run 2bdf25cecf2ee5bd2cec063950ef0a7c, gate3_core 1d3783417e7b8a96bea17b36c68580ec, mkcfg 77af66ec5b27f2fafd198ba06c2b1a99, parity 9d63d8098be9e8d114f9201297081d02, parity_launch 62ad03e0a7a155c59040e8e98840a45b, parity_check ef7334890ed933e8785a2b7217a98962, g34_check fbcbec2132a8c4cb482606cad45cc7c7, prompts b9871b7b3e0b53c68715fd41d238813f, quiesce e6b1f3a077d8f40ecccc7b9a662b68e5, run 750b8ac0c1496412f4372ed2f688286e, gate3_repro 7d26132840dc14cf223f58b0fab1043f, table 70b5263b678600652d54064420816a0f, unit_recheck 71561847da724812ab0fb9a01ee363cb. Rig at freeze: LOCK-FREE, 9 MiB, 0 pct, 260.00 W, boot id aad5bb3d-71bb-45de-ba0b-69bd61707492. counter 349.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)

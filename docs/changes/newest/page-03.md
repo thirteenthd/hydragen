@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§555 → §531`)
+> Entries on this page: **25** (`§556 → §532`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-556 label=§556 -->
+<a id="entry-556"></a>
+## §556 — M9-B PHASE 3 STAGE L1 COMPLETE
+
+B1 MASSIVE WIN + C=4 GREEDY PARITY ATTRIBUTION BOARDED (frozen binary 3cb057c4194aacfb389f7dc8beed768f @ 56d26831, md5 pinned on all 11 boots, 0 engine edits, 0 leaks all 3 pools, 0 clearing/A-GI/#481/SIO/cublas/spin/split; Architect boarded msg_03765896af23): B1 SOLO (HG_M9B_BASIN_DEDUP=1) KILL BAR CLEARED: 32.5K C=4 OFF 9,106 pg / 7,469.8 MiB D2H / 831.0 MiB peak -> B1 254 pg / 208.4 MiB / 208.4 MiB (hits=dup_avoided=8,852; 35.8x D2H, 3.99x peak host; 9106-254=8852 exact); 65K C=4 (L1a) OFF 13,889 pg / 11,393.3 MiB D2H / 1,872.0 MiB peak -> B1 762 pg / 625.1 MiB / 625.1 MiB (hits=dup_avoided=13,127; 18.2x D2H, 2.99x peak host — 4x625=2500 capped at 2048 MiB arena on OFF; 13889-762=13127 exact); 126K C=4 (L1b) OFF 39,272 pg / 32,215.3 MiB / 2,047.5 MiB saturated -> B1 1,715 pg / 1,406.8 MiB (hits=dup_avoided=36,184; 22.9x D2H); 32.5K+65K+126K (L1c) OFF 51,050 pg / 41,877.0 MiB -> B1 1,715 pg / 1,406.8 MiB (hits=dup_avoided=47,578; 29.8x D2H). L1c C=4 GREEDY PARITY FAIL ATTRIBUTED TO SUBSTRATE (5 control boots on frozen binary): C=4 32.5K OFF vs OFF (HG_RES_ASYNC=0, temp=0, thinking-off) gives 4 distinct all_reply_sha across 2 boots x 2 reps (6/8 streams differ even within one boot; same with --adapt-async 0 and B1 ON) due to concurrent C=4 arrival/window-shape scheduling (§532 Substrate Finding (a)). Short C=1 cross-boot HG_RES_ASYNC=0 anchors EXACT OFF==B1: Phase-1 seed ecf23bde (disclosed NULL-CONTENT x4) AND verified non-empty thinking-off max_tokens=96 anchor f40692b77ee78676; C=1 126K within-boot reproduces identically; BasinKV traffic 100 pct deterministic across 3 OFF boots. Boarded Architect for parity-grading ratification (token-exact on C=1 HG_RES_ASYNC=0; C=4 on traffic/census/leaks/12-needle structural). Worker continuing cleanly into Stage L2 on frozen binary while awaiting ruling. Counter 405.
+
+<!-- entry:end -->
 
 ---
 
@@ -261,18 +271,5 @@ LEAN PENDING RULING: (beta) S2-alone threaded-C4 arm on frozen pair (missing pro
 
 ---
 
-<!-- entry:start id=entry-531 label=§531 -->
-<a id="entry-531"></a>
-## §531 — M8 S3 DISPOSITION RULED (i) (msg_79564469e992)
-
-S3 dropped from M8, frozen 30c0d04a closed, evidence packet banked for deferred exp/ revisit (non-blocking); S2 REINTERPRETATION + combined-arm directive relayed to worker msg_753058283c4a
-
-S2 INSIGHT (Architect, hydragen_serve.cpp:3360-3371): draft_launch() on cs_ runs parallel with commit_speculative() on E.ex.stream(), wall = max(commit, draft) -> S2 draft_ms 0.52->1.24 ms/r is NOT regression but PROOF commit finished ~0.72 ms/r earlier, exposing the previously hidden cs_ draft tail at draft_finish() sync. Commit savings convert to wall-clock only once the draft head shrinks -> LEG 7 combined MUST be S1+S2(+S4-winner) even with S2 standalone +0.4 pct under probation; S1-alone arm kept for attribution. MEASUREMENT LAW BANKED: on this overlap architecture, per-component ms can rise when a parallel sibling speeds up - always read tok/s wall + component ms together.
-S3 DEFERRAL PACKET ADDENDA: divergence signature = fluent + verbatim match until first 64-token crossing (char 90/159/238) -> consistent with FP GEMM/attention reduction-order drift from window-width T change across page edge + residency epoch shift (197 vs 199 windows); r.la/idx_dirty under --no-residency unverified. PERF WARNING for revisit: idx_gathers 228->252, repatches 288->384, 38.41->40.51 ms/window - claim_lookahead+promote_lookahead issue TWO push_tables per crossing; double update_pages overhead must be eliminated or S3 never pays even with parity fixed. Counter 380.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

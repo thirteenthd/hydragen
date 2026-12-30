@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§479 → §455`)
+> Entries on this page: **25** (`§480 → §456`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-480 label=§480 -->
+<a id="entry-480"></a>
+## §480 — M9-S follow-up session (ctx_675a8d19574a, silent follow-up spawn of ctx_785b3a5b4ab0)
+
+v0.1.1 bump landed 6aa252bb (3 files 5+/5-: CMakeLists:38, core_test:1048, serve:4765), G1+G2 re-run GREEN on post-bump binary serve b983e664a3921bc616d30ed2259aca91, banner engine=0.1.1, both banked hashes full 64 hex; board GO sent
+
+.a md5 deviation root-caused better than session 1's explanation: HYDRAGEN_VERSION is a GLOBAL compile definition, the bump recompiled 434 TUs, so libstrata_kernels.a/libstrata_prefill.a legitimately moved (cab27aee/6b138094 vs banked cdae88d0/d17545a8) with ZERO kernel/prefill source change (coord-verified empty diff). Coord verification: branch tip 6aa252bb, ms01 pinned same, MD5S.txt has b983e664 twice, LOCK_FREE, zero serve procs, only untracked item is build-m9s-tests/. Board GO msg to ctx_675a8d19574a: rebase onto origin/main d12098f8 first (PR #7 canary-hang watchdog makes G3.2/G3.3 hang accounting report instead of n/a; bench-only delta, engine tree byte-identical proof required, no rebuild, force-with-lease own tip), then G3.1 (7168 default + engine=0.1.1 clause) G3.2 G3.3 G3.4 + G4, strict zero-fail, report-m9s-stability.md, HOLD. Counter 330.
+
+<!-- entry:end -->
 
 ---
 
@@ -316,25 +328,5 @@ GATES (offline, zero GPU): W1-Rel clean Release+AVX2 build in C:/DevOps/HydraGen
 
 ---
 
-<!-- entry:start id=entry-455 label=§455 -->
-<a id="entry-455"></a>
-## §455 — PROCEED (v0.2.0 scaffolding while ms01 rebuilds) + §363 CONTRACT BANKED PRE-DISPATCH
-
-Stage M7-B Full CUDA-Graph Integration on feat/m7-decode-v020-362 (base 587544f5, worktree C:/DevOps/HydraGen/m7, build dir C:/DevOps/HydraGen/build-m7-win-rel; offline, zero ms01, zero :8080 touch)
-
-BRANCH & SAFETY LAWS UNCHANGED: feat/m6-v010-release-357 @ fe0012dc + worktree m6 + build-m6-win-rel stay 100 pct FROZEN. ZERO ms01 commands; ZERO Strata :8080 disruption; worker NEVER launches serve against a model or runs CUDA --unit. OPT-IN DEFAULT-OFF LAW: HG_DEV_HIT_PLAN MUST remain default 0 (OFF) in hg_env.hpp until live bit-exact Gate 2 parity (0.000e+00) proven on GPU; with =0 runtime behavior/VRAM/graph captures MUST be 100 pct unchanged from 587544f5.
-AUTHORIZED FILE SET (ONLY 6): composition.hpp; composition.cpp; hydragen_v2_serve.cpp; hydragen_v2_core_test.cpp; dev_hit_plan.hpp (only if minor signature/struct helper needed); docs/reports/report-m7b-integration.md (NEW). FORBIDDEN: all engine/src/kernels/**, bulk_prefill.cpp, expert_source.*, vram_pool.*, paged_kv.*, state_io.*, basin_kv.*, server.py, drafting.py.
-ARCHITECTURE FOR HG_DEV_HIT_PLAN=1 (D2). Active per layer: dev_plan_active = dev_hit_plan_ && hits_on && (sink_.pcie_mode == 0) && res_dev_ != nullptr && slot_off_dev_ != nullptr (PCIe offload pcie_mode != 0 or !hits_on falls through cleanly to shipped CPU-plan path).
-(1) res_dev_/slot_off_dev_ COHERENCE LAW (CRITICAL for HG_RES_ASYNC=1 + 2-lane HG_PINGPONG=1 + PF_BORROW): open() when dev_hit_plan_ && hits_on ensures res_dev_ + h_res_dev_ allocated (verify composition.cpp:616-617 allocates whenever hits_on even when route_prior_==0.0f), uploads initial res_ (res_dirty_=true), allocates/uploads slot_off_dev_ (xc.slot_offsets(), size xc.slots(), element type vs expert_cache.hpp). Hook B (borrower in 2-lane ping-pong) either borrows res_dev_/slot_off_dev_ or keeps its own synced mirror - audit EVERY res_ write site (open, commit_async, drain_async, refresh_residency_mirror, borrow_expert_tail, bulk_close, epoch_window_end*) and guarantee res_dirty_=true on EVERY mutation. begin_window() composition.cpp:2598: if (route_prior_ > 0.0f && res_dirty_ && res_dev_) -> if ((route_prior_ > 0.0f || dev_hit_plan_) && res_dirty_ && res_dev_). graph_shape() composition.cpp:1460+: mix dev_plan_active into the shape hash so dev-plan graphs never collide with non-dev-plan graphs.
-(2) execute_pre_body(layer,n,s) CAPTURED inside §337 DEC_GRAPH + §344 SPEC_GRAPH (ZERO wait nodes, ZERO cudaEventRecord inside capture): right AFTER native_router_top10 (+ optional route_prior_top10) + the 3 D2H copies (h_ids_, h_w_, h_x_): if dev_plan_active - (i) if (f.had_gu && had_gu_any_) sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s); (ii) sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*)s); (iii) hydragen::build_dev_hit_plan_cuda(ids_dev_, res_dev_ + (size_t)layer*(size_t)NE, (uint64_t)(uintptr_t)disp_.cache_base, slot_off_dev_, n, (int)K, (int)NE, sink_.cap, plan_dev_, ptr_off_, all_hit_flag_dev_, s). execute_pre_body stays 100 pct pure stream-ordered kernels/memcpys -> captures cleanly in BOTH graphs with 0 wait nodes.
-(3) post_publish(layer,s) EAGER right after graph replay BEFORE fetch() cudaEventSynchronize(ev_pub_): cudaEventRecord(ev_pub_,s) FIRST (§334 law: event outside graph); fork shared expert on sh_stream_ as usual; immediately after ev_pub_ record (still on s, before fetch waits): if dev_plan_active - record ev_hit_a_ on s, launch sk::native_expert_grouped(L, gp, gs, cnt, dst, tok, sink_.cap, sink_.cap, nat_xq_win_, hit_scratch_, hit_out_, (void*)s, 0) reading ALREADY-BUILT plan_dev_ (when cnt[0]==0 native_expert_grouped exits with zero work - VERIFY in iq_kernels.cu/native_expert_grouped BEFORE coding, document line in report), record ev_hit_b_ on s, issue (void)cudaEventQuery(ev_hit_b_) to flush WDDM command queue so GPU hits run concurrently while host wakes.
-(4) fetch(layer,table,s) after cudaEventSynchronize(ev_pub_): when dev_plan_active - SKIP hadamard_rows + quantize_q8_1_rows (already in execute_pre_body); count n_hit_rows from res_ vs h_ids_ (same 10-line loop at :3542, zero extra cost); pub_entries_ = n_hit_rows (plan_dev_ built on-device from exact same res_ mirror). ALL-HIT BYPASS (n_hit_rows == n*K): SKIP expert_pool_dispatch_multi COMPLETELY (zero CPU pool wakeup/thread barrier), increment st_.dev_plan_all_hit_skips; keep residency/hit stats accurate (st_.hits += n_hit_rows, st_.lookups += n*K, res_svc_->note(...) - verify where res_svc_/hit counters update so 'v2 serve expert:' and 'residency pass:' stay 100 pct accurate). PARTIAL/ZERO-HIT (n_hit_rows < n*K): save/restore sink_.publish (disp_.plan->publish = nullptr or 1-line guard inside publish_hit_plan 'if (h.dev_plan_active_layer_) return;') so the pool STILL skips resident experts via host_res and runs ONLY CPU misses while NEVER overwriting plan_dev_ or re-launching native_expert_grouped - VERIFY in expert_source.cpp that publish==nullptr still yields clean skip-resident/run-misses behavior, document exact lines BEFORE coding. Combine tail reuses M7-A block verbatim: n_hit_rows==n*K -> native_moe_combine_multi(hit_out_) direct; 0<n_hit_rows<n*K -> copy_rows_from_mapped + fused_hits (native_moe_combine_multi_hits_added) on ALREADY-BUILT plan_dev_; n_hit_rows==0 -> plain copy_from_mapped + native_moe_combine_multi(parts_dev_). Print dev_plan_layers + dev_plan_all_hit_skips on 'v2 serve m7:' exit census.
-(5) Unit tests: [m7b integration_invariants] - dev_plan_active gating matrix (dev_hit_plan 0/1 x hits_on 0/1 x pcie_mode 0/1/2); native_expert_grouped cnt[0]==0 zero-group safety (documented + tested in [m7b dev_hit_plan]); res_dirty_ coherence checklist documented in report covering every res_ mutation site across Hook A AND Hook B.
-GATES (offline, zero GPU): W1-Rel clean Release+AVX2 build in build-m7-win-rel targets hydragen_v2_serve + hydragen_v2_core_test: 0 errors, 0 warnings across engine/src/hydragen/ TUs, zero strata_engine/nvcuda static deps (dumpbin). W2-Audit: m6 branch + worktree untouched at fe0012dc; native_expert_grouped cnt[0]==0 safety + expert_source.cpp publish callback + Hook A/B res_dirty_ audit quoted verbatim with line numbers in report-m7b-integration.md; zero-CUDA pure-CPU probe PASS. Push origin/feat/m7-decode-v020-362, worker released cleanly, hand off HEAD SHA + build-m7-win-rel SHA256s to Architect. Counter 305.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

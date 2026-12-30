@@ -1,9 +1,33 @@
 # HydraGen Change Log — Newest First (Page 12 of 13)
 
-> Entries on this page: **25** (`§365 → §334-B3`)
+> Entries on this page: **25** (`§366 → §334`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-366 label=§366 -->
+<a id="entry-366"></a>
+## 366. 350 M5-A PRE-ARM: M3 CERTIFIED at b8ffec2b; owner authorizes standalone 2-lane ping-pong micro-probe; verbatim gate table banked BEFORE any GPU arm
+
+M3 CERTIFIED (M3-1/M3-2/M3-3) at hydragen-v2 TIP b8ffec2b per owner directive (Item 1 e473). Owner authorizes Stage M5-A (350): gated standalone 2-lane graphed GPU Front || CPU Pool ping-pong micro-probe. Architect mandate adopted verbatim; coordination verifies premises, banks this block, cuts the branch, dispatches.
+
+COORDINATION VERIFICATION on b8ffec2b (all premises confirmed by direct read): CompositionHook::Config at composition.hpp:60-89 (pool_threads=11 at :86); pool_ constructed composition.cpp:256, deleted :681; rope tables cudaMalloc :393-394, build+copy :398-401, sk::rope_table_set :402, freed :678-679; window cap from sk::kWindowMaxT at :285; execute :2399; post_publish :2961; fetch pub_wait cudaEventSynchronize(ev_pub_) :3092; sc::expert_pool_dispatch_multi :3142; g_expert_profile = /home/thirteenthd/hydragen-experimental/expert-profile-learned-7292092bd2.bin at hydragen_v2_core_test.cpp:104.
+
+BRANCH: exp/m5a-pingpong-probe-350 cut at hydragen-v2 b8ffec2b and pushed. exp/ prefix per owner rule: stays archived if the kill gate fires; NO auto-merge into hydragen-v2 regardless of PASS/KILL - Gate 1-4 results board to Architect first for GO-to-M5-A2 vs KILL-and-bank ruling. STRICT SCOPE: standalone micro-probe ONLY; ZERO edits to hydragen_v2_serve.cpp or server.py. AUTHORIZED FILE SET (4): engine/include/hydragen/composition.hpp, engine/src/hydragen/composition.cpp, engine/src/hydragen/hydragen_v2_core_test.cpp, docs/reports/report-m5a.md.
+
+WORKER LAW: hermes agent (local qwen3.8-flash-next-iq3_s xhigh from host config), top-level worktree (parentWorktreeId null), semantic branch name, never bazzite/opencode2. Rig hygiene = 349 R1 law + b8ffec2b debt: R1 quiesce gate before EVERY binary launch (0 hydragen_v2_* procs, nvidia-smi memory.used <= 512 MiB, utilization.gpu <= 5 pct, MemAvailable >= 40 GiB, 5 s settle), 1-strike circuit breaker, 260 W + 1650 MHz clamp untouched, and ZERO orphaned watch_restarts()/background watchers survive arm exit (365 debt: break the watcher when the leg bench exits).
+
+SOURCE-VERIFIED PREMISES (Architect, verbatim): unified graphed T=4 runs ~42.4-44.7 ms/window (pub_wait ~14.7 ms GPU front while 11 CPU threads sit idle + pool ~21.1 ms CPU misses while GPU sits idle ~18 ms); measured T=2 (g349-auto-scale tele) ~26.6 ms/window with pool 10.59 ms (2 x 10.59 = 21.18 = zero CPU split penalty). Interleaving Lane A fetch(l) (CPU misses) with Lane B execute(l) (graphed GPU front) on ONE host thread hides one full half of the serial critical path with zero mutexes, zero extra CPU threads, zero spin-wait nodes.
+
+IMPLEMENTATION SPEC (verbatim): (1) Minimal INERT Config additions, default 0/nullptr = 100% byte-identical for existing callers: shared_pool (ExpertPool*, non-null = borrow without constructing/deleting pool_, add expert_pool() getter); shared_rope_cos/shared_rope_sin (both non-null = borrow, skip cudaMalloc/cudaFree and rope_table_set, add rope_cos()/rope_sin() getters); window_max_t (when > 0 and <= sk::kWindowMaxT, size MT_ and hit-path/sink buffers to it; default 0 keeps kWindowMaxT=16 verbatim); optional shared_ple (or clean read-only mmap reuse, 0 VRAM either way); read-only census accessors for graph captures, replays, eager fallbacks, repatch failures, spin-wait node count (cudaGraphGetNodes, CU_GRAPH_NODE_TYPE_BATCH_MEM_OP == 0x0c == 0). (2) Probe mode --m5a-pingpong-probe in hydragen_v2_core_test.cpp: single ModelCore (real profile-filled tier, target 6,314 MiB / ~3,792 slots or max fitting >= 5,800 MiB, identical across arms; residency.interval = 0 static tier during timed decode), single PagedKvPool, single StreamStatePool; hookA owns ExpertPool(11) + RoPE, hookB borrows shared_pool + shared_rope with window_max_t = 4 (measure exact cudaMemGetInfo delta across hookB.open()); two non-blocking stream pairs (stream_A, side_A, ev_join_A, ev_fetch_A) and (stream_B, side_B, ev_join_B, ev_fetch_B). WARMUP CAPTURE LAW (CRITICAL): warmup window 0 captures hookA graph_[T_lane] serially on stream_A FIRST, then hookB serially on stream_B SECOND; NEVER overlap cudaStreamBeginCapture across streams; >= 8 warmup windows before timing. Single-thread steady-state ping-pong layer loop (L = 48): begin_window(rowsA, stream_A); begin_window(rowsB, stream_B); prologue l=0 execute both + cudaStreamQuery; for l = 0..L-1: Lane A fetch via cudaEventRecord(ev_join_A, stream_A) -> cudaStreamWaitEvent(side_A, ev_join_A, 0) -> hookA.fetch(l, tblA, side_A) -> cudaEventRecord(ev_fetch_A, side_A) -> cudaStreamWaitEvent(stream_A, ev_fetch_A, 0); if l+1 < L hookA.execute(l+1, tblA, stream_A) + cudaStreamQuery (flush GPU command buffer immediately before entering Lane B CPU pool); Lane B fetch symmetric; if l+1 < L hookB.execute(l+1, tblB, stream_B) + cudaStreamQuery; epilogue finish_window both, sync, sample argmax/gpu_topk, advance rows.
+
+PRE-REGISTERED GATE TABLE (verbatim, binding): GATE 1 (Build, Units, Clean-Sheet): ctest failing set EXACTLY {#142, #338}, all other unit tests PASS; new unit test verifying default Config leaves shipped MT_=16/owning path unchanged AND window_max_t + non-owning shared_pool/shared_rope open/close hygiene; nm -C on hydragen_v2_core_test and hydragen_v2_serve: 0 forbidden legacy symbols (generate.cpp, verify.cpp, dflash2.cpp, mtp.cpp, strata_engine). GATE 2 (Bit-Exact Parity, HARD GATE): 4 realistic streams prefilled via bulk_prefill to >= 4,096 cells each (exercising QSA top-k indexer, paged KV, GDN, PLE, GPU hits), use_hits = true, static profile-filled tier, 64 decode steps (256 tokens total); run BOTH gdn_bf16 = false (fp32) AND gdn_bf16 = true (shipped bf16); BINDING: Ping-Pong 2xT=2 vs Serial 2xT=2 (identical initial states and static tier) MUST produce 256/256 exact token match AND max_abs_diff == 0.000e+00 on final-step logits across all 4 streams in BOTH fp32 and bf16; report-only diagnostic: token match rate and rel_L2 of 2xT=2 vs Unified T=4 (expected small nt=2 vs nt=4 Default pool float delta; 0 NaN/Inf). GATE 3 (Structure & VRAM Hygiene): spin_wait_nodes == 0 across all captured graphs on both hooks (0x0c check); graph_eager_fallbacks == 0 and repatch_failures == 0 during steady-state decode (post-warmup); extra VRAM delta of hookB.open() (window_max_t=4, shared_pool, shared_rope) <= 30 MiB (0 lost expert cache slots vs single-hook baseline); 0 CUDA errors, 0 NaN/Inf, 0 KV page leaks, 0 stream state leaks. GATE 4 (Decisive Throughput Kill Gate, paired same-binary on ms01 under R1): workload 4 active streams prefilled to 8,192 tokens each via bulk_prefill, gdn_bf16 = true, use_hits = true, gpu_topk = true, static profile-filled tier (>= 5,800 MiB, target 6,314 MiB / ~3,792 slots; binding sanity observed_hit_rate >= 75.0 pct and identical across all 3 arms within 0.5 pp); 8 warmup + 256 timed steady-state decode windows (1,024 generated tokens); 3 separate clean process invocations under R1 (same binary, same prompts, same tier): Arm 1 u4 baseline shipped unified graphed T=4 (1 hook, 4 streams); Arm 2 s2x2 reference serial graphed 2xT=2 (hookA full window then hookB full window - isolates pure split-batch dense-weight penalty from overlap gain); Arm 3 pp2x2 candidate 2-lane graphed ping-pong 2xT=2 (hookA || hookB layer-by-layer). 2 bonus report-only invocations under R1 (non-binding, 8 streams at 4,096 context, 256 timed windows): Arm 4 u8 unified graphed T=8; Arm 5 pp2x4 2-lane ping-pong 2xT=4 (window_max_t = 4 both lanes). Print per arm: wall_ms_per_step, decode_tok_s, pct_vs_u4, pct_vs_s2x2, ms_exec, ms_pub_wait, ms_pool, ms_upload, ms_combine, observed_hit_rate, live_slots, hookB_vram_mib, graph_captures, graph_replays, graph_eager_fallbacks, spin_wait_nodes, overlap_efficiency. BINDING KILL/GO: GO (advance to M5-A2 serve integration) iff Gates 1-3 PASS AND pp2x2_tok_s >= 1.15 * u4_tok_s (>= +15.0 pct net decode tok/s over unified T=4). KILL & BANK: pp2x2_tok_s < 1.15 * u4_tok_s -> stop cleanly, bank full report-m5a.md anatomy (u4 vs s2x2 vs pp2x2 + u8 vs pp2x4) and ledger closure on dev, keep exp/m5a-pingpong-probe-350 intact, board results to Architect for pivot ruling.
+
+Hard-stop and board on ANY Gate 1-3 failure or Gate 4 verdict; no auto-merge. New scratch namespaces: /var/tmp/hydragen-m5a (+build), /var/tmp/m5a-logs; slugs m5a-* (never reuse 349 slugs). counter 324.
+
+<!-- entry:end -->
 
 ---
 
@@ -472,93 +496,5 @@ Architect audit (msg_1705c439e7dc) found the mechanism behind the same-path pari
 
 ---
 
-<!-- entry:start id=entry-334-b3 label=§334-B3 -->
-<a id="entry-334-b3"></a>
-## §334-B3 — prefix save/adopt/stream-sync state fixes (branch `feat/prefix-adopt-fix-334`, off `8048c4cd`)
-
-**Ruling.**  `44ce448c` named the target as save/adopt/stream-sync **state corruption** at four sites, not the router
-prior, and replaced the absolute canary clause with hard deterministic parity plus paired same-binary
-non-regression.  This entry pre-registers the fix and the parity instrument; the measurements land in the next entry.
-
-**What the four sites actually are in this tree.**
-
-1. *Premature seal + checkpoint inside the prompt-window loop* (`hydragen_v2_serve.cpp`, the `run_window` claim
-loop).  `seal_pages` + `ck_save` run per claimed cell, ahead of `begin_window`/`run`/`finish_window` and the
-`cudaStreamSynchronize(E.ex.stream())` that follows them.  A block that started mid-page and crossed the next
-64-token boundary therefore sealed a page whose last cells that very window had not written into KV, and filed a
-state snapshot taken at `pos` under the key of the boundary it names.  **Fix:** cap the claimed block at the page
-edge (`want <= page_tokens - pos % page_tokens`), so a boundary always arrives as `k == 0` of a window — every cell
-below it was written by an earlier window whose stream sync already returned.
-2. *Stream-0 uploads against a non-blocking stream.*  `update_pages` uploaded `page_table`/`slot_tab` with
-`cudaMemcpyAsync` on the legacy default stream while every window kernel runs on `E.ex.stream()`, which is
-`cudaStreamNonBlocking` (`step_executor.cpp`) — no implicit ordering, so a window launched right after a claim could
-gather against the old tables.  `load_state`'s H2D was already a synchronous `cudaMemcpy` (verified, not assumed),
-but nothing ordered it against a window still in flight on the other stream.  **Fix:** `update_pages` uploads
-synchronously; `save_state` and `load_state` each `cudaDeviceSynchronize()` before touching the handle, so a
-checkpoint can never read a half-written GDN/PLE block and an adopted state can never be overwritten by a window
-that was still running.
-3. *Uninitialised indexer cursor.*  `bind_stream` zeroed `idx_tail`, `idx_dead` and `idx_pooled` but not
-`idx_block_pos`, the cursor `native_qsa_indexer_append` uses to pick the pooled row it writes next.  A fresh stream
-started from allocator garbage and pooled its first block key into an arbitrary row.  **Fix:** `cudaMemset` it on
-bind.
-4. *The checkpoint was not the whole stream state.*  `save_state`/`load_state` carried `gdn_state`+`gdn_conv`
-(one `gdn_bytes` copy — the pool lays `gdn_conv = base + state_bytes`, so conv was covered after all), `ple_hist`,
-`ple_prev[2]` and `pos_next`, and **none of the QSA indexer's running state**.  An adopting stream therefore arrived
-with the adopted pages mapped in the page table and an indexer that had pooled nothing for them: `qsa_block_scores`
-had no block keys for the adopted prefix, the top-k gather selected the wrong blocks, and the logits were wrong from
-the first decoded token.  The v1 conversation-snapshot path (`core/conversation_state.cpp`) has always carried those
-four buffers over a `tokens/idx_block + 1` bound.  **Fix:** the checkpoint now carries `idx_block_pos`,
-`idx_pooled` (that row bound), `idx_tail` and `idx_dead` per QSA layer; `state_bytes()` reports the same size, and
-`ck_save` cuts each block at what that save needs and recycles only blocks whose capacity fits, so a deep boundary
-can never be written into a shallow block.
-
-**Instruments added (all default OFF, rule #4402: unset, the shipped path is byte-identical).**
-`HYDRAGEN_V2_TEMP0=1` forces temperature 0 on every slot — `sample_row` at `temperature <= 0` is a pure argmax over
-the vocab, so a cold-vs-adopted divergence stops being a sampling draw.  The bench asks for 0.2, which is why the
-parity test could not otherwise be deterministic.  `HYDRAGEN_V2_PREFIX_NO_WINDOW_SAVE=1` keeps the seal but files no
-checkpoint from the prompt-window path, isolating the bulk-prefill boundary source the ruling's evidence separates
-(16,704 clean against 17,344/19,008/21,504 truncated).  `HYDRAGEN_V2_LOGIT_TOPK=<k>` prints the k largest logits of
-the row that produced each reply's first answer token, keyed by prompt length and position, which is logit parity
-rather than token parity.  `log_eos_stop` prints the token id behind every natural `finish=stop` — the §334-B2 sweep
-had truncating replies with no id attached, which is exactly the ambiguity the ruling asked to remove.  The
-prefix-cache census line now carries `state_block_bytes_high`, the new price of a cached turn.
-
-**Planned matrix (off-lock build done; boards wait for the lock).**  One binary, prior 0.8, waves 1 and 4,
-`TEMP0=1` + `LOGIT_TOPK=8`: `cold` (`PREFIX_TOKENS=0`, the reference stream), `adopt` (both boundary sources),
-`bulk` (`CHUNK_SAVE=1` + `NO_WINDOW_SAVE=1`), `win` (`CHUNK_SAVE` off).  Parity is compared per
-`(wave, agent, turn)` on the captured reply text, and on the first-answer-token top-k logits at matching
-`(prompt_tokens, pos)`.  Then the natural-recovery pair at the bench's own temperature: `nat-on` against the banked
-§334-B2 prior-0.8 row (canary 2/5, C1 fill 0.26) and `nat-off` against the `nopfx` row (5/5, 1.00).
-
-**Artifacts.**  Engine branch `feat/prefix-adopt-fix-334` off `8048c4cd`: `cd076269` (the four fixes,
-`composition.cpp` +83/−5, `hydragen_v2_serve.cpp` +116/−14 across the three commits), `5dc39ace` (the parity
-instruments), `6095da92` (the census field).  Builds ms01 `/var/tmp/hydragen-334b3/build-334b3` (tree from
-`git archive 6095da92`): `hydragen_v2_serve` `77f83c78aea539ba11d697c183731a08` (44,997,480 B); the four-fix
-intermediate was `5284f144a98a23e10c7d1c65e0c9935a`, the instrumented one before the census field
-`34c523f507f45455946cca0855e8a7d1`.  Full target build `RC=0` (564/564).  Scripts `/var/tmp/opt334b3/build334b3.sh`,
-`rebuild334b3.sh`, `boards334b3.sh`, `parity334b3.py`; logs `/var/tmp/opt334b3/status-334b3-build.txt`,
-`build-334b3.log`, `build-334b3-all.log`, `build-334b3b.log`.  No board has run on this binary yet; `bench.lock`
-stayed with Track A throughout.
-
-**What is left.**  The parity matrix and the natural-recovery pair (board), the 337/339 units control on this
-binary, and the C4 T=4-vs-T=1 check under `PREFIX_TOKENS=0` that decides whether defects 1–3 also corrupt
-concurrent windows.  The sampling-key gap (`min_p`, `penalty_repeat`, `penalty_freq`, `penalty_presence`, `pen_from`,
-`slot_read`, `hold` all ignored by `sample_row`) stays a follow-on unless C4 fill is still low after these fixes.
-
-**§334-B3 BUG-1/BUG-2 fix and the defect-4 revert (Track B, 2026-12-07, off-lock, byte-diff arms staged):** Acting on the audit pre-registered at dev @ 9e3cfa9c; branch feat/prefix-adopt-fix-334 @ f5c22213. BUG 1 confirmed in the code: begin_window wrote the K block at h_pos_[MT_*NKV + t*NKV + h] while pos_k = pos_dev_ + MT_*NH (composition.cpp:1166) and the upload at :831 reads h_pos_ + MT_*NH; pos_dev_ is pinned as MT_*(NH+NKV+IQ) and verify.cpp:3060 uses the MT_*NH base, so with MT_*NKV every n>1 window RoPE-rotated K at position 0 (never written) and the writes landed on the Q positions of rows t>=2, while n==1 takes pos_dev_ + t*NH and never saw it. Fixed at the write. BUG 2 confirmed: c.ple_emb_host is ONE pinned row per StreamCtx (bind_stream :656) and begin_window's row loop collected row t+1 into it while row t's cudaMemcpyAsync into ple_win_ was still in flight; CompositionHook now pins ple_emb_rows_ (MT_ * NG_N_EMBD floats) and each window row collects into its own buffer. Defect 4's remedy was wrong and is reverted: the indexer's pooled keys are the pool's co-paged index component (kCompIdx), pinned by ck_pin and rebuilt by gather_indexer per QSA layer, so the section I added serialized 62.5 MB per 22K-token stream that nothing reads - blocks went 22 MiB -> 84.7 MB, engine RSS reached 47.9 GB, and that is the direct cause of the bulk arm's 231 MiB VRAM cliff. The section is out of state_bytes/save_state/load_state; ck_retire_block caps the recycle list at 4 blocks (HYDRAGEN_V2_PREFIX_STATE_FREE_BLOCKS, 0 disables) and frees the excess immediately, oldest first, each block carrying its allocator so cudaFreeHost and ::free are never crossed. Build: hydragen_v2_serve md5 75828b81c37dae4f04660836b4f94ab8, clean. Staged in the ruling's order, before any full board: HYDRAGEN_V2_STATE_DUMP=<boundary> (0 = every boundary) prints site, boundary, pos_next, bytes and an FNV-1a-64 hash per save, and /var/tmp/opt334b3/dumpdiff334b3.py compares one exact pos_next across arms and across sites inside a single run; arms bulk1/win1 (waves 1, T=1) and bulk4/win4 (waves 1,4, T=4), then cold-vs-adopt reply and logit parity, then the natural OFF/ON pair and the fixed-512 legs. Units must be re-run on this binary: the fix changes numerics for every n>1 window, and no test under engine/tests touches begin_window, pos_k or ple_emb_host directly, so a new failure would mean a gate fixture encoded the bug.
-
-**§334-B3 instrument fix: the state-dump line was on the wrong stream (Track B, 2026-12-07, on hold):** The `HYDRAGEN_V2_STATE_DUMP` hash line used `std::printf`, and in `hydragen_v2_serve` stdout is the serve reply channel, not the log — every other diagnostic in the file writes `stderr`. The four STATE_DUMP arms on the combined candidate therefore hashed every boundary (`saves 52`, `state_block_bytes_high 66,289,688`, `state_free_blocks 4`) and printed nothing a harvest could read: the byte-diff join found 0 boundaries in both arms. One-line stream fix inside the same env-gated block, so the shipped path stays byte-identical (#4402). The dump arms re-run on the rebuilt binary; the gate-board arms banked on `bc96c03c75a9d2113a05d7be232e51c1` are unaffected, because the block is entered only when `HYDRAGEN_V2_STATE_DUMP` is set.
-
-
-**§334-B3 instrument upgrade: per-component checkpoint hashes and the slot id (Track B, 2026-12-07, on hold):** The T=1 byte-diff join came back with a residual mismatch after BUG 1 and BUG 2 (bulk1 versus win1: 4 shared boundaries, 1 identical, 3 differing), which re-opens the amendment's byte-level field hunt, and the join exposed two limits of the instrument itself.  The block hash covers [gdn_state][ple_hist][ple_prev][pos_next] as one value, so a mismatch cannot say which component moved; and the dump line carried no stream identity while several conversations file at the same pos_next concurrently, so a cross-run join can only compare the multiset of hashes at a boundary, never one stream.  `CompositionHook::state_gdn_bytes` and `state_ple_bytes` expose the split as read-only getters with no shipped-path call site, and the `HYDRAGEN_V2_STATE_DUMP` block now carries `slot=` on both lines plus a second line `state dump parts:` hashing the three components separately.  The shipped path is unchanged: everything stays inside the env-gated dump branch, and the whole-block hash format is kept so the new arms stay comparable with the ones already banked.
-
-**§334-B3 instrument upgrade 2: field-level checkpoint hashes, numeric summaries and the slot id (Track B, 2026-12-07, on hold):** The Architect's amendment asks for per-field max|diff| over gdn_state, gdn_conv, ple_hist, ple_prev and pos_next so no field can hide as missing or corrupt inside normal kernel rounding, and the first byte-diff join showed the block hash cannot answer that question - and that without a stream id a cross-run join is forced to compare multisets of hashes at a boundary rather than one stream.  `CompositionHook::state_gdn_state_bytes`, `state_gdn_conv_bytes` and `state_ple_bytes` tile a saved block in the exact order `save_state` writes it; the `HYDRAGEN_V2_STATE_DUMP` block now carries `slot=` on every line, prints a hash per field, and prints max|x| and sum|x| per float field, with ple_prev and pos_next printed as exact values.  Still inside the env-gated branch, still no shipped-path call site.
-
-**§334-B3 instrument upgrade 3: the adoption side of the checkpoint round trip (Track B, 2026-12-07, on hold):** The same-path temp=0 parity test (--prefill-chunk 16, a 256->320 two-turn prompt, cold vs adopt, both arms entirely through run_window) FAILED at max|dlogit| 0.655 with the pre-adoption logits byte-identical, so the kernel-family confound is out and the adoption delta is real.  The field hunt now needs the other half of the round trip: the dump/print code moved into `ck_dump_block`, which the save sites call as before and `ck_adopt` now calls after `load_state` with the entry's own block length and `pos_next`, printing `state load: site=adopt` plus the same per-field hashes and max/sum summaries.  One run can then say whether the bytes that went into a block are the bytes that came out of it.  Still inside the `HYDRAGEN_V2_STATE_DUMP` branch, still no shipped-path call site.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)

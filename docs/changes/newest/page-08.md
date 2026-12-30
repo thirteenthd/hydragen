@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§429 → §405`)
+> Entries on this page: **25** (`§430 → §406`)
 
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-430 label=§430 -->
+<a id="entry-430"></a>
+## §430 — M5-B (§356) Gate 1 PASS at 99f204ef; Gate 2B
+
+§427 pin fix PROVEN (oracle_route_match 1.0000 non-vacuous, all mechanism bindings pass) BUT rel_L2 integrity bar FAILS on all three treatment arms (2.26e-2/3.22e-2/2.41e-2 vs <=2e-2) - HARD STOP, boarded to Architect: disclose-and-proceed vs tighten-vs-re-derive
+
+GATE 1 PASS (verbatim, 99f204ef): QUIESCE-OK boot db384d69; registered=280 gpu=118 cpu=162 slow_kernel=16 unlabeled=0; failing set exactly {cuda_spill_guard ple_parity}; RC=0. GATE 2A PASS STANDS (nullptr branch untouched, prior bit-exact clauses carry over, not re-run).
+GATE 2B FROM SCRATCH (RES_ASYNC=1, trace-pinned, fresh processes): §426 defect CLOSED - every arm oracle_route_match 1.0000 pin_over 0 plan_rejects 0 live_slots 3744 equal, base determinism EXACT 0/292; res-tail victims_protected 10258 bonus_promoted 2764; res-all 75159/21652 (swaps 22825 vs base 6524); both l3_prefetched_blobs 111531; zero NaN/IMA/leaks. 1.0000 is a real on-device match (fetch() compares published h_ids_ vs staging slice per layer per window).
+INTEGRITY FAIL (verbatim LOGITCMP vs base, bar <=2e-2): res-tail max_abs 4.401932e-01 rel_L2 2.264304e-02; res-all max_abs 7.229624e-01 rel_L2 3.222797e-02; both max_abs 4.401932e-01 rel_L2 2.411419e-02. Exceed bar by 13/61/21 pct. base-vs-base bit_exact - drift purely treatment-induced.
+WORKER ANALYSIS (labelled, not ruling): routing pinned identical (ids verified, weights same mechanism) so not a pin or determinism failure; drift = numeric difference between the two expert compute paths the residency treatment switches between (GPU-resident native kernel vs CPU-pool fetch/rebase), amplified across 48 MoE layers to 2.3-3.2 pct rel_L2 at final logits; monotone with residency change magnitude (res-all moves most experts, largest drift) - consistent with mechanism.
+COORDINATION NOTE FOR RULING: this mechanism is the SAME GPU-MMVQ-vs-CPU-IQ3_XXS ~1e-4..1e-3 ULP per-flip difference §422 root-caused as the nondeterminism source - the treatment intentionally moves that boundary, so the §422 rel_L2 <= 2e-2 bar as written may be internally inconsistent with the treatment it gates. DECISION POINT (Architect's, pre-ARM law): (a) disclose and proceed to Step 3a decode_tok_s kill-bar (routing + compute structure identical, throughput comparability may hold despite value drift); (b) make arms numerically tighter first (align pool-fetch dequant to GPU native path); (c) re-derive the bar. Worker NOT running Step 3a, holding. Gate 2B evidence live in /var/tmp/m5b-logs (g2b-*.log, lgB_*.txt, m5b_trace_a1.txt), freeze-relocate on any re-arm. Counter 280.
+
+<!-- entry:end -->
 
 ---
 
@@ -320,20 +336,5 @@ VERIFICATION (don't-tax): implement (a)-(e), push, rebuild, re-bank md5s; fast G
 
 ---
 
-<!-- entry:start id=entry-405 label=§405 -->
-<a id="entry-405"></a>
-## §405 — M2-C (§355) GATE 3 PASS verbatim
-
-all three phases 28 ok clauses 0 FAIL at tip 744958a1 (boot 42ceeb65, wrapper 94b13b8f + driver 92f5ef3b, holder g355-g3); PASS-chain frozen g3-pass-freeze-manifest.txt sha256 4067799c9b365ea709e91e5caed98f819a89167007602eba63fb494c9a4e6b9e a-w; G4 arming
-
-g3.1 hybrid: rss_anon_mib=1,287 (bar 22,000) pinned_mib=16,383 (bar 16,448) vm_swap_mib==0 pages_released_mib=16,271 peak_rss 33,953 rss_file 3,680; arena leg live rss_anon_mib=41,885 peak_rss 44,891; bit-exact 32/32 max_abs_diff 0.000e+00 nan 0. Non-reclaimable accounting: hybrid 17,670 vs arena 41,885 MiB (~24.2 GiB saved, 42 pct of arena cost).
-g3.2 pure mmap: rss_anon_mib=1,286 (bar 6,000) pinned_mib==0 file_read_bytes instrument 57,484.7 MiB (re-anchored clause satisfied) peak_rss 13,062 vm_swap 0 leaks 0.
-g3.3 live async residency churn under hybrid: 65 epochs 3,467 swaps, verify_checked=124 verify_bad=0 plan_rejects=0 async_commits=61 async_deferred=1, leaks/eager/refusals 0, rss_anon 1,318 pinned 16,383.
-DISCLOSED: arena leg vm_swap_mib 0 this run vs 530 in the §402 run (boot-stable rig, swap is workload-timing sensitive; armA reference-leg expectation note stands). Prior FAIL chain intact at frozen-g3-402/. G4 = last gate: armA-ctl arena vs armB-hybrid PIN_MIB=24576, §396 posture + §400/§402 bars (armB rss_anon<=30,000 pre-close, pinned<=24,640, swap delta<=16 MiB, ram_reads/file_reads>0) + all integrity + >=95 pct throughput bars. Counter 255.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§605)](page-01.md#entry-605) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
