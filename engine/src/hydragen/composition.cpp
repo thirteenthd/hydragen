@@ -478,7 +478,8 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         const sk::cpu::CpuTopology topo = sk::cpu::detect_cpu_topology(true, cfg_.pool_affinity);
         const int nw = v2_resolve_pool_threads(cfg.pool_threads, topo.is_hybrid, cfg_.pool_affinity);
         pool_ = new sk::cpu::ExpertPool(nw, true, true, cfg_.pool_affinity);
-        pool_->set_auto_task_min_rows(hg_pool_auto_tasks_min_rows());
+        const int64_t pool_threads = (int64_t) pool_->workers() + (pool_->host_works() ? 1 : 0);
+        pool_->set_auto_task_min_rows(hg_pool_auto_tasks_for_pool_threads(pool_threads));
     } else {
         pool_ = cfg_.shared_pool;
     }
