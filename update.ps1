@@ -11,7 +11,7 @@ logs\, or models\.
 
 .EXAMPLE
 .\update.ps1
-.\update.ps1 -Tag v0.4.1
+.\update.ps1 -Tag v0.4.2
 .\update.ps1 -Main -ForceRebuild
 .\update.ps1 -Reconfigure
 .\update.ps1 -Profile balanced -OsTuneup print

@@ -121,7 +121,7 @@ An explicit `HG_HOST_EXPERT_MODE` in `hydragen.json`'s `"env"` block overrides t
 | `--visit-lora <spec>` | — | `M12-B` per-visit LoRA overrides for looped cores (e.g., `16..19:lora1,20..23:lora2`; env fallback `HG_VISIT_LORA`). |
 | `--spec <K>` | `6` | Speculative verify window cap (`1..8`; commonly `4`). |
 | `--draft-conf <P>` | `0.0` | Cumulative confidence cutoff for draft truncation. |
-| `--park <dir>` | — | Cross-boot disk parking directory (active when `HG_STATE_IO=1`). |
+| `--park <dir>` | -- | Cross-boot disk parking directory (active when `HG_STATE_IO=1`). In `v0.4.2`, `StateIOService::index_park_dir()` uses metadata-first scanning (`0`-`fopen` page scan + 1-page manifest spot-check) for fast startup on populated `--park` trees (Linux ext4 and Windows NTFS). |
 | `--park-budget <bytes>` | `0` | Disk parking budget in bytes (`0` = unbounded). |
 | `--park-min-tokens <N>` | `1024` | Minimum prefix boundary depth eligible for disk spill. |
 | `--prefix-cache-depth <N>` | `3` | Cached page boundaries retained per conversation (`--no-prefix-cache` disables). |
@@ -135,7 +135,7 @@ An explicit `HG_HOST_EXPERT_MODE` in `hydragen.json`'s `"env"` block overrides t
 ### Engine (`hydragen_serve`)
 - **Concurrency & Scheduling:** `HG_PINGPONG`, `HG_PINGPONG_MIN_T`, `HG_COALESCE_PREFILL`, `HG_COALESCE_DEFER`, `HG_COALESCE_DEFER_MS`, `HG_COALESCE_DEFER_TOKS`, `HG_ADMIT_MIN_TIER_MIB`, `HG_BULK_MIN_FREE_MIB`, `HG_SCHED_PREFILL_SHARE`.
 - **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_M9B_BASIN_DEDUP`, `HG_M9B_BASIN_CKPT`, `HG_M9B_BASIN_HYBRID_RESTORE`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`, `HG_HYBRID_SHRINK_GUARD_MIB` (default `2048`, `hybrid` only: MiB of elastic VRAM tail reserved so a shrink or a `bulk_prefill` borrow cannot strand its hot experts outside the pinned complement; `0` = today's behaviour), `HG_PARK_PAGECACHE_ISOLATION` (default `0`, Linux only: `1` releases a `--park` artifact's page-cache pages after the write is flushed and synced, so spills cannot crowd the arena into swap; the read path is deliberately untouched).
-- **CPU Pool, Speculation & Adapters:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_COMMIT_GRAPH`, `HG_DRAFT_VOCAB`, `HG_HYBRID_NGRAM_MIN_MATCH` (default `3`, minimum n-gram match for async neural consensus), `HG_HYBRID_NGRAM_SKIP_MIN` (default `8`, minimum verbatim match length to skip neural draft launch; `0` = always require consensus), `HG_DEC_GRAPH`, `HG_PARK_WRITE_THROUGH`, `HG_LOOP_SCHEDULE`, `HG_LAYER_SCHEDULE`, `HG_VISIT_LORA`.
+- **CPU Pool, Speculation & Adapters:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_COMMIT_GRAPH`, `HG_DRAFT_VOCAB`, `HG_MTP_MAX_STEPS` (`auto` default: `2` when MTP experts are host-resident, `3` when VRAM-resident; explicit integer clamped `[1, 7]`), `HG_HYBRID_NGRAM_MIN_MATCH` (default `3`, minimum n-gram match for async neural consensus), `HG_HYBRID_NGRAM_SKIP_MIN` (default `8`, minimum verbatim match length to skip neural draft launch; `0` = always require consensus), `HG_DEC_GRAPH`, `HG_PARK_WRITE_THROUGH`, `HG_LOOP_SCHEDULE`, `HG_LAYER_SCHEDULE`, `HG_VISIT_LORA`.
 - **Residency & Diagnostics:** `HG_RESIDENCY`, `HG_RES_ASYNC`, `HG_RES_ADAPT_LAW`, `HG_DECODE_TELE`, `HG_SERVE_TRACE`.
 
 ### HTTP Server (`engine/serve/server.py`)
@@ -220,21 +220,22 @@ introduces **`0` routing approximation** — MoE expert routing decisions remain
 
 ---
 
-## 9. Zero-Recapture Runtime Auto-Tuners (`M17` & `M19-1`)
+## 9. Zero-Recapture Runtime Auto-Tuners (`M17`, `M19-1` & `v0.4.2` `M19-H`)
 
 All runtime auto-tuners adapt in closed loop without CUDA graph recapture or session teardown:
 
 | Knob | `auto` Behavior |
 |---|---|
 | `--pcie-frac auto` | Closed-loop, concurrency-gated PCIe expert share during decode (`M17-2`). |
-| `--specpilot auto` | Dynamic 4-ring `SpecPilot` speculative depth controller (`M16` / `M19-1`). |
-| `--draft-conf auto` | Adaptive cumulative draft confidence cutoff based on live acceptance (`M19-1`). |
+| `--specpilot auto` | Dynamic 4-ring `SpecPilot` speculative depth controller (`M16` / `M19-1` / `v0.4.2` `M19-H`): resets solo window across context jumps (`>= 2048` tokens), applies residency/miss-rate-scaled slope and floor, disables solo `sp_cool = 4` lockout, and raises the unprobed `C=2` crossover acceptance guard from `0.35` to `0.85` on high-VRAM runs. |
+| `--draft-conf auto` | Adaptive cumulative draft confidence cutoff based on live acceptance (`M19-1` / `v0.4.2` `M19-H`): maps `DraftConfAutotuner::scheduler_cum_conf()` into the bounded cumulative floor `[0.12, 0.25]`. |
+| `HG_MTP_MAX_STEPS` | `auto` default (`v0.4.2` `M19-H`): caps MTP draft steps to `2` when MTP experts are host-resident and `3` when VRAM-resident. Explicit integer values are clamped to `[1, 7]`. |
 | `--residency-epoch auto` | Self-tuning async expert residency adaptation epoch (`M19-1`). |
 | `--residency-swaps auto` | Self-tuning per-epoch expert swap budget (`M19-1`). |
-| `--prefix-cache-tokens auto` | Dynamic prefix-cache token budget sized from live memory headroom (`M19-1`). |
+| `--prefix-cache-tokens auto` | Elastic expert-tier-aware prefix-cache token budget (`M19-1` / `v0.4.2` `M19-H`): resolves `[98,304, 131,072]` (64-token aligned) on 24 GB GPUs at `C <= 2`, honors `basin_spill_after` up to `65,536` on 12 GB `k8v4` (`>= 37,440..65,536`), holds `65,536` / `32,768` at `C == 3`, and shrinks cleanly inside `[16,384, hi_p]` under pressure, eliminating the `16,384` clamp. |
 | `HG_QASPLIT_SMIN=auto` | Adaptive minimum slice width for `QaSplit` prefill/decode interleaving (`M13` / `M19-1`). |
 | `HG_COALESCE_DEFER=auto` | Adaptive prefill coalescing deferral window (`M19-1`). |
-| `HG_POOL_AUTO_TASKS=auto` | Unset = `0` (exact `3 * threads` on 12/16-core hosts); `auto` = `32` for high-core/multi-NUMA hosts (`cpu_threads >= 24`). |
+| `HG_POOL_AUTO_TASKS=auto` | Active-pool-thread gated (`v0.4.2` `M19-H`): returns `0` below `16` active pool threads (`workers + host_works`) and `32` at `>= 16` active pool threads. Explicit numeric values remain respected. |
 
 ---
 

@@ -259,7 +259,7 @@ class TestV041StrataLoopAdapter(unittest.TestCase):
 
     def test_v041_m19l_repo_hygiene_and_version_pin(self) -> None:
         cmake_top = (REPO_ROOT / "engine/CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('set(HYDRAGEN_VERSION "0.4.1")', cmake_top)
+        self.assertIn('set(HYDRAGEN_VERSION "0.4.2")', cmake_top)
 
         fence_files = [
             "engine/include/hydragen/strata_loop_adapter.hpp",
