@@ -17870,20 +17870,22 @@ static void test_v045_stateio_and_tier_retention() {
             CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
                   "v045(a) cudaStreamCreateWithFlags");
 
+            const uint64_t root_seed = 0x5eeda5a4045ull;
+            const int64_t n_logical = 47;
+            const int64_t n_shallow = 31;
+            const int64_t conv_bytes = n_logical * Q * packed;
+
             const fs::path park_a = tmp / "park_a";
             StateIOService sio;
             StateIOService::Config c;
             c.enabled = true;
             c.park_dir = park_a.string();
-            c.host_budget_bytes = 64ll << 20;
-            c.park_budget_bytes = 128ll << 20;
+            c.host_budget_bytes = std::max<int64_t>(128ll << 20, conv_bytes * 2);
+            c.park_budget_bytes = std::max<int64_t>(256ll << 20, conv_bytes * 4);
             c.park_min_tokens = 1;
             c.write_through = false;
             CHECK(sio.open(geo, c, err), "v045(a) sio open: %s", err.c_str());
 
-            const uint64_t root_seed = 0x5eeda5a4045ull;
-            const int64_t n_logical = 47;
-            const int64_t n_shallow = 31;
             const int64_t prompt_len = n_logical * P + 1;  // 3009
             const int64_t cap = (prompt_len - 1) / P;      // 47
             CHECK(prompt_len == 3009 && cap == 47, "v045(a) prompt geometry");
@@ -18001,8 +18003,8 @@ static void test_v045_stateio_and_tier_retention() {
             StateIOService::Config c2;
             c2.enabled = true;
             c2.park_dir = park_a.string();
-            c2.host_budget_bytes = 32ll << 20;
-            c2.park_budget_bytes = 128ll << 20;
+            c2.host_budget_bytes = c.host_budget_bytes;
+            c2.park_budget_bytes = c.park_budget_bytes;
             c2.park_min_tokens = 1;
             c2.write_through = false;
             CHECK(sio2.open(geo, c2, err), "v045(a) sio2 open: %s", err.c_str());
@@ -18065,7 +18067,7 @@ static void test_v045_stateio_and_tier_retention() {
             c.enabled = true;
             c.park_dir = park_b.string();
             c.write_through = false;
-            c.park_budget_bytes = 64ll << 20;
+            c.park_budget_bytes = std::max<int64_t>(64ll << 20, 8 * (8 * Q * packed + 4096));
             c.park_min_tokens = 1;
             c.host_budget_bytes = 2 * (8 * Q * packed + 4096);
             CHECK(sio.open(geo, c, err), "v045(b) sio open: %s", err.c_str());
@@ -18446,7 +18448,7 @@ static void test_v045_stateio_and_tier_retention() {
                 c.elastic_probe_interval_ms = 0;
                 c.host_budget_bytes = 4096ll << 20;
                 c.park_dir = (tmp / "elastic_64g").string();
-                c.park_budget_bytes = 64ll << 20;
+                c.park_budget_bytes = std::max<int64_t>(64ll << 20, 8 * (8 * Q * packed + 4096));
                 c.park_min_tokens = 1;
                 c.write_through = false;
                 c.avail_ram_mib_probe = [&]() { return fake_avail.load(); };

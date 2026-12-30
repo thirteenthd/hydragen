@@ -15,8 +15,8 @@ HydraGen `v0.4.5` Stage `M19-S` closes five interacting multi-turn `StateIO` and
 
 1. **Bug 1A -- `ck_adopt` `take == 0` guard (`hydragen_serve.cpp`)**
    - Shallow shared-VRAM prefix hits blocked deeper `StateIO` boundaries when the adoption guard required zero live radix coverage, discarding valid host/disk checkpoints carrying longer multi-turn prefixes.
-2. **Bug 1B -- `n_host == 0` `pool_free >= need` rejection (`hydragen_serve.cpp`)**
-   - When all restored pages came from disk (`n_host == 0`), the pre-check rejected restores against raw free pool bytes without reclaiming idle slot KV or accounting for `state_io_adopt_resolved` boundaries.
+2. **Bug 1B -- `n_host == 0` `pool_free >= need` rejection (`hydragen_serve.cpp`, `bulk_prefill.cpp`)**
+   - When `n_host == 0` (all restored pages target VRAM, i.e., non-hybrid restore without a BasinKV host split -- 100% of `<= 31,168`-token prompts on 12 GB GPUs and 100% of prompts on 24 GB `--kv int8` GPUs), `v2_sio_restore_fundable_bytes` hard-required `pool_free_bytes >= need`, which failed after `end_slot()` called `release_free()` even with gigabytes of free driver VRAM or cached KV.
 3. **Bug 1C -- `RamManifest` vs `HostPagePool` unpinned eviction and `pages_dedup_host` disk drop (`state_io_service.{hpp,cpp}`)**
    - LRU eviction in `HostPagePool` could evict pages still referenced by live `RamManifest` entries, producing partial/zombie manifests. On disk spill, deduplicated shared prefix pages (`pages_dedup_host`) were not guaranteed to be materialized on `--park` disk before writing the evicted manifest.
 4. **Bug 2 -- Unpinned idle-KV leak vs `ExpertCache` shrink (`hydragen_serve.cpp`, `bulk_prefill.cpp`)**
@@ -53,8 +53,8 @@ HydraGen `v0.4.5` Stage `M19-S` closes five interacting multi-turn `StateIO` and
 
 Wave 1 semantic lane commits:
 - `feat/v045-m19s-l1-stateio` @ `d9de712a` (with `48d7ead7`, `12892216`, merged at `127165e5`): `engine/include/hydragen/state_io_service.hpp` [M], `engine/src/hydragen/state_io_service.cpp` [M]
-- `feat/v045-m19s-l2-residency-and-env` @ `03a1cf0b` (with `8c95d9ff`, merged at `0f3dd8be`): `engine/include/hydragen/hg_env.hpp` [M], `engine/include/hydragen/model_core.hpp` [M], `engine/src/hydragen/model_core.cpp` [M], `engine/include/hydragen/residency_service.hpp` [M], `engine/src/hydragen/residency_service.cpp` [M]
-- `feat/v045-m19s-l3-serve-wiring` @ `af59f9b5` (with `3057af1f`, `72fed86a`, merged at `eadda363`): `engine/src/hydragen/bulk_prefill.cpp` [M], `engine/src/hydragen/hydragen_serve.cpp` [M]
+- `feat/v045-m19s-l2-residency-and-env` @ `03a1cf0b` (with `8c95d9ff`, merged at `0f3dd8be`): `engine/include/hydragen/hg_env.hpp` [M], `engine/include/hydragen/model_core.hpp` [M], `engine/src/hydragen/model_core.cpp` [M], `engine/include/hydragen/residency_service.hpp` [M], `engine/src/hydragen/residency_service.cpp` [M], `engine/src/hydragen/bulk_prefill.cpp` [M]
+- `feat/v045-m19s-l3-serve-wiring` @ `af59f9b5` (with `3057af1f`, `72fed86a`, merged at `eadda363`): `engine/src/hydragen/hydragen_serve.cpp` [M]
 - `feat/v045-m19s-l4-configure-profiles` @ `6be503db` (merged at `a5a4ef8f`): `engine/tools/configure.py` [M], `engine/serve/test_v040_m19b_profiles_and_tuneup.py` [M]
 
 Wave 2 Lane 5 (this lane):
