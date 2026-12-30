@@ -1,4 +1,4 @@
-# HydraGen `v0.4.4` Tuning & Configuration Reference
+# HydraGen `v0.4.5` Tuning & Configuration Reference
 
 ## 1. Automatic Concurrency Batching (Only `--max-context` Required)
 
@@ -17,9 +17,9 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 
 ---
 
-## 2. Shipped `v0.4.4` Default Posture
+## 2. Shipped `v0.4.5` Default Posture
 
-| Knob | Default (`v0.4.4`) | Effect |
+| Knob | Default (`v0.4.5`) | Effect |
 |---|---|---|
 | `--batch` | `auto` | Automatic concurrency batching up to 16 slots driven by `--max-context` and live VRAM headroom (with `server.py` `engine_full` FIFO queue latch, auto-scaled `--prefix-cache-entries >= max(16, batch_slots)`, and HTTP `429`/`503` backpressure on overload). Pass a numeric `--batch N` to pin a fixed slot count. |
 | `--prefill-chunk` | `7168` | Default bulk-prefill chunk width (~2k tok/s on 12 GB); engages `BulkPrefillPass` automatically without needing an explicit flag. |
@@ -42,6 +42,9 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 | `HG_USAGE_OVERRIDE_PROFILE` | `1` | Allows matured `expert-usage.bin` to override `--expert-profile` at startup (`M19-R`). Set `0` to keep the static profile. |
 | `HG_USAGE_OVERRIDE_MIN_WINDOWS` | `64` | Minimum recorded usage windows required before `HG_USAGE_OVERRIDE_PROFILE` overrides `--expert-profile` (clamped `>= 1`). |
 | `HG_PCIE_WDDM_AUTO` | `0` | On Windows WDDM (`dprop.tccDriver == 0`), `--pcie-frac auto` defaults to inert (`0 B` staging). Set `1` to opt in to WDDM PCIe auto-share. |
+| `--state-io-host-mib` / `HG_STATE_IO_HOST_MIB` | `2048` (`auto` in `balanced`/`high-speed`) | Controls `StateIOService` host RAM tier budget. Passing `auto` seeds from host RAM minus expert arena and dynamically recalibrates from OS `MemAvailable`/`ullAvailPhys` (up to `16,384 MiB` on `< 90 GB` hosts and `24,576 MiB` on `>= 90 GB` hosts, shrinking immediately on pressure down to `1,024 MiB` with coherent disk eviction); explicit numeric MiB remains strictly fixed. |
+| `HG_STATE_IO_MIN_FREE_RAM_MIB` | `8192` | Minimum free host RAM reserve floor (MiB, clamped `[1024, 65536]`) honored by `--state-io-host-mib auto` runtime elasticity (`M19-S`). |
+| `HG_CONCURRENT_PREFILL_CHUNK_TOKENS` | `auto` (`-1`) | Caps `BulkPrefillPass` chunk rows to `4,096` on `< 15,500 MiB` GPUs when `active_non_hold >= 2` while leaving solo runs and `>= 15,500 MiB` GPUs untouched (`0`/`off` disables; explicit integer clamped `[256, 65536]`). |
 | `HG_PF_TIER_KEEP_MIB` | `auto` | Keeps `4086` MiB on ≤ 8 GiB expert tiers (12 GB cards); on > 8 GiB tiers (24 GB+ cards) borrows only the exact pass footprint so warm expert slots stay resident. |
 
 ### Minimal / Fixed-Slot Diagnostic Mode
@@ -225,7 +228,7 @@ introduces **`0` routing approximation** — MoE expert routing decisions remain
 
 ---
 
-## 9. Zero-Recapture Runtime Auto-Tuners (`M17`, `M19-1`, `v0.4.2` `M19-H`, `v0.4.3` `M19-P` & `v0.4.4` `M19-R`)
+## 9. Zero-Recapture Runtime Auto-Tuners (`M17`, `M19-1`, `v0.4.2` `M19-H`, `v0.4.3` `M19-P`, `v0.4.4` `M19-R` & `v0.4.5` `M19-S`)
 
 All runtime auto-tuners adapt in closed loop without CUDA graph recapture or session teardown:
 
@@ -239,6 +242,7 @@ All runtime auto-tuners adapt in closed loop without CUDA graph recapture or ses
 | `--residency-swaps auto` | Self-tuning per-epoch expert swap budget (`M19-1` / `v0.4.3` `M19-P`): paired with `auto_cadence` steady-state `steady_cap` throttling (bypassed on explicit `break_epoch()` transition refills). |
 | `--prefix-cache-tokens auto` | Elastic expert-tier-aware prefix-cache token budget (`M19-1` / `v0.4.2` `M19-H`): resolves `[98,304, 131,072]` (64-token aligned) on 24 GB GPUs at `C <= 2`, honors `basin_spill_after` up to `65,536` on 12 GB `k8v4` (`>= 37,440..65,536`), holds `65,536` / `32,768` at `C == 3`, and shrinks cleanly inside `[16,384, hi_p]` under pressure, eliminating the `16,384` clamp. |
 | `HG_QASPLIT_SMIN=auto` | Adaptive minimum slice width for `QaSplit` prefill/decode interleaving (`M13` / `M19-1`). |
+| `--state-io-host-mib auto` | Closed-loop OS `MemAvailable`/`ullAvailPhys` `StateIO` host-RAM elasticity (`v0.4.5` `M19-S`): probes at most every `500 ms` on spill/manifest boundaries (zero decode-window polling, zero CUDA graph impact), expands up to `16/24 GiB` with `256 MiB` hysteresis, and shrinks immediately in `64 MiB` steps under RAM pressure with coherent whole-manifest disk eviction. |
 | `HG_COALESCE_DEFER=auto` | Adaptive prefill coalescing deferral window (`M19-1`). |
 | `HG_POOL_AUTO_TASKS=auto` | Active-pool-thread gated (`v0.4.2` `M19-H`): returns `0` below `16` active pool threads (`workers + host_works`) and `32` at `>= 16` active pool threads. Explicit numeric values remain respected. |
 

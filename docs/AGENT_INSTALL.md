@@ -1,6 +1,6 @@
 # HydraGen — Autonomous AI-Agent Installation & Verification Playbook
 
-**Target release:** `v0.4.4`.
+**Target release:** `v0.4.5`.
 
 **Audience:** AI coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity, Hermes) installing,
 updating, or verifying HydraGen on a user's host, and the humans supervising them. This is a
@@ -194,6 +194,7 @@ Then execute:
 
 **In-place update** of an existing checkout (newest `v*` release tag by default; builds before
 restarting any running service and never overwrites `hydragen.json`, `park-disk/`, or `models/`).
+In `v0.4.5`, Stage `M19-S` ships multi-turn `StateIO` coherence (deep `StateIO` adoption beating shallow shared-VRAM roots, unified `n_host == 0` / `n_host > 0` restore fundability, `HostPagePool` page pinning, `pages_dedup_host` disk completeness, and RAM->disk fallthrough), closed-loop runtime `MemAvailable`/`ullAvailPhys` host-RAM elasticity (`--state-io-host-mib auto`), unpinned idle-slot KV reclamation before `ExpertCache` shrink and on `end_slot()` grow-back, live-EWMA borrow-tail refill, `< 15.5 GB` concurrent prefill chunk capping (`4,096` rows), and safe Linux direct-DMA arena pinning (`HG_ARENA_PIN_GIB=0`) under `ram_mib >= shard_mib + 16384`.
 In `v0.4.4`, Stage `M19-R` ships rank-major water-filled interleaved `ExpertCache` (`HG_RANK_MAJOR_TIER`, default on), matured `expert-usage.bin` live profile override (`HG_USAGE_OVERRIDE_PROFILE`, `windows >= 64`), `adapt_law=1` Window-only `slow_ewma_` and `0.70*u+0.30*sl` post-shrink hole-seating fixes, Windows WDDM `--pcie-frac auto` inert default (`HG_PCIE_WDDM_AUTO`), `pre_decode` residency drain, discrete-GPU `near_full_vram` SpecPilot band, and `solo_multichunk` pre-`bulk_open` headroom guard.
 In `v0.4.3`, Stage `M19-P` ships residency auto-cadence and steady-state hysteresis (`-55%` to
 `-72%` PCIe swap churn), solo speculative-verify PCIe offload with an empirical `ms/row` IMC
@@ -205,10 +206,10 @@ retained:
 
 ```bash
 # Linux:  [--tag vX.Y.Z | --main] [--no-restart] [--force-rebuild] [--profile balanced] [--os-tuneup print|skip|auto]
-./update.sh --tag v0.4.4
+./update.sh --tag v0.4.5
 
 # Windows (PowerShell):  [-Tag vX.Y.Z | -Main] [-NoRestart] [-ForceRebuild] [-Profile balanced] [-OsTuneup print|skip|auto]
-.\update.ps1 -Tag v0.4.4
+.\update.ps1 -Tag v0.4.5
 ```
 
 ---
