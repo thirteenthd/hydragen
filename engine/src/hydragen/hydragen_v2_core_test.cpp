@@ -14948,16 +14948,27 @@ static void test_m17a_warmup_and_rerank() {
                 }
             }
             for (int64_t l = 0; l < NL; ++l) {
-                int64_t lo = 0, hi = 0;
-                mc_partial.experts().layer_slot_range(l, lo, hi);
-                lo = std::max<int64_t>(0, lo);
-                hi = std::max<int64_t>(lo, std::min<int64_t>(hi, live_p));
                 const int64_t nb = (int64_t) lay.blob_bytes(l);
                 int32_t free_s = -1;
-                for (int64_t s = lo; s < hi; ++s) {
-                    if (!used_p[(size_t) s] && (int64_t) mc_partial.experts().slot_room((int32_t) s) >= nb) {
-                        free_s = (int32_t) s;
-                        break;
+                if (mc_partial.experts().has_interleaved_layer_slots()) {
+                    const auto& ls = mc_partial.experts().layer_slots(l);
+                    for (int32_t s : ls) {
+                        if (s >= 0 && (int64_t) s < live_p && !used_p[(size_t) s] &&
+                            (int64_t) mc_partial.experts().slot_room(s) >= nb) {
+                            free_s = s;
+                            break;
+                        }
+                    }
+                } else {
+                    int64_t lo = 0, hi = 0;
+                    mc_partial.experts().layer_slot_range(l, lo, hi);
+                    lo = std::max<int64_t>(0, lo);
+                    hi = std::max<int64_t>(lo, std::min<int64_t>(hi, live_p));
+                    for (int64_t s = lo; s < hi; ++s) {
+                        if (!used_p[(size_t) s] && (int64_t) mc_partial.experts().slot_room((int32_t) s) >= nb) {
+                            free_s = (int32_t) s;
+                            break;
+                        }
                     }
                 }
                 int32_t free_e = -1;
@@ -17298,6 +17309,496 @@ static void test_v043_spec_verify_and_residency() {
     }
 }
 
+static void test_v044_rank_major_and_usage() {
+    std::printf("[v044 rank_major_and_usage]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    // Part (a): ExpertCache interleaved ownership (set_slot_layer_owners).
+    {
+        constexpr int64_t kNL = 4;
+        constexpr int64_t kNE = 8;
+        constexpr int64_t kSlots = 16;
+        const std::vector<int64_t> sb((size_t) kSlots, 256);
+        std::string err;
+
+        // Uniform round-robin ownership: [0,1,2,3] x 4.
+        {
+            strata::core::ExpertCache c;
+            c.set_per_layer_admission(true);
+            std::vector<int32_t> rr((size_t) kSlots, 0);
+            for (int64_t s = 0; s < kSlots; ++s) rr[(size_t) s] = (int32_t) (s % kNL);
+            CHECK(c.set_slot_layer_owners(rr, err), "v044(a.1) set_slot_layer_owners rr failed: %s", err.c_str());
+            CHECK(c.open_sized(sb, kNL, kNE, err), "v044(a.1) open_sized rr failed: %s", err.c_str());
+            CHECK(c.has_interleaved_layer_slots(), "v044(a.1) expected interleaved mode");
+            std::vector<uint8_t> seen((size_t) kSlots, 0);
+            for (int64_t l = 0; l < kNL; ++l) {
+                CHECK(c.layer_slot_count(l) == 4, "v044(a.1) layer %lld count=%lld want 4",
+                      (long long) l, (long long) c.layer_slot_count(l));
+                const auto& ls = c.layer_slots(l);
+                CHECK(ls.size() == 4, "v044(a.1) layer %lld slots size=%zu want 4", (long long) l, ls.size());
+                for (size_t i = 1; i < ls.size(); ++i) {
+                    CHECK(ls[i] > ls[i - 1], "v044(a.1) layer %lld slots not strictly ascending", (long long) l);
+                }
+                for (int64_t e = 0; e < 4; ++e) {
+                    const int32_t s = c.admit(l, e);
+                    CHECK(s >= 0 && s < kSlots, "v044(a.1) admit(%lld,%lld) invalid slot %d",
+                          (long long) l, (long long) e, (int) s);
+                    CHECK(std::binary_search(ls.begin(), ls.end(), s),
+                          "v044(a.1) slot %d not owned by layer %lld", (int) s, (long long) l);
+                    CHECK(!seen[(size_t) s], "v044(a.1) duplicate slot %d", (int) s);
+                    seen[(size_t) s] = 1;
+                }
+                CHECK(c.admit(l, 4) == strata::core::kNotResident,
+                      "v044(a.1) layer %lld over-admit must fail", (long long) l);
+            }
+            CHECK(c.resident() == kSlots, "v044(a.1) resident=%lld want %lld",
+                  (long long) c.resident(), (long long) kSlots);
+            CHECK(c.set_slot_layer_owners({}, err), "v044(a.1) clear owners failed: %s", err.c_str());
+            CHECK(!c.has_interleaved_layer_slots(), "v044(a.1) clear owners must exit interleaved mode");
+            c.close();
+        }
+
+        // Unequal water-filled layout: layer 0=6, layer 1=4, layer 2=4, layer 3=2.
+        // Hot-head floor [0,1,2,3] first, then utility tail.
+        const std::vector<int32_t> wf_owners = {
+            0, 1, 2, 3,
+            0, 1, 2, 3,
+            0, 1, 2,
+            0, 1, 2,
+            0, 0
+        };
+        const int64_t want_cnt[kNL] = {6, 4, 4, 2};
+        {
+            strata::core::ExpertCache c;
+            c.set_per_layer_admission(true);
+            CHECK(c.open_sized(sb, kNL, kNE, err), "v044(a.2) open_sized failed: %s", err.c_str());
+            CHECK(c.set_slot_layer_owners(wf_owners, err), "v044(a.2) set_slot_layer_owners wf failed: %s", err.c_str());
+            CHECK(c.has_interleaved_layer_slots(), "v044(a.2) expected interleaved mode");
+
+            strata::core::ExpertCache ctrl;
+            ctrl.set_per_layer_admission(true);
+            CHECK(ctrl.open_sized(sb, kNL, kNE, err), "v044(a.2) ctrl open_sized failed: %s", err.c_str());
+
+            std::vector<uint8_t> seen((size_t) kSlots, 0);
+            for (int64_t l = 0; l < kNL; ++l) {
+                CHECK(c.layer_slot_count(l) == want_cnt[l], "v044(a.2) layer %lld count=%lld want %lld",
+                      (long long) l, (long long) c.layer_slot_count(l), (long long) want_cnt[l]);
+                const auto& ls = c.layer_slots(l);
+                for (size_t i = 1; i < ls.size(); ++i) {
+                    CHECK(ls[i] > ls[i - 1], "v044(a.2) layer %lld slots not strictly ascending", (long long) l);
+                }
+                for (int64_t e = 0; e < want_cnt[l]; ++e) {
+                    const int32_t s = c.admit(l, e);
+                    CHECK(s >= 0 && s < kSlots && !seen[(size_t) s], "v044(a.2) bad/dup slot %d", (int) s);
+                    CHECK(std::binary_search(ls.begin(), ls.end(), s),
+                          "v044(a.2) slot %d not in layer %lld", (int) s, (long long) l);
+                    seen[(size_t) s] = 1;
+                }
+                for (int64_t e = 0; e < 4; ++e) {
+                    (void) ctrl.admit(l, e);
+                }
+            }
+            CHECK(c.resident() == kSlots && ctrl.resident() == kSlots,
+                  "v044(a.2) expected both caches full (c=%lld ctrl=%lld)",
+                  (long long) c.resident(), (long long) ctrl.resident());
+
+            // Simulate tail shrink/borrow dropping slots >= 8.
+            c.invalidate_residency_at_or_above(8);
+            ctrl.invalidate_residency_at_or_above(8);
+            for (int64_t l = 0; l < kNL; ++l) {
+                int64_t alive_i = 0, alive_ctrl = 0;
+                for (int64_t e = 0; e < kNE; ++e) {
+                    const int32_t si = c.slot_of(l, e);
+                    if (si != strata::core::kNotResident) {
+                        CHECK(si < 8, "v044(a.2) interleaved slot %d >= 8 survived", (int) si);
+                        ++alive_i;
+                    }
+                    if (ctrl.slot_of(l, e) != strata::core::kNotResident) ++alive_ctrl;
+                }
+                CHECK(alive_i > 0, "v044(a.2) interleaved layer %lld lost all hot slots", (long long) l);
+                if (l >= 2) {
+                    CHECK(alive_ctrl == 0, "v044(a.2) ctrl layer %lld expected 0 alive, got %lld",
+                          (long long) l, (long long) alive_ctrl);
+                }
+            }
+
+            // Rewind and refill dropped tail slots 8..15 with 0 duplicates.
+            c.rewind_admission_cursors(8);
+            std::vector<uint8_t> occ((size_t) kSlots, 0);
+            for (int64_t l = 0; l < kNL; ++l) {
+                for (int64_t e = 0; e < kNE; ++e) {
+                    const int32_t s = c.slot_of(l, e);
+                    if (s >= 0 && s < kSlots) occ[(size_t) s] = 1;
+                }
+            }
+            for (int64_t l = 0; l < kNL; ++l) {
+                for (int64_t e = 0; e < kNE; ++e) {
+                    if (c.slot_of(l, e) != strata::core::kNotResident) continue;
+                    const int32_t s = c.admit(l, e);
+                    if (s == strata::core::kNotResident) break;
+                    CHECK(s >= 8 && s < kSlots, "v044(a.2) refill slot %d outside tail 8..15", (int) s);
+                    CHECK(!occ[(size_t) s], "v044(a.2) refill duplicate slot %d", (int) s);
+                    occ[(size_t) s] = 1;
+                }
+            }
+            CHECK(c.resident() == kSlots, "v044(a.2) refill resident=%lld want %lld",
+                  (long long) c.resident(), (long long) kSlots);
+
+            // Out-of-order assign_slot on tail slot after invalidate + rewind.
+            c.invalidate_residency_at_or_above(8);
+            c.rewind_admission_cursors(8);
+            const auto& ls0 = c.layer_slots(0);
+            int32_t ooo_slot = -1;
+            int tail_seen = 0;
+            for (int32_t s : ls0) {
+                if (s >= 8) {
+                    ++tail_seen;
+                    if (tail_seen == 2) { ooo_slot = s; break; }
+                }
+            }
+            CHECK(ooo_slot >= 8, "v044(a.2) expected >= 2 tail slots on layer 0");
+            CHECK(c.assign_slot(0, 7, ooo_slot), "v044(a.2) out-of-order assign_slot failed");
+            std::vector<uint8_t> ooo_occ((size_t) kSlots, 0);
+            for (int64_t l = 0; l < kNL; ++l) {
+                for (int64_t e = 0; e < kNE; ++e) {
+                    const int32_t s = c.slot_of(l, e);
+                    if (s >= 0 && s < kSlots) {
+                        CHECK(!ooo_occ[(size_t) s], "v044(a.2) dup before ooo refill slot %d", (int) s);
+                        ooo_occ[(size_t) s] = 1;
+                    }
+                }
+            }
+            for (int64_t e = 0; e < kNE; ++e) {
+                if (c.slot_of(0, e) != strata::core::kNotResident) continue;
+                const int32_t s = c.admit(0, e);
+                if (s == strata::core::kNotResident) break;
+                CHECK(s != ooo_slot, "v044(a.2) admit re-issued pre-assigned slot %d", (int) s);
+                CHECK(!ooo_occ[(size_t) s], "v044(a.2) admit dup slot %d", (int) s);
+                ooo_occ[(size_t) s] = 1;
+            }
+            CHECK(c.slot_of(0, 7) == ooo_slot, "v044(a.2) pre-assigned slot owner lost");
+            CHECK(c.set_slot_layer_owners({}, err), "v044(a.2) clear owners failed: %s", err.c_str());
+            CHECK(!c.has_interleaved_layer_slots(), "v044(a.2) expected non-interleaved after clear");
+            c.close();
+            ctrl.close();
+        }
+    }
+
+    // Parts (b) & (c): ModelCore usage ranking/water-fill and ResidencyService adapt_law=1 slow_ewma_.
+    {
+        namespace fs = std::filesystem;
+        const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp = fs::temp_directory_path() / ("hg-v044-rm-" + std::to_string(stamp));
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+
+        const fs::path p8 = tmp / "v044_rm_8l.gguf";
+        m10b_synth::CpuModel ref_base;
+        CHECK(m12_synth::build_mapped_model(p8, true, 8, {0, 1, 2, 3, 4, 5, 6, 7}, ref_base),
+              "v044(b) build_mapped_model 8L failed");
+
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {p8.string()};
+        mcfg.threads = 4;
+        mcfg.include_ple_key = false;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+
+        ModelCore mc;
+        std::string err;
+        CHECK(mc.open(mcfg, err), "v044(b) mc.open failed: %s", err.c_str());
+
+        if (err.empty()) {
+            const auto& g = mc.geometry();
+            const int64_t NL = g.n_layers;
+            const int64_t NE = g.n_expert;
+            const int64_t total_pairs = NL * NE;
+            CHECK(NL == 8 && NE == 16,
+                  "v044(b) unexpected model shape NL=%lld NE=%lld", (long long) NL, (long long) NE);
+
+            // Seed distinct descending prior scores so every expert has a known prior rank.
+            std::vector<float> prior_scores((size_t) total_pairs, 0.0f);
+            for (int64_t l = 0; l < NL; ++l) {
+                for (int64_t e = 0; e < NE; ++e) {
+                    prior_scores[(size_t) (l * NE + e)] = 100.0f + (float) (NE - 1 - e);
+                }
+            }
+            CHECK(mc.seed_ranking_from_usage(prior_scores, err),
+                  "v044(b) prior seed_ranking_from_usage failed: %s", err.c_str());
+            std::vector<int64_t> prior_pos((size_t) total_pairs, -1);
+            for (size_t i = 0; i < mc.expert_ranking().size(); ++i) {
+                const auto& pr = mc.expert_ranking()[i];
+                if (pr.first >= 0 && pr.first < NL && pr.second >= 0 && pr.second < NE) {
+                    prior_pos[(size_t) (pr.first * NE + pr.second)] = (int64_t) i;
+                }
+            }
+
+            // Sparse scores: layers 0..1 heavy mass across 10 experts, layers 6..7 flat/sparse across 2,
+            // remaining experts zero / -1.0f / NaN.
+            std::vector<float> sparse((size_t) total_pairs, 0.0f);
+            for (int64_t l = 0; l < NL; ++l) {
+                const size_t base = (size_t) (l * NE);
+                if (l <= 1) {
+                    for (int64_t e = 0; e < 10; ++e) sparse[base + (size_t) e] = 500.0f - (float) (e * 10);
+                    sparse[base + 10] = -1.0f;
+                    sparse[base + 11] = std::numeric_limits<float>::quiet_NaN();
+                } else if (l >= 6) {
+                    sparse[base + 0] = 2.0f;
+                    sparse[base + 1] = 1.0f;
+                    sparse[base + 15] = -1.0f;
+                } else {
+                    for (int64_t e = 0; e < 4; ++e) sparse[base + (size_t) e] = 20.0f - (float) e;
+                }
+            }
+            CHECK(mc.seed_ranking_from_usage(sparse, err),
+                  "v044(b) sparse seed_ranking_from_usage failed: %s", err.c_str());
+            const auto& ranked = mc.expert_ranking();
+            CHECK((int64_t) ranked.size() == total_pairs,
+                  "v044(b) ranking dropped tail pairs: got %zu want %lld",
+                  ranked.size(), (long long) total_pairs);
+
+            // Verify positive-scored experts precede zero/non-positive tail per layer,
+            // and zero-scored tail preserves prior-rank order.
+            for (int64_t l = 0; l < NL; ++l) {
+                bool seen_zero = false;
+                int64_t last_zero_prior = -1;
+                const size_t base = (size_t) (l * NE);
+                for (const auto& pr : ranked) {
+                    if (pr.first != (int32_t) l) continue;
+                    const float sc = sparse[base + (size_t) pr.second];
+                    const bool is_pos = std::isfinite(sc) && sc > 0.0f;
+                    if (!is_pos) {
+                        seen_zero = true;
+                        const int64_t pp = prior_pos[base + (size_t) pr.second];
+                        CHECK(pp > last_zero_prior,
+                              "v044(b) layer %lld zero tail broke prior order (e=%d pp=%lld prev=%lld)",
+                              (long long) l, (int) pr.second, (long long) pp, (long long) last_zero_prior);
+                        last_zero_prior = pp;
+                    } else {
+                        CHECK(!seen_zero,
+                              "v044(b) layer %lld positive expert %d appeared after zero tail",
+                              (long long) l, (int) pr.second);
+                    }
+                }
+            }
+
+            int64_t max_blob = 0;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (int64_t l = 0; l < NL; ++l) {
+                max_blob = std::max<int64_t>(max_blob, (int64_t) lay.blob_bytes(l));
+            }
+            const int64_t slot_bytes = strata::core::ExpertCache::slot_stride(max_blob);
+            const int64_t partial_budget = (total_pairs / 2) * slot_bytes;
+
+            {
+                ScopedEnv e_rm("HG_RANK_MAJOR_TIER", nullptr);
+                CHECK(mc.open_expert_tier(partial_budget, 0, err, /*rebalance=*/false, /*min_slots_per_layer=*/2),
+                      "v044(b) open_expert_tier failed: %s", err.c_str());
+                CHECK(mc.experts().has_interleaved_layer_slots(),
+                      "v044(b) default open_expert_tier must use interleaved rank-major slots");
+                CHECK(mc.experts().layer_slot_count(0) > mc.experts().layer_slot_count(7),
+                      "v044(b) expected layer 0 (%lld) > layer 7 (%lld)",
+                      (long long) mc.experts().layer_slot_count(0),
+                      (long long) mc.experts().layer_slot_count(7));
+                for (int64_t l = 0; l < NL; ++l) {
+                    CHECK(mc.experts().layer_slot_count(l) >= 2,
+                          "v044(b) layer %lld violated hot-head floor", (long long) l);
+                }
+                CHECK(mc.fill_expert_tier(err), "v044(b) fill_expert_tier failed: %s", err.c_str());
+                CHECK(mc.experts().resident() == mc.experts().slots(),
+                      "v044(b) fill_expert_tier incomplete (res=%lld slots=%lld)",
+                      (long long) mc.experts().resident(), (long long) mc.experts().slots());
+            }
+
+            // Legacy opt-out: HG_RANK_MAJOR_TIER=0.
+            {
+                ScopedEnv e_rm("HG_RANK_MAJOR_TIER", "0");
+                ModelCore mc_legacy;
+                std::string lerr;
+                CHECK(mc_legacy.open(mcfg, lerr), "v044(b) mc_legacy.open failed: %s", lerr.c_str());
+                if (lerr.empty()) {
+                    CHECK(mc_legacy.seed_ranking_from_usage(sparse, lerr),
+                          "v044(b) mc_legacy seed failed: %s", lerr.c_str());
+                    CHECK(mc_legacy.open_expert_tier(partial_budget, 0, lerr, /*rebalance=*/false, /*min_slots_per_layer=*/2),
+                          "v044(b) mc_legacy open_expert_tier failed: %s", lerr.c_str());
+                    CHECK(!mc_legacy.experts().has_interleaved_layer_slots(),
+                          "v044(b) HG_RANK_MAJOR_TIER=0 must disable interleaved mode");
+                    mc_legacy.close();
+                }
+            }
+
+            // Part (c): ResidencyService adapt_law == 1 slow_ewma_ persistence & hole-seating.
+            auto make_res_vec = [&]() {
+                std::vector<int32_t> r((size_t) total_pairs, strata::core::kNotResident);
+                for (int64_t l = 0; l < NL; ++l) {
+                    for (int64_t e = 0; e < NE; ++e) {
+                        r[(size_t) (l * NE + e)] = mc.experts().slot_of(l, e);
+                    }
+                }
+                return r;
+            };
+
+            // (c.1) slow_ewma_ survives 512 empty decay windows and ignores Origin::Bulk.
+            {
+                ResidencyService::Config rcfg;
+                rcfg.enabled = true;
+                rcfg.adapt_law = 1;
+                rcfg.auto_cadence = false;
+                rcfg.max_swaps_per_epoch = 0;
+
+                ResidencyService svc;
+                svc.open(rcfg, NL, NE);
+                auto res = make_res_vec();
+                const int32_t e_win = 15;
+                const int32_t e_bulk = 14;
+                for (int i = 0; i < 20; ++i) {
+                    svc.note(0, &e_win, 1, ResidencyService::Origin::Window);
+                }
+                for (int i = 0; i < 500; ++i) {
+                    svc.note(0, &e_bulk, 1, ResidencyService::Origin::Bulk);
+                }
+                for (int w = 0; w < 512; ++w) {
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                          "v044(c.1) window %d failed: %s", w, err.c_str());
+                }
+                std::vector<float> exported;
+                uint64_t win_out = 0;
+                CHECK(svc.export_usage_scores(exported, &win_out),
+                      "v044(c.1) export_usage_scores failed");
+                CHECK(exported.size() == (size_t) total_pairs,
+                      "v044(c.1) exported size=%zu want %lld", exported.size(), (long long) total_pairs);
+                CHECK(exported[(size_t) (0 * NE + e_win)] > 1.0f,
+                      "v044(c.1) slow_ewma_ did not survive 512 windows (got %f)",
+                      (double) exported[(size_t) (0 * NE + e_win)]);
+                CHECK(exported[(size_t) (0 * NE + e_bulk)] == 0.0f,
+                      "v044(c.1) Origin::Bulk polluted slow_ewma_ (got %f)",
+                      (double) exported[(size_t) (0 * NE + e_bulk)]);
+                svc.close();
+            }
+
+            // (c.2) Post-shrink hole-seating under adapt_law == 1 prefers Window signal over Bulk noise.
+            {
+                const int64_t kept = mc.experts().slots() / 2;
+                mc.experts().invalidate_residency_at_or_above(kept);
+                auto res = make_res_vec();
+
+                // Pick two currently non-resident experts on layer 0.
+                int32_t cold_bulk = -1;
+                int32_t warm_win = -1;
+                for (int32_t e = (int32_t) NE - 1; e >= 0; --e) {
+                    if (mc.experts().slot_of(0, e) == strata::core::kNotResident) {
+                        if (cold_bulk < 0) cold_bulk = e;
+                        else if (warm_win < 0) { warm_win = e; break; }
+                    }
+                }
+                CHECK(cold_bulk >= 0 && warm_win >= 0, "v044(c.2) need two non-resident experts on layer 0");
+                if (cold_bulk >= 0 && warm_win >= 0) {
+                    ResidencyService::Config rcfg;
+                    rcfg.enabled = true;
+                    rcfg.adapt_law = 1;
+                    rcfg.auto_cadence = false;
+                    rcfg.max_swaps_per_epoch = 1;
+
+                    ResidencyService svc;
+                    svc.open(rcfg, NL, NE);
+                    for (int i = 0; i < 500; ++i) {
+                        svc.note(0, &cold_bulk, 1, ResidencyService::Origin::Bulk);
+                    }
+                    for (int i = 0; i < 4; ++i) {
+                        svc.note(0, &warm_win, 1, ResidencyService::Origin::Window);
+                    }
+                    std::vector<std::pair<int32_t, int32_t>> fb;
+                    fb.emplace_back(0, warm_win);
+                    fb.emplace_back(0, cold_bulk);
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err, &fb),
+                          "v044(c.2) epoch_window_end failed: %s", err.c_str());
+                    CHECK(mc.experts().slot_of(0, warm_win) != strata::core::kNotResident,
+                          "v044(c.2) warm Window expert (0,%d) was not seated into hole", (int) warm_win);
+                    CHECK(mc.experts().slot_of(0, cold_bulk) == strata::core::kNotResident,
+                          "v044(c.2) cold Bulk expert (0,%d) should not beat warm Window expert", (int) cold_bulk);
+                    svc.close();
+                }
+            }
+
+            mc.close();
+        }
+        fs::remove_all(tmp, ec);
+    }
+
+    // Part (d): hg_env.hpp truth tables.
+    {
+        {
+            ScopedEnv e("HG_RANK_MAJOR_TIER", nullptr);
+            CHECK(hydragen::hg_rank_major_tier_on(), "v044(d) HG_RANK_MAJOR_TIER unset -> true");
+            for (const char* v : {"0", "off", "false"}) {
+                setenv("HG_RANK_MAJOR_TIER", v, 1);
+                CHECK(!hydragen::hg_rank_major_tier_on(), "v044(d) HG_RANK_MAJOR_TIER=%s -> false", v);
+            }
+            for (const char* v : {"1", "on", "true"}) {
+                setenv("HG_RANK_MAJOR_TIER", v, 1);
+                CHECK(hydragen::hg_rank_major_tier_on(), "v044(d) HG_RANK_MAJOR_TIER=%s -> true", v);
+            }
+        }
+        {
+            ScopedEnv e("HG_USAGE_OVERRIDE_PROFILE", nullptr);
+            CHECK(hydragen::hg_usage_override_profile_on(), "v044(d) HG_USAGE_OVERRIDE_PROFILE unset -> true");
+            for (const char* v : {"0", "off", "false"}) {
+                setenv("HG_USAGE_OVERRIDE_PROFILE", v, 1);
+                CHECK(!hydragen::hg_usage_override_profile_on(), "v044(d) HG_USAGE_OVERRIDE_PROFILE=%s -> false", v);
+            }
+            for (const char* v : {"1", "on", "true"}) {
+                setenv("HG_USAGE_OVERRIDE_PROFILE", v, 1);
+                CHECK(hydragen::hg_usage_override_profile_on(), "v044(d) HG_USAGE_OVERRIDE_PROFILE=%s -> true", v);
+            }
+        }
+        {
+            ScopedEnv e("HG_PCIE_WDDM_AUTO", nullptr);
+            CHECK(!hydragen::hg_pcie_wddm_auto_on(), "v044(d) HG_PCIE_WDDM_AUTO unset -> false");
+            for (const char* v : {"0", "off", "false"}) {
+                setenv("HG_PCIE_WDDM_AUTO", v, 1);
+                CHECK(!hydragen::hg_pcie_wddm_auto_on(), "v044(d) HG_PCIE_WDDM_AUTO=%s -> false", v);
+            }
+            for (const char* v : {"1", "on", "true"}) {
+                setenv("HG_PCIE_WDDM_AUTO", v, 1);
+                CHECK(hydragen::hg_pcie_wddm_auto_on(), "v044(d) HG_PCIE_WDDM_AUTO=%s -> true", v);
+            }
+        }
+        {
+            ScopedEnv e("HG_USAGE_OVERRIDE_MIN_WINDOWS", nullptr);
+            CHECK(hydragen::hg_usage_override_min_windows() == 64,
+                  "v044(d) HG_USAGE_OVERRIDE_MIN_WINDOWS unset -> 64");
+            setenv("HG_USAGE_OVERRIDE_MIN_WINDOWS", "0", 1);
+            CHECK(hydragen::hg_usage_override_min_windows() == 1,
+                  "v044(d) HG_USAGE_OVERRIDE_MIN_WINDOWS=0 -> 1");
+            setenv("HG_USAGE_OVERRIDE_MIN_WINDOWS", "-5", 1);
+            CHECK(hydragen::hg_usage_override_min_windows() == 1,
+                  "v044(d) HG_USAGE_OVERRIDE_MIN_WINDOWS=-5 -> 1");
+            setenv("HG_USAGE_OVERRIDE_MIN_WINDOWS", "128", 1);
+            CHECK(hydragen::hg_usage_override_min_windows() == 128,
+                  "v044(d) HG_USAGE_OVERRIDE_MIN_WINDOWS=128 -> 128");
+        }
+    }
+
+    if (g_failures == f0) {
+        OK("v0.4.4 M19-R: interleaved ExpertCache, full-tail usage ranking, water-fill tier, adapt_law=1 slow_ewma_, and hg_env truth tables verified");
+    }
+}
+
 static void test_v041_strata_loop_adapter(int& fail) {
     std::printf("[v041 strata_loop_adapter]\n");
     const int f0 = fail;
@@ -17959,6 +18460,7 @@ int unit_tests() {
     test_v041_strata_loop_adapter(g_failures); // v0.4.1 M19-L: dual-coda loop adapter contract & GPU parity
     test_v042_autotune_and_park();             // v0.4.2 M19-H: elastic auto prefix, pool gate, specpilot/mtp cap, metadata park scan
     test_v043_spec_verify_and_residency();     // v0.4.3 M19-P: residency auto_cadence/hysteresis, spec_solo PCIe, hybrid E-core pool
+    test_v044_rank_major_and_usage();          // v0.4.4 M19-R: interleaved ExpertCache, full-tail usage ranking, water-fill, slow_ewma_
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
