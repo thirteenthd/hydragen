@@ -245,6 +245,8 @@ struct Options {
     bool draft_conf_auto = false;        // v0.4.0 M19: --draft-conf auto
     bool res_cadence_auto = false;       // v0.4.0 M19: --residency-epoch/swaps auto
     bool prefix_tokens_auto = false;     // v0.4.0 M19: --prefix-cache-tokens auto
+    int qsa_tail_residual = -1;          // v0.5.0 M20: --qsa-tail-residual (-1=auto/env, 0=off, 1=on)
+    float qsa_tail_beta = -1.0f;         // v0.5.0 M20: --qsa-tail-beta (<0=auto/env)
     std::vector<std::string> ignored;
 };
 
@@ -304,7 +306,8 @@ bool takes_value(const std::string& f) {
         "--kv-resident", "--pool-affinity", "--loop-schedule", "--layer-schedule", "--lora", "--visit-lora",
         "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-think-end-id",
         "--expert-usage",
-        "--record-draft-taps", "--tap-capture-budget", "--tap-capture-shard", "--tap-capture-stride"};
+        "--record-draft-taps", "--tap-capture-budget", "--tap-capture-shard", "--tap-capture-stride",
+        "--qsa-tail-residual", "--qsa-tail-beta"};
     for (const char* k : kv) if (f == k) return true;
     return false;
 }
@@ -538,6 +541,30 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (a == "--lora") { if (!take("--lora")) return false; o.loras.push_back(v); i += 1; }
         else if (a == "--visit-lora") { if (!take("--visit-lora")) return false; o.visit_lora = v; i += 1; }
+        else if (a == "--qsa-tail-residual") {
+            if (!take("--qsa-tail-residual")) return false;
+            std::string lv = v;
+            for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            if (lv == "on" || lv == "1" || lv == "true" || lv == "yes") o.qsa_tail_residual = 1;
+            else if (lv == "off" || lv == "0" || lv == "false" || lv == "no") o.qsa_tail_residual = 0;
+            else if (lv == "auto") o.qsa_tail_residual = -1;
+            else {
+                err = "--qsa-tail-residual must be on, off, 1, 0, true, false, yes, no, or auto";
+                return false;
+            }
+            i += 1;
+        }
+        else if (a == "--qsa-tail-beta") {
+            if (!take("--qsa-tail-beta")) return false;
+            char* end = nullptr;
+            const double val = std::strtod(v.c_str(), &end);
+            if (end == v.c_str() || *end != '\0' || !std::isfinite(val) || val < 0.05 || val > 2.0) {
+                err = "--qsa-tail-beta must be a finite number in [0.05, 2.0]";
+                return false;
+            }
+            o.qsa_tail_beta = (float) val;
+            i += 1;
+        }
         // v0.3.5 Lane 2: the vision arm.  `--vision` takes no value (it stays OUT of takes_value(), so a config
         // that writes `--vision` bare and one that writes `--vision on` both land here instead of stealing the
         // next flag's value).  The legacy `--vision-engine <encoder path>` is still read: server.py writes it for
@@ -1032,6 +1059,8 @@ struct Engine {
     // ran; a split posture changes the page geometry the pool is carved from and the append/attention kernels every
     // window launches, and it is refused against a drafter below.
     KvFormat kv_format = KvFormat::kInt8;
+    bool qsa_tail_residual = false;      // v0.5.0 M20
+    float qsa_tail_beta = 1.0f;          // v0.5.0 M20
     std::string kv_name;                 // the name that resolved, for the boot echo (empty = the default posture)
     bool draft_on = false, draft_vocab_head = false;
     int k_draft_max = 5;
@@ -1437,6 +1466,16 @@ uint64_t slot_prefix_seed(const Engine& E, const Slot& r) {
         const uint64_t pseed = E.loop_adapter.prefix_seed(eff_p);
         if (pseed != 0ull) lseed = combine_prefix_seed(lseed, pseed);
     }
+    if (E.geo.has_indexer && (!E.qsa_tail_residual || std::fabs(E.qsa_tail_beta - 1.0f) >= 1e-6f)) {
+        uint64_t h = 14695981039346656037ull;
+        const char* tag = "m20_qsa_tail_v1";
+        for (const char* p = tag; *p; ++p) { h ^= (uint64_t) (unsigned char) *p; h *= 1099511628211ull; }
+        h ^= (uint64_t) (E.qsa_tail_residual ? 1u : 0u); h *= 1099511628211ull;
+        uint32_t beta_bits = 0;
+        std::memcpy(&beta_bits, &E.qsa_tail_beta, sizeof(beta_bits));
+        h ^= (uint64_t) beta_bits; h *= 1099511628211ull;
+        lseed = combine_prefix_seed(lseed, h);
+    }
     const uint64_t base = combine_prefix_seed(E.schedule_seed, lseed);
     const uint64_t fseed = kv_format_prefix_seed(E.kv_format);
     return fseed == 0ull ? base : combine_prefix_seed(base, fseed);
@@ -1467,6 +1506,8 @@ void seal_pages(Engine& E, Slot& r, int64_t logical) {
         const PageId owner = E.radix.seal_page(E.kv, (int) q, parent, toks, r.cur[(size_t) q], deduped);
         if (deduped) for (auto& p : r.held_new)
             if (p == r.cur[(size_t) q]) { p = owner; break; }
+        if (!deduped && owner != kNoPage && E.kv.moments_enabled())
+            E.kv.compute_page_moment(owner, (void*) E.ex.stream());
         r.sealed.push_back(owner);
     }
     r.cur.clear();
@@ -4774,6 +4815,8 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
                     any_dedup = true;
                     for (auto& h : r.held_new) if (h == raw) { h = owner; break; }
                 }
+                if (!deduped && owner != kNoPage && E.kv.moments_enabled())
+                    E.kv.compute_page_moment(owner, (void*) E.ex.stream());
                 r.sealed.push_back(owner);
             }
         }
@@ -5097,6 +5140,8 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
                     any_dedup = true;
                     for (auto& h : r.held_new) if (h == raw) { h = owner; break; }
                 }
+                if (!deduped && owner != kNoPage && E.kv.moments_enabled())
+                    E.kv.compute_page_moment(owner, (void*) E.ex.stream());
                 r.sealed.push_back(owner);
             }
         }
@@ -7763,6 +7808,26 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
     }
 
+    E.qsa_tail_residual = E.geo.has_indexer &&
+        ((o.qsa_tail_residual >= 0) ? (o.qsa_tail_residual != 0) : hg_qsa_tail_residual_on());
+    E.qsa_tail_beta = (o.qsa_tail_beta > 0.0f) ? o.qsa_tail_beta : hg_qsa_tail_beta();
+    if (E.qsa_tail_residual) {
+        if (!E.kv.enable_moments(E.rg.n_head_kv, E.err)) {
+            std::fprintf(stderr, "ERR kv enable_moments: %s\n", E.err.c_str());
+            return 3;
+        }
+        if (E.basin_on && E.basin.on()) {
+            if (!E.basin.enable_moments(E.pool, E.rg.n_head_kv, E.err)) {
+                std::fprintf(stderr, "ERR basinkv enable_moments: %s\n", E.err.c_str());
+                return 3;
+            }
+        }
+    }
+    std::fprintf(stderr, "hydragen serve qsa_tail_residual: on=%d beta=%.3f moments_vram=%d moments_basin=%d\n",
+                 (int) E.qsa_tail_residual, (double) E.qsa_tail_beta,
+                 (int) E.kv.moments_enabled(), (int) E.basin.moments_enabled());
+    std::fflush(stderr);
+
     CompositionHook::Config hc;
     hc.max_cells = (o.max_context + 63) / 64 * 64;
     hc.gdn_bf16 = o.gdn_state != "fp32";
@@ -7777,6 +7842,8 @@ int main(int argc, char** argv) {
     // kInt8 - what every pre-M14 boot set implicitly - keeps the shipped posture: bind_stream then sets st.kv_int8 and
     // nothing else, exactly as before.  Hook B (the ping-pong borrower) copies hc, so it inherits the page.
     hc.kv_format = E.kv_format;
+    hc.qsa_tail_residual = E.qsa_tail_residual;
+    hc.qsa_tail_beta = E.qsa_tail_beta;
     hc.ple_gguf = E.rg.has_ple ? o.ple_gguf : std::string();
     hc.native_gguf = o.native_gguf;
     hc.schedule = E.schedule.get();
@@ -8250,6 +8317,8 @@ int main(int argc, char** argv) {
         bc.allow_whole_step_graph = false;   // M15: ping-pong lane B allocates 0 B of whole-step buffers
         bc.pcie_auto = false;
         bc.pcie_frac = 0.0;
+        bc.qsa_tail_residual = E.qsa_tail_residual;
+        bc.qsa_tail_beta = E.qsa_tail_beta;
         size_t pf0 = 0, pt0 = 0, pf1 = 0, pt1 = 0;
         cudaMemGetInfo(&pf0, &pt0);
         auto fail_pp = [&]() {

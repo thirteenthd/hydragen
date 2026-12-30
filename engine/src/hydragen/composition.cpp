@@ -1706,7 +1706,8 @@ void CompositionHook::dyn_slots(const DynPtrs& d, void** out) {
     out[7] = d.qsa_idx_block_pos;
     out[8] = d.qsa_host;
     out[9] = d.ple_hist;
-    out[10] = (void*) (uintptr_t) d.max_cells;   // a VALUE, not an address (see dyn_slot_is_value)
+    out[10] = d.qsa_slot_tab;
+    out[11] = (void*) (uintptr_t) d.max_cells;   // a VALUE, not an address (see dyn_slot_is_value)
 }
 
 // The ten per-stream pointers this layer's block front can read.  The KV pools are NOT here: `QsaState::k_q`,
@@ -1728,6 +1729,7 @@ CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c)
         d.qsa_idx_pooled = st.idx_pooled;
         d.qsa_idx_block_pos = st.idx_block_pos;
         d.qsa_host = (void*) &c.qsa[(size_t) qi].host;
+        d.qsa_slot_tab = c.slot_tab[(size_t) qi];
         d.max_cells = g.has_indexer() ? st.max_cells : 0;   // by-value at composition.cpp:1868; 0 when no indexer
     } else {
         const int64_t gi = visit_gdn_ord_[(size_t) layer];
@@ -5084,7 +5086,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
                 }
             }
         }
-        auto attn_pools = [this, qsa_i](const sc::QsaState& st, const StreamCtx& c) {
+        auto attn_pools = [this, qsa_i, has_idx](const sc::QsaState& st, const StreamCtx& c) {
             sk::QsaAttnPools p{};
             p.page_table = st.page_table;
             // v0.4.0 M14 (§590): the SPLIT postures are selected by the POOL'S OWN format, not by a flag pair, because
@@ -5106,6 +5108,15 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s, int32_t* ids_d
             else if (st.kv_int8) { p.k_q = st.k_q; p.v_q = st.v_q; p.k_scale = st.k_scale; p.v_scale = st.v_scale; }
             else { p.k_pool = st.k_pool; p.v_pool = st.v_pool; }
             basin_pools(qsa_i, c, p, false);
+            if (has_idx && cfg_.qsa_tail_residual && kv_->moments_enabled()) {
+                p.tail_vram_moments = kv_->moments_base();
+                p.tail_basin_moments = (basin_ != nullptr && basin_->moments_enabled()) ? basin_->moments_base() : nullptr;
+                p.tail_slot_tab = c.slot_tab[(size_t) qsa_i];
+                p.tail_n_qsa_layers = (int32_t) n_qsa_;
+                p.tail_qsa_layer = (int32_t) qsa_i;
+                p.tail_page_tokens = (int32_t) kv_->geometry().page_tokens;
+                p.tail_beta = cfg_.qsa_tail_beta;
+            }
             return p;
         };
         for (int t = 0; t < n; ++t) {
