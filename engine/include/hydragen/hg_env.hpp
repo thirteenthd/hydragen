@@ -439,6 +439,35 @@ inline int hg_pool_auto_tasks_for_pool_threads(int64_t pool_threads) {
     return hg_pool_auto_tasks_min_rows();
 }
 
+inline bool hg_pool_hybrid_ecores_on() {
+    const char* raw = hg_env("HG_POOL_HYBRID_ECORES");
+    if (!raw || !*raw) return true;
+    const std::string v = hg_env_detail::to_lower_ascii(raw);
+    if (v == "0" || v == "off" || v == "false" || v == "no") return false;
+    return true;
+}
+
+inline void v2_resolve_hybrid_pool_open(int explicit_threads, bool is_hybrid, int p_cores, int e_cores,
+                                        int affinity_enum, bool explicit_affinity_set, bool hybrid_ecores_on,
+                                        int default_non_hybrid, int& out_nw, int& out_affinity_enum) {
+    constexpr int kAffAuto = 0;
+    constexpr int kAffAll = 2;
+    if (is_hybrid && e_cores > p_cores && explicit_threads <= 0 &&
+        affinity_enum == kAffAuto && !explicit_affinity_set && hybrid_ecores_on) {
+        out_nw = 0;
+        out_affinity_enum = kAffAll;
+        return;
+    }
+    out_affinity_enum = affinity_enum;
+    if (explicit_threads > 0) {
+        out_nw = explicit_threads;
+    } else if (is_hybrid && affinity_enum != kAffAll) {
+        out_nw = 0;
+    } else {
+        out_nw = default_non_hybrid;
+    }
+}
+
 inline int64_t v2_compute_auto_prefix_tokens(int64_t kv_free_bytes, int64_t kv_bytes_per_tok,
                                              int active_c, int64_t live_expert_slots,
                                              int64_t alloc_expert_slots, int64_t free_vram_mib,
