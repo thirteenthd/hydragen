@@ -41,16 +41,16 @@
 ## 2. Exact 11-File Fence (9 M + 2 A vs `ecf649ec`)
 
 ### Wave 1 (8 M, merged at `0d968aa8`)
-- Lane 1 (`66ff9e16`):
+- Lane 1 (`24e177c0`):
   - `engine/include/hydragen/hg_env.hpp` [M]
   - `engine/src/hydragen/composition.cpp` [M]
-- Lane 2 (`6121b42d`):
+- Lane 2 (`62088530`):
   - `engine/include/hydragen/drafter_adapter.hpp` [M]
   - `engine/src/hydragen/drafter_adapter.cpp` [M]
   - `engine/src/hydragen/mtp_adapter.cpp` [M]
-- Lane 3 (`8e91dcfb` + fixup `77a7cd1d` / `0d968aa8`):
+- Lane 3 (`0ae3540b` + fixup `77a7cd1d`, merged tip `0d968aa8`):
   - `engine/src/hydragen/hydragen_serve.cpp` [M]
-- Lane 4 (`c29c7ac2`):
+- Lane 4 (`646d92d1`):
   - `engine/src/hydragen/state_io_service.cpp` [M]
   - `engine/tools/configure.py` [M]
 

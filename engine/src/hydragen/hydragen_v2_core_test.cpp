@@ -16752,8 +16752,6 @@ static void test_v042_autotune_and_park() {
         const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
         CHECK(err.empty(), "v042(d) geometry: %s", err.c_str());
         if (err.empty()) {
-            const int64_t packed = geo.page_bytes;
-            const int64_t expected_page_sz = 32LL + packed + 8LL; // PageFileHdr(32) + packed + fnv64(8)
             const int32_t n_qsa = geo.n_qsa_layers;
             const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
             const fs::path park = fs::temp_directory_path() / ("hg-v042-park-" + std::to_string(stamp));
@@ -16763,11 +16761,11 @@ static void test_v042_autotune_and_park() {
             StateIOService::Config c;
             c.enabled = true;
             c.park_dir = park.string();
-            c.host_budget_bytes = 8 * packed;
-            c.park_budget_bytes = 0;
+            c.host_budget_bytes = std::max<int64_t>(8 * geo.page_bytes, 64LL << 20);
+            c.park_budget_bytes = 4LL << 30;
             c.park_min_tokens = 1;
 
-            std::vector<uint8_t> blk((size_t) packed, 0x3C);
+            std::vector<uint8_t> blk;
             std::vector<uint8_t> state(512, 0x5A);
 
             // (d.1) Coherent multi-page manifest survives reopen with swept_disk==0.
@@ -16781,6 +16779,7 @@ static void test_v042_autotune_and_park() {
             {
                 StateIOService sio;
                 CHECK(sio.open(geo, c, err), "v042(d.1) open: %s", err.c_str());
+                blk.assign((size_t) sio.packed_bytes(), 0x3C);
                 for (int i = 0; i < n_m1; ++i) {
                     const Hash64PageKey pk{m1_pages[(size_t) i], (int32_t) (i % n_qsa)};
                     CHECK(sio.write_page_file(pk, blk.data()), "v042(d.1) write page %d", i);
@@ -16871,13 +16870,17 @@ static void test_v042_autotune_and_park() {
                     CHECK(sio.open(geo, c, err), "v042(d.3) open setup: %s", err.c_str());
                     CHECK(sio.write_page_file({bench_keys[0], 0}, blk.data()),
                           "v042(d.3) write spot-check page 0");
+                    const uintmax_t expected_page_sz =
+                        fs::file_size(sio.page_file_path(bench_keys[0], 0), ec);
+                    CHECK(!ec && expected_page_sz > 0, "v042(d.3) page 0 size=%llu",
+                          (unsigned long long) expected_page_sz);
                     for (int i = 1; i < kBenchPages; ++i) {
                         const int32_t layer = (int32_t) (i % n_qsa);
                         const fs::path pp(sio.page_file_path(bench_keys[(size_t) i], layer));
                         fs::create_directories(pp.parent_path(), ec);
                         std::FILE* pf = std::fopen(pp.string().c_str(), "wb");
                         if (pf) std::fclose(pf);
-                        fs::resize_file(pp, (uintmax_t) expected_page_sz, ec);
+                        fs::resize_file(pp, expected_page_sz, ec);
                     }
                     CHECK(sio.write_manifest_file(0x3333000000000003ull, 8192, bench_keys,
                                                   state.data(), (int64_t) state.size()),
