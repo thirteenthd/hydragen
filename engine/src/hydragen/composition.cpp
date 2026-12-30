@@ -732,9 +732,9 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                     bw_cpu = std::max(8.0, total_bytes / (std::max(1e-6, sec) * 1e9));
                 }
                 pcie_frac_max_ = std::max(0.05, std::min(hg_pcie_auto_max_frac(), bw_pcie / (bw_cpu + bw_pcie)));
-                pcie_cur_frac_ = 0.5 * pcie_frac_max_;
+                pcie_cur_frac_ = std::min(0.12, 0.5 * pcie_frac_max_);
                 pcie_pool_share_ewma_ = 0.45;
-                pcie_dyn_cap_ = pcie_frac_max_;
+                pcie_dyn_cap_ = std::min(0.16, pcie_frac_max_);
                 pcie_ms_on_ewma_ = 0.0;
                 pcie_ms_off_ewma_ = 0.0;
                 pcie_on_samples_ = 0;
@@ -4362,7 +4362,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                 pcie_dyn_cap_ = std::min(pcie_frac_max_, 0.08);
             }
             const double step_max = std::min(pcie_frac_max_, pcie_dyn_cap_);
-            if (step_max > 0.02 && (pcie_elig_count_ % 12) == 0) {
+            const int64_t probe_mod = (pcie_off_samples_ < 2) ? 4 : 12;
+            if (step_max > 0.02 && (pcie_elig_count_ % probe_mod) == 0) {
                 pnum = 0;
                 pcie_win_was_probe_off_ = true;
             } else {
@@ -5991,12 +5992,12 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                 pcie_ms_off_ewma_ = (pcie_off_samples_++ == 0)
                     ? mpr
                     : (0.75 * pcie_ms_off_ewma_ + 0.25 * mpr);
-                if (pcie_on_samples_ >= 6 && pcie_off_samples_ >= 2) {
+                if (pcie_on_samples_ >= 3 && pcie_off_samples_ >= 1) {
                     if (pcie_ms_on_ewma_ > pcie_ms_off_ewma_ * 1.015) {
-                        pcie_dyn_cap_ = std::max(0.0, pcie_dyn_cap_ - 0.06);
-                        if (pcie_dyn_cap_ < 0.02) pcie_dyn_cap_ = 0.0;
+                        pcie_dyn_cap_ *= 0.35;
+                        if (pcie_dyn_cap_ < 0.03) pcie_dyn_cap_ = 0.0;
                     } else if (pcie_ms_on_ewma_ < pcie_ms_off_ewma_ * 0.985) {
-                        pcie_dyn_cap_ = std::min(pcie_frac_max_, std::max(0.08, pcie_dyn_cap_ + 0.04));
+                        pcie_dyn_cap_ = std::min(pcie_frac_max_, std::max(0.08, pcie_dyn_cap_ + 0.06));
                     }
                 }
             } else if (disp_.pcie_num > 0) {

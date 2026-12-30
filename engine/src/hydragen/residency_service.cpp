@@ -211,8 +211,9 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     cad_ext_pcie_busy_ = false;
     cad_h_base_ = -1.0;
     cad_quiet_streak_ = 0;
-    eff_epoch_windows_ = std::max<int64_t>(1, cfg_.epoch_windows);
-    eff_max_swaps_ = std::max<int64_t>(1, cfg_.max_swaps_per_epoch);
+    eff_epoch_windows_ = cfg_.auto_cadence ? 12 : std::max<int64_t>(1, cfg_.epoch_windows);
+    eff_max_swaps_ = cfg_.auto_cadence ? std::max<int64_t>(768, 2 * cfg_.max_swaps_per_epoch)
+                                       : std::max<int64_t>(1, cfg_.max_swaps_per_epoch);
     cad_epochs_run_ = 0;
     cad_win_since_eval_ = 0;
     st_.effective_epoch_windows = eff_epoch_windows_;
