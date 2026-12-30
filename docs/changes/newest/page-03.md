@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§549 → §525`)
+> Entries on this page: **25** (`§550 → §526`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-550 label=§550 -->
+<a id="entry-550"></a>
+## §550 — M9-A FULLY CLOSED (merge-chain worker ctx_bf6f84243bca succeeded+released; Architect notified msg_40b41d9d8246) + M9-B PRE-REG BOARDED msg_ec157a4604d
+
+a: source survey on b076e979 before drafting (M9-A lesson applied): basin_kv.hpp/.cpp + state_io_service.hpp/.cpp exist BasinKvHostArena at basin_kv.hpp:42 (v0.1.x partial pool - Phase 1 must census what already works); card line refs v0.1.0-era shifted - basin_spilled>0 ck refusal now hydragen_serve.cpp:812, basin_ckpt_refused bump :1434, spill bookkeeping :509-514/:879-894/:1940. SCOPE FLAG A: item 3 cublasCreate site is bulk_prefill.cpp:1512 (M9-A-forbidden file) AND hydragen_serve.cpp:2351 already carries §472 fix 3 (non-headroom bulk_open failure not retried into loop) - v0.1.0 livelock evidence (26,389 SIO RESTORE FAIL branch=alloc, 26,385 cublasCreate at 0 MiB) predates it, so Phase 1 R2 must attempt live repro on b076e979 BEFORE arming item 3; if no repro item 3 shrinks to audit+unit guards+direct-spill half. SCOPE FLAG B: evict_cached + VramPool::release_free live in strata core - pre-name files or restrict items 3/4 to call sites (ITEM 1c precedent). hydragen_v2_core_test.cpp:8035 already has SIO RESTORE FAIL branch=alloc unit scenario. PRE-REG SHAPE: baseline B0 re-measured on b076e979 (all prior B0 numbers superseded by M9-A correctness merge); Phase 1 H0 /var/tmp/hydragen-m9b/build-m9b-tests + G1/G2 + B0 + R1 basin_ckpt_refused census + R2 livelock repro + R3 128K canary 5/5 + post-error canaries + R4 C4x64K host-RAM baseline; Phase 2 B1-B4 default-OFF HG_M9B_* one-commit-per-item + batch gates + HOLD line-by-line; live arms card kill bars verbatim (bit-exact parity async=0, >=3x RAM savings, >95 pct warm reuse, 0 livelock, 128K canary 5/5, C16 stretch guarded); authorized set basin_kv/state_io_service/hydragen_serve/hg_env/core_test/report, open question on bulk_prefill.cpp + VramPool files. Counter 399.
+
+<!-- entry:end -->
 
 ---
 
@@ -277,20 +287,5 @@ LIVE SEQUENCE (spec m8_live_spec.md, evidence /var/tmp/m8-logs/live1/): H0-G2 ba
 
 ---
 
-<!-- entry:start id=entry-525 label=§525 -->
-<a id="entry-525"></a>
-## §525 — M8 OFFLINE IMPL COMPLETE (ctx_4eb3db60b59f worker_done, all bars green)
-
-tip fc2d1fc7 9 commits; D0 S1 UAF fix standalone coord-verified; S2 PRE-REGISTERED ASYNC n_keep SHAPE DISPROVEN by measurement (dbg9 same-stream memcpyAsync ahead of cudaGraphLaunch unordered vs graph nodes; dbg12 captured H2D memcpy node lands after step kernel reads *keep_dev) -> S2 = kernel-pass-only graph + shipped sync upload, memcmp-0 vs eager all 36 rollback widths; HOLD package boarded msg_b83f7cd966d0
-
-CHAIN: 53d97856 D0 (stray cudaFree(dv) removed, free via ~Dflash2Drafter only) -> 00eb9e47 S2/S3/S4 default-off HG_M8_* levers + D7 residue sweep ('hydragen v2 pool:' -> 'hydragen pool:' + composition.hpp/dflash2_drafter.hpp comments) -> 13fb9d6b D6 unit arms -> 51a17557 compile repair / 41263080 determinism control + graph node census + s3 dedup-path holder-release law / 2c949360 C4389 warning back to control parity -> b7014a4c S2 ordering finding -> e4d693f5 S4 trim (re-seed T=1..6 banked post-§346 table only, T=7/8 shipped verbatim) -> fc2d1fc7 report.
-BARS: Windows serve+terminal suites x3 vs 664e667f control, failure sets identical (serve 10/10, terminal 36/36, NEW=[] GONE=[]); G1 ms01 failing set == {cuda_spill_guard, ple_parity}; toggle-off identity stripped diff 0, 0/0 noise floors. ms01 BUILD-ONLY banks coord-verified on disk: H0 664e667f build-m8-tests serve md5 2182efffe64bb8e453d9399ba8387011; branch build-m8c-tests serve md5 9fa94ed044d9fdfd5a1650664afd18b9 sha256 95bf714b80184253bcaf... Zero GPU ran. filesModified all 8 inside authorized set.
-LOOSE END: Stats::spec_commit_graph_replays has no consumer (proposal: wire into serve census line in live dispatch, or unit-only until M9-A - Architect asked). Follow-up ctx_a7c9130f1004 auto-continuation running on the same terminal.
-NEXT: Architect line-by-line review GO -> live-arms dispatch (frozen fc2d1fc7, B0 + S2/S3/S4 arms + S1 A/B on SHA256-pinned exe with toggles + forced-refusal smoke leg, ceremony §523). Counter 374.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

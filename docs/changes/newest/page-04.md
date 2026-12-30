@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§524 → §500`)
+> Entries on this page: **25** (`§525 → §501`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-525 label=§525 -->
+<a id="entry-525"></a>
+## §525 — M8 OFFLINE IMPL COMPLETE (ctx_4eb3db60b59f worker_done, all bars green)
+
+tip fc2d1fc7 9 commits; D0 S1 UAF fix standalone coord-verified; S2 PRE-REGISTERED ASYNC n_keep SHAPE DISPROVEN by measurement (dbg9 same-stream memcpyAsync ahead of cudaGraphLaunch unordered vs graph nodes; dbg12 captured H2D memcpy node lands after step kernel reads *keep_dev) -> S2 = kernel-pass-only graph + shipped sync upload, memcmp-0 vs eager all 36 rollback widths; HOLD package boarded msg_b83f7cd966d0
+
+CHAIN: 53d97856 D0 (stray cudaFree(dv) removed, free via ~Dflash2Drafter only) -> 00eb9e47 S2/S3/S4 default-off HG_M8_* levers + D7 residue sweep ('hydragen v2 pool:' -> 'hydragen pool:' + composition.hpp/dflash2_drafter.hpp comments) -> 13fb9d6b D6 unit arms -> 51a17557 compile repair / 41263080 determinism control + graph node census + s3 dedup-path holder-release law / 2c949360 C4389 warning back to control parity -> b7014a4c S2 ordering finding -> e4d693f5 S4 trim (re-seed T=1..6 banked post-§346 table only, T=7/8 shipped verbatim) -> fc2d1fc7 report.
+BARS: Windows serve+terminal suites x3 vs 664e667f control, failure sets identical (serve 10/10, terminal 36/36, NEW=[] GONE=[]); G1 ms01 failing set == {cuda_spill_guard, ple_parity}; toggle-off identity stripped diff 0, 0/0 noise floors. ms01 BUILD-ONLY banks coord-verified on disk: H0 664e667f build-m8-tests serve md5 2182efffe64bb8e453d9399ba8387011; branch build-m8c-tests serve md5 9fa94ed044d9fdfd5a1650664afd18b9 sha256 95bf714b80184253bcaf... Zero GPU ran. filesModified all 8 inside authorized set.
+LOOSE END: Stats::spec_commit_graph_replays has no consumer (proposal: wire into serve census line in live dispatch, or unit-only until M9-A - Architect asked). Follow-up ctx_a7c9130f1004 auto-continuation running on the same terminal.
+NEXT: Architect line-by-line review GO -> live-arms dispatch (frozen fc2d1fc7, B0 + S2/S3/S4 arms + S1 A/B on SHA256-pinned exe with toggles + forced-refusal smoke leg, ceremony §523). Counter 374.
+
+<!-- entry:end -->
 
 ---
 
@@ -311,17 +326,5 @@ Tester §500 follow-up all-PASS clause table (19 rows): ARMJSON restore (md5 711
 
 ---
 
-<!-- entry:start id=entry-500 label=§500 -->
-<a id="entry-500"></a>
-## §500 — G2 FAIL ROOT-CAUSED BY ARCHITECT + COORD-VERIFIED
-
-HARNESS CONFIG DRIFT, not the §498 fix; banks stand; conditional merge GO pre-authorized; execution handed to bot:Tester
-
-Architect root cause (msg_ca87233d0ce8), coord-verified verbatim on ms01: the §498 fix NEVER EXECUTED in G2 (x_pin-r1.err vram pool line: gives 128 = 4 prompts x 32 StreamState chunks, releases 0, evict_cached 0 calls, pass-1 want_state==3 0 calls). What changed between §480 G2 PASS (17:41-17:49Z) and §498 G2 FAIL (22:15Z) is /var/tmp/opt365/g365_parity.py:29 re-pointed at 17:53:34.5Z (mtime verified) from certified ARMJSON /var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331f-fix.json (lineage g353_parity.py:14 + g357b_parity.py:29; --residency-epoch 32 --residency-swaps 400; §480 leg hit 163109 89.42 pct swaps 13875) to /var/tmp/opt365/strata-iq3xxs-m25-0213-ctx131k-lan-s180-g365-board.json (--residency-epoch 8 --residency-swaps 2048; fail-leg log verbatim 'L4 epoch swap every 8 windows' + 'swaps_per_epoch 2048'; hit 163827 89.82 pct swaps 14038) - different expert-residency churn after prompt 1 window 32 -> prompts 2-4 diverge deterministically from token index 33. g365_parity.py md5 at drift 711134cb2837ce1fc028cbe16e112222. RULING: DO NOT re-bank (8c14097c/5994c3dc stand); restore ARMJSON to opt328; re-run G2 on ALREADY-BUILT f9fc8156 (zero rebuild); smoke G3.1 + G3.2-68k on f9fc8156; Card 5 DROPPED banked (pressure_flushes 0 across g33/g34/g2 legs). CONDITIONAL PRE-AUTHORIZED GO (no extra review round-trip) iff strict zero-fail: (a) no engine/build edits beyond 4f87526e (W1-Rel zero-new verified by fix worker: 13 pre-existing hydragen-TU warnings before/after), (b) G2 on f9fc8156 with restored opt328 ARMJSON matches BOTH banks FULL 64 hex + r1==r2 all 4 arms, (c) G3.1+68k smoke PASS, (d) final addendum docs-only on the lane - THEN Coordination executes immediately: --no-ff merge into main -> annotated tag v0.1.1 -> ms01 ff-sync -> bundle+prune feat/v020-stability-m9s-365 -> rebase feat/m7-decode-v020-362 (4e00dafc) onto the merge commit, and M7-Cert pre-registration arm table to Architect before arming. Any clause fail = hard stop back to Architect. Execution handed to bot:Tester (§494 breaker stands for live ms01 runs). HARNESS LAW BANKED: parity harness ARMJSON is part of the certified measurement identity - any re-point is a harness mutation requiring before/after md5 + lineage check; the 17:53Z re-point was made by a board session for arm configs and silently changed the G2 measurement identity. Counter 349.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

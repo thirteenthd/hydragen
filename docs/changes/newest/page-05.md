@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§499 → §474`)
+> Entries on this page: **25** (`§500 → §475`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-500 label=§500 -->
+<a id="entry-500"></a>
+## §500 — G2 FAIL ROOT-CAUSED BY ARCHITECT + COORD-VERIFIED
+
+HARNESS CONFIG DRIFT, not the §498 fix; banks stand; conditional merge GO pre-authorized; execution handed to bot:Tester
+
+Architect root cause (msg_ca87233d0ce8), coord-verified verbatim on ms01: the §498 fix NEVER EXECUTED in G2 (x_pin-r1.err vram pool line: gives 128 = 4 prompts x 32 StreamState chunks, releases 0, evict_cached 0 calls, pass-1 want_state==3 0 calls). What changed between §480 G2 PASS (17:41-17:49Z) and §498 G2 FAIL (22:15Z) is /var/tmp/opt365/g365_parity.py:29 re-pointed at 17:53:34.5Z (mtime verified) from certified ARMJSON /var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331f-fix.json (lineage g353_parity.py:14 + g357b_parity.py:29; --residency-epoch 32 --residency-swaps 400; §480 leg hit 163109 89.42 pct swaps 13875) to /var/tmp/opt365/strata-iq3xxs-m25-0213-ctx131k-lan-s180-g365-board.json (--residency-epoch 8 --residency-swaps 2048; fail-leg log verbatim 'L4 epoch swap every 8 windows' + 'swaps_per_epoch 2048'; hit 163827 89.82 pct swaps 14038) - different expert-residency churn after prompt 1 window 32 -> prompts 2-4 diverge deterministically from token index 33. g365_parity.py md5 at drift 711134cb2837ce1fc028cbe16e112222. RULING: DO NOT re-bank (8c14097c/5994c3dc stand); restore ARMJSON to opt328; re-run G2 on ALREADY-BUILT f9fc8156 (zero rebuild); smoke G3.1 + G3.2-68k on f9fc8156; Card 5 DROPPED banked (pressure_flushes 0 across g33/g34/g2 legs). CONDITIONAL PRE-AUTHORIZED GO (no extra review round-trip) iff strict zero-fail: (a) no engine/build edits beyond 4f87526e (W1-Rel zero-new verified by fix worker: 13 pre-existing hydragen-TU warnings before/after), (b) G2 on f9fc8156 with restored opt328 ARMJSON matches BOTH banks FULL 64 hex + r1==r2 all 4 arms, (c) G3.1+68k smoke PASS, (d) final addendum docs-only on the lane - THEN Coordination executes immediately: --no-ff merge into main -> annotated tag v0.1.1 -> ms01 ff-sync -> bundle+prune feat/v020-stability-m9s-365 -> rebase feat/m7-decode-v020-362 (4e00dafc) onto the merge commit, and M7-Cert pre-registration arm table to Architect before arming. Any clause fail = hard stop back to Architect. Execution handed to bot:Tester (§494 breaker stands for live ms01 runs). HARNESS LAW BANKED: parity harness ARMJSON is part of the certified measurement identity - any re-point is a harness mutation requiring before/after md5 + lineage check; the 17:53Z re-point was made by a board session for arm configs and silently changed the G2 measurement identity. Counter 349.
+
+<!-- entry:end -->
 
 ---
 
@@ -284,15 +296,5 @@ Landing chain updated: M9-S strict zero-fail + Architect review -> merge-window 
 
 ---
 
-<!-- entry:start id=entry-474 label=§474 -->
-<a id="entry-474"></a>
-## §474 — BRANCH FLIP: hydragen-v2 renamed to main (GitHub default), stale v0.0.x main archived as archive/main-20261130 at d5f968e9
-
-Owner directive: the v2 label is misleading, main should be the landing line. Sequence: pushed archive branch archive/main-20261130 at old main d5f968e9 (full v0.0.x history, also reachable from v0.0.1 tag); gh default-branch retargeted hydragen-v2 then main; old main deleted from origin; hydragen-v2 pushed as main (b0c5af8b); remote hydragen-v2 deleted. Local platy worktree branch renamed hydragen-v2->main tracking origin/main; stale local main (67c1cd4d, verified ancestor of the archive - nothing unique) deleted. ms01 ~/hydragen-sync180: local branch renamed to main, ff to b0c5af8b, tracks github/main, v0.1.0 tag present. v0.1.0 tag unaffected (commit-based). All future lane branches cut from main; gate1 --base-ref anchors are commit hashes, unchanged. GitHub default branch now main. Counter 324.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§574 → §550`)
+> Entries on this page: **25** (`§575 → §551`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-575 label=§575 -->
+<a id="entry-575"></a>
+## §575 — v0.2.1 PHASE 1 OFFLINE IMPL COMPLETE & GATED (F1-F5, HOLD FOR ARCHITECT REVIEW)
+
+Implemented v0.2.1 F1-F5 on feat/v021-post-bench-fixes (cut from origin/main @ 7f463637, worktree C:/DevOps/HydraGen/v021): code+tests a01d73d612550edaa5827d6d1f76130510a9050e (14 files, +738/-19), report dd8f23b07280058bb9b0192c477d34f02bef7480 (docs/reports/report-v021-fixes.md), pushed to origin/feat/v021-post-bench-fixes. F1 emits r.adopted_cells in BGEN admission DONE field 8 (hydragen_serve.cpp:4739); F2 adds top-level context_length in /v1/models + meta.n_ctx fallback in agentic_bench/client.py:103; F3 tracks Slot::bulk_pause_ms + 1/k Slot::fleet_decode_ms across decode windows, appends optional active/fleet ms to BDONE (backwards-compatible), and exposes active_decode_ms/fleet_decode_ms/bulk_pause_ms in server.py /metrics and agentic_bench/metrics.py; F4a auto-scales --prefix-cache-entries to >= max(16, batch) under --batch auto (v2_auto_prefix_entries, explicit CLI/env wins verbatim); F4b wires default-OFF HG_V021_C4_COALESCE bounded arrival/wide defer lever (v2_c4_coalesce_defer); F5 wires default-OFF HG_V021_PF_STAGE_BASIN single-layer BasinKV H2D staging into idle ST_QSA transient VRAM slack (0 MiB extra VRAM, v2_stage_basin_layer_qsa, graceful fallback). Windows W1-Rel (C:/DevOps/HydraGen/build-v021-win-rel, CUDA 13.5, MSVC 14.44): BUILD_RC=0, 0 warnings in all 7 production touched files, 0 new warnings in hydragen_v2_core_test.cpp, dumpbin /dependents 0 nvcuda / 0 strata_engine, hydragen_serve.exe md5 8034E2AC75B5CE35AD9496D0865BB8FB, hydragen_v2_core_test.exe md5 E327966E3E6E611A5727E3317E53BF0F, hydragen_v2_core_test.exe --unit UNIT_RC=0 (0 failures, [v021 f4_f5] real CUDA qsa_prompt_attn_batch staged vs PCIe bit-exact 0.000e+00, 0 leaks, :8080 untouched). Windows Python suites: bench/agentic 175/175 PASS (RC=0); serve.test_v021_fixes 3/3 PASS (RC=0); full engine/serve 1,553 tests exact parity vs main @ 7f463637 (NEW=[] GONE=[]). ZERO ms01 touches (bot:Tester holds bench.lock for fresh upstream Strata 7c98495a 4K-128K comparison). Holding for Architect line-by-line review. Counter 424.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ f / task_2126d22cfddb): RULINGS - Scope Flag A bulk_prefill.cpp KEEP OUT: §472 
 
 ---
 
-<!-- entry:start id=entry-550 label=§550 -->
-<a id="entry-550"></a>
-## §550 — M9-A FULLY CLOSED (merge-chain worker ctx_bf6f84243bca succeeded+released; Architect notified msg_40b41d9d8246) + M9-B PRE-REG BOARDED msg_ec157a4604d
-
-a: source survey on b076e979 before drafting (M9-A lesson applied): basin_kv.hpp/.cpp + state_io_service.hpp/.cpp exist BasinKvHostArena at basin_kv.hpp:42 (v0.1.x partial pool - Phase 1 must census what already works); card line refs v0.1.0-era shifted - basin_spilled>0 ck refusal now hydragen_serve.cpp:812, basin_ckpt_refused bump :1434, spill bookkeeping :509-514/:879-894/:1940. SCOPE FLAG A: item 3 cublasCreate site is bulk_prefill.cpp:1512 (M9-A-forbidden file) AND hydragen_serve.cpp:2351 already carries §472 fix 3 (non-headroom bulk_open failure not retried into loop) - v0.1.0 livelock evidence (26,389 SIO RESTORE FAIL branch=alloc, 26,385 cublasCreate at 0 MiB) predates it, so Phase 1 R2 must attempt live repro on b076e979 BEFORE arming item 3; if no repro item 3 shrinks to audit+unit guards+direct-spill half. SCOPE FLAG B: evict_cached + VramPool::release_free live in strata core - pre-name files or restrict items 3/4 to call sites (ITEM 1c precedent). hydragen_v2_core_test.cpp:8035 already has SIO RESTORE FAIL branch=alloc unit scenario. PRE-REG SHAPE: baseline B0 re-measured on b076e979 (all prior B0 numbers superseded by M9-A correctness merge); Phase 1 H0 /var/tmp/hydragen-m9b/build-m9b-tests + G1/G2 + B0 + R1 basin_ckpt_refused census + R2 livelock repro + R3 128K canary 5/5 + post-error canaries + R4 C4x64K host-RAM baseline; Phase 2 B1-B4 default-OFF HG_M9B_* one-commit-per-item + batch gates + HOLD line-by-line; live arms card kill bars verbatim (bit-exact parity async=0, >=3x RAM savings, >95 pct warm reuse, 0 livelock, 128K canary 5/5, C16 stretch guarded); authorized set basin_kv/state_io_service/hydragen_serve/hg_env/core_test/report, open question on bulk_prefill.cpp + VramPool files. Counter 399.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

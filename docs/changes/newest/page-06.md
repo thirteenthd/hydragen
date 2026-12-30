@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§473 → §449`)
+> Entries on this page: **25** (`§474 → §450`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-474 label=§474 -->
+<a id="entry-474"></a>
+## §474 — BRANCH FLIP: hydragen-v2 renamed to main (GitHub default), stale v0.0.x main archived as archive/main-20261130 at d5f968e9
+
+Owner directive: the v2 label is misleading, main should be the landing line. Sequence: pushed archive branch archive/main-20261130 at old main d5f968e9 (full v0.0.x history, also reachable from v0.0.1 tag); gh default-branch retargeted hydragen-v2 then main; old main deleted from origin; hydragen-v2 pushed as main (b0c5af8b); remote hydragen-v2 deleted. Local platy worktree branch renamed hydragen-v2->main tracking origin/main; stale local main (67c1cd4d, verified ancestor of the archive - nothing unique) deleted. ms01 ~/hydragen-sync180: local branch renamed to main, ff to b0c5af8b, tracks github/main, v0.1.0 tag present. v0.1.0 tag unaffected (commit-based). All future lane branches cut from main; gate1 --base-ref anchors are commit hashes, unchanged. GitHub default branch now main. Counter 324.
+
+<!-- entry:end -->
 
 ---
 
@@ -344,21 +354,5 @@ DEVIATIONS BANKED (report §24): HG_POOL_THREADS non-positive warns + falls back
 
 ---
 
-<!-- entry:start id=entry-449 label=§449 -->
-<a id="entry-449"></a>
-## §449 — OWNER GO (chat approval 'Let's do tier 1') + §361 CONTRACT BANKED PRE-DISPATCH
-
-Stage M6-Win4 = Hybrid Auto Pool-Worker Count (7 P-Cores) + --threads / HG_POOL_THREADS wiring on feat/m6-v010-release-357 @ 69204c61 (offline, zero ms01; worker builds + unit tests only, Architect owns live --unit + Tier-1 re-bench)
-
-CONTEXT (M6-Win3 live log audit): pool logged workers=11 affinity=auto hybrid=1 (p=8 e=12) on i7-14700K because composition.hpp:155 hardcodes pool_threads=11, hitting pool.cpp:793 'if (n_workers > 0) return n_workers;' BEFORE pool.cpp:798 'if (topo_.is_hybrid && affinity_ != All) return max(1, p_cores-1);' - 4 workers spilled onto SMT siblings/E-cores. --threads sits in takes_value() (hydragen_v2_serve.cpp:195) as an ignored flag, not wired to hc.pool_threads.
-GOVERNANCE: branch feat/m6-v010-release-357 @ 69204c61 (worktree C:/DevOps/HydraGen/m6 clean = origin verified); ZERO merges into hydragen-v2 (stays af06395f). SAFETY LAWS: OFFLINE zero-ms01; LOCAL-GPU/STRATA-:8080 untouched, worker MUST NOT launch serve against a model or run GPU --unit (Architect owns live --unit + Tier-1 re-bench: 7 pure P-core workers + auto full-VRAM tier --vram-reserve-mib 512 + --spec 6 --draft-conf 0.50/0.35); 100 pct NON-HYBRID LINUX PARITY: on !topo.is_hybrid (ms01) default pool_threads MUST still resolve 11 verbatim (identical to every certified ms01 stage §331-§358).
-AUTHORIZED FILE SET (ONLY 5): engine/include/hydragen/composition.hpp; engine/src/hydragen/composition.cpp; engine/src/hydragen/hydragen_v2_serve.cpp; engine/src/hydragen/hydragen_v2_core_test.cpp; docs/reports/report-m6-windows.md. FORBIDDEN: production CUDA/SYCL kernels, pool.cpp, bulk_prefill.cpp, expert_source.*, vram_pool.*, paged_kv.*, state_io.*, basin_kv.*, server.py, drafting.py.
-REQUIRED CHANGES: (a) pure helper int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid, sk::cpu::PoolAffinity affinity, int default_non_hybrid = 11): explicit>0 -> verbatim; else is_hybrid && affinity != All -> 0 (ExpertPool then hits pool.cpp:798 -> max(1, p_cores-1) = 7 pure physical P-cores on 8P+12E); else -> 11. CompositionHook::Config::pool_threads default 11 -> 0 (auto); any caller setting >0 keeps exact count verbatim. In composition.cpp owns_pool_ construction: detect topo (detect_cpu_topology(true, cfg_.pool_affinity)), nw = v2_resolve_pool_threads(cfg_.pool_threads, topo.is_hybrid, cfg_.pool_affinity), new sk::cpu::ExpertPool(nw, pin=true, host_works=true, cfg_.pool_affinity); keep startup log printing pool_->workers() (i7-14700K default must log workers=7 affinity=auto hybrid=1 (p=8 e=12)). (b) hydragen_v2_serve.cpp: Options gets int threads = 0; parse --threads N (positive integer >= 1, clean parse error otherwise); precedence hc.pool_threads = CLI --threads (>0) > env HG_POOL_THREADS (hg_env_i64('HG_POOL_THREADS', 0), warn+ignore if <=0 when explicitly set non-empty) > default 0 (auto). (c) core_test unit tests [m6win4 pool_threads]: (0,true,Auto)==0; (0,true,PCores)==0; (0,true,All)==11; (0,false,Auto/PCores/All)==11; (7,any)==7; (16,false,Auto)==16. (d) report-m6-windows.md M6-Win4 packet.
-GATES (worker local, offline, ZERO GPU load): W1-Rel clean Release+AVX2 build in build-m6-win-rel (same recipe as §446/§447) targets hydragen_v2_serve + hydragen_v2_core_test: 0 errors, 0 warnings across engine/src/hydragen/ TUs (log grep), zero strata_engine/nvcuda static deps (dumpbin). W2-Parity-Audit: non-hybrid CPUs still resolve 11 verbatim; zero forbidden files touched; pure-helper zero-CUDA probe if desired. Push to origin, worker released cleanly, hand off HEAD SHA + exe SHA256s in build-m6-win-rel to Architect for live Tier-1 RTX 3090 re-benchmark. Counter 299.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

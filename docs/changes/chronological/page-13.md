@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 13 of 13)
 
-> Entries on this page: **2** (`§598 → §599`)
+> Entries on this page: **3** (`§598 → §600`)
 
-[Jump to latest (§599)](../newest/page-01.md#entry-599) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](../newest/page-01.md#entry-600) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
 
 ---
@@ -35,5 +35,17 @@ Dual-platform Stage 2.1 and live Stage 2.2 certification at 505a0073 (STRATA_ROU
 
 ---
 
-[Jump to latest (§599)](../newest/page-01.md#entry-599) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-600 label=§600 -->
+<a id="entry-600"></a>
+## §600 — HYDRAGEN v0.4.1 RELEASE CUT AND DUAL-PLATFORM HARDWARE CERTIFICATION ON QWEN3.8-FLASH-NEXT AND 40L QWEN4-35B-A3B WITH NATIVE STRATA DUAL-CODA LOOP ADAPTER
+
+HydraGen v0.4.1 landed as --no-ff merge d5b35d09 of feat/v041-release (e5681e5c, certified code c7d23a2b with 0 code edits after Phase 1 audit) onto main from 770c2bd9 (exact 21-file fence, +158 / -27): stamps HYDRAGEN_VERSION == "0.4.1" across engine/CMakeLists.txt, engine/src/hydragen/hydragen_serve.cpp, engine/src/hydragen/hydragen_v2_core_test.cpp, install.{sh,ps1}, update.{sh,ps1}, and the 10 current-cut offline Python version pins while leaving tools/package_release.py untouched; updates README.md, docs/TUNING.md, and docs/AGENT_INSTALL.md for Stage M19-L native strata_dual_coda_loop_v1 (--loop-adapter) support (§599); and pins docs/reports/report-v041-release.md (pure ASCII, host-agnostic). Offline Stage 2 verification passed 22/22 Python suites (309/309 tests OK, plus test_v032_live_census version pin OK), node --check engine/serve/web/app.js RC=0, bash -n tuneup.sh install.sh update.sh RC=0 (0 CR bytes, mode 100755, update.sh final line preserved verbatim), PowerShell 5.1 AST 0 errors on tuneup.ps1/install.ps1/update.ps1, and 0 hygiene hits.
+
+Dual-platform Stage 3 and Stage 4 certification at c7d23a2b (STRATA_ROUTE_PRIOR=0.0, 0 leaks). Windows x64 W1-Rel (T=16, sm_86, 24 GB GPU): hydragen_serve.exe (50,253,824 B, md5 e31ea3a45986c32cfab1335e6356525f), hydragen_v2_core_test.exe (51,802,112 B, md5 01c2426c9dd4ebc07940a3df63f74cad), hydragen_train_drafter.exe (19,725,312 B, md5 43690dbc5a75a249d4a89250950e3956, --help RC=0), and CPU-default strata-vision.exe (5,275,648 B, md5 ac2a60395bb11a46d57bf80b0c6e7c2b) passed --unit with 0 failures (verifying HYDRAGEN_VERSION == "0.4.1" and [v041 strata_loop_adapter]). Linux x64 Release (T=16, sm_86, 12 GB GPU): hydragen_serve (59,593,048 B, md5 04730140006d4aa1bb08a89870e1e647), hydragen_v2_core_test (62,297,344 B, md5 09621a89b06632916b818d9425c464a5), hydragen_train_drafter (25,254,632 B, md5 53626384ebeaddb90e21195613623979, --help RC=0), and CPU-default strata-vision (8,549,528 B, md5 3473be696aa217738b0205aeab74d96a) passed 2x HG_RES_ASYNC=0 --unit (0 failures), --mtp-pool-latch (RC=0), ctest -L cpu -j 8 (PASS), mandatory --full-slow-kernel Gate 1 vs 770c2bd9 (RC=0, registered=282, slow_kernel=16, passA=44, passB=238, wall=827 s, failing set exact {cuda_spill_guard, ple_parity}), and Gate 2 (8/8 PASS, x_pin/l_pin 8c14097c925655ef, x_up/l_up 5994c3dc0af604fc, nan=0, leaks=0, clearing=0, G2_LOOP_STDERR_LINES=0). Live Stage 4a Qwen3.8-Flash-Next passed configure.py --verify RC=0, server.py /health (loaded=true, engine=0.4.1, 0 loop_* keys), /v1/models, /metrics (6,759 B), and chat completion ("OK 0.4.1", 0 leaks). Live Stage 4b 40L Qwen4-35B-A3B + official Qwen4-35B-A3B-Loop.safetensors passed configure.py --loop-adapter --loop-passes 2 --loop-coda universal + --verify RC=0, server.py /health (loaded=true, engine=0.4.1, loop_adapter=true, loop_passes=2, loop_coda=universal, loop_direct_t1=true), /v1/models, /metrics (6,268 B), reasoning_effort=none auto-T=1 == explicit loop_passes=1, explicit loop_passes=2 != loop_passes=1 on reasoning_effort=high, HTTP 400 on invalid loop_passes=3 across /v1/chat/completions, /v1/responses, and /v1/messages, and 0 leaks. Cut annotated tag v0.4.1 for fat multi-arch CUDA packaging and GitHub Release publication.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§600)](../newest/page-01.md#entry-600) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
