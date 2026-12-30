@@ -1,6 +1,6 @@
 # HydraGen — Autonomous AI-Agent Installation & Verification Playbook
 
-**Target release:** `v0.4.1`.
+**Target release:** `v0.4.2`.
 
 **Audience:** AI coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity, Hermes) installing,
 updating, or verifying HydraGen on a user's host, and the humans supervising them. This is a
@@ -193,14 +193,18 @@ Then execute:
   - `auto` applies detected host remediations when elevation is available.
 
 **In-place update** of an existing checkout (newest `v*` release tag by default; builds before
-restarting any running service and never overwrites `hydragen.json`, `park-disk/`, or `models/`):
+restarting any running service and never overwrites `hydragen.json`, `park-disk/`, or `models/`).
+In `v0.4.2`, `engine/tools/configure.py` tolerates UTF-8-BOM (`utf-8-sig`) config reads when updating,
+verifying, or running `--check-env`, and `StateIOService::index_park_dir()` uses metadata-first
+scanning (`0`-`fopen` page scan + 1-page manifest spot-check) for fast `--park` startup on both
+Windows NTFS and Linux ext4:
 
 ```bash
 # Linux:  [--tag vX.Y.Z | --main] [--no-restart] [--force-rebuild] [--profile balanced] [--os-tuneup print|skip|auto]
-./update.sh
+./update.sh --tag v0.4.2
 
 # Windows (PowerShell):  [-Tag vX.Y.Z | -Main] [-NoRestart] [-ForceRebuild] [-Profile balanced] [-OsTuneup print|skip|auto]
-.\update.ps1
+.\update.ps1 -Tag v0.4.2
 ```
 
 ---
