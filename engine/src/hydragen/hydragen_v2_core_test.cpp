@@ -17800,6 +17800,773 @@ static void test_v044_rank_major_and_usage() {
     }
 }
 
+static void test_v045_stateio_and_tier_retention() {
+    std::printf("[v045 stateio_and_tier_retention]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    namespace fs = std::filesystem;
+    const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path tmp = fs::temp_directory_path() / ("hg-v045-m19s-" + std::to_string(stamp));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "v045 geometry: %s", err.c_str());
+    if (err.empty()) {
+        const int64_t Q = geo.n_qsa_layers;
+        const int64_t P = geo.page_tokens;
+        const int64_t packed = geo.page_bytes;
+
+        auto fill_pattern = [&](std::vector<uint8_t>& buf, int64_t logical_i, int64_t q, int cc, uint64_t tag) {
+            const int64_t stride = geo.comp_stride[cc];
+            buf.resize((size_t) stride);
+            const uint8_t base = (uint8_t) ((logical_i * 37 + q * 13 + cc * 7 + (int64_t) tag) & 0xFF);
+            for (int64_t b = 0; b < stride; ++b) {
+                buf[(size_t) b] = (uint8_t) ((base + (b * 17) + (b >> 5)) & 0xFF);
+            }
+        };
+
+        auto reap_retired = [](StateIOService& sio, PagedKvPool* kv_ptr) {
+            std::vector<PageId> rpages;
+            std::vector<StateIOService::RetiredBlock> rblocks;
+            if (sio.take_retired(rpages, rblocks)) {
+                if (kv_ptr) {
+                    for (PageId rp : rpages) kv_ptr->release_page(rp);
+                }
+                for (const auto& b : rblocks) {
+                    if (b.pinned) cudaFreeHost(b.p); else std::free(b.p);
+                }
+            }
+        };
+
+        // Part (a): Deep StateIO beats shallow shared-VRAM root under non-zero root_seed + RAM & disk parity.
+        {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            VramPool pool;
+            const int64_t pool_bytes = std::max<int64_t>(256ll << 20, (int64_t) free_b - (640ll << 20));
+            CHECK(pool.open(pool_bytes, 0, err), "v045(a) pool open: %s", err.c_str());
+            PagedKvPool kv;
+            CHECK(kv.open(geo, pool, 65536, err), "v045(a) kv open: %s", err.c_str());
+
+            cudaStream_t stream = nullptr;
+            CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
+                  "v045(a) cudaStreamCreateWithFlags");
+
+            const fs::path park_a = tmp / "park_a";
+            StateIOService sio;
+            StateIOService::Config c;
+            c.enabled = true;
+            c.park_dir = park_a.string();
+            c.host_budget_bytes = 64ll << 20;
+            c.park_budget_bytes = 128ll << 20;
+            c.park_min_tokens = 1;
+            c.write_through = false;
+            CHECK(sio.open(geo, c, err), "v045(a) sio open: %s", err.c_str());
+
+            const uint64_t root_seed = 0x5eeda5a4045ull;
+            const int64_t n_logical = 47;
+            const int64_t n_shallow = 31;
+            const int64_t prompt_len = n_logical * P + 1;  // 3009
+            const int64_t cap = (prompt_len - 1) / P;      // 47
+            CHECK(prompt_len == 3009 && cap == 47, "v045(a) prompt geometry");
+
+            const std::vector<int32_t> toks = make_tokens(prompt_len, 0x45A0ull);
+            std::vector<uint64_t> chain;
+            chain.reserve((size_t) n_logical);
+            uint64_t parent = root_seed;
+            for (int64_t i = 0; i < n_logical; ++i) {
+                parent = PrefixRadixIndex::seal_key(parent, toks.data() + i * P, P);
+                chain.push_back(parent);
+            }
+
+            std::vector<PageId> pages_47;
+            std::vector<uint64_t> keys_47;
+            pages_47.reserve((size_t) (n_logical * Q));
+            keys_47.reserve((size_t) (n_logical * Q));
+            std::vector<uint8_t> pat;
+            for (int64_t i = 0; i < n_logical; ++i) {
+                for (int64_t q = 0; q < Q; ++q) {
+                    const PageId p = kv.alloc_page((int) q);
+                    CHECK(p != kNoPage, "v045(a) alloc_page i=%lld q=%lld", (long long) i, (long long) q);
+                    if (p == kNoPage) break;
+                    for (int cc = 0; cc < kCompCount; ++cc) {
+                        if (!geo.comp_active(cc)) continue;
+                        fill_pattern(pat, i, q, cc, 0xA1ull);
+                        CHECK(cudaMemcpy(kv.comp_addr(p, cc), pat.data(), (size_t) pat.size(),
+                                         cudaMemcpyHostToDevice) == cudaSuccess,
+                              "v045(a) H2D fill i=%lld q=%lld cc=%d", (long long) i, (long long) q, cc);
+                    }
+                    pages_47.push_back(p);
+                    keys_47.push_back(chain[(size_t) i]);
+                }
+            }
+
+            // Seal only the shallow 31-page prefix into PrefixRadixIndex with root_seed.
+            // seal_page does not increment refcount for new entries, so claim() keeps them pinned.
+            PrefixRadixIndex radix;
+            for (int64_t i = 0; i < n_shallow; ++i) {
+                const uint64_t pkey = (i == 0) ? root_seed : chain[(size_t) i - 1];
+                for (int64_t q = 0; q < Q; ++q) {
+                    bool deduped = false;
+                    const PageId p = pages_47[(size_t) (i * Q + q)];
+                    const PageId got = radix.seal_page(kv, (int) q, pkey, toks.data() + i * P, p, deduped);
+                    CHECK(got == p && !deduped, "v045(a) seal shallow i=%lld q=%lld", (long long) i, (long long) q);
+                    CHECK(kv.claim(p), "v045(a) claim shallow pin i=%lld q=%lld", (long long) i, (long long) q);
+                }
+            }
+
+            constexpr int64_t kStateBytes = 256;
+            std::vector<uint8_t> state_ref((size_t) kStateBytes);
+            for (int64_t i = 0; i < kStateBytes; ++i) state_ref[(size_t) i] = (uint8_t) ((i * 29 + 0x5Au) & 0xFF);
+            char* sblk = (char*) std::malloc((size_t) kStateBytes);
+            CHECK(sblk != nullptr, "v045(a) state malloc");
+            if (sblk) std::memcpy(sblk, state_ref.data(), (size_t) kStateBytes);
+
+            CHECK(sio.spill_checkpoint(kv, stream, pages_47, keys_47, n_logical * P, sblk, kStateBytes, false,
+                                       n_logical * P),
+                  "v045(a) spill_checkpoint accepted");
+            sio.drain();
+            reap_retired(sio, &kv);
+
+            // Release original caller pins: shallow 31 pages stay pinned in radix, tail 16 pages drop to 0.
+            for (PageId p : pages_47) kv.release_page(p);
+
+            // 1. Shallow radix hit = 31 * 64 = 1984 tokens.
+            std::vector<PageId> rad_pages;
+            std::vector<uint64_t> rad_keys;
+            const int64_t rad_toks = radix.lookup_prefix(kv, toks, prompt_len, rad_pages, rad_keys, root_seed);
+            CHECK(rad_toks == n_shallow * P, "v045(a) radix shallow hit=%lld want %lld",
+                  (long long) rad_toks, (long long) (n_shallow * P));
+            for (size_t idx = 0; idx < rad_pages.size(); ++idx) {
+                radix.release(kv, (int) (idx % (size_t) Q), rad_keys[idx], rad_pages[idx]);
+            }
+
+            // 2. Deep StateIO RAM hit = 47 pages, 3008 tokens, exact state block.
+            StateIOService::Restore rs;
+            CHECK(sio.lookup_prefix(toks, cap * P, rs, root_seed), "v045(a) sio RAM lookup_prefix");
+            CHECK(rs.logical_pages == n_logical && rs.pos_next == 3008 &&
+                  rs.from_host_pages == n_logical * Q && rs.from_disk_pages == 0,
+                  "v045(a) RAM restore meta pages=%lld pos=%lld host=%lld disk=%lld",
+                  (long long) rs.logical_pages, (long long) rs.pos_next,
+                  (long long) rs.from_host_pages, (long long) rs.from_disk_pages);
+            CHECK(rs.state_block == state_ref, "v045(a) RAM state_block parity");
+
+            // 3. RAM restore_pages + D2H readback parity on first and last logical pages.
+            std::vector<PageId> fresh;
+            CHECK(sio.restore_pages(kv, rs, stream, fresh, 0), "v045(a) RAM restore_pages");
+            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v045(a) RAM restore sync");
+            CHECK(sio.census().restores_host >= 1 && sio.census().pages_restored >= n_logical * Q,
+                  "v045(a) RAM census restores_host=%lld pages_restored=%lld",
+                  (long long) sio.census().restores_host, (long long) sio.census().pages_restored);
+            CHECK((int64_t) fresh.size() == n_logical * Q, "v045(a) RAM fresh size=%zu", fresh.size());
+            for (int64_t check_i : {int64_t{0}, n_logical - 1}) {
+                for (int64_t q = 0; q < Q; ++q) {
+                    const PageId rp = fresh[(size_t) (check_i * Q + q)];
+                    for (int cc = 0; cc < kCompCount; ++cc) {
+                        if (!geo.comp_active(cc)) continue;
+                        fill_pattern(pat, check_i, q, cc, 0xA1ull);
+                        std::vector<uint8_t> got(pat.size(), 0);
+                        CHECK(cudaMemcpy(got.data(), kv.comp_addr(rp, cc), pat.size(),
+                                         cudaMemcpyDeviceToHost) == cudaSuccess,
+                              "v045(a) RAM D2H i=%lld q=%lld cc=%d", (long long) check_i, (long long) q, cc);
+                        CHECK(got == pat, "v045(a) RAM byte parity i=%lld q=%lld cc=%d",
+                              (long long) check_i, (long long) q, cc);
+                    }
+                }
+            }
+            for (PageId p : fresh) kv.release_page(p);
+            sio.close();
+            CHECK(sio.census().leaks == 0, "v045(a) sio close leaks=%lld", (long long) sio.census().leaks);
+
+            // 4. Reopen on same park_dir and verify disk-backed lookup + restore parity.
+            StateIOService sio2;
+            StateIOService::Config c2;
+            c2.enabled = true;
+            c2.park_dir = park_a.string();
+            c2.host_budget_bytes = 32ll << 20;
+            c2.park_budget_bytes = 128ll << 20;
+            c2.park_min_tokens = 1;
+            c2.write_through = false;
+            CHECK(sio2.open(geo, c2, err), "v045(a) sio2 open: %s", err.c_str());
+
+            StateIOService::Restore rs2;
+            CHECK(sio2.lookup_prefix(toks, cap * P, rs2, root_seed), "v045(a) sio2 disk lookup_prefix");
+            CHECK(rs2.logical_pages == n_logical && rs2.from_disk_pages == n_logical * Q,
+                  "v045(a) disk restore meta pages=%lld disk=%lld",
+                  (long long) rs2.logical_pages, (long long) rs2.from_disk_pages);
+            CHECK(rs2.state_block == state_ref, "v045(a) disk state_block parity");
+
+            std::vector<PageId> fresh2;
+            CHECK(sio2.restore_pages(kv, rs2, stream, fresh2, 0), "v045(a) disk restore_pages");
+            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v045(a) disk restore sync");
+            CHECK(sio2.census().restores_disk >= 1, "v045(a) disk restores_disk=%lld",
+                  (long long) sio2.census().restores_disk);
+            for (int64_t check_i : {int64_t{0}, n_logical - 1}) {
+                for (int64_t q = 0; q < Q; ++q) {
+                    const PageId rp = fresh2[(size_t) (check_i * Q + q)];
+                    for (int cc = 0; cc < kCompCount; ++cc) {
+                        if (!geo.comp_active(cc)) continue;
+                        fill_pattern(pat, check_i, q, cc, 0xA1ull);
+                        std::vector<uint8_t> got(pat.size(), 0);
+                        CHECK(cudaMemcpy(got.data(), kv.comp_addr(rp, cc), pat.size(),
+                                         cudaMemcpyDeviceToHost) == cudaSuccess,
+                              "v045(a) disk D2H i=%lld q=%lld cc=%d", (long long) check_i, (long long) q, cc);
+                        CHECK(got == pat, "v045(a) disk byte parity i=%lld q=%lld cc=%d",
+                              (long long) check_i, (long long) q, cc);
+                    }
+                }
+            }
+            for (PageId p : fresh2) kv.release_page(p);
+            sio2.close();
+            CHECK(sio2.census().leaks == 0, "v045(a) sio2 close leaks=%lld", (long long) sio2.census().leaks);
+
+            // Release shallow radix pins so PagedKvPool closes with 0 leaks.
+            for (int64_t i = 0; i < n_shallow; ++i) {
+                for (int64_t q = 0; q < Q; ++q) {
+                    radix.release(kv, (int) q, keys_47[(size_t) (i * Q + q)], pages_47[(size_t) (i * Q + q)]);
+                }
+            }
+            if (stream) cudaStreamDestroy(stream);
+            CHECK(kv.close() == 0, "v045(a) kv.close leaks");
+            pool.close();
+        }
+
+        // Part (b): RamManifest <-> HostPagePool coherence & pages_dedup_host disk completeness.
+        {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            VramPool pool;
+            const int64_t pool_bytes = std::max<int64_t>(256ll << 20, (int64_t) free_b - (640ll << 20));
+            CHECK(pool.open(pool_bytes, 0, err), "v045(b) pool open: %s", err.c_str());
+            PagedKvPool kv;
+            CHECK(kv.open(geo, pool, 65536, err), "v045(b) kv open: %s", err.c_str());
+
+            const fs::path park_b = tmp / "park_b";
+            StateIOService sio;
+            StateIOService::Config c;
+            c.enabled = true;
+            c.park_dir = park_b.string();
+            c.write_through = false;
+            c.park_budget_bytes = 64ll << 20;
+            c.park_min_tokens = 1;
+            c.host_budget_bytes = 2 * (8 * Q * packed + 4096);
+            CHECK(sio.open(geo, c, err), "v045(b) sio open: %s", err.c_str());
+
+            const int64_t n_shared = 4;
+            const int64_t n_suffix = 4;
+            const int64_t n_total = n_shared + n_suffix;  // 8 logical pages = 512 tokens
+            const std::vector<int32_t> shared_toks = make_tokens(n_shared * P, 0xB000ull);
+            std::vector<std::vector<int32_t>> conv_toks(4);
+            std::vector<std::vector<uint8_t>> conv_state(4);
+            std::vector<uint8_t> pat;
+
+            for (int ci = 0; ci < 4; ++ci) {
+                auto& toks = conv_toks[(size_t) ci];
+                toks = shared_toks;
+                const auto suf = make_tokens(n_suffix * P, 0xB100ull + (uint64_t) ci * 4099ull);
+                toks.insert(toks.end(), suf.begin(), suf.end());
+
+                auto& st_ref = conv_state[(size_t) ci];
+                st_ref.resize(256);
+                for (size_t k = 0; k < st_ref.size(); ++k) {
+                    st_ref[k] = (uint8_t) ((0xC0 + ci * 19 + (int) k) & 0xFF);
+                }
+
+                std::vector<PageId> pages;
+                std::vector<uint64_t> keys;
+                pages.reserve((size_t) (n_total * Q));
+                keys.reserve((size_t) (n_total * Q));
+                uint64_t parent = 0;
+                for (int64_t i = 0; i < n_total; ++i) {
+                    parent = PrefixRadixIndex::seal_key(parent, toks.data() + i * P, P);
+                    const uint64_t tag = (i < n_shared) ? 0x55ull : (0xD0ull + (uint64_t) ci);
+                    for (int64_t q = 0; q < Q; ++q) {
+                        const PageId p = kv.alloc_page((int) q);
+                        CHECK(p != kNoPage, "v045(b) alloc ci=%d i=%lld q=%lld", ci, (long long) i, (long long) q);
+                        if (p == kNoPage) break;
+                        for (int cc = 0; cc < kCompCount; ++cc) {
+                            if (!geo.comp_active(cc)) continue;
+                            fill_pattern(pat, i, q, cc, tag);
+                            CHECK(cudaMemcpy(kv.comp_addr(p, cc), pat.data(), pat.size(),
+                                             cudaMemcpyHostToDevice) == cudaSuccess,
+                                  "v045(b) H2D ci=%d i=%lld q=%lld cc=%d", ci, (long long) i, (long long) q, cc);
+                        }
+                        pages.push_back(p);
+                        keys.push_back(parent);
+                    }
+                }
+
+                char* sblk = (char*) std::malloc(256);
+                CHECK(sblk != nullptr, "v045(b) state malloc ci=%d", ci);
+                if (sblk) std::memcpy(sblk, st_ref.data(), 256);
+                CHECK(sio.spill_checkpoint(kv, nullptr, pages, keys, n_total * P, sblk, 256, false, n_total * P),
+                      "v045(b) spill ci=%d", ci);
+                sio.drain();
+                reap_retired(sio, &kv);
+                for (PageId p : pages) kv.release_page(p);
+            }
+
+            CHECK(sio.census().pages_dedup_host > 0, "v045(b) expected pages_dedup_host > 0, got %lld",
+                  (long long) sio.census().pages_dedup_host);
+            CHECK(sio.census().spills_disk > 0, "v045(b) expected spills_disk > 0, got %lld",
+                  (long long) sio.census().spills_disk);
+
+            StateIOService::Restore rs_a, rs_d;
+            for (int ci = 0; ci < 4; ++ci) {
+                StateIOService::Restore rs;
+                CHECK(sio.lookup_prefix(conv_toks[(size_t) ci], n_total * P, rs),
+                      "v045(b) lookup conv %d", ci);
+                CHECK(rs.logical_pages == n_total, "v045(b) conv %d logical_pages=%lld want %lld",
+                      ci, (long long) rs.logical_pages, (long long) n_total);
+                CHECK(rs.state_block == conv_state[(size_t) ci], "v045(b) conv %d state parity", ci);
+                if (ci == 0) {
+                    CHECK(rs.from_disk_pages > 0, "v045(b) oldest conv A expected from_disk_pages > 0, got %lld",
+                          (long long) rs.from_disk_pages);
+                    rs_a = rs;
+                } else if (ci == 3) {
+                    CHECK(rs.from_host_pages == n_total * Q && rs.from_disk_pages == 0,
+                          "v045(b) newest conv D expected full RAM hit, host=%lld disk=%lld",
+                          (long long) rs.from_host_pages, (long long) rs.from_disk_pages);
+                    rs_d = rs;
+                }
+            }
+
+            std::vector<PageId> rest_a, rest_d;
+            CHECK(sio.restore_pages(kv, rs_a, nullptr, rest_a, 0), "v045(b) restore conv A (disk)");
+            for (PageId p : rest_a) kv.release_page(p);
+            CHECK(sio.restore_pages(kv, rs_d, nullptr, rest_d, 0), "v045(b) restore conv D (RAM)");
+            for (PageId p : rest_d) kv.release_page(p);
+
+            sio.close();
+            CHECK(sio.census().leaks == 0, "v045(b) sio close leaks=%lld", (long long) sio.census().leaks);
+            CHECK(kv.close() == 0, "v045(b) kv close leaks");
+            pool.close();
+        }
+    }
+
+    // Part (c): Live-EWMA borrow-tail refill (build_live_ranking + interleaved plan_global seat_only=true).
+    {
+        const fs::path p8 = tmp / "v045_live_8l.gguf";
+        m10b_synth::CpuModel ref_base;
+        CHECK(m12_synth::build_mapped_model(p8, true, 8, {0, 1, 2, 3, 4, 5, 6, 7}, ref_base),
+              "v045(c) build_mapped_model 8L failed");
+
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {p8.string()};
+        mcfg.threads = 4;
+        mcfg.include_ple_key = false;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+
+        ModelCore mc;
+        std::string merr;
+        CHECK(mc.open(mcfg, merr), "v045(c) mc.open failed: %s", merr.c_str());
+        if (merr.empty()) {
+            const auto& g = mc.geometry();
+            const int64_t NL = g.n_layers;
+            const int64_t NE = g.n_expert;
+            const int64_t kPerLayer = 4;
+            const int64_t kSlots = NL * kPerLayer;
+            const int64_t total_pairs = NL * NE;
+
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            int64_t max_blob = 0;
+            for (int64_t l = 0; l < NL; ++l) max_blob = std::max<int64_t>(max_blob, (int64_t) lay.blob_bytes(l));
+            const std::vector<int64_t> sb((size_t) kSlots, strata::core::ExpertCache::slot_stride(max_blob));
+
+            strata::core::ExpertCache cache;
+            cache.set_per_layer_admission(true);
+            std::vector<int32_t> owners((size_t) kSlots, 0);
+            for (int64_t r = 0; r < kPerLayer; ++r) {
+                for (int64_t l = 0; l < NL; ++l) {
+                    owners[(size_t) (r * NL + l)] = (int32_t) l;
+                }
+            }
+            CHECK(cache.set_slot_layer_owners(owners, merr), "v045(c) set_slot_layer_owners: %s", merr.c_str());
+            CHECK(cache.open_sized(sb, NL, NE, merr), "v045(c) open_sized: %s", merr.c_str());
+            CHECK(cache.has_interleaved_layer_slots(), "v045(c) expected interleaved mode");
+
+            // Cold boot fallback ranking: experts 0,1,2,...,NE-1 in every layer (rank-major).
+            std::vector<std::pair<int32_t, int32_t>> fallback_ranking;
+            fallback_ranking.reserve((size_t) total_pairs);
+            for (int64_t e = 0; e < NE; ++e) {
+                for (int64_t l = 0; l < NL; ++l) {
+                    fallback_ranking.emplace_back((int32_t) l, (int32_t) e);
+                }
+            }
+
+            // Admit initial boot experts 0..3 into each layer's 4 slots.
+            for (int64_t l = 0; l < NL; ++l) {
+                for (int64_t e = 0; e < kPerLayer; ++e) {
+                    CHECK(cache.admit(l, e) != strata::core::kNotResident,
+                          "v045(c) admit boot l=%lld e=%lld", (long long) l, (long long) e);
+                }
+            }
+            auto sync_res = [&]() {
+                std::vector<int32_t> r((size_t) total_pairs, strata::core::kNotResident);
+                for (int64_t l = 0; l < NL; ++l) {
+                    for (int64_t e = 0; e < NE; ++e) {
+                        r[(size_t) (l * NE + e)] = cache.slot_of(l, e);
+                    }
+                }
+                return r;
+            };
+            std::vector<int32_t> res = sync_res();
+
+            ResidencyService::Config rcfg;
+            rcfg.enabled = true;
+            rcfg.adapt_law = 1;
+            rcfg.epoch_windows = 1;
+            rcfg.max_swaps_per_epoch = kSlots;
+            ResidencyService res_svc;
+            res_svc.open(rcfg, NL, NE);
+
+            // Train non-boot hot experts {NE-3, NE-2, NE-1} across several decode windows.
+            const int32_t hot[3] = {(int32_t) (NE - 3), (int32_t) (NE - 2), (int32_t) (NE - 1)};
+            for (int w = 0; w < 6; ++w) {
+                for (int64_t l = 0; l < NL; ++l) {
+                    for (int rep = 0; rep < 3; ++rep) {
+                        res_svc.note((int) l, hot, 3, ResidencyService::Origin::Window);
+                    }
+                }
+                CHECK(res_svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, merr, &fallback_ranking),
+                      "v045(c) train epoch %d: %s", w, merr.c_str());
+            }
+
+            std::vector<std::pair<int32_t, int32_t>> live_rank;
+            CHECK(res_svc.build_live_ranking(&fallback_ranking, live_rank), "v045(c) build_live_ranking");
+            CHECK((int64_t) live_rank.size() == total_pairs, "v045(c) live_rank size=%zu want %lld",
+                  live_rank.size(), (long long) total_pairs);
+            for (int64_t l = 0; l < NL; ++l) {
+                int64_t max_hot_pos = -1;
+                int64_t min_cold_pos = total_pairs;
+                for (size_t i = 0; i < live_rank.size(); ++i) {
+                    if (live_rank[i].first != (int32_t) l) continue;
+                    const int32_t e = live_rank[i].second;
+                    if (e == hot[0] || e == hot[1] || e == hot[2]) max_hot_pos = std::max(max_hot_pos, (int64_t) i);
+                    else if (e >= 0 && e <= 3) min_cold_pos = std::min(min_cold_pos, (int64_t) i);
+                }
+                CHECK(max_hot_pos >= 0 && max_hot_pos < min_cold_pos,
+                      "v045(c) layer %lld hot experts not ahead of cold boot (max_hot=%lld min_cold=%lld)",
+                      (long long) l, (long long) max_hot_pos, (long long) min_cold_pos);
+            }
+
+            // Simulate borrowing 75% of tail slots (keep rank-0 slots 0..NL-1).
+            const int64_t kept = NL;
+            cache.invalidate_residency_at_or_above(kept);
+            cache.rewind_admission_cursors(kept);
+            res = sync_res();
+
+            res_svc.break_epoch(kSlots - kept);
+            CHECK(res_svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, merr, &live_rank),
+                  "v045(c) borrow-tail refill epoch: %s", merr.c_str());
+            CHECK(res_svc.stats().plan_rejects == 0, "v045(c) plan_rejects=%lld",
+                  (long long) res_svc.stats().plan_rejects);
+
+            for (int64_t l = 0; l < NL; ++l) {
+                const auto& ls = cache.layer_slots(l);
+                int64_t n_res = 0;
+                for (int64_t e = 0; e < NE; ++e) {
+                    const int32_t s = cache.slot_of(l, e);
+                    if (s != strata::core::kNotResident) {
+                        ++n_res;
+                        CHECK(std::binary_search(ls.begin(), ls.end(), s),
+                              "v045(c) slot %d not in layer_slots(%lld)", (int) s, (long long) l);
+                    }
+                }
+                CHECK(n_res == kPerLayer, "v045(c) layer %lld resident=%lld want %lld",
+                      (long long) l, (long long) n_res, (long long) kPerLayer);
+                for (int h = 0; h < 3; ++h) {
+                    CHECK(cache.slot_of(l, hot[h]) != strata::core::kNotResident,
+                          "v045(c) layer %lld promoted hot expert %d not resident", (long long) l, (int) hot[h]);
+                }
+            }
+
+            res_svc.close();
+            cache.close();
+            mc.close();
+        }
+    }
+
+    // Part (d): hg_env M19-S truth tables + runtime MemAvailable/ullAvailPhys closed-loop elasticity.
+    {
+        // 1. v2_compute_auto_state_io_host_mib
+        CHECK(hydragen::v2_compute_auto_state_io_host_mib(65536, 21000) == 8192, "v045(d.1) 64G/21G -> 8192");
+        CHECK(hydragen::v2_compute_auto_state_io_host_mib(131072, 46000) == 16384, "v045(d.1) 128G/46G -> 16384");
+        CHECK(hydragen::v2_compute_auto_state_io_host_mib(32768, 24000) == 2048, "v045(d.1) 32G/24G -> 2048");
+        CHECK(hydragen::v2_compute_auto_state_io_host_mib(0, 0) == 2048, "v045(d.1) 0/0 -> 2048");
+        CHECK(hydragen::v2_compute_auto_state_io_host_mib(48000, 10000) == 4096, "v045(d.1) 48G/10G -> 4096");
+        CHECK(hydragen::v2_compute_auto_state_io_host_mib(65536, 50000) == 3584, "v045(d.1) 64G/50G -> 3584");
+
+        // 2. hg_state_io_host_mib_env
+        {
+            ScopedEnv e("HG_STATE_IO_HOST_MIB", nullptr);
+            bool is_auto = false;
+            int64_t mib = -1;
+            CHECK(!hydragen::hg_state_io_host_mib_env(is_auto, mib), "v045(d.2) unset -> false");
+            for (const char* v : {"auto", "AUTO"}) {
+                setenv("HG_STATE_IO_HOST_MIB", v, 1);
+                CHECK(hydragen::hg_state_io_host_mib_env(is_auto, mib) && is_auto && mib == 0,
+                      "v045(d.2) %s -> true/auto/0", v);
+            }
+            setenv("HG_STATE_IO_HOST_MIB", "4096", 1);
+            CHECK(hydragen::hg_state_io_host_mib_env(is_auto, mib) && !is_auto && mib == 4096,
+                  "v045(d.2) 4096 -> true/false/4096");
+            for (const char* v : {"0", "-10", "bogus"}) {
+                setenv("HG_STATE_IO_HOST_MIB", v, 1);
+                CHECK(!hydragen::hg_state_io_host_mib_env(is_auto, mib), "v045(d.2) %s -> false", v);
+            }
+        }
+
+        // 3. hg_concurrent_prefill_chunk_tokens & v2_resolve_concurrent_prefill_chunk
+        {
+            ScopedEnv e("HG_CONCURRENT_PREFILL_CHUNK_TOKENS", nullptr);
+            CHECK(hydragen::hg_concurrent_prefill_chunk_tokens() == -1, "v045(d.3) unset -> -1");
+            setenv("HG_CONCURRENT_PREFILL_CHUNK_TOKENS", "auto", 1);
+            CHECK(hydragen::hg_concurrent_prefill_chunk_tokens() == -1, "v045(d.3) auto -> -1");
+            for (const char* v : {"0", "off", "false"}) {
+                setenv("HG_CONCURRENT_PREFILL_CHUNK_TOKENS", v, 1);
+                CHECK(hydragen::hg_concurrent_prefill_chunk_tokens() == 0, "v045(d.3) %s -> 0", v);
+            }
+            setenv("HG_CONCURRENT_PREFILL_CHUNK_TOKENS", "2048", 1);
+            CHECK(hydragen::hg_concurrent_prefill_chunk_tokens() == 2048, "v045(d.3) 2048 -> 2048");
+            setenv("HG_CONCURRENT_PREFILL_CHUNK_TOKENS", "64", 1);
+            CHECK(hydragen::hg_concurrent_prefill_chunk_tokens() == 256, "v045(d.3) 64 -> clamped 256");
+
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 12155, 1, -1) == 7168,
+                  "v045(d.3) solo untouched");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 12155, 2, -1) == 4096,
+                  "v045(d.3) <15500 concurrent cap");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 24576, 4, -1) == 7168,
+                  "v045(d.3) >=15500 untouched");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 12155, 4, 0) == 7168,
+                  "v045(d.3) env=0 disabled");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 24576, 2, 2048) == 2048,
+                  "v045(d.3) explicit cap");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(2048, 12155, 4, -1) == 2048,
+                  "v045(d.3) never raises above configured");
+        }
+
+        // 4. hg_state_io_min_free_ram_mib
+        {
+            ScopedEnv e("HG_STATE_IO_MIN_FREE_RAM_MIB", nullptr);
+            CHECK(hydragen::hg_state_io_min_free_ram_mib() == 8192, "v045(d.4) unset -> 8192");
+            setenv("HG_STATE_IO_MIN_FREE_RAM_MIB", "4096", 1);
+            CHECK(hydragen::hg_state_io_min_free_ram_mib() == 4096, "v045(d.4) 4096 -> 4096");
+            setenv("HG_STATE_IO_MIN_FREE_RAM_MIB", "512", 1);
+            CHECK(hydragen::hg_state_io_min_free_ram_mib() == 1024, "v045(d.4) 512 -> 1024");
+            setenv("HG_STATE_IO_MIN_FREE_RAM_MIB", "999999", 1);
+            CHECK(hydragen::hg_state_io_min_free_ram_mib() == 65536, "v045(d.4) 999999 -> 65536");
+            setenv("HG_STATE_IO_MIN_FREE_RAM_MIB", "invalid", 1);
+            CHECK(hydragen::hg_state_io_min_free_ram_mib() == 8192, "v045(d.4) invalid -> 8192");
+            setenv("HG_STATE_IO_MIN_FREE_RAM_MIB", "0", 1);
+            CHECK(hydragen::hg_state_io_min_free_ram_mib() == 8192, "v045(d.4) 0 -> 8192");
+        }
+
+        // 5. v2_recalibrate_auto_state_io_host_mib
+        CHECK(hydragen::v2_recalibrate_auto_state_io_host_mib(8192, 4096, 36864, 65536, 8192) == 16384,
+              "v045(d.5) 64G expansion -> 16384");
+        CHECK(hydragen::v2_recalibrate_auto_state_io_host_mib(16384, 8192, 60000, 131072, 8192) == 24576,
+              "v045(d.5) 128G expansion -> 24576");
+        CHECK(hydragen::v2_recalibrate_auto_state_io_host_mib(16384, 8192, 4096, 65536, 8192) == 4096,
+              "v045(d.5) pressure shrink -> 4096");
+        CHECK(hydragen::v2_recalibrate_auto_state_io_host_mib(8192, 2048, 2048, 65536, 8192) == 1024,
+              "v045(d.5) pressure floor -> 1024");
+        CHECK(hydragen::v2_recalibrate_auto_state_io_host_mib(16384, 8192, 24576, 65536, 8192) == 16384,
+              "v045(d.5) hysteresis exact -> 16384");
+        CHECK(hydragen::v2_recalibrate_auto_state_io_host_mib(8192, 4096, 16500, 65536, 8192) == 8192,
+              "v045(d.5) hysteresis <256 -> 8192");
+        CHECK(hydragen::v2_recalibrate_auto_state_io_host_mib(8192, 2048, -1, 65536, 8192) == 8192,
+              "v045(d.5) probe error -> keep current");
+
+        // 6. Live StateIOService synthetic avail_ram_mib_probe closed-loop elasticity test.
+        if (err.empty()) {
+            const int64_t Q = geo.n_qsa_layers;
+            const int64_t P = geo.page_tokens;
+            const int64_t packed = geo.page_bytes;
+            PagedKvPool dummy_kv;
+
+            auto make_host_blocks = [&](int64_t n_logical, uint8_t seed) {
+                std::vector<uint8_t*> hb((size_t) (n_logical * Q), nullptr);
+                for (int64_t i = 0; i < n_logical; ++i) {
+                    for (int64_t q = 0; q < Q; ++q) {
+                        const size_t idx = (size_t) (i * Q + q);
+                        hb[idx] = (uint8_t*) std::malloc((size_t) packed);
+                        std::memset(hb[idx], (int) ((seed + i * 19 + q * 3) & 0xFF), (size_t) packed);
+                    }
+                }
+                return hb;
+            };
+            auto build_keys = [&](const std::vector<int32_t>& toks, int64_t n_logical) {
+                std::vector<uint64_t> keys;
+                keys.reserve((size_t) (n_logical * Q));
+                uint64_t parent = 0;
+                for (int64_t i = 0; i < n_logical; ++i) {
+                    parent = PrefixRadixIndex::seal_key(parent, toks.data() + i * P, P);
+                    for (int64_t q = 0; q < Q; ++q) keys.push_back(parent);
+                }
+                return keys;
+            };
+            auto reap_blocks = [](StateIOService& sio) {
+                std::vector<PageId> rp;
+                std::vector<StateIOService::RetiredBlock> rb;
+                if (sio.take_retired(rp, rb)) {
+                    for (const auto& b : rb) {
+                        if (b.pinned) cudaFreeHost(b.p); else std::free(b.p);
+                    }
+                }
+            };
+
+            // 6a. 64 GB expansion + cap + immediate pressure shrink.
+            {
+                std::atomic<int64_t> fake_avail{36864};
+                StateIOService sio;
+                StateIOService::Config c;
+                c.enabled = true;
+                c.auto_host_budget = true;
+                c.total_host_ram_mib = 65536;
+                c.min_free_ram_mib = 8192;
+                c.elastic_probe_interval_ms = 0;
+                c.host_budget_bytes = 4096ll << 20;
+                c.park_dir = (tmp / "elastic_64g").string();
+                c.park_budget_bytes = 64ll << 20;
+                c.park_min_tokens = 1;
+                c.write_through = false;
+                c.avail_ram_mib_probe = [&]() { return fake_avail.load(); };
+                CHECK(sio.open(geo, c, err), "v045(d.6a) sio open: %s", err.c_str());
+
+                const std::vector<PageId> holes((size_t) (4 * Q), kNoPage);
+                const auto toks1 = make_tokens(4 * P, 0xE101ull);
+                const auto keys1 = build_keys(toks1, 4);
+                CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keys1, 4 * P, nullptr, 0, false, 4 * P,
+                                           make_host_blocks(4, 0x11)),
+                      "v045(d.6a) spill 1");
+                sio.drain();
+                reap_blocks(sio);
+                // With held_mib == 0 and avail == 36864, floor == 8192 -> (36864 - 8192) / 2 = 14336 MiB.
+                CHECK(sio.host_budget_bytes() == (14336ll << 20),
+                      "v045(d.6a) 64G unclamped expansion=%lld MiB want 14336",
+                      (long long) (sio.host_budget_bytes() >> 20));
+
+                fake_avail.store(45056);
+                const auto toks2 = make_tokens(4 * P, 0xE202ull);
+                const auto keys2 = build_keys(toks2, 4);
+                CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keys2, 4 * P, nullptr, 0, false, 4 * P,
+                                           make_host_blocks(4, 0x22)),
+                      "v045(d.6a) spill 2");
+                sio.drain();
+                reap_blocks(sio);
+                CHECK(sio.host_budget_bytes() == (16384ll << 20),
+                      "v045(d.6a) 64G capped expansion=%lld MiB want 16384",
+                      (long long) (sio.host_budget_bytes() >> 20));
+
+                fake_avail.store(4096);
+                const auto toks3 = make_tokens(4 * P, 0xE303ull);
+                const auto keys3 = build_keys(toks3, 4);
+                CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keys3, 4 * P, nullptr, 0, false, 4 * P,
+                                           make_host_blocks(4, 0x33)),
+                      "v045(d.6a) spill 3");
+                sio.drain();
+                reap_blocks(sio);
+                CHECK(sio.host_budget_bytes() == (1024ll << 20),
+                      "v045(d.6a) pressure shrink=%lld MiB want 1024",
+                      (long long) (sio.host_budget_bytes() >> 20));
+
+                StateIOService::Restore rs;
+                CHECK(sio.lookup_prefix(toks1, 4 * P, rs), "v045(d.6a) lookup conv 1");
+                CHECK(sio.lookup_prefix(toks2, 4 * P, rs), "v045(d.6a) lookup conv 2");
+                CHECK(sio.lookup_prefix(toks3, 4 * P, rs), "v045(d.6a) lookup conv 3");
+                sio.close();
+                CHECK(sio.census().leaks == 0, "v045(d.6a) leaks=%lld", (long long) sio.census().leaks);
+            }
+
+            // 6b. 128 GB host expansion to 24576 MiB.
+            {
+                StateIOService sio;
+                StateIOService::Config c;
+                c.enabled = true;
+                c.auto_host_budget = true;
+                c.total_host_ram_mib = 131072;
+                c.min_free_ram_mib = 8192;
+                c.elastic_probe_interval_ms = 0;
+                c.host_budget_bytes = 8192ll << 20;
+                c.park_dir = (tmp / "elastic_128g").string();
+                c.park_min_tokens = 1;
+                c.write_through = false;
+                c.avail_ram_mib_probe = []() { return int64_t{65536}; };
+                CHECK(sio.open(geo, c, err), "v045(d.6b) sio open: %s", err.c_str());
+
+                const std::vector<PageId> holes((size_t) (4 * Q), kNoPage);
+                const auto toks = make_tokens(4 * P, 0xE404ull);
+                const auto keys = build_keys(toks, 4);
+                CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keys, 4 * P, nullptr, 0, false, 4 * P,
+                                           make_host_blocks(4, 0x44)),
+                      "v045(d.6b) spill 1");
+                sio.drain();
+                reap_blocks(sio);
+                CHECK(sio.host_budget_bytes() == (24576ll << 20),
+                      "v045(d.6b) 128G expansion=%lld MiB want 24576",
+                      (long long) (sio.host_budget_bytes() >> 20));
+                sio.close();
+                CHECK(sio.census().leaks == 0, "v045(d.6b) leaks=%lld", (long long) sio.census().leaks);
+            }
+
+            // 6c. Explicit pin invariance (auto_host_budget = false).
+            {
+                StateIOService sio;
+                StateIOService::Config c;
+                c.enabled = true;
+                c.auto_host_budget = false;
+                c.total_host_ram_mib = 65536;
+                c.min_free_ram_mib = 8192;
+                c.elastic_probe_interval_ms = 0;
+                c.host_budget_bytes = 4096ll << 20;
+                c.park_dir = (tmp / "elastic_pin").string();
+                c.park_min_tokens = 1;
+                c.write_through = false;
+                c.avail_ram_mib_probe = []() { return int64_t{36864}; };
+                CHECK(sio.open(geo, c, err), "v045(d.6c) sio open: %s", err.c_str());
+
+                const std::vector<PageId> holes((size_t) (4 * Q), kNoPage);
+                const auto toks = make_tokens(4 * P, 0xE505ull);
+                const auto keys = build_keys(toks, 4);
+                CHECK(sio.spill_checkpoint(dummy_kv, nullptr, holes, keys, 4 * P, nullptr, 0, false, 4 * P,
+                                           make_host_blocks(4, 0x55)),
+                      "v045(d.6c) spill 1");
+                sio.drain();
+                reap_blocks(sio);
+                CHECK(sio.host_budget_bytes() == (4096ll << 20),
+                      "v045(d.6c) pinned budget drifted to %lld MiB",
+                      (long long) (sio.host_budget_bytes() >> 20));
+                sio.close();
+                CHECK(sio.census().leaks == 0, "v045(d.6c) leaks=%lld", (long long) sio.census().leaks);
+            }
+        }
+    }
+
+    fs::remove_all(tmp, ec);
+    if (g_failures == f0) {
+        OK("v0.4.5 M19-S: deep StateIO restore, RamManifest coherence, live-EWMA borrow refill, hg_env truth tables, and runtime RAM elasticity verified");
+    }
+}
+
 static void test_v041_strata_loop_adapter(int& fail) {
     std::printf("[v041 strata_loop_adapter]\n");
     const int f0 = fail;
@@ -18462,6 +19229,7 @@ int unit_tests() {
     test_v042_autotune_and_park();             // v0.4.2 M19-H: elastic auto prefix, pool gate, specpilot/mtp cap, metadata park scan
     test_v043_spec_verify_and_residency();     // v0.4.3 M19-P: residency auto_cadence/hysteresis, spec_solo PCIe, hybrid E-core pool
     test_v044_rank_major_and_usage();          // v0.4.4 M19-R: interleaved ExpertCache, full-tail usage ranking, water-fill, slow_ewma_
+    test_v045_stateio_and_tier_retention();    // v0.4.5 M19-S: deep StateIO restore, manifest coherence, live-EWMA refill, RAM elasticity
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
