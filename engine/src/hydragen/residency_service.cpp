@@ -428,6 +428,9 @@ void ResidencyService::update_auto_cadence_epoch() {
     cad_lookups_ = 0;
     cad_ext_pcie_busy_ = false;
     cad_win_since_eval_ = 0;
+    spike_hits_ = 0;
+    spike_lookups_ = 0;
+    spike_wins_ = 0;
 }
 
 bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource& src,

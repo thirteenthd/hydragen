@@ -19042,6 +19042,11 @@ static void test_v046_residency_collapse_fix() {
                             svc.note_window_hit_stats(50, 100, false);
                             CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err),
                                   "v046(d.3) w=%d: %s", w, err.c_str());
+                            if (w < 2) {
+                                CHECK(svc.stats().epochs == 0,
+                                      "v046(d.3) must wait for 3 windows before waking (w=%d epochs=%lld)",
+                                      w, (long long) svc.stats().epochs);
+                            }
                         }
                         CHECK(svc.stats().epochs == 1,
                               "v046(d.3) acute -10pp miss spike must wake early (epochs=%lld)",
