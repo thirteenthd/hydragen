@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.4.3` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B-100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU -- Linux and Windows -- without multi-GPU clusters or datacenter VRAM. `v0.4.3` ships Stage `M19-P` spec-verify and residency fixes: residency auto-cadence and steady-state hysteresis (`-55%` to `-72%` PCIe swap churn), solo speculative-verify PCIe offload with empirical `ms/row` IMC contention guard and barrier-synced `bw_cpu` calibration, true `SpecPilot` `plan_solo` pricing on hybrid host-expert MoEs, and automatic hybrid CPU E-core pool recruitment (`HG_POOL_HYBRID_ECORES`).
+HydraGen `v0.4.4` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B-100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU -- Linux and Windows -- without multi-GPU clusters or datacenter VRAM. `v0.4.4` ships Stage `M19-R` rank-major residency and usage override: rank-major water-filled interleaved `ExpertCache` (`HG_RANK_MAJOR_TIER`, default on), matured `expert-usage.bin` live profile override (`HG_USAGE_OVERRIDE_PROFILE`, `windows >= 64`), `adapt_law=1` Window-only `slow_ewma_` and `0.70*u+0.30*sl` post-shrink hole-seating fixes, Windows WDDM `--pcie-frac auto` inert default (`HG_PCIE_WDDM_AUTO`), `pre_decode` residency drain, discrete-GPU `near_full_vram` SpecPilot band, and `solo_multichunk` pre-`bulk_open` headroom guard.
 
 ---
 
@@ -232,7 +232,12 @@ To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path
   - Active-pool-thread gate on `HG_POOL_AUTO_TASKS=auto` (`0` below 16 pool threads, `32` at `>= 16` threads).
   - Solo `--specpilot auto` context-jump reset, residency-scaled slope, cumulative `DraftConfAutotuner` floor (`[0.12, 0.25]`), high-VRAM `C=2` crossover guard, and host-expert `HG_MTP_MAX_STEPS` cap (`2` host / `3` VRAM).
   - Metadata-first `StateIOService::index_park_dir()` (`0`-`fopen` page scan + 1-page manifest spot-check) and UTF-8-BOM-tolerant `configure.py`.
-- **`v0.4.3` (current):** Stage `M19-P` spec-verify and residency fixes:
+- **`v0.4.4` (current):** Stage `M19-R` rank-major residency and usage override:
+  - Rank-major water-filled interleaved `ExpertCache` (`HG_RANK_MAJOR_TIER`, default on) with per-layer slot ownership tables and post-close device sync before `vmm_.reset()`.
+  - Matured `expert-usage.bin` live profile override (`HG_USAGE_OVERRIDE_PROFILE`, default on, `windows >= 64`) with full-tail usage ranking across all `(layer, expert)` pairs.
+  - `adapt_law=1` Window-only `slow_ewma_` update loop and `0.70*u+0.30*sl` post-shrink hole-seating fixes (plus interleaved fallback traversal).
+  - Windows WDDM `--pcie-frac auto` inert default (`HG_PCIE_WDDM_AUTO`, default `0`), `pre_decode` residency drain, widened discrete-GPU `near_full_vram` SpecPilot band, and `solo_multichunk` pre-`bulk_open` headroom guard.
+- **`v0.4.3`:** Stage `M19-P` spec-verify and residency fixes:
   - Residency auto-cadence and steady-state hysteresis (`-55%` to `-72%` PCIe swap churn) honoring `Burst 12` / `Normal 32` / `Quiet 64` cadences with `1.12x` steady-state hysteresis and `steady_cap`.
   - Solo speculative-verify PCIe offload with empirical `ms/row` probe-off IMC contention guard (`0.35x` fast backoff) and barrier-synced `bw_cpu` calibration.
   - True `SpecPilot` `plan_solo` pricing on hybrid host-expert MoEs (`near_full_vram` guard and widened `max_dw` clamp).

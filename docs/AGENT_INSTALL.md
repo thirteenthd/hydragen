@@ -1,6 +1,6 @@
 # HydraGen — Autonomous AI-Agent Installation & Verification Playbook
 
-**Target release:** `v0.4.3`.
+**Target release:** `v0.4.4`.
 
 **Audience:** AI coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity, Hermes) installing,
 updating, or verifying HydraGen on a user's host, and the humans supervising them. This is a
@@ -194,6 +194,7 @@ Then execute:
 
 **In-place update** of an existing checkout (newest `v*` release tag by default; builds before
 restarting any running service and never overwrites `hydragen.json`, `park-disk/`, or `models/`).
+In `v0.4.4`, Stage `M19-R` ships rank-major water-filled interleaved `ExpertCache` (`HG_RANK_MAJOR_TIER`, default on), matured `expert-usage.bin` live profile override (`HG_USAGE_OVERRIDE_PROFILE`, `windows >= 64`), `adapt_law=1` Window-only `slow_ewma_` and `0.70*u+0.30*sl` post-shrink hole-seating fixes, Windows WDDM `--pcie-frac auto` inert default (`HG_PCIE_WDDM_AUTO`), `pre_decode` residency drain, discrete-GPU `near_full_vram` SpecPilot band, and `solo_multichunk` pre-`bulk_open` headroom guard.
 In `v0.4.3`, Stage `M19-P` ships residency auto-cadence and steady-state hysteresis (`-55%` to
 `-72%` PCIe swap churn), solo speculative-verify PCIe offload with an empirical `ms/row` IMC
 contention guard and barrier-synced `bw_cpu` calibration, true `SpecPilot` `plan_solo` pricing on
@@ -204,10 +205,10 @@ retained:
 
 ```bash
 # Linux:  [--tag vX.Y.Z | --main] [--no-restart] [--force-rebuild] [--profile balanced] [--os-tuneup print|skip|auto]
-./update.sh --tag v0.4.3
+./update.sh --tag v0.4.4
 
 # Windows (PowerShell):  [-Tag vX.Y.Z | -Main] [-NoRestart] [-ForceRebuild] [-Profile balanced] [-OsTuneup print|skip|auto]
-.\update.ps1 -Tag v0.4.3
+.\update.ps1 -Tag v0.4.4
 ```
 
 ---
