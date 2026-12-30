@@ -60,6 +60,38 @@ std::string hex16(uint64_t v) {
     return std::string(b);
 }
 
+bool parse_park_page_filename(const std::filesystem::path& p, int32_t n_qsa,
+                              uint64_t& out_hash, int32_t& out_layer) {
+    if (n_qsa <= 0) return false;
+    const std::string fname = p.filename().string();
+    const std::string parent = p.parent_path().filename().string();
+    if (fname.size() < 23) return false;
+    if (fname.compare(fname.size() - 4, 4, ".bin") != 0) return false;
+    if (fname[16] != '_' || fname[17] != 'L') return false;
+    uint64_t hash = 0;
+    for (size_t i = 0; i < 16; ++i) {
+        const char c = fname[i];
+        uint64_t nibble = 0;
+        if (c >= '0' && c <= '9') nibble = (uint64_t) (c - '0');
+        else if (c >= 'a' && c <= 'f') nibble = (uint64_t) (c - 'a' + 10);
+        else return false;
+        hash = (hash << 4) | nibble;
+    }
+    if (parent.size() != 2 || parent[0] != fname[0] || parent[1] != fname[1]) return false;
+    const std::string layer_str = fname.substr(18, fname.size() - 22);
+    if (layer_str.empty()) return false;
+    int64_t layer = 0;
+    for (char c : layer_str) {
+        if (c < '0' || c > '9') return false;
+        layer = layer * 10 + (int64_t) (c - '0');
+        if (layer >= (int64_t) n_qsa) return false;
+    }
+    if (std::to_string((int32_t) layer) != layer_str) return false;
+    out_hash = hash;
+    out_layer = (int32_t) layer;
+    return true;
+}
+
 bool is_proper_prefix(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
     if (a.empty() || a.size() >= b.size()) return false;
     return std::memcmp(a.data(), b.data(), a.size() * sizeof(uint64_t)) == 0;
@@ -445,29 +477,17 @@ void StateIOService::index_park_dir() {
             if (ext == ".tmp") { sweep_tmp.push_back(p); continue; }
             if (ext != ".bin") continue;
             const int64_t sz = (int64_t) it->file_size(fec);
-            bool valid = (!fec && sz == expected_page_sz);
-            PageFileHdr h{};
-            if (valid) {
-                FILE* f = std::fopen(p.string().c_str(), "rb");
-                if (!f) {
-                    valid = false;
-                } else {
-                    valid = (std::fread(&h, 1, sizeof h, f) == sizeof h);
-                    std::fclose(f);
-                }
-            }
-            if (valid) {
-                valid = (h.magic == kPageMagic && h.version == kTierVersion &&
-                         h.geo_hash == geo_hash_ && h.bytes == packed &&
-                         h.layer >= 0 && h.layer < n_qsa_);
-            }
+            uint64_t hash = 0;
+            int32_t layer = 0;
+            const bool valid = (!fec && sz == expected_page_sz &&
+                                parse_park_page_filename(p, n_qsa_, hash, layer));
             if (!valid) {
                 sweep_bad_pages.push_back(p);
                 continue;
             }
             fec.clear();
             const auto mt = it->last_write_time(fec);
-            const Hash64PageKey k{h.hash, h.layer};
+            const Hash64PageKey k{hash, layer};
             if (valid_page_keys.insert(k).second) {
                 found_pages.push_back({mt, k, sz, p});
             }
@@ -523,6 +543,23 @@ void StateIOService::index_park_dir() {
                         valid = false;
                         break;
                     }
+                }
+            }
+            if (valid && !uniq_pages.empty()) {
+                const Hash64PageKey& probe = uniq_pages.front();
+                const std::string probe_path = page_file_path(probe.hash, probe.layer);
+                PageFileHdr ph{};
+                FILE* pf = std::fopen(probe_path.c_str(), "rb");
+                if (!pf) {
+                    valid = false;
+                } else {
+                    valid = (std::fread(&ph, 1, sizeof ph, pf) == sizeof ph);
+                    std::fclose(pf);
+                }
+                if (valid) {
+                    valid = (ph.magic == kPageMagic && ph.version == kTierVersion &&
+                             ph.geo_hash == geo_hash_ && ph.hash == probe.hash &&
+                             ph.layer == probe.layer && ph.bytes == packed);
                 }
             }
             if (!valid) {
