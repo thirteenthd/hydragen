@@ -18570,6 +18570,498 @@ static void test_v045_stateio_and_tier_retention() {
     }
 }
 
+static void test_v046_residency_collapse_fix() {
+    std::printf("[v046 residency_collapse_fix]\n");
+    const int f0 = g_failures;
+
+    auto verify_bijection = [&](const strata::core::ExpertCache& cache, int64_t n_layers, int64_t n_expert,
+                                const char* tag) {
+        const int64_t n_slots = cache.slots();
+        std::vector<uint8_t> seen((size_t) std::max<int64_t>(0, n_slots), 0);
+        int64_t unique_occ = 0;
+        bool dup = false;
+        bool oob = false;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            for (int64_t e = 0; e < n_expert; ++e) {
+                const int32_t s = cache.slot_of(l, e);
+                if (s == strata::core::kNotResident) continue;
+                if (s < 0 || (int64_t) s >= n_slots) {
+                    oob = true;
+                    continue;
+                }
+                if (seen[(size_t) s]) {
+                    dup = true;
+                } else {
+                    seen[(size_t) s] = 1;
+                    ++unique_occ;
+                }
+            }
+        }
+        CHECK(!oob, "v046(%s) slot_of returned out-of-bounds slot", tag);
+        CHECK(!dup, "v046(%s) duplicate slot ownership detected", tag);
+        CHECK(unique_occ == cache.resident(), "v046(%s) unique_occ=%lld != resident=%lld",
+              tag, (long long) unique_occ, (long long) cache.resident());
+        CHECK(cache.resident() <= cache.slots(), "v046(%s) resident=%lld > slots=%lld",
+              tag, (long long) cache.resident(), (long long) cache.slots());
+    };
+
+    // Part (a): ExpertCache slot_owner_ 1:1 occupancy torture test.
+    {
+        constexpr int64_t kNL = 4;
+        constexpr int64_t kNE = 16;
+        constexpr int64_t kSlots = 16;
+        const std::vector<int64_t> sb((size_t) kSlots, 1024);
+        std::string err;
+
+        strata::core::ExpertCache c;
+        c.set_per_layer_admission(true);
+        std::vector<int32_t> rr((size_t) kSlots, 0);
+        for (int64_t s = 0; s < kSlots; ++s) rr[(size_t) s] = (int32_t) (s % kNL);
+        CHECK(c.set_slot_layer_owners(rr, err), "v046(a) set_slot_layer_owners: %s", err.c_str());
+        CHECK(c.open_sized(sb, kNL, kNE, err), "v046(a) open_sized: %s", err.c_str());
+        CHECK(c.has_interleaved_layer_slots(), "v046(a) expected interleaved mode");
+
+        // 1. Initial admit() across all layers.
+        for (int64_t l = 0; l < kNL; ++l) {
+            for (int64_t e = 0; e < 4; ++e) {
+                CHECK(c.admit(l, e) != strata::core::kNotResident,
+                      "v046(a.1) admit(%lld,%lld) failed", (long long) l, (long long) e);
+            }
+        }
+        verify_bijection(c, kNL, kNE, "a.1-admit");
+        CHECK(c.resident() == kSlots, "v046(a.1) expected full cache");
+
+        // 2. Cross-layer assign_slot onto an already-occupied slot.
+        const int32_t l0_s0 = c.slot_of(0, 0);
+        CHECK(l0_s0 >= 0, "v046(a.2) expected (0,0) resident");
+        CHECK(c.assign_slot(1, 10, l0_s0), "v046(a.2) cross-layer assign_slot failed");
+        CHECK(c.slot_of(0, 0) == strata::core::kNotResident,
+              "v046(a.2) previous owner (0,0) must be evicted");
+        CHECK(c.slot_of(1, 10) == l0_s0, "v046(a.2) new owner (1,10) missing");
+        verify_bijection(c, kNL, kNE, "a.2-cross-layer");
+
+        // 3. Move an already-resident (l, e) to another slot via assign_slot.
+        const int32_t l2_s0 = c.slot_of(2, 0);
+        CHECK(l2_s0 >= 0 && l2_s0 != l0_s0, "v046(a.3) expected distinct slot for (2,0)");
+        CHECK(c.assign_slot(1, 10, l2_s0), "v046(a.3) move assign_slot failed");
+        CHECK(c.slot_of(1, 10) == l2_s0, "v046(a.3) moved owner (1,10) not at target slot");
+        CHECK(c.slot_of(2, 0) == strata::core::kNotResident,
+              "v046(a.3) displaced owner (2,0) must be evicted");
+        verify_bijection(c, kNL, kNE, "a.3-move");
+
+        // 4. replace(l, old_e, new_e) where new_e is already resident in another slot.
+        const int32_t before_res = (int32_t) c.resident();
+        const int32_t slot_old = c.slot_of(0, 1);
+        const int32_t slot_new = c.slot_of(0, 2);
+        CHECK(slot_old >= 0 && slot_new >= 0 && slot_old != slot_new,
+              "v046(a.4) expected (0,1) and (0,2) in distinct slots");
+        c.replace(0, 1, 2);
+        CHECK(c.slot_of(0, 1) == strata::core::kNotResident,
+              "v046(a.4) old_e (0,1) must be kNotResident");
+        CHECK(c.slot_of(0, 2) == slot_old,
+              "v046(a.4) new_e (0,2) must move to old_e slot");
+        CHECK((int32_t) c.resident() == before_res - 1,
+              "v046(a.4) resident=%lld want %d", (long long) c.resident(), before_res - 1);
+        verify_bijection(c, kNL, kNE, "a.4-replace-dup");
+
+        // 5. replace(l, non_resident_e, existing_e) must be a no-op.
+        const int32_t existing_slot = c.slot_of(0, 2);
+        c.replace(0, 15, 2);
+        CHECK(c.slot_of(0, 2) == existing_slot,
+              "v046(a.5) replace with non-resident old_e clobbered (0,2)");
+        verify_bijection(c, kNL, kNE, "a.5-replace-noop");
+
+        // 6. invalidate_residency_at_or_above(cut) + rewind_admission_cursors(cut) + re-admit/assign.
+        constexpr int64_t kCut = 8;
+        c.invalidate_residency_at_or_above(kCut);
+        verify_bijection(c, kNL, kNE, "a.6-invalidate");
+        c.rewind_admission_cursors(kCut);
+        for (int64_t l = 0; l < kNL; ++l) {
+            for (int64_t e = 5; e < kNE; ++e) {
+                if (c.slot_of(l, e) != strata::core::kNotResident) continue;
+                const int32_t s = c.admit(l, e);
+                if (s == strata::core::kNotResident) break;
+                verify_bijection(c, kNL, kNE, "a.6-readmit");
+            }
+        }
+        CHECK(c.assign_slot(3, 14, 15), "v046(a.6) tail assign_slot failed");
+        verify_bijection(c, kNL, kNE, "a.6-reassign");
+
+        // 7. clear_residency().
+        c.clear_residency();
+        CHECK(c.resident() == 0, "v046(a.7) clear_residency left %lld resident", (long long) c.resident());
+        verify_bijection(c, kNL, kNE, "a.7-clear");
+        c.close();
+    }
+
+    // Parts (b), (c), and (d): ResidencyService proofs using synthetic ModelCore.
+    {
+        namespace fs = std::filesystem;
+        const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp = fs::temp_directory_path() / ("hg-v046-m19x-" + std::to_string(stamp));
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+
+        const fs::path p8 = tmp / "v046_m19x_8l.gguf";
+        m10b_synth::CpuModel ref_base;
+        CHECK(m12_synth::build_mapped_model(p8, true, 8, {0, 1, 2, 3, 4, 5, 6, 7}, ref_base),
+              "v046 build_mapped_model 8L failed");
+
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {p8.string()};
+        mcfg.threads = 4;
+        mcfg.include_ple_key = false;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+
+        ModelCore mc;
+        std::string err;
+        CHECK(mc.open(mcfg, err), "v046 mc.open failed: %s", err.c_str());
+
+        if (err.empty()) {
+            const auto& g = mc.geometry();
+            const int64_t NL = g.n_layers;
+            const int64_t NE = g.n_expert;
+            const int64_t kPerLayer = 3;
+            const int64_t kSlots = NL * kPerLayer;
+            const int64_t total_pairs = NL * NE;
+
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            int64_t max_blob = 0;
+            for (int64_t l = 0; l < NL; ++l) max_blob = std::max<int64_t>(max_blob, (int64_t) lay.blob_bytes(l));
+            const std::vector<int64_t> sb((size_t) kSlots, strata::core::ExpertCache::slot_stride(max_blob));
+
+            auto make_interleaved = [&](strata::core::ExpertCache& cache, const char* tag) -> bool {
+                cache.set_per_layer_admission(true);
+                std::vector<int32_t> owners((size_t) kSlots, 0);
+                for (int64_t r = 0; r < kPerLayer; ++r) {
+                    for (int64_t l = 0; l < NL; ++l) {
+                        owners[(size_t) (r * NL + l)] = (int32_t) l;
+                    }
+                }
+                std::string cerr;
+                const bool ok1 = cache.set_slot_layer_owners(owners, cerr);
+                CHECK(ok1, "v046(%s) set_slot_layer_owners: %s", tag, cerr.c_str());
+                const bool ok2 = ok1 && cache.open_sized(sb, NL, NE, cerr);
+                CHECK(ok2, "v046(%s) open_sized: %s", tag, cerr.c_str());
+                return ok2;
+            };
+
+            auto sync_res = [&](const strata::core::ExpertCache& cache) {
+                std::vector<int32_t> r((size_t) total_pairs, strata::core::kNotResident);
+                for (int64_t l = 0; l < NL; ++l) {
+                    for (int64_t e = 0; e < NE; ++e) {
+                        r[(size_t) (l * NE + e)] = cache.slot_of(l, e);
+                    }
+                }
+                return r;
+            };
+
+            std::vector<std::pair<int32_t, int32_t>> fb;
+            fb.reserve((size_t) total_pairs);
+            for (int64_t e = 0; e < NE; ++e) {
+                for (int64_t l = 0; l < NL; ++l) {
+                    fb.emplace_back((int32_t) l, (int32_t) e);
+                }
+            }
+
+            // Part (b): ResidencyService double-scheduling and sync_hole_refill proof.
+            {
+                // Scenario 1: Partial hole refill with budget = 768 > holes (8 holes across 8 layers).
+                strata::core::ExpertCache cache;
+                if (make_interleaved(cache, "b.1")) {
+                    for (int64_t l = 0; l < NL; ++l) {
+                        CHECK(cache.admit(l, 0) != strata::core::kNotResident, "v046(b.1) admit l=%lld e=0", (long long) l);
+                        CHECK(cache.admit(l, 1) != strata::core::kNotResident, "v046(b.1) admit l=%lld e=1", (long long) l);
+                    }
+                    auto res = sync_res(cache);
+                    CHECK(cache.resident() == NL * 2, "v046(b.1) expected %lld resident", (long long) (NL * 2));
+
+                    ResidencyService::Config rcfg;
+                    rcfg.enabled = true;
+                    rcfg.adapt_law = 1;
+                    rcfg.auto_cadence = true;
+                    rcfg.max_swaps_per_epoch = 64;
+                    ResidencyService svc;
+                    svc.open(rcfg, NL, NE);
+
+                    const int32_t hot_cands[3] = {5, 6, 7};
+                    for (int64_t l = 0; l < NL; ++l) {
+                        for (int rep = 0; rep < 20; ++rep) {
+                            svc.note((int) l, hot_cands, 3, ResidencyService::Origin::Window);
+                        }
+                    }
+                    svc.break_epoch(768);
+                    CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err, &fb),
+                          "v046(b.1) epoch_window_end: %s", err.c_str());
+                    const auto& st = svc.stats();
+                    CHECK(cache.resident() == kSlots, "v046(b.1) resident=%lld want %lld",
+                          (long long) cache.resident(), (long long) kSlots);
+                    CHECK(st.plan_rejects == 0, "v046(b.1) plan_rejects=%lld", (long long) st.plan_rejects);
+                    CHECK(st.evict_swaps == 0, "v046(b.1) evict_swaps=%lld want 0", (long long) st.evict_swaps);
+                    CHECK(st.seat_swaps == NL, "v046(b.1) seat_swaps=%lld want %lld",
+                          (long long) st.seat_swaps, (long long) NL);
+                    verify_bijection(cache, NL, NE, "b.1-after-refill");
+                    svc.close();
+                    cache.close();
+                }
+
+                // Scenario 2: Zero-hole break_epoch(0) under auto_cadence = true preserves 1.12x hysteresis.
+                {
+                    strata::core::ExpertCache cache;
+                    if (make_interleaved(cache, "b.2a")) {
+                        for (int64_t l = 0; l < NL; ++l) {
+                            for (int64_t e = 0; e < kPerLayer; ++e) {
+                                CHECK(cache.admit(l, e) != strata::core::kNotResident, "v046(b.2a) admit");
+                            }
+                        }
+                        auto res = sync_res(cache);
+                        ResidencyService::Config rcfg;
+                        rcfg.enabled = true;
+                        rcfg.adapt_law = 1;
+                        rcfg.auto_cadence = true;
+                        rcfg.max_swaps_per_epoch = 64;
+                        ResidencyService svc;
+                        svc.open(rcfg, NL, NE);
+                        svc.set_active_concurrency(4);
+
+                        // Resident experts on layer 0 get 5 notes (-> ~4.85 after 0.97 decay).
+                        // 1.12 * 4.85 + 1.5 = 6.932; candidate with 7 notes (-> ~6.79)
+                        // clears +1.5 absolute gain but fails 1.12x hysteresis.
+                        const int32_t res_l0[3] = {0, 1, 2};
+                        const int32_t cand_lo = 10;
+                        for (int i = 0; i < 5; ++i) svc.note(0, res_l0, 3, ResidencyService::Origin::Window);
+                        for (int i = 0; i < 7; ++i) svc.note(0, &cand_lo, 1, ResidencyService::Origin::Window);
+
+                        svc.break_epoch(0);
+                        CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err, &fb),
+                              "v046(b.2a) epoch_window_end: %s", err.c_str());
+                        CHECK(svc.stats().evict_swaps == 0,
+                              "v046(b.2a) zero-hole break_epoch(0) must preserve 1.12x hysteresis (got %lld)",
+                              (long long) svc.stats().evict_swaps);
+                        verify_bijection(cache, NL, NE, "b.2a");
+
+                        // Now candidate with strong score (~12.0 > 6.932) MUST be evicted in.
+                        const int32_t cand_hi = 11;
+                        for (int i = 0; i < 13; ++i) svc.note(0, &cand_hi, 1, ResidencyService::Origin::Window);
+                        svc.break_epoch(0);
+                        CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err, &fb),
+                              "v046(b.2b) epoch_window_end: %s", err.c_str());
+                        CHECK(svc.stats().evict_swaps == 1,
+                              "v046(b.2b) strong candidate must evict (got %lld)",
+                              (long long) svc.stats().evict_swaps);
+                        CHECK(cache.slot_of(0, cand_hi) != strata::core::kNotResident,
+                              "v046(b.2b) strong candidate not seated");
+                        verify_bijection(cache, NL, NE, "b.2b");
+                        svc.close();
+                        cache.close();
+                    }
+                }
+            }
+
+            // Part (c): Turn-1 invariance, 2000-window slow_ewma_ <= 8.0f bound, reset_bulk_counts(), count_b_ bonus.
+            {
+                // Turn-1 invariance check (windows_seen == 0).
+                strata::core::ExpertCache cache;
+                if (make_interleaved(cache, "c.1")) {
+                    for (int64_t l = 0; l < NL; ++l) {
+                        CHECK(cache.admit(l, 0) != strata::core::kNotResident, "v046(c.1) admit e=0");
+                        CHECK(cache.admit(l, 1) != strata::core::kNotResident, "v046(c.1) admit e=1");
+                    }
+                    auto res = sync_res(cache);
+                    ResidencyService::Config rcfg;
+                    rcfg.enabled = true;
+                    rcfg.adapt_law = 1;
+                    rcfg.auto_cadence = false;
+                    rcfg.max_swaps_per_epoch = 64;
+                    ResidencyService svc;
+                    svc.open(rcfg, NL, NE);
+
+                    const int32_t e_late = (int32_t) (NE - 1);
+                    for (int i = 0; i < 20; ++i) svc.note(0, &e_late, 1, ResidencyService::Origin::Bulk);
+                    std::vector<std::pair<int32_t, int32_t>> turn1_rank;
+                    CHECK(!svc.build_live_ranking(&fb, turn1_rank),
+                          "v046(c.1) build_live_ranking must return false when windows_seen == 0");
+                    svc.break_epoch(4);
+                    CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err, &fb),
+                          "v046(c.1) turn-1 epoch_window_end: %s", err.c_str());
+                    CHECK(cache.slot_of(0, e_late) == strata::core::kNotResident,
+                          "v046(c.1) Turn-1 Origin::Bulk must not activate count_b_ bonus over fallback");
+                    svc.close();
+                    cache.close();
+                }
+
+                // 2,000-window slow_ewma_ bounding + reset_bulk_counts() + fresh-prompt count_b_ refill.
+                {
+                    strata::core::ExpertCache cache;
+                    if (make_interleaved(cache, "c.2")) {
+                        for (int64_t l = 0; l < NL; ++l) {
+                            for (int64_t e = 0; e < kPerLayer; ++e) {
+                                CHECK(cache.admit(l, e) != strata::core::kNotResident, "v046(c.2) admit");
+                            }
+                        }
+                        auto res = sync_res(cache);
+                        ResidencyService::Config rcfg;
+                        rcfg.enabled = true;
+                        rcfg.adapt_law = 1;
+                        rcfg.auto_cadence = false;
+                        rcfg.max_swaps_per_epoch = 0;
+                        ResidencyService svc;
+                        svc.open(rcfg, NL, NE);
+
+                        const int32_t e_hist = 0;
+                        for (int w = 0; w < 2000; ++w) {
+                            svc.note(0, &e_hist, 1, ResidencyService::Origin::Window);
+                            CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err),
+                                  "v046(c.2) train w=%d: %s", w, err.c_str());
+                        }
+                        for (int w = 0; w < 100; ++w) {
+                            CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err),
+                                  "v046(c.2) cool w=%d: %s", w, err.c_str());
+                        }
+                        std::vector<float> exported;
+                        uint64_t win_out = 0;
+                        CHECK(svc.export_usage_scores(exported, &win_out), "v046(c.2) export_usage_scores");
+                        CHECK(exported.size() == (size_t) total_pairs, "v046(c.2) exported size");
+                        const float hist_score = exported[(size_t) (0 * NE + e_hist)];
+                        CHECK(std::isfinite(hist_score) && hist_score <= 8.5f,
+                              "v046(c.2) slow_ewma_ not bounded after 2000 windows (got %f)",
+                              (double) hist_score);
+
+                        // reset_bulk_counts() clears stale bulk mass.
+                        const int32_t e_stale_bulk = (int32_t) (NE - 3);
+                        for (int i = 0; i < 30; ++i) {
+                            svc.note(0, &e_stale_bulk, 1, ResidencyService::Origin::Bulk);
+                        }
+                        CHECK(svc.stats().mass_bulk == 30, "v046(c.2) expected mass_bulk=30");
+                        svc.reset_bulk_counts();
+                        CHECK(svc.stats().mass_bulk == 0, "v046(c.2) reset_bulk_counts failed");
+
+                        // Fresh prompt count_b_ bonus must outrank bounded historical e_hist.
+                        const int32_t e_fresh = (int32_t) (NE - 2);
+                        for (int i = 0; i < 10; ++i) {
+                            svc.note(0, &e_fresh, 1, ResidencyService::Origin::Bulk);
+                        }
+                        std::vector<std::pair<int32_t, int32_t>> live_rank;
+                        CHECK(svc.build_live_ranking(&fb, live_rank), "v046(c.2) build_live_ranking");
+                        int64_t pos_fresh = -1, pos_hist = -1;
+                        for (size_t i = 0; i < live_rank.size(); ++i) {
+                            if (live_rank[i].first != 0) continue;
+                            if (live_rank[i].second == e_fresh) pos_fresh = (int64_t) i;
+                            if (live_rank[i].second == e_hist) pos_hist = (int64_t) i;
+                        }
+                        CHECK(pos_fresh >= 0 && pos_hist >= 0 && pos_fresh < pos_hist,
+                              "v046(c.2) fresh prompt expert not ranked above historical (fresh=%lld hist=%lld)",
+                              (long long) pos_fresh, (long long) pos_hist);
+
+                        // Vacate tail slots and verify break_epoch + epoch_window_end seats e_fresh.
+                        const int64_t kept = NL;
+                        cache.invalidate_residency_at_or_above(kept);
+                        cache.rewind_admission_cursors(kept);
+                        res = sync_res(cache);
+                        svc.break_epoch(kSlots - kept);
+                        CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err, &fb),
+                              "v046(c.2) transition refill: %s", err.c_str());
+                        CHECK(cache.slot_of(0, e_fresh) != strata::core::kNotResident,
+                              "v046(c.2) fresh prompt expert not seated into vacated tail hole");
+                        verify_bijection(cache, NL, NE, "c.2-after-refill");
+                        svc.close();
+                        cache.close();
+                    }
+                }
+            }
+
+            // Part (d): 3-window -10 pp acute miss-spike wakeup under auto_cadence = true.
+            {
+                auto prime_quiet = [](ResidencyService& svc) {
+                    for (int i = 0; i < 4; ++i) {
+                        svc.note_window_hit_stats(90, 100, false);
+                        svc.update_auto_cadence_epoch();
+                    }
+                };
+
+                strata::core::ExpertCache cache;
+                if (make_interleaved(cache, "d")) {
+                    for (int64_t l = 0; l < NL; ++l) {
+                        for (int64_t e = 0; e < kPerLayer; ++e) {
+                            CHECK(cache.admit(l, e) != strata::core::kNotResident, "v046(d) admit");
+                        }
+                    }
+                    auto res = sync_res(cache);
+                    ResidencyService::Config rcfg;
+                    rcfg.enabled = true;
+                    rcfg.adapt_law = 1;
+                    rcfg.auto_cadence = true;
+                    rcfg.epoch_windows = 32;
+                    rcfg.max_swaps_per_epoch = 64;
+
+                    // Case 1: Stable hit rate 0.88 for 3 windows -> must NOT fire early.
+                    {
+                        ResidencyService svc;
+                        svc.open(rcfg, NL, NE);
+                        prime_quiet(svc);
+                        CHECK(svc.stats().effective_epoch_windows == 64,
+                              "v046(d.1) expected quiet cadence 64");
+                        for (int w = 0; w < 3; ++w) {
+                            svc.note_window_hit_stats(88, 100, false);
+                            CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err),
+                                  "v046(d.1) w=%d: %s", w, err.c_str());
+                        }
+                        CHECK(svc.stats().epochs == 0,
+                              "v046(d.1) stable 0.88 must not trigger early wakeup (epochs=%lld)",
+                              (long long) svc.stats().epochs);
+                        svc.close();
+                    }
+
+                    // Case 2: ext_pcie_busy == true with 0.50 for 3 windows -> must NOT fire early.
+                    {
+                        ResidencyService svc;
+                        svc.open(rcfg, NL, NE);
+                        prime_quiet(svc);
+                        CHECK(svc.stats().effective_epoch_windows == 64,
+                              "v046(d.2) expected quiet cadence 64");
+                        for (int w = 0; w < 3; ++w) {
+                            svc.note_window_hit_stats(50, 100, true);
+                            CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err),
+                                  "v046(d.2) w=%d: %s", w, err.c_str());
+                        }
+                        CHECK(svc.stats().epochs == 0,
+                              "v046(d.2) ext_pcie_busy must suppress early wakeup (epochs=%lld)",
+                              (long long) svc.stats().epochs);
+                        svc.close();
+                    }
+
+                    // Case 3: !ext_pcie_busy with 0.50 (< 0.90 - 0.10) for 3 windows -> MUST fire immediately.
+                    {
+                        ResidencyService svc;
+                        svc.open(rcfg, NL, NE);
+                        prime_quiet(svc);
+                        CHECK(svc.stats().effective_epoch_windows == 64,
+                              "v046(d.3) expected quiet cadence 64");
+                        for (int w = 0; w < 3; ++w) {
+                            svc.note_window_hit_stats(50, 100, false);
+                            CHECK(svc.epoch_window_end(cache, mc.expert_source(), res, nullptr, err),
+                                  "v046(d.3) w=%d: %s", w, err.c_str());
+                        }
+                        CHECK(svc.stats().epochs == 1,
+                              "v046(d.3) acute -10pp miss spike must wake early (epochs=%lld)",
+                              (long long) svc.stats().epochs);
+                        svc.close();
+                    }
+                    cache.close();
+                }
+            }
+
+            mc.close();
+        }
+        fs::remove_all(tmp, ec);
+    }
+
+    if (g_failures == f0) {
+        OK("v0.4.6 M19-X: ExpertCache slot_owner_ bijection, sync_hole_refill/hysteresis, slow_ewma_ bound + count_b_ refill, and 3-window miss-spike wakeup verified");
+    }
+}
+
 static void test_v041_strata_loop_adapter(int& fail) {
     std::printf("[v041 strata_loop_adapter]\n");
     const int f0 = fail;
@@ -19233,6 +19725,7 @@ int unit_tests() {
     test_v043_spec_verify_and_residency();     // v0.4.3 M19-P: residency auto_cadence/hysteresis, spec_solo PCIe, hybrid E-core pool
     test_v044_rank_major_and_usage();          // v0.4.4 M19-R: interleaved ExpertCache, full-tail usage ranking, water-fill, slow_ewma_
     test_v045_stateio_and_tier_retention();    // v0.4.5 M19-S: deep StateIO restore, manifest coherence, live-EWMA refill, RAM elasticity
+    test_v046_residency_collapse_fix();        // v0.4.6 M19-X: slot_owner_ bijection, sync_hole_refill, slow_ewma_ bound, miss-spike wakeup
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
