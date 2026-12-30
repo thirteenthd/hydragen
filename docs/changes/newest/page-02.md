@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§581 → §557`)
+> Entries on this page: **25** (`§582 → §558`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-582 label=§582 -->
+<a id="entry-582"></a>
+## §582 — v0.2.2 PHASE 1 OFFLINE IMPL COMPLETE & GATED ON WINDOWS (U1-U3 Monitor UI & /metrics fixes, ZERO ms01 touch; HOLD FOR ARCHITECT REVIEW)
+
+Implemented v0.2.2 U1-U3 + version bump (0.2.1->0.2.2) on origin/feat/v022-monitor-ui-fixes (cut from origin/main @ v0.2.1 f1be6b88, worktree C:/DevOps/HydraGen/v022; code+tests 164409f75d2745e3a6bfa4c96c98ded22e14cc18 9 files +659/-89, report b53e12deeacfaa75dffbb78f3da1b4eca4cdcede docs/reports/report-v022-monitor-ui.md): (1) U1 ParkDiskLog matches state_io arm & enforces on==1 and disk==1 on V2STATE, extracts --park (with HG_PARK_DISK env fallback) & --park-budget (bytes//1MiB) from engine.spawn, runs 3.0s TTL-cached scan of <dir>/{ckpt,pages} .bin files into entries/chunks/chunk_bytes/bytes (preserving monotonic spills/restores), and renderParkDisk shows HydraGen --park/docs/TUNING.md copy while preserving legacy Strata STRATA_PARK_DISK/docs/DETAILS.md copy; (2) U2 ConvCacheLog parses prefix cache: on/off boot line (entries/pinned_kv_tokens) & state_io arm host_mib, conversation_cache_view activates enabled=True / slots=16 / budget_mib=2048 at boot (or derived KV MiB when state_io=0), and renderConvCache renders HydraGen copy & Pinned KV budget while preserving legacy Strata conversation_cache_mib path; (3) U3 replaced undefined st-card__head with req-head + cc-card across all 5 HydraGen cards in web/index.html, seeded census.pingpong at boot from ping-pong ON line in V2CensusLog, and defaulted missing armed counters to 0 (?? 0) in renderHydraGen; (4) HYDRAGEN_VERSION bumped 0.2.1->0.2.2 (CMakeLists.txt, hydragen_serve.cpp, hydragen_v2_core_test.cpp; STRATA_VERSION untouched), README/TUNING updated, and test_hydragen_monitor_v022.py added (10 tests incl. Node.js --check & DOM render). Windows W1-Rel (build-v022-win-rel, MSVC 14.44, CUDA 13.5): CONFIGURE_RC=0, BUILD_RC=0 (150/150), 0 warnings in hydragen_serve.cpp, 0 new warnings in hydragen_v2_core_test.cpp, dumpbin 0 nvcuda / 0 strata_engine, hydragen_serve.exe md5 5465DEDCF001AFE1CA6883650FBA98F4, hydragen_v2_core_test.exe md5 44648930A06D475F571DE48B1049C7F0, --unit UNIT_RC=0 (HYDRAGEN_VERSION==0.2.2 PASS, :8080 PID 8656 untouched). Python engine/serve: targeted 37/37 PASS (RC=0); full discovery 1,563 run (1,514 pass, 39 skip, 4 fail, 6 err) exact parity vs main @ v0.2.1 (NEW=[] GONE=[], 0 regressions). ZERO ms01 touches. Holding for Architect line-by-line review. Counter 431.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ it, zero engine diffs vs 56d26831; 24 stage boots on single frozen binary hydrag
 
 ---
 
-<!-- entry:start id=entry-557 label=§557 -->
-<a id="entry-557"></a>
-## §557 — M9-B STAGE L1 ACCEPTED + PARITY GRADING LAW RATIFIED + RELAYED TO WORKER (Architect msg_f9afb77d15f6; handoff msg_c1e13e8cd5ee to live worker ctx_c135
-
-cbae1db2 on frozen 3cb057c4194aacfb389f7dc8beed768f @ 56d26831): STAGE L1 B1 SOLO TRAFFIC/CAPACITY KILL BAR ACCEPTED DECISIVE PASS (18.2x-35.8x D2H, 3.99x active-spill peak host RAM at 32.5K C=4 / arena-cap-bounded 2.99x at 65K C=4, exact identity pages_spilled(OFF)-pages_spilled(B1)==dup_avoided, 0 leaks all 3 pools on all 11 boots); C=4 greedy parity drift accepted as pre-existing substrate behavior (§512/§532 Substrate Finding (a)). RATIFIED PARITY & C=4 GRADING LAW (L1c/L2c/L3b): (1) Token-exact parity graded strictly at C=1 + HG_RES_ASYNC=0 (thinking-off, non-empty max_tokens=96): (a) short cross-boot anchor f40692b77ee78676 PASS (OFF==B1); (b) fast (~10 min) C=1 HG_RES_ASYNC=0 >24K OFF vs B1 ON parity pair (B2=0, B3=0): 2-request shared-prefix sequence per fresh boot ([Req1: P_32.5K+suffix_A, Req2: P_32.5K+suffix_B]) proving miss/populate spill parity on Req1 AND find_or_alloc dedup-HIT attention parity (hits>0, dup_avoided>0) through qsa_basin on Req2 (no 70-min C=4 L1c re-burn); (c) L2c cold vs B2 warm-adopt & L3b cold vs B3 fresh-boot --park hybrid restore at C=1 HG_RES_ASYNC=0, with pre-emptive residency-swap confounder rule (hydragen_serve.cpp:148,:4558): if cold bulk_prefill residency_break(0) swaps (up to 384) cause GPU-vs-CPU expert-placement FP drift (§538) vs warm/restored, pin --residency-swaps 0 --residency-break-swaps -1 on both parity legs (NEVER --no-residency) so swaps==0 identical seating. (2) C=4 concurrent waves graded on BasinKV traffic/capacity/census determinism, 0 leaks/errors/refusals, and structural quality (12/12 needles + non-empty coherent replies). Sequence: L2 -> L3 -> fast C=1 >24K OFF-vs-B1 pair -> L4 on frozen 3cb057c4 -> HOLD at final breakdown table. Counter 406.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

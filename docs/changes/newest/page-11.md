@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 11 of 13)
 
-> Entries on this page: **25** (`§355 → §367`)
+> Entries on this page: **25** (`§356 → §368`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-356-2 label=§356 -->
+<a id="entry-356-2"></a>
+## 356. §352 Gate 4 FAIL disposition: Architect approves ROOT-CAUSE PASS FIRST (probe-scale, zero board re-arm); source-level diagnoses pre-supplied for the GEMM tail-tile trap and the ck_save spill-in-timer mechanism; never bank an unexplained correctness signal
+
+Architect ruling (OPTION (b) APPROVED): targeted root-cause pass before any disposition; no file-set expansion or pushes until all three root causes are verified and reported for fix authorization + Round-2 pre-registration or disposition. ITEM (i) GEMM failure (Architect source-verified, Coordination arithmetic-checked): gdn_fast gates n >= gdn_min_rows (64) then tiles base += GB (GB=2048), nb = min(GB, n-base); mm_native_f16 refuses nb < pf_wmma_min_ (64). 18,480 = 9x2048 + 48 -> final tile nb=48 < 64 -> refusal surfaces as bulk: GDN input cuBLAS GEMM failed -> HTTP 400. Every other churn prompt has len mod 2048 >= 64 (403, 1471, 1475, 782) - explains the c2-only pattern that the naive 64-mod theory could not. Confirm standalone (2,096- or 18,480-token prompt, STATE_IO=0); evaluate last-two-tiles balancing (nb = GB - gdn_min_rows = 1984 keeping every tile in 64..2048) with split_at boundary handling; bulk_prefill.cpp fix authorization comes AFTER confirmation. ITEM (ii) MANDATORY correctness root-cause: churn-io c0 turn2 canary-bad (26 tok, 694.4 ms) + c3 turn2 3,547 s stall (strata-g352-churn-io-fix.log.boot:400, free=213MiB/109MiB bulk headroom refusals at :36,:41): inspect exact c0 turn2 response text, HYDRAGEN_V2_PREFIX_TRACE=1, HYDRAGEN_V2_STATE_DUMP across state_io_adopt (hydragen_v2_serve.cpp:1320-1376) vs cold prefill - real restore defect (invalidate_indexer / push_tables / restore_pages ordering, save_state_async race, wrong boundary) vs benign EOS/canary phrasing; stall: spill_checkpoint kv.claim() pin starvation vs state_io deadlock vs client hang after prior 400/503. ITEM (iii) Arm B regression mechanism (Architect source-verified): census bytes_d2h_mib=703.0 with disk_write_mib=0.0 despite spills_disk=311 (audit that print too); ck_drop() (:807) calls spill_checkpoint() UNCONDITIONALLY including on every per-slot depth-trim (r.ckpt_chain.size() > prefix_cache_depth at :1081) of a STILL-RUNNING conversation, inside ck_save()'s CkWall timer - 133 spills, 10,092 mallocs, ck_block_ready syncs, 703 MiB D2H during live C4 decode waves. Confirm depth-trim vs true-eviction spill split; verify fix hypothesis ck_drop(E, key, bool spill=false): spill only the deepest boundary on whole-conversation eviction (ck_drop_owner / VRAM-pressure flush), never on superseded depth-trim boundaries, never ck_block_ready/spill inside the ck_save hot-lane timer.
+
+COORDINATION RAILS for the pass: probes run in a SEPARATE tree (/var/tmp/hydragen-m2a probe build dir + /var/tmp/m2a-logs probe logs, slugs g352-rc-*); frozen build-m2a binaries (272e9cb2/ee839717) and the 20-file harness stay byte-untouched; NO source edits, NO pushes; bench.lock + R1 quiesce + boot-id breaker for every GPU probe launch; findings reported with verbatim log lines + probe md5s. On the report: Architect issues fix authorization (incl bulk_prefill.cpp if confirmed) + Round-2 pre-registration or disposition. counter 350.
+
+<!-- entry:end -->
 
 ---
 
@@ -367,23 +379,5 @@ Stage at this point: 317aadfd residency wiring (Gate 1 re-verify PASS, gate1-sta
 
 ---
 
-<!-- entry:start id=entry-367 label=§367 -->
-<a id="entry-367"></a>
-## 367. 350 Gate 4 AMENDMENT (Architect, pre-arm, verbatim): option (a) residency-ON scoped to Gate 4 + single-owner residency coherence requirement
-
-Worker-flagged, coordination-verified conflict: Gate 4's residency.interval = 0 static tier and the binding observed_hit_rate >= 75.0 pct clause are mutually exclusive on this rig. Coordination greps of /var/tmp/m5a-logs: static 6,314 MiB / 3,744-slot tier hit rates 36.6390 pct (c4 corpus ctx 4,096, pool 62.478 ms of 84.5 ms window) and 22.7173 pct (repo fixtures, pool 87.492 ms of 113.8 ms); 3,744 of 24,576 expert-layer slots = 15.2 pct coverage. Section 366 premise numbers derive from the residency-ON posture (res83 epoch 16 x 1024 ~88.5 pct; report-337 ctl pool 14.08 pub_wait 12.03). Option (a) APPROVED by the Architect, scoped to Gate 4 ONLY; Gate 2 stays verbatim on the static tier (no hit-rate floor; exact 256/256 token and 0.000e+00 logit parity in both fp32 and bf16).
-
-COORDINATION SOURCE CHECK on e157abdc (confirms the coherence requirement): each CompositionHook owns a private res_ vector (composition.hpp:893, assigned composition.cpp:286) and a private ResidencyService res_svc_ (note() at :3231, epoch_window_end / _async at :3562-3571). Two hooks running live residency independently would race model_->experts() and leave hookB.res_ pointing at overwritten slots; HYDRAGEN_V2_RES_ASYNC=1 would let hookA's copy stream overwrite slots while stream_B reads them.
-
-SINGLE-OWNER RESIDENCY REQUIREMENT (same 3 authorized code files, ~20 lines): (1) Config::shared_res_svc default nullptr = inert for shipped callers, plus hookA.residency_service() getter and hookB.refresh_residency() (reloads hookB.res_ from model_->experts().slot_of(l, e), sets res_dirty_ = true). (2) s2x2 / pp2x2 / pp2x4: hookA owns residency (interval = 16, max_swaps = 1024); hookB residency.interval = 0 (never fires swaps) with shared_res_svc = hookA.residency_service() so hookB.fetch() notes into hookA's single histogram - all 4 or 8 streams feed the exact same ResidencyService across u4, s2x2, pp2x2. (3) HYDRAGEN_V2_RES_ASYNC = 0 across ALL Gate 4 arms; in 2-lane arms finish+sync stream_B before hookA.finish_window(stream_A), then after stream_A syncs on any window where hookA.stats().res_epochs advanced, call hookB.refresh_residency(). (4) Re-run Gate 1 (ctest, nm, new unit check for shared_res_svc / refresh_residency non-owning posture) and re-bank binary md5s before ARM GO.
-
-VERBATIM AMENDMENT TO SECTION 366 GATE 4 (replaces the Gate 4 posture + sanity clauses; all other Gate 4 clauses stand unchanged): "Gate 4 (Decisive Throughput Kill Gate - Paired Same-Binary on ms01 under R1, amended pre-arm): Workload posture: 4 active streams prefilled to 8,192 tokens each via bulk_prefill, gdn_bf16 = true, use_hits = true, gpu_topk = true, profile-initialized expert tier (>= 5,800 MiB, target 6,314 MiB / ~3,744-3,792 slots) with live single-owner ResidencyService ON (interval = 16 windows, max_swaps = 1024, HYDRAGEN_V2_RES_ASYNC = 0) identical across all arms (in 2-lane arms hookB forwards note() to hookA's ResidencyService, never fires swaps, syncs stream_B before hookA.finish_window(), and calls hookB.refresh_residency() after any epoch advance). Warmup = 32 windows (2 full residency epochs before timing starts) + 256 timed steady-state decode windows (1,024 generated tokens). Bonus report-only arms u8 and pp2x4 use the same live single-owner residency posture (interval = 16, max_swaps = 1024, HYDRAGEN_V2_RES_ASYNC = 0, 32 warmup + 256 timed windows, 8 streams at 4,096 context). Binding residency & hit-rate sanity clauses: observed_hit_rate >= 75.0 pct on each of u4, s2x2, and pp2x2, with cross-arm spread <= 0.5 pp across u4, s2x2, and pp2x2. Every arm must print per-arm residency anatomy: res_epochs, res_swaps, res_copy_mib, swap_window_indices, and observed_hit_rate, verifying cross-arm epoch cadence identity directly from logs. All other Gate 4 clauses (3 paired clean-process invocations under R1 for u4/s2x2/pp2x2, 2 bonus report-only invocations for u8/pp2x4, binding >= +15.0 pct kill/GO criterion pp2x2_tok_s >= 1.15 * u4_tok_s, Gate 1-3 clauses, no auto-merge) stand unchanged."
-
-Worker stage state at this point: branch e157abdc (7 commits, only the 3 authorized code files, +1031/-22), staged serve 9d2e7170fe1832ede1dccc3799cdac67 / core_test bec1325f8bc63ae7ec2797ee006bdcaf (SUPERSEDED by the residency re-stage), harness m5a_quiesce.sh 3529a0fa (one-line clone of e24bf31b), chain 13c4484d, score 98c16946 (read-only validated on 349 logs), smoke clean (hookB_vram_mib 20.00, 0 slots lost, spin 0, batch_memop 0, eager 0, repatch 0). No gated arm has run. counter 325.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)

@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§480 → §456`)
+> Entries on this page: **25** (`§481 → §457`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-481 label=§481 -->
+<a id="entry-481"></a>
+## §481 — PRUNE PASS EXECUTED (§470 plan)
+
+40 local-only commits bundled, 18 stale local branches + 6 absorbed exp/* remotes deleted, 5 merged worktrees removed, ms01 acceptance tree down to main only, platy scratch archived
+
+Bundles (permanent copies) at C:/DevOps/HydraGen-archive/481-prune/: hydra-stale-locals-481.bundle (40 commits unreachable from origin, verified), ms01-stale-locals-481.bundle (verified 8 tips), platy-scratch-481.tgz (64 §333-334-era harness scratch files from the platy worktree, owner's post-M6 cleanup ask). Deleted locals: fix/agentic-canary-hang, thirteenthd/{makara,m2b,m3c,agentic-gate-fix,decode-cost,prefill-329,pubwait-333,refill-fix}, feat/m2b-basinkv-353, feat/gap-diag-335p2b, chore/test-infra-fold-354, dev/v0.0.2, docs/{311-m1a-regate,318-m1b-bulk-prefill,328a-decode-cost,329a-decode-bank}, backup/prefix-adopt-fix-334-pre-rebase, exp/cudagraph-334. Deleted origin refs: exp/{cudagraph-334,serve-bulk-331,kvreclaim-334,t1-probe-332,cadence-332,h0-294}. KEPT: exp/prefix-332-trim-unit (v0.2.x candidate), exp/m5b-lookahead-probe-356 (parked bank), exp/pubwait-333 (until M7-B live cert). Worktrees removed: agentic-canary-hang, makara, m2b, m2c, t1; remaining: root (ledger), platy (main), m5b, m7, m9s, m10. ms01: junk branches deleted after bundling (one misfire: bundle command broke on the + worktree prefix and three unreachable tips were deleted un-bundled - recovered from live objects by recorded SHA (ae255af5, 81be080f, a4d55468), re-bundled, then deleted; lesson: use for-each-ref, never parse git branch output, in scripts). ms01 now has exactly one branch: main. Worktree prune cleared 3 dead ms01 worktrees. Counter 331.
+
+<!-- entry:end -->
 
 ---
 
@@ -306,27 +318,5 @@ W1-Rel PASS: clean Release+AVX2 151/151, 0 errors, 0 hydragen-TU source warnings
 
 ---
 
-<!-- entry:start id=entry-456 label=§456 -->
-<a id="entry-456"></a>
-## §456 — OWNER GO (Item 1 event e577
-
-'Start offline scaffolding for v0.3.0 modular architecture (M10 IModelArchAdapter) on a separate branch while ms01 is down') + §364 CONTRACT BANKED PRE-DISPATCH: Stage M10-A-Scaffold (v0.3.0 IModelArchAdapter + RuntimeGeometry + M11/M12 contracts) on NEW branch feat/m10-arch-adapter-v030-364 cut from frozen feat/m6-v010-release-357 @ fe0012dc (offline, zero ms01, zero :8080 touch); SERIALIZATION NOTE: §363 (ctx_6b7715eb582f) running on local Hermes :8080 - §364 dispatches cleanly after §363 closes, or immediately if :8080 idle; local Hermes workers never contend
-
-ISOLATION MANDATE: feat/m6-v010-release-357 @ fe0012dc (m6 worktree, build-m6-win-rel) FROZEN as v0.1.0-rc; feat/m7-decode-v020-362 (m7, build-m7-win-rel) completely separate for v0.2.0. New branch feat/m10-arch-adapter-v030-364 from fe0012dc pushed upstream; top-level worktree C:/DevOps/HydraGen/m10; fresh build dir C:/DevOps/HydraGen/build-m10-win-rel. ZERO merges into hydragen-v2, feat/m6-v010-release-357, or feat/m7-decode-v020-362.
-SAFETY LAWS: OFFLINE zero-ms01; LOCAL-GPU/STRATA-:8080 untouched, worker MUST NOT launch serve against a model or run CUDA --unit (worker runs pure-CPU zero-CUDA probe on new adapter/schedule classes instead); ZERO-TAX MODULARITY LAW (doc/designs/v030-modular-architecture.md): adapter dispatch ONLY at model-load & window-setup boundaries, NEVER inside GPU kernels or captured CUDA graph nodes; ZERO changes to composition.cpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, or any CUDA/SYCL kernel this scaffold stage.
-AUTHORIZED FILE SET (ONLY 10): engine/include/hydragen/arch_adapter.hpp (NEW); qwen4_exp_adapter.hpp (NEW); engine/src/hydragen/qwen4_exp_adapter.cpp (NEW); qwen35_moe_adapter.hpp (NEW); engine/src/hydragen/qwen35_moe_adapter.cpp (NEW); drafter_adapter.hpp (NEW, M11 interface header only); layer_schedule.hpp (NEW, M12 ILayerSchedule + LinearLayerSchedule + LoopedCoreSchedule header-only); engine/cmake/hydragen_v2.cmake; engine/src/hydragen/hydragen_v2_core_test.cpp; docs/reports/report-m10-scaffold.md (NEW). FORBIDDEN: composition.*, bulk_prefill.*, hydragen_v2_serve.cpp, model_core.*, paged_kv.*, vram_pool.*, state_io.*, basin_kv.*, all engine/src/kernels/**, server.py, drafting.py.
-DELIVERABLE 1 arch_adapter.hpp: ArchFamily (kQwen4Exp, kQwen35Moe, kUnknown); LayerAttnKind (kGdn, kQsa, kGqa); ResidualKind (kHyperConnPle, kPreNorm). RuntimeGeometry architecture-agnostic runtime struct with from_model_geometry(const strata::core::ModelGeometry&) + to_model_geometry() carrying arch_family, residual_kind, n_layers, n_kv_layers, n_gdn_layers, n_embd, n_ff, n_ff_shared, n_head, n_head_kv, head_dim, n_expert, n_expert_used, vocab_size, has_ple, has_hc, has_indexer, idx_block, idx_dim, gdn_state_floats_per_layer, gdn_conv_floats_per_layer, ple_bytes, std::vector<LayerAttnKind> layer_attn (helper layer_attn_kind(int l)). CHECK actual strata::core::ModelGeometry fields in engine/include/strata/core/geometry.hpp BEFORE coding - every field maps 1:1 with zero false assumptions. KvPageSpec: n_kv_layers, page_tokens, native_granule, has_indexer, kv_codes_bytes, kv_scale_bytes, idx_key_bytes, page_bytes, bytes_per_token_all_layers(), vmm_2mib_aligned() - matches KvPageGeometry::for_model byte-for-byte on Qwen3.8-Flash-Next. StreamStateSpec: n_gdn_layers, gdn_bf16, state_bytes, conv_bytes, gdn_bytes, ple_bytes, total_bytes, has_recurrent_state() - matches StreamStateBytes::for_model byte-for-byte on Qwen3.8-Flash-Next AND total_bytes==0 for pure-attention MoEs. IModelArchAdapter: family(), name(), matches_gguf_arch(const std::string&), derive_geometry(const strata::core::ModelGeometry&, RuntimeGeometry&, std::string& err), kv_page_spec(const RuntimeGeometry&, int64_t page_tokens, std::string& err), stream_state_spec(const RuntimeGeometry&, bool gdn_bf16), required_dense_tensors(const RuntimeGeometry&, int layer), supports_direct_gguf(). ArchAdapterRegistry: static create_for_arch(const std::string& general_arch) + create(ArchFamily) -> std::unique_ptr<IModelArchAdapter> (null on unknown).
-DELIVERABLE 2 Qwen4ExpAdapter: matches 'qwen4exp'/'qwen3_8_flash_next'/'qwen4_moe'; derives RuntimeGeometry/KvPageSpec/StreamStateSpec matching KvPageGeometry::for_model + StreamStateBytes::for_model BYTE-FOR-BYTE on Qwen3.8-Flash-Next (48 layers = 36 GDN + 12 QSA) AND cleanly supporting Qwen4-35B-A3B (40 layers = 30 GDN + 10 QSA, smaller n_embd/n_ff/n_expert) via RuntimeGeometry without recompile.
-DELIVERABLE 3 Qwen35MoeAdapter: matches 'qwen35moe'/'qwen3_6_moe'/'qwen3moe'; plain pre-norm residual (kPreNorm, has_hc=false, has_ple=false), dense GQA (has_indexer=false, idx_key_bytes==0), GDN recurrent layers (or 0 for pure-attention MoEs -> StreamStateSpec::total_bytes==0), Qwen3.5/3.6 per-layer required tensor names.
-DELIVERABLE 4 drafter_adapter.hpp (M11 header-only contract): struct TapSpec, class IDrafterAdapter, class ISpecScheduler per doc/designs/v030-modular-architecture.md §2 (zero implementation coupling yet).
-DELIVERABLE 5 layer_schedule.hpp (M12 header-only): class ILayerSchedule, LinearLayerSchedule (visit->visit), LoopedCoreSchedule (arbitrary repeat segments e.g. 0..5, (6..17)x3, 18..23 with n_visits(), n_phys_layers(), weight_layer(visit), visit_count(phys_layer), validate(err)).
-DELIVERABLE 6: register qwen4_exp_adapter.cpp + qwen35_moe_adapter.cpp in engine/cmake/hydragen_v2.cmake.
-DELIVERABLE 7 unit tests ([m10 arch_adapter] + [m12 layer_schedule]) + zero-CUDA pure-CPU probe proving: Qwen4ExpAdapter kv_page_spec == KvPageGeometry::for_model AND stream_state_spec == StreamStateBytes::for_model BYTE-FOR-BYTE on Qwen3.8-Flash-Next; valid Qwen4-35B-A3B (40=30+10) derivation; Qwen35MoeAdapter Qwen3.6-35B-A3B (has_indexer=false, idx_key_bytes==0, ple_bytes==0) AND pure-attention MoE (n_gdn_layers==0, total_bytes==0); ArchAdapterRegistry resolves known names + nullptr on unknown; LinearLayerSchedule + LoopedCoreSchedule (0..5,(6..17)x3,18..23 -> 48 visits over 24 phys layers, visit_count(6..17)==3, visit_count(0..5,18..23)==1) all invariants + invalid segment rejection.
-GATES (offline, zero GPU): W1-Rel clean Release+AVX2 build in C:/DevOps/HydraGen/build-m10-win-rel (same §452 recipe) targets hydragen_v2_serve + hydragen_v2_core_test: 0 errors, 0 warnings across engine/src/hydragen/ TUs, zero strata_engine/nvcuda static deps (dumpbin). W2-Audit: feat/m6-v010-release-357 (fe0012dc) + feat/m7-decode-v020-362 untouched; zero forbidden files; zero-CUDA probe PASS 0 failures; report-m10-scaffold.md records ModelGeometry field mapping + probe output. Push origin/feat/m10-arch-adapter-v030-364, worker released cleanly, hand off HEAD SHA + build-m10-win-rel SHA256s to Architect. Counter 306.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

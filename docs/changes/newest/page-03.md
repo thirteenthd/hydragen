@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§556 → §532`)
+> Entries on this page: **25** (`§557 → §533`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-557 label=§557 -->
+<a id="entry-557"></a>
+## §557 — M9-B STAGE L1 ACCEPTED + PARITY GRADING LAW RATIFIED + RELAYED TO WORKER (Architect msg_f9afb77d15f6; handoff msg_c1e13e8cd5ee to live worker ctx_c135
+
+cbae1db2 on frozen 3cb057c4194aacfb389f7dc8beed768f @ 56d26831): STAGE L1 B1 SOLO TRAFFIC/CAPACITY KILL BAR ACCEPTED DECISIVE PASS (18.2x-35.8x D2H, 3.99x active-spill peak host RAM at 32.5K C=4 / arena-cap-bounded 2.99x at 65K C=4, exact identity pages_spilled(OFF)-pages_spilled(B1)==dup_avoided, 0 leaks all 3 pools on all 11 boots); C=4 greedy parity drift accepted as pre-existing substrate behavior (§512/§532 Substrate Finding (a)). RATIFIED PARITY & C=4 GRADING LAW (L1c/L2c/L3b): (1) Token-exact parity graded strictly at C=1 + HG_RES_ASYNC=0 (thinking-off, non-empty max_tokens=96): (a) short cross-boot anchor f40692b77ee78676 PASS (OFF==B1); (b) fast (~10 min) C=1 HG_RES_ASYNC=0 >24K OFF vs B1 ON parity pair (B2=0, B3=0): 2-request shared-prefix sequence per fresh boot ([Req1: P_32.5K+suffix_A, Req2: P_32.5K+suffix_B]) proving miss/populate spill parity on Req1 AND find_or_alloc dedup-HIT attention parity (hits>0, dup_avoided>0) through qsa_basin on Req2 (no 70-min C=4 L1c re-burn); (c) L2c cold vs B2 warm-adopt & L3b cold vs B3 fresh-boot --park hybrid restore at C=1 HG_RES_ASYNC=0, with pre-emptive residency-swap confounder rule (hydragen_serve.cpp:148,:4558): if cold bulk_prefill residency_break(0) swaps (up to 384) cause GPU-vs-CPU expert-placement FP drift (§538) vs warm/restored, pin --residency-swaps 0 --residency-break-swaps -1 on both parity legs (NEVER --no-residency) so swaps==0 identical seating. (2) C=4 concurrent waves graded on BasinKV traffic/capacity/census determinism, 0 leaks/errors/refusals, and structural quality (12/12 needles + non-empty coherent replies). Sequence: L2 -> L3 -> fast C=1 >24K OFF-vs-B1 pair -> L4 on frozen 3cb057c4 -> HOLD at final breakdown table. Counter 406.
+
+<!-- entry:end -->
 
 ---
 
@@ -257,19 +267,5 @@ M9-A PRE-REG BOARDED msg_d37bbe7df5db: lane feat/m9a-prefill-v020-373 from 664e6
 
 ---
 
-<!-- entry:start id=entry-532 label=§532 -->
-<a id="entry-532"></a>
-## §532 — M8 LIVE BOARD COMPLETE - ZERO WINNERS, ESCALATION BOARDED msg_83fd0ab8f770 per pre-registered rule
-
-S3 parity-dropped (b/i), S4 BOTH sides parity-break dropped (multi 76.4 faster than solo 71.9), S1 meets all three §524 default-ON conditions (C1 +3.87 pct, C4 refusals delta 0, 645 MiB headroom, 0.22 vs 0.52 ms/r head) but parity-break + BOOT-IRREPRODUCIBLE (3 hashes/6 boots) dropped, S2 only parity-clean lever +0.4 pct standalone with C4-standalone never measured, combined S1+S2+S4 C1 +6.0 but parity-break + C4 -8.6 agg/-10.8 per-stream dropped. Coord verified: tip 1d552eb0 docs-only over e4d693f5, 30c0d04a stable, rig idle
-
-SUBSTRATE FINDINGS (first-class): (1) --spec 0 (no levers) ALSO diverges from B0 -> shipped DFlash2 path not output-invariant to window shape; single-B0-hash parity is the wrong reference class, future pre-reg needs spec-off/same-window-shape reference (same verbatim-until-window-change signature as S3). (2) BOOT NONDETERMINISM: un-levered stable 6 boots (035d46b2), HG_TEMP0=1 reproduces B0 exactly (not sampling), but --draft-vocab 3 hashes/6 boots + S4-solo 2/2 -> draft-vocab reproducibility defect candidate.
-CLEAN GATES: 128K BasinKV (115,617 tok, prefill 769.3 tok/s, 0 refused/leak, spill active). M7-C WIRE CHECK LIVE-VERIFIED: 12 forced SLA refusals all surfaced §487 wire message verbatim, 0 HTTP 503, 0 hangs (server queues refused requests; 0 pct 503 is the correct pass condition). C4 threaded control 22.3/76.0 vs combined 19.9/69.5. Fixture defects disclosed+handled: sequential C4 reps in boards 2-3 re-cut threaded on board 4 (sequential arms unjudged on disk), 503 grep artifact, 3 driver crashes banked no arm loss.
-LEAN PENDING RULING: (beta) S2-alone threaded-C4 arm on frozen pair (missing probation number) then (alpha) close M8 clean-negative, lane -> exp/m8-dflash2-lane, S3 + S1-nondeterminism packets -> exp/, substrate findings -> M9-A pre-reg. (gamma) merge-anyway advised against. Worker parked. Counter 381.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§506 → §481`)
+> Entries on this page: **25** (`§507 → §482`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-507 label=§507 -->
+<a id="entry-507"></a>
+## §507 — OWNER CLEARED RESUME despite unexplained hard cut; PIN_BOOT re-pinned with disclosure; remaining M7-Cert arms dispatched ctx_1a68517334d7
+
+Owner directive 'Go ahead and try again' = explicit clearance to resume GPU arms after §506 forensics (stop executed and boarded; owner accepts the PSU risk with eyes open - if the box dies AGAIN mid-run the worker has IMMEDIATE-STOP instructions, no relaunch). HARNESS MUTATION DISCLOSED (coord-executed, §505 pre-approval): /var/tmp/opt365/g365_clamp.sh:8 PIN_BOOT 046119cf... -> ea653ca2-4f60-4d21-9244-87ba70c4d001; md5 before b34982a48ee29341ad1ff7dbaa08e7b5 (backup g365_clamp.sh.pre506.bak) after 098d7c14600e2e752ab3db00374b9352; breaker re-run exit 0 'CLAMP launch: OK'. Host re-verified pre-dispatch: boot still ea653ca2 (no second death since 01:31:52Z), lock free, zero procs. DISPATCH ctx_1a68517334d7 (task_5e3bf6d397f9, structworker_f03ad15e, m7 worktree, spec m7cert_remaining_spec.md): frozen b112777f zero rebuild; a1+bsol NOT re-run; m7_multit_probe RETIRED; ARM 1 = single server.py HTTP C=4 greedy temp=0 seed=42 HG_PINGPONG=1 HG_RES_ASYNC=1 FAST_COMBINE=1, HIT_PLAN 1 vs 0: exact token identity + hookB proof (graph_b_captures/replays>0, res_refreshes>0, dev_plan_active=1) + 0 spin/eager/leaks; ARM 2 = B-perf kill bar (undrafted C=1 ignore_eos=1 >=256 tok n=3, RES_ASYNC=1 BULK_TAIL=1, configs 1/1 vs 1/0 vs 0/0, full breakdown, >= +8 pct vs 1/0, hard-stop if short); ARM 3 = B-C4 fixed-4k-C4 + growth-8k-C4 via run_suite.py robust driver vs v0.1.1 board. Worker-built harness files b2lane_check.py 863fd4b9 / perf_check.py b72c0506 / g34-m7 config cd92fbb4 allowed after md5 re-verify + read. HOLD at clause table for Architect sign-off; no flip/commits/merge. Counter 356.
+
+<!-- entry:end -->
 
 ---
 
@@ -296,17 +306,5 @@ v0.2.0 cut after M9-B merges, with Tester's full 4k-128k bench/agentic compariso
 
 ---
 
-<!-- entry:start id=entry-481 label=§481 -->
-<a id="entry-481"></a>
-## §481 — PRUNE PASS EXECUTED (§470 plan)
-
-40 local-only commits bundled, 18 stale local branches + 6 absorbed exp/* remotes deleted, 5 merged worktrees removed, ms01 acceptance tree down to main only, platy scratch archived
-
-Bundles (permanent copies) at C:/DevOps/HydraGen-archive/481-prune/: hydra-stale-locals-481.bundle (40 commits unreachable from origin, verified), ms01-stale-locals-481.bundle (verified 8 tips), platy-scratch-481.tgz (64 §333-334-era harness scratch files from the platy worktree, owner's post-M6 cleanup ask). Deleted locals: fix/agentic-canary-hang, thirteenthd/{makara,m2b,m3c,agentic-gate-fix,decode-cost,prefill-329,pubwait-333,refill-fix}, feat/m2b-basinkv-353, feat/gap-diag-335p2b, chore/test-infra-fold-354, dev/v0.0.2, docs/{311-m1a-regate,318-m1b-bulk-prefill,328a-decode-cost,329a-decode-bank}, backup/prefix-adopt-fix-334-pre-rebase, exp/cudagraph-334. Deleted origin refs: exp/{cudagraph-334,serve-bulk-331,kvreclaim-334,t1-probe-332,cadence-332,h0-294}. KEPT: exp/prefix-332-trim-unit (v0.2.x candidate), exp/m5b-lookahead-probe-356 (parked bank), exp/pubwait-333 (until M7-B live cert). Worktrees removed: agentic-canary-hang, makara, m2b, m2c, t1; remaining: root (ledger), platy (main), m5b, m7, m9s, m10. ms01: junk branches deleted after bundling (one misfire: bundle command broke on the + worktree prefix and three unreachable tips were deleted un-bundled - recovered from live objects by recorded SHA (ae255af5, 81be080f, a4d55468), re-bundled, then deleted; lesson: use for-each-ref, never parse git branch output, in scripts). ms01 now has exactly one branch: main. Worktree prune cleared 3 dead ms01 worktrees. Counter 331.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

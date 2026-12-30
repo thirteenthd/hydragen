@@ -1,9 +1,31 @@
 # HydraGen Change Log — Newest First (Page 7 of 13)
 
-> Entries on this page: **25** (`§455 → §431`)
+> Entries on this page: **25** (`§456 → §432`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-456 label=§456 -->
+<a id="entry-456"></a>
+## §456 — OWNER GO (Item 1 event e577
+
+'Start offline scaffolding for v0.3.0 modular architecture (M10 IModelArchAdapter) on a separate branch while ms01 is down') + §364 CONTRACT BANKED PRE-DISPATCH: Stage M10-A-Scaffold (v0.3.0 IModelArchAdapter + RuntimeGeometry + M11/M12 contracts) on NEW branch feat/m10-arch-adapter-v030-364 cut from frozen feat/m6-v010-release-357 @ fe0012dc (offline, zero ms01, zero :8080 touch); SERIALIZATION NOTE: §363 (ctx_6b7715eb582f) running on local Hermes :8080 - §364 dispatches cleanly after §363 closes, or immediately if :8080 idle; local Hermes workers never contend
+
+ISOLATION MANDATE: feat/m6-v010-release-357 @ fe0012dc (m6 worktree, build-m6-win-rel) FROZEN as v0.1.0-rc; feat/m7-decode-v020-362 (m7, build-m7-win-rel) completely separate for v0.2.0. New branch feat/m10-arch-adapter-v030-364 from fe0012dc pushed upstream; top-level worktree C:/DevOps/HydraGen/m10; fresh build dir C:/DevOps/HydraGen/build-m10-win-rel. ZERO merges into hydragen-v2, feat/m6-v010-release-357, or feat/m7-decode-v020-362.
+SAFETY LAWS: OFFLINE zero-ms01; LOCAL-GPU/STRATA-:8080 untouched, worker MUST NOT launch serve against a model or run CUDA --unit (worker runs pure-CPU zero-CUDA probe on new adapter/schedule classes instead); ZERO-TAX MODULARITY LAW (doc/designs/v030-modular-architecture.md): adapter dispatch ONLY at model-load & window-setup boundaries, NEVER inside GPU kernels or captured CUDA graph nodes; ZERO changes to composition.cpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, or any CUDA/SYCL kernel this scaffold stage.
+AUTHORIZED FILE SET (ONLY 10): engine/include/hydragen/arch_adapter.hpp (NEW); qwen4_exp_adapter.hpp (NEW); engine/src/hydragen/qwen4_exp_adapter.cpp (NEW); qwen35_moe_adapter.hpp (NEW); engine/src/hydragen/qwen35_moe_adapter.cpp (NEW); drafter_adapter.hpp (NEW, M11 interface header only); layer_schedule.hpp (NEW, M12 ILayerSchedule + LinearLayerSchedule + LoopedCoreSchedule header-only); engine/cmake/hydragen_v2.cmake; engine/src/hydragen/hydragen_v2_core_test.cpp; docs/reports/report-m10-scaffold.md (NEW). FORBIDDEN: composition.*, bulk_prefill.*, hydragen_v2_serve.cpp, model_core.*, paged_kv.*, vram_pool.*, state_io.*, basin_kv.*, all engine/src/kernels/**, server.py, drafting.py.
+DELIVERABLE 1 arch_adapter.hpp: ArchFamily (kQwen4Exp, kQwen35Moe, kUnknown); LayerAttnKind (kGdn, kQsa, kGqa); ResidualKind (kHyperConnPle, kPreNorm). RuntimeGeometry architecture-agnostic runtime struct with from_model_geometry(const strata::core::ModelGeometry&) + to_model_geometry() carrying arch_family, residual_kind, n_layers, n_kv_layers, n_gdn_layers, n_embd, n_ff, n_ff_shared, n_head, n_head_kv, head_dim, n_expert, n_expert_used, vocab_size, has_ple, has_hc, has_indexer, idx_block, idx_dim, gdn_state_floats_per_layer, gdn_conv_floats_per_layer, ple_bytes, std::vector<LayerAttnKind> layer_attn (helper layer_attn_kind(int l)). CHECK actual strata::core::ModelGeometry fields in engine/include/strata/core/geometry.hpp BEFORE coding - every field maps 1:1 with zero false assumptions. KvPageSpec: n_kv_layers, page_tokens, native_granule, has_indexer, kv_codes_bytes, kv_scale_bytes, idx_key_bytes, page_bytes, bytes_per_token_all_layers(), vmm_2mib_aligned() - matches KvPageGeometry::for_model byte-for-byte on Qwen3.8-Flash-Next. StreamStateSpec: n_gdn_layers, gdn_bf16, state_bytes, conv_bytes, gdn_bytes, ple_bytes, total_bytes, has_recurrent_state() - matches StreamStateBytes::for_model byte-for-byte on Qwen3.8-Flash-Next AND total_bytes==0 for pure-attention MoEs. IModelArchAdapter: family(), name(), matches_gguf_arch(const std::string&), derive_geometry(const strata::core::ModelGeometry&, RuntimeGeometry&, std::string& err), kv_page_spec(const RuntimeGeometry&, int64_t page_tokens, std::string& err), stream_state_spec(const RuntimeGeometry&, bool gdn_bf16), required_dense_tensors(const RuntimeGeometry&, int layer), supports_direct_gguf(). ArchAdapterRegistry: static create_for_arch(const std::string& general_arch) + create(ArchFamily) -> std::unique_ptr<IModelArchAdapter> (null on unknown).
+DELIVERABLE 2 Qwen4ExpAdapter: matches 'qwen4exp'/'qwen3_8_flash_next'/'qwen4_moe'; derives RuntimeGeometry/KvPageSpec/StreamStateSpec matching KvPageGeometry::for_model + StreamStateBytes::for_model BYTE-FOR-BYTE on Qwen3.8-Flash-Next (48 layers = 36 GDN + 12 QSA) AND cleanly supporting Qwen4-35B-A3B (40 layers = 30 GDN + 10 QSA, smaller n_embd/n_ff/n_expert) via RuntimeGeometry without recompile.
+DELIVERABLE 3 Qwen35MoeAdapter: matches 'qwen35moe'/'qwen3_6_moe'/'qwen3moe'; plain pre-norm residual (kPreNorm, has_hc=false, has_ple=false), dense GQA (has_indexer=false, idx_key_bytes==0), GDN recurrent layers (or 0 for pure-attention MoEs -> StreamStateSpec::total_bytes==0), Qwen3.5/3.6 per-layer required tensor names.
+DELIVERABLE 4 drafter_adapter.hpp (M11 header-only contract): struct TapSpec, class IDrafterAdapter, class ISpecScheduler per doc/designs/v030-modular-architecture.md §2 (zero implementation coupling yet).
+DELIVERABLE 5 layer_schedule.hpp (M12 header-only): class ILayerSchedule, LinearLayerSchedule (visit->visit), LoopedCoreSchedule (arbitrary repeat segments e.g. 0..5, (6..17)x3, 18..23 with n_visits(), n_phys_layers(), weight_layer(visit), visit_count(phys_layer), validate(err)).
+DELIVERABLE 6: register qwen4_exp_adapter.cpp + qwen35_moe_adapter.cpp in engine/cmake/hydragen_v2.cmake.
+DELIVERABLE 7 unit tests ([m10 arch_adapter] + [m12 layer_schedule]) + zero-CUDA pure-CPU probe proving: Qwen4ExpAdapter kv_page_spec == KvPageGeometry::for_model AND stream_state_spec == StreamStateBytes::for_model BYTE-FOR-BYTE on Qwen3.8-Flash-Next; valid Qwen4-35B-A3B (40=30+10) derivation; Qwen35MoeAdapter Qwen3.6-35B-A3B (has_indexer=false, idx_key_bytes==0, ple_bytes==0) AND pure-attention MoE (n_gdn_layers==0, total_bytes==0); ArchAdapterRegistry resolves known names + nullptr on unknown; LinearLayerSchedule + LoopedCoreSchedule (0..5,(6..17)x3,18..23 -> 48 visits over 24 phys layers, visit_count(6..17)==3, visit_count(0..5,18..23)==1) all invariants + invalid segment rejection.
+GATES (offline, zero GPU): W1-Rel clean Release+AVX2 build in C:/DevOps/HydraGen/build-m10-win-rel (same §452 recipe) targets hydragen_v2_serve + hydragen_v2_core_test: 0 errors, 0 warnings across engine/src/hydragen/ TUs, zero strata_engine/nvcuda static deps (dumpbin). W2-Audit: feat/m6-v010-release-357 (fe0012dc) + feat/m7-decode-v020-362 untouched; zero forbidden files; zero-CUDA probe PASS 0 failures; report-m10-scaffold.md records ModelGeometry field mapping + probe output. Push origin/feat/m10-arch-adapter-v030-364, worker released cleanly, hand off HEAD SHA + build-m10-win-rel SHA256s to Architect. Counter 306.
+
+<!-- entry:end -->
 
 ---
 
@@ -378,19 +400,5 @@ PATTERN FOR OWNER DECISION (facts, not diagnosis): boot 42ceeb65 died mid-Gate-2
 
 ---
 
-<!-- entry:start id=entry-431 label=§431 -->
-<a id="entry-431"></a>
-## §431 — Architect RULING on §430 board
-
-Gate 2B logit-sanity bound AMENDED PRE-ARM 2e-2 -> 5e-2 (72-window residency-changing arms); Gate 2B PASS ACCEPTED on FROZEN 99f204ef evidence (zero rebuild, zero re-run); STEP 3a PREVIEW GO
-
-RATIONALE (rig-verified, gate2b-run.out): the §422 2e-2 heuristic was written for a single-window sanity check; Gate 2B measured final logits after 72 autoregressive windows x 48 MoE layers (3,456 MoE layer passes) of intentional GPU-MMVQ-vs-CPU-IQ3_XXS residency shifts. Measured rel_L2 finite (nan 0), bounded under 5e-2, STRICTLY MONOTONE with swap count: res-tail 2.264e-02 (8,707 swaps, max_abs 0.440), both 2.411e-02 (8,707 swaps, 0.440), res-all 3.223e-02 (22,825 swaps, 0.723). Non-vacuous correctness already closed by Gate 2A bit-exact (0.000e+00, 0/292) + Gate 2B oracle_route_match 1.0000 / pin_over 0 / plan_rejects 0 / live_slots 3744 equal / positive mechanism counters. AMENDED CLAUSE (binding): residency-changing arms rel_L2 <= 5e-2 with nan==0 + monotone-with-swap-count + the mechanism/integrity bindings + Gate 2A 0.000e+00 standing.
-DISCLOSURE NOTE (zero code change): gate2b-run.out shows `both` = l3 + res-tail pairing (8,707 swaps, 10,258/2,764 hints, 59.26 pct hit rate - matching realistic L25/L35 tap reach); `res-all` independently measures the 48-layer residency ceiling (22,825 swaps, 62.36 pct hit rate). Label `both` explicitly as l3+res-tail in the Step 3a report.
-STEP 3a PREVIEW GO (frozen binary 99f204ef/284ac164, no rebuild): 288 timed windows, ctx 8192, adapt_law=1, RES_ASYNC=1, trace-pinned, R1 quiesce + bench.lock + boot db384d69 breaker; pp2x2 arms base/l3/res-tail/res-all/both + u4 diagnostic base/both. HOLD and report the full telemetry table (decode_tok_s, ratio vs base, wall_ms, pool_ms, pub_wait_ms, hit_rate_all, hit_rate_L42_47, res_swaps, res_copy_mib, l3_prefetched_blobs, l3_prefetch_skipped, victims_protected, bonus_promoted, oracle_route_match, pin_over, plan_rejects) for the kill-bar ruling: >=1.040 on any pp2x2 arm -> n=3 confirmation vs >=1.050 bar; all four oracle arms <1.040 -> immediate Phase-1 KILL-and-bank, advance to Stage M6 (v0.1.0 release cut). Counter 281.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)

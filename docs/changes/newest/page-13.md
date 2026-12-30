@@ -1,9 +1,36 @@
 # HydraGen Change Log — Newest First (Page 13 of 13)
 
-> Entries on this page: **9** (`§334-B3 → §331m`)
+> Entries on this page: **10** (`§334 → §331m`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-334 label=§334 -->
+<a id="entry-334"></a>
+## 334-B3 root cause: the QSA indexer running state was not in the checkpoint (2026-12-07)
+
+Architect audit (msg_1705c439e7dc) found the mechanism behind the same-path parity FAIL
+(max|dlogit| 0.655000 at pos=320 after 64 adopted decode steps, with the boundary logits byte-identical).
+
+- `native_qsa_indexer.cu` `append_first` populates `b.dead` (`c.qsa[qi].idx_dead`) ONLY at `pos==0`, and
+  `qsa_select.cu` (`b == n_bid`) READS `idx_dead` on every subsequent QSA block selection for the whole
+  conversation.  `CompositionHook::save_state`/`load_state` never serialized it, so every adopted stream ran
+  its whole adopted run with `idx_dead` all zeros.  Now serialized per QSA layer: `idx_tail` then `idx_dead`
+  then `idx_block_pos`, i.e. `(idx_block-1)*idx_dim*4 + idx_dim*4 + 4` = 2,052 B per layer, 24,624 B across
+  12 QSA layers against a 66,289,688 B block.  `idx_pooled` stays out, exactly as the §334-B2 audit
+  established: the pooled keys ride the co-paged index pages, the running state does not.
+- `load_state` sync order: the leading `cudaDeviceSynchronize()` drained the device BEFORE the copies, but
+  those H2D copies issue on the legacy default stream from a pinned `cudaHostAlloc` block while the window
+  kernels run on `E.ex.stream()` (`cudaStreamNonBlocking`), so they returned asynchronously against the
+  stream about to read the state.  Added a second `cudaDeviceSynchronize()` after the last copy.  Also moved
+  the `saved_pos` check ahead of every copy, so a block that does not match the offered boundary leaves the
+  stream exactly as it was instead of half-writing the handle.
+- The `HYDRAGEN_V2_STATE_DUMP` instrument prints `idx_state` (bytes + hash) and `idx_state max/sum` over the
+  float part only, so the field hunt covers the new section.
+
+<!-- entry:end -->
 
 ---
 
@@ -2197,5 +2224,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »

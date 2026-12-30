@@ -1,9 +1,27 @@
 # HydraGen Change Log — Newest First (Page 12 of 13)
 
-> Entries on this page: **25** (`§366 → §334`)
+> Entries on this page: **25** (`§367 → §334-B3`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-367 label=§367 -->
+<a id="entry-367"></a>
+## 367. 350 Gate 4 AMENDMENT (Architect, pre-arm, verbatim): option (a) residency-ON scoped to Gate 4 + single-owner residency coherence requirement
+
+Worker-flagged, coordination-verified conflict: Gate 4's residency.interval = 0 static tier and the binding observed_hit_rate >= 75.0 pct clause are mutually exclusive on this rig. Coordination greps of /var/tmp/m5a-logs: static 6,314 MiB / 3,744-slot tier hit rates 36.6390 pct (c4 corpus ctx 4,096, pool 62.478 ms of 84.5 ms window) and 22.7173 pct (repo fixtures, pool 87.492 ms of 113.8 ms); 3,744 of 24,576 expert-layer slots = 15.2 pct coverage. Section 366 premise numbers derive from the residency-ON posture (res83 epoch 16 x 1024 ~88.5 pct; report-337 ctl pool 14.08 pub_wait 12.03). Option (a) APPROVED by the Architect, scoped to Gate 4 ONLY; Gate 2 stays verbatim on the static tier (no hit-rate floor; exact 256/256 token and 0.000e+00 logit parity in both fp32 and bf16).
+
+COORDINATION SOURCE CHECK on e157abdc (confirms the coherence requirement): each CompositionHook owns a private res_ vector (composition.hpp:893, assigned composition.cpp:286) and a private ResidencyService res_svc_ (note() at :3231, epoch_window_end / _async at :3562-3571). Two hooks running live residency independently would race model_->experts() and leave hookB.res_ pointing at overwritten slots; HYDRAGEN_V2_RES_ASYNC=1 would let hookA's copy stream overwrite slots while stream_B reads them.
+
+SINGLE-OWNER RESIDENCY REQUIREMENT (same 3 authorized code files, ~20 lines): (1) Config::shared_res_svc default nullptr = inert for shipped callers, plus hookA.residency_service() getter and hookB.refresh_residency() (reloads hookB.res_ from model_->experts().slot_of(l, e), sets res_dirty_ = true). (2) s2x2 / pp2x2 / pp2x4: hookA owns residency (interval = 16, max_swaps = 1024); hookB residency.interval = 0 (never fires swaps) with shared_res_svc = hookA.residency_service() so hookB.fetch() notes into hookA's single histogram - all 4 or 8 streams feed the exact same ResidencyService across u4, s2x2, pp2x2. (3) HYDRAGEN_V2_RES_ASYNC = 0 across ALL Gate 4 arms; in 2-lane arms finish+sync stream_B before hookA.finish_window(stream_A), then after stream_A syncs on any window where hookA.stats().res_epochs advanced, call hookB.refresh_residency(). (4) Re-run Gate 1 (ctest, nm, new unit check for shared_res_svc / refresh_residency non-owning posture) and re-bank binary md5s before ARM GO.
+
+VERBATIM AMENDMENT TO SECTION 366 GATE 4 (replaces the Gate 4 posture + sanity clauses; all other Gate 4 clauses stand unchanged): "Gate 4 (Decisive Throughput Kill Gate - Paired Same-Binary on ms01 under R1, amended pre-arm): Workload posture: 4 active streams prefilled to 8,192 tokens each via bulk_prefill, gdn_bf16 = true, use_hits = true, gpu_topk = true, profile-initialized expert tier (>= 5,800 MiB, target 6,314 MiB / ~3,744-3,792 slots) with live single-owner ResidencyService ON (interval = 16 windows, max_swaps = 1024, HYDRAGEN_V2_RES_ASYNC = 0) identical across all arms (in 2-lane arms hookB forwards note() to hookA's ResidencyService, never fires swaps, syncs stream_B before hookA.finish_window(), and calls hookB.refresh_residency() after any epoch advance). Warmup = 32 windows (2 full residency epochs before timing starts) + 256 timed steady-state decode windows (1,024 generated tokens). Bonus report-only arms u8 and pp2x4 use the same live single-owner residency posture (interval = 16, max_swaps = 1024, HYDRAGEN_V2_RES_ASYNC = 0, 32 warmup + 256 timed windows, 8 streams at 4,096 context). Binding residency & hit-rate sanity clauses: observed_hit_rate >= 75.0 pct on each of u4, s2x2, and pp2x2, with cross-arm spread <= 0.5 pp across u4, s2x2, and pp2x2. Every arm must print per-arm residency anatomy: res_epochs, res_swaps, res_copy_mib, swap_window_indices, and observed_hit_rate, verifying cross-arm epoch cadence identity directly from logs. All other Gate 4 clauses (3 paired clean-process invocations under R1 for u4/s2x2/pp2x2, 2 bonus report-only invocations for u8/pp2x4, binding >= +15.0 pct kill/GO criterion pp2x2_tok_s >= 1.15 * u4_tok_s, Gate 1-3 clauses, no auto-merge) stand unchanged."
+
+Worker stage state at this point: branch e157abdc (7 commits, only the 3 authorized code files, +1031/-22), staged serve 9d2e7170fe1832ede1dccc3799cdac67 / core_test bec1325f8bc63ae7ec2797ee006bdcaf (SUPERSEDED by the residency re-stage), harness m5a_quiesce.sh 3529a0fa (one-line clone of e24bf31b), chain 13c4484d, score 98c16946 (read-only validated on 349 logs), smoke clean (hookB_vram_mib 20.00, 0 slots lost, spin 0, batch_memop 0, eager 0, repatch 0). No gated arm has run. counter 325.
+
+<!-- entry:end -->
 
 ---
 
@@ -469,32 +487,5 @@ Process note recorded with the entry. The merge was executed by the worker becau
 
 ---
 
-<!-- entry:start id=entry-334 label=§334 -->
-<a id="entry-334"></a>
-## 334-B3 root cause: the QSA indexer running state was not in the checkpoint (2026-12-07)
-
-Architect audit (msg_1705c439e7dc) found the mechanism behind the same-path parity FAIL
-(max|dlogit| 0.655000 at pos=320 after 64 adopted decode steps, with the boundary logits byte-identical).
-
-- `native_qsa_indexer.cu` `append_first` populates `b.dead` (`c.qsa[qi].idx_dead`) ONLY at `pos==0`, and
-  `qsa_select.cu` (`b == n_bid`) READS `idx_dead` on every subsequent QSA block selection for the whole
-  conversation.  `CompositionHook::save_state`/`load_state` never serialized it, so every adopted stream ran
-  its whole adopted run with `idx_dead` all zeros.  Now serialized per QSA layer: `idx_tail` then `idx_dead`
-  then `idx_block_pos`, i.e. `(idx_block-1)*idx_dim*4 + idx_dim*4 + 4` = 2,052 B per layer, 24,624 B across
-  12 QSA layers against a 66,289,688 B block.  `idx_pooled` stays out, exactly as the §334-B2 audit
-  established: the pooled keys ride the co-paged index pages, the running state does not.
-- `load_state` sync order: the leading `cudaDeviceSynchronize()` drained the device BEFORE the copies, but
-  those H2D copies issue on the legacy default stream from a pinned `cudaHostAlloc` block while the window
-  kernels run on `E.ex.stream()` (`cudaStreamNonBlocking`), so they returned asynchronously against the
-  stream about to read the state.  Added a second `cudaDeviceSynchronize()` after the last copy.  Also moved
-  the `saved_pos` check ahead of every copy, so a block that does not match the offered boundary leaves the
-  stream exactly as it was instead of half-writing the handle.
-- The `HYDRAGEN_V2_STATE_DUMP` instrument prints `idx_state` (bytes + hash) and `idx_state max/sum` over the
-  float part only, so the field hunt covers the new section.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)

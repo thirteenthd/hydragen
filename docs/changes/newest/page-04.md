@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§531 → §507`)
+> Entries on this page: **25** (`§532 → §508`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-532 label=§532 -->
+<a id="entry-532"></a>
+## §532 — M8 LIVE BOARD COMPLETE - ZERO WINNERS, ESCALATION BOARDED msg_83fd0ab8f770 per pre-registered rule
+
+S3 parity-dropped (b/i), S4 BOTH sides parity-break dropped (multi 76.4 faster than solo 71.9), S1 meets all three §524 default-ON conditions (C1 +3.87 pct, C4 refusals delta 0, 645 MiB headroom, 0.22 vs 0.52 ms/r head) but parity-break + BOOT-IRREPRODUCIBLE (3 hashes/6 boots) dropped, S2 only parity-clean lever +0.4 pct standalone with C4-standalone never measured, combined S1+S2+S4 C1 +6.0 but parity-break + C4 -8.6 agg/-10.8 per-stream dropped. Coord verified: tip 1d552eb0 docs-only over e4d693f5, 30c0d04a stable, rig idle
+
+SUBSTRATE FINDINGS (first-class): (1) --spec 0 (no levers) ALSO diverges from B0 -> shipped DFlash2 path not output-invariant to window shape; single-B0-hash parity is the wrong reference class, future pre-reg needs spec-off/same-window-shape reference (same verbatim-until-window-change signature as S3). (2) BOOT NONDETERMINISM: un-levered stable 6 boots (035d46b2), HG_TEMP0=1 reproduces B0 exactly (not sampling), but --draft-vocab 3 hashes/6 boots + S4-solo 2/2 -> draft-vocab reproducibility defect candidate.
+CLEAN GATES: 128K BasinKV (115,617 tok, prefill 769.3 tok/s, 0 refused/leak, spill active). M7-C WIRE CHECK LIVE-VERIFIED: 12 forced SLA refusals all surfaced §487 wire message verbatim, 0 HTTP 503, 0 hangs (server queues refused requests; 0 pct 503 is the correct pass condition). C4 threaded control 22.3/76.0 vs combined 19.9/69.5. Fixture defects disclosed+handled: sequential C4 reps in boards 2-3 re-cut threaded on board 4 (sequential arms unjudged on disk), 503 grep artifact, 3 driver crashes banked no arm loss.
+LEAN PENDING RULING: (beta) S2-alone threaded-C4 arm on frozen pair (missing probation number) then (alpha) close M8 clean-negative, lane -> exp/m8-dflash2-lane, S3 + S1-nondeterminism packets -> exp/, substrate findings -> M9-A pre-reg. (gamma) merge-anyway advised against. Worker parked. Counter 381.
+
+<!-- entry:end -->
 
 ---
 
@@ -312,15 +326,5 @@ Worker ctx_1a68517334d7 executed ARM 1 (server.py HTTP C=4 greedy temp=0 seed=42
 
 ---
 
-<!-- entry:start id=entry-507 label=§507 -->
-<a id="entry-507"></a>
-## §507 — OWNER CLEARED RESUME despite unexplained hard cut; PIN_BOOT re-pinned with disclosure; remaining M7-Cert arms dispatched ctx_1a68517334d7
-
-Owner directive 'Go ahead and try again' = explicit clearance to resume GPU arms after §506 forensics (stop executed and boarded; owner accepts the PSU risk with eyes open - if the box dies AGAIN mid-run the worker has IMMEDIATE-STOP instructions, no relaunch). HARNESS MUTATION DISCLOSED (coord-executed, §505 pre-approval): /var/tmp/opt365/g365_clamp.sh:8 PIN_BOOT 046119cf... -> ea653ca2-4f60-4d21-9244-87ba70c4d001; md5 before b34982a48ee29341ad1ff7dbaa08e7b5 (backup g365_clamp.sh.pre506.bak) after 098d7c14600e2e752ab3db00374b9352; breaker re-run exit 0 'CLAMP launch: OK'. Host re-verified pre-dispatch: boot still ea653ca2 (no second death since 01:31:52Z), lock free, zero procs. DISPATCH ctx_1a68517334d7 (task_5e3bf6d397f9, structworker_f03ad15e, m7 worktree, spec m7cert_remaining_spec.md): frozen b112777f zero rebuild; a1+bsol NOT re-run; m7_multit_probe RETIRED; ARM 1 = single server.py HTTP C=4 greedy temp=0 seed=42 HG_PINGPONG=1 HG_RES_ASYNC=1 FAST_COMBINE=1, HIT_PLAN 1 vs 0: exact token identity + hookB proof (graph_b_captures/replays>0, res_refreshes>0, dev_plan_active=1) + 0 spin/eager/leaks; ARM 2 = B-perf kill bar (undrafted C=1 ignore_eos=1 >=256 tok n=3, RES_ASYNC=1 BULK_TAIL=1, configs 1/1 vs 1/0 vs 0/0, full breakdown, >= +8 pct vs 1/0, hard-stop if short); ARM 3 = B-C4 fixed-4k-C4 + growth-8k-C4 via run_suite.py robust driver vs v0.1.1 board. Worker-built harness files b2lane_check.py 863fd4b9 / perf_check.py b72c0506 / g34-m7 config cd92fbb4 allowed after md5 re-verify + read. HOLD at clause table for Architect sign-off; no flip/commits/merge. Counter 356.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

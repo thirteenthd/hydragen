@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§430 → §406`)
+> Entries on this page: **25** (`§431 → §407`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-431 label=§431 -->
+<a id="entry-431"></a>
+## §431 — Architect RULING on §430 board
+
+Gate 2B logit-sanity bound AMENDED PRE-ARM 2e-2 -> 5e-2 (72-window residency-changing arms); Gate 2B PASS ACCEPTED on FROZEN 99f204ef evidence (zero rebuild, zero re-run); STEP 3a PREVIEW GO
+
+RATIONALE (rig-verified, gate2b-run.out): the §422 2e-2 heuristic was written for a single-window sanity check; Gate 2B measured final logits after 72 autoregressive windows x 48 MoE layers (3,456 MoE layer passes) of intentional GPU-MMVQ-vs-CPU-IQ3_XXS residency shifts. Measured rel_L2 finite (nan 0), bounded under 5e-2, STRICTLY MONOTONE with swap count: res-tail 2.264e-02 (8,707 swaps, max_abs 0.440), both 2.411e-02 (8,707 swaps, 0.440), res-all 3.223e-02 (22,825 swaps, 0.723). Non-vacuous correctness already closed by Gate 2A bit-exact (0.000e+00, 0/292) + Gate 2B oracle_route_match 1.0000 / pin_over 0 / plan_rejects 0 / live_slots 3744 equal / positive mechanism counters. AMENDED CLAUSE (binding): residency-changing arms rel_L2 <= 5e-2 with nan==0 + monotone-with-swap-count + the mechanism/integrity bindings + Gate 2A 0.000e+00 standing.
+DISCLOSURE NOTE (zero code change): gate2b-run.out shows `both` = l3 + res-tail pairing (8,707 swaps, 10,258/2,764 hints, 59.26 pct hit rate - matching realistic L25/L35 tap reach); `res-all` independently measures the 48-layer residency ceiling (22,825 swaps, 62.36 pct hit rate). Label `both` explicitly as l3+res-tail in the Step 3a report.
+STEP 3a PREVIEW GO (frozen binary 99f204ef/284ac164, no rebuild): 288 timed windows, ctx 8192, adapt_law=1, RES_ASYNC=1, trace-pinned, R1 quiesce + bench.lock + boot db384d69 breaker; pp2x2 arms base/l3/res-tail/res-all/both + u4 diagnostic base/both. HOLD and report the full telemetry table (decode_tok_s, ratio vs base, wall_ms, pool_ms, pub_wait_ms, hit_rate_all, hit_rate_L42_47, res_swaps, res_copy_mib, l3_prefetched_blobs, l3_prefetch_skipped, victims_protected, bonus_promoted, oracle_route_match, pin_over, plan_rejects) for the kill-bar ruling: >=1.040 on any pp2x2 arm -> n=3 confirmation vs >=1.050 bar; all four oracle arms <1.040 -> immediate Phase-1 KILL-and-bank, advance to Stage M6 (v0.1.0 release cut). Counter 281.
+
+<!-- entry:end -->
 
 ---
 
@@ -322,19 +336,5 @@ DISCLOSED: first spot arm died on a-w frozen G4 status path (no GPU work), 14/14
 
 ---
 
-<!-- entry:start id=entry-406 label=§406 -->
-<a id="entry-406"></a>
-## §406 — M2-C (§355) G4 FAIL ruled Option (c) IN-SET MECHANISM FIX PASS banked pre-ARM
-
-four source-verified compounding software bugs inside the 8-file set, fixes (a)-(e), fast G1 + G2 (serve changed, banks must stand) + G3 + single armB-hybrid SPOT-CHECK before any Round-2 G4; all §400 bars UNCHANGED
-
-ROOT CAUSE (Architect source-verified vs rig logs + 744958a1; bulk-prefill-lacks-ring premise REJECTED - armB already had pf_hring 2,275 MiB + 111,537 staged blobs): (1) model_core.cpp:153-161 enables set_io_prefetch(true,0) though v2 never calls prefetch() -> 3x mincore() per cold read (~1.24M mmap_lock syscalls) AND io_pf_ disables blob_parts() (expert_source.cpp:4694 returns 0). (2) residency_service.cpp:483-485 passes ALL 63,052 swaps to advise_pairs() which does not skip pinned -> 189,156 MADV_WILLNEED on GGUF pages of already-pinned hot experts (warm 5,194.4 ms vs armA 0.3; +1.24 ms/every decode window) and re-inflates peak_rss to 50,345. (3) bulk_prefill.cpp:2001-2031 blob_stable() (stage_mu_, 257-slot scan, 3 memcpy into pageable stage_buf_) THEN second memcpy into pf_hring on the GPU issue thread (PRIME 25,809 double-copied blobs = 44 GiB x2; main-slug PRIME 24.1 s/695.6 tok/s vs armA 8.29 s/2021.4 = +15.8 s pure warm software penalty; fix-slug drop_file_cache adds +6.1 s cold-NVMe). (4) residency_service.cpp:536-579 stage 11,234.9 ms vs armA 2.8 + issue 2,736.6 vs 632.3: bulk_close refills double-copy via stage_buf_ (1,988/2,307 borrowed slots outside complement, 747.2 ms mean vs 36.4) and amode feeds pageable stage_buf_ (STAGE_PIN_DEFAULT=0) to cudaMemcpyAsync forcing sync driver bounces. refused_bulk=1 = pre-existing §389 BCO-headroom ordering coincidence (armB-fix had MORE free VRAM and refused 0), not host-tier VRAM regression.
-AUTHORIZED FIXES (zero files outside §396 set; zero expert_source.cpp/kernels/server.py): (a) model_core.cpp io_prefetch default OFF unless STRATA_IO_PREFETCH=1. (b) residency_service.cpp:483 advise only !src.pinned pairs; skip advise_pairs when empty. (c) residency_service.cpp:536-579 unpinned swaps copy via blob_parts() directly into pinned staging (fallback blob_stable if np==0): bulk_close refills single-copy into res_stage_/pin_buf_; amode lazily-allocated pinned staging ring 16-32 slots ~35-70 MiB (arena allocates 0 B), pinned H2D on async_copy_, slot-h sync only if staged>=depth same epoch. (d) bulk_prefill.cpp:1988-2048 (+wave fallback :2753-2805 if reached) SCOPE EXPANSION inside file 5: unpinned blobs via blob_parts() direct into pf_hring slot (fallback blob_stable if np==0); parallelize disjoint unpinned copies across [pf_k_issued,upto) into disjoint slots (safe: upto-pf_k_issued < 2*pf_fring_slots_ and GPU reads on k-2*ring retired) via lazy persistent 4-8 thread pool (arena spawns 0); optional pre-alloc pf_hring at boot iff host_mode!=kArena (removes one-time cudaMallocHost 2,275 MiB stall from PRIME TTFT). (e) g355_clauses.py hx_census regex parse string fields (mode=arena/hybrid) - no bar changes.
-VERIFICATION (don't-tax): implement (a)-(e), push, rebuild, re-bank md5s; fast G1 -> G2 parity (serve changed; mode=arena executes none of the new branches so 8c14097c/5994c3dc MUST stand byte-identical) -> G3 all phases bit-exact (note: blob_parts increments file_read_bytes_/reads_ not file_reads_; if g3.1 shows file_reads==0 with file_read_bytes>0, REPORT, do not touch expert_source.cpp) -> ONE armB-hybrid spot-check reporting PRIME, C1 dec, C4 dec/fleet/wall, bulk_close mean, residency warm/stage/issue ms, drop_file_cache fired? -> report for Round-2 G4 ARM GO or targeted cold-PRIME/PIN_MIB ruling. Bars unchanged. G4 evidence frozen: g4-freeze-manifest.txt sha256 636bc73e. Counter 256.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)

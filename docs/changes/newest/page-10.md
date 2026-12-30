@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§380 → §356`)
+> Entries on this page: **25** (`§381 → §357`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-381-2 label=§381 -->
+<a id="entry-381-2"></a>
+## §381 — 353 Round-3 fix-verify PASS on new pair 3150e938/fbcfd56b at 0a9cd4b0
+
+census split proven (peak 210 active vs pool_kv_mib 852 disclosed), needle 12/12, codegen proof isolates the kernel change to HOST=true instantiations, C4 trio passes spot on thin margins; second paired spot ordered before ARM GO
+
+FIXES (feat/m2b-basinkv-353, commits 4b3cf758 + 0a9cd4b0, 2 files +64/-20 vs dfd7d698, 13-file set intact; disclosed: 4b3cf758 missed the function definition, rig build failed at serve.cpp:819, fixed forward not amended post-push). FIX 1 serve.cpp: basin_active_kv_mib sums active streams' non-kNoPage sealed+cur x page_bytes; peak_vram_kv_mib now reads it post-spill; whole-pool figure kept as new pool_kv_mib disclosure field; pre_kv_mib/ckpt_refused untouched. FIX 2 qsa_decode_attn.cu: constexpr kHostRowBit=1ll<<40 tagged once at row build inside HOST && page <= -2; three global page_table reloads (LANE_CELL K, warp K, V loops) replaced by srow bit-tests; mask tests srow<0 still correct (bit 40 keeps tagged rows positive); HOST=false folds at compile time.
+PAIR (clean rig checkout 0a9cd4b0, tree clean): hydragen_v2_serve 3150e9387e7189231a8f536ad6864708, hydragen_v2_core_test fbcfd56b8d545928bd4ca10d5cb94b65; LF source md5s serve cc2db9e49360762c7829fcf2bf3cf2af, decode 33b8c21bd4550f283f8e34a724783db4, prompt unchanged 10c395ae58c8df66e6e4433ea4294509; CRLF caveat as before.
+FIX-VERIFY (archive-r9-fixverify-pass-20261215T041547Z, manifest 48/48; spot = 4-named-change clone of frozen board g353r9_spot.sh cf5ef0cf, frozen board+scorer untouched, 15/15 harness re-asserted): UNIT rc=0. GATE 3 CORE PASS clause failures 0, 263 MiB high-water, probe log 285,610 bytes same size as banked run. CENSUS PROVEN on spilling arm: peak_vram_kv_mib=210.0 (hot window; <=450) with pool_kv_mib=852.0 and pre_kv_mib=852.0 side by side, streams_spilled 11 pages 10330 d2h 8473.8 MiB ckpt_refused 91 leaks 0; needle 12/12 FOUND 123,082 tokens. CODEGEN AB (sm_86, gated nvcc line): 28 instantiations, 27 identical REG/STACK/SHARED/LOCAL, exactly attn_chunk_kernel<KV_MODE=1,...,HOST=true> changed: REG 40->39, PTX 1496->1470, ld.global 32->24; every HOST=false path untouched at codegen level.
+TAX: T=1 gpu-ms ctl->bk +0.21 (r8 was +0.30; ctl itself drifted 18.63->18.71 so recovery ~0.1 is at noise floor), T=2 +0.88 (r8 +2.40). C4 SPOT paired residency-balanced (bulk_rows -0.4 pct, expert_rate +0.24 pp): dec 79.9->78.5 (bar 77.50, margin +1.0), fleet 74.9->73.6 (bar 73.4, margin +0.2), wall 109.3->111.3 (bar 111.8, margin 0.5 s) - trio passes on thin margins.
+DECISION (Coordination): margins + board n=1 + §380-named residency variance = bounded risk before burning a full Round-3: SECOND paired spot at waves 1,4 ordered (n=2 per arm, same lock/quiesce law); ARM GO for full Gates 1-4 Round-3 follows only if the two paired spots keep the trio clear. If spot 2 fails the trio on variance, Architect reboards gate shape (paired n=2 medians or residency-matched protocol) BEFORE any re-arm. Gates 1, 3 core, buildctl, Gate 2 PASS records stand from Round-2; Round-3 re-runs them on the new pair per ARM GO.
+
+<!-- entry:end -->
 
 ---
 
@@ -372,17 +388,5 @@ FIX AUTHORIZATION REQUESTED (none implemented; pushes held): (a) bulk_prefill.cp
 
 ---
 
-<!-- entry:start id=entry-356-2 label=§356 -->
-<a id="entry-356-2"></a>
-## 356. §352 Gate 4 FAIL disposition: Architect approves ROOT-CAUSE PASS FIRST (probe-scale, zero board re-arm); source-level diagnoses pre-supplied for the GEMM tail-tile trap and the ck_save spill-in-timer mechanism; never bank an unexplained correctness signal
-
-Architect ruling (OPTION (b) APPROVED): targeted root-cause pass before any disposition; no file-set expansion or pushes until all three root causes are verified and reported for fix authorization + Round-2 pre-registration or disposition. ITEM (i) GEMM failure (Architect source-verified, Coordination arithmetic-checked): gdn_fast gates n >= gdn_min_rows (64) then tiles base += GB (GB=2048), nb = min(GB, n-base); mm_native_f16 refuses nb < pf_wmma_min_ (64). 18,480 = 9x2048 + 48 -> final tile nb=48 < 64 -> refusal surfaces as bulk: GDN input cuBLAS GEMM failed -> HTTP 400. Every other churn prompt has len mod 2048 >= 64 (403, 1471, 1475, 782) - explains the c2-only pattern that the naive 64-mod theory could not. Confirm standalone (2,096- or 18,480-token prompt, STATE_IO=0); evaluate last-two-tiles balancing (nb = GB - gdn_min_rows = 1984 keeping every tile in 64..2048) with split_at boundary handling; bulk_prefill.cpp fix authorization comes AFTER confirmation. ITEM (ii) MANDATORY correctness root-cause: churn-io c0 turn2 canary-bad (26 tok, 694.4 ms) + c3 turn2 3,547 s stall (strata-g352-churn-io-fix.log.boot:400, free=213MiB/109MiB bulk headroom refusals at :36,:41): inspect exact c0 turn2 response text, HYDRAGEN_V2_PREFIX_TRACE=1, HYDRAGEN_V2_STATE_DUMP across state_io_adopt (hydragen_v2_serve.cpp:1320-1376) vs cold prefill - real restore defect (invalidate_indexer / push_tables / restore_pages ordering, save_state_async race, wrong boundary) vs benign EOS/canary phrasing; stall: spill_checkpoint kv.claim() pin starvation vs state_io deadlock vs client hang after prior 400/503. ITEM (iii) Arm B regression mechanism (Architect source-verified): census bytes_d2h_mib=703.0 with disk_write_mib=0.0 despite spills_disk=311 (audit that print too); ck_drop() (:807) calls spill_checkpoint() UNCONDITIONALLY including on every per-slot depth-trim (r.ckpt_chain.size() > prefix_cache_depth at :1081) of a STILL-RUNNING conversation, inside ck_save()'s CkWall timer - 133 spills, 10,092 mallocs, ck_block_ready syncs, 703 MiB D2H during live C4 decode waves. Confirm depth-trim vs true-eviction spill split; verify fix hypothesis ck_drop(E, key, bool spill=false): spill only the deepest boundary on whole-conversation eviction (ck_drop_owner / VRAM-pressure flush), never on superseded depth-trim boundaries, never ck_block_ready/spill inside the ck_save hot-lane timer.
-
-COORDINATION RAILS for the pass: probes run in a SEPARATE tree (/var/tmp/hydragen-m2a probe build dir + /var/tmp/m2a-logs probe logs, slugs g352-rc-*); frozen build-m2a binaries (272e9cb2/ee839717) and the 20-file harness stay byte-untouched; NO source edits, NO pushes; bench.lock + R1 quiesce + boot-id breaker for every GPU probe launch; findings reported with verbatim log lines + probe md5s. On the report: Architect issues fix authorization (incl bulk_prefill.cpp if confirmed) + Round-2 pre-registration or disposition. counter 350.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)

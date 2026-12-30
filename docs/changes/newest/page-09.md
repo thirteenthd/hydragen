@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§405 → §381`)
+> Entries on this page: **25** (`§406 → §382`)
 
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-406 label=§406 -->
+<a id="entry-406"></a>
+## §406 — M2-C (§355) G4 FAIL ruled Option (c) IN-SET MECHANISM FIX PASS banked pre-ARM
+
+four source-verified compounding software bugs inside the 8-file set, fixes (a)-(e), fast G1 + G2 (serve changed, banks must stand) + G3 + single armB-hybrid SPOT-CHECK before any Round-2 G4; all §400 bars UNCHANGED
+
+ROOT CAUSE (Architect source-verified vs rig logs + 744958a1; bulk-prefill-lacks-ring premise REJECTED - armB already had pf_hring 2,275 MiB + 111,537 staged blobs): (1) model_core.cpp:153-161 enables set_io_prefetch(true,0) though v2 never calls prefetch() -> 3x mincore() per cold read (~1.24M mmap_lock syscalls) AND io_pf_ disables blob_parts() (expert_source.cpp:4694 returns 0). (2) residency_service.cpp:483-485 passes ALL 63,052 swaps to advise_pairs() which does not skip pinned -> 189,156 MADV_WILLNEED on GGUF pages of already-pinned hot experts (warm 5,194.4 ms vs armA 0.3; +1.24 ms/every decode window) and re-inflates peak_rss to 50,345. (3) bulk_prefill.cpp:2001-2031 blob_stable() (stage_mu_, 257-slot scan, 3 memcpy into pageable stage_buf_) THEN second memcpy into pf_hring on the GPU issue thread (PRIME 25,809 double-copied blobs = 44 GiB x2; main-slug PRIME 24.1 s/695.6 tok/s vs armA 8.29 s/2021.4 = +15.8 s pure warm software penalty; fix-slug drop_file_cache adds +6.1 s cold-NVMe). (4) residency_service.cpp:536-579 stage 11,234.9 ms vs armA 2.8 + issue 2,736.6 vs 632.3: bulk_close refills double-copy via stage_buf_ (1,988/2,307 borrowed slots outside complement, 747.2 ms mean vs 36.4) and amode feeds pageable stage_buf_ (STAGE_PIN_DEFAULT=0) to cudaMemcpyAsync forcing sync driver bounces. refused_bulk=1 = pre-existing §389 BCO-headroom ordering coincidence (armB-fix had MORE free VRAM and refused 0), not host-tier VRAM regression.
+AUTHORIZED FIXES (zero files outside §396 set; zero expert_source.cpp/kernels/server.py): (a) model_core.cpp io_prefetch default OFF unless STRATA_IO_PREFETCH=1. (b) residency_service.cpp:483 advise only !src.pinned pairs; skip advise_pairs when empty. (c) residency_service.cpp:536-579 unpinned swaps copy via blob_parts() directly into pinned staging (fallback blob_stable if np==0): bulk_close refills single-copy into res_stage_/pin_buf_; amode lazily-allocated pinned staging ring 16-32 slots ~35-70 MiB (arena allocates 0 B), pinned H2D on async_copy_, slot-h sync only if staged>=depth same epoch. (d) bulk_prefill.cpp:1988-2048 (+wave fallback :2753-2805 if reached) SCOPE EXPANSION inside file 5: unpinned blobs via blob_parts() direct into pf_hring slot (fallback blob_stable if np==0); parallelize disjoint unpinned copies across [pf_k_issued,upto) into disjoint slots (safe: upto-pf_k_issued < 2*pf_fring_slots_ and GPU reads on k-2*ring retired) via lazy persistent 4-8 thread pool (arena spawns 0); optional pre-alloc pf_hring at boot iff host_mode!=kArena (removes one-time cudaMallocHost 2,275 MiB stall from PRIME TTFT). (e) g355_clauses.py hx_census regex parse string fields (mode=arena/hybrid) - no bar changes.
+VERIFICATION (don't-tax): implement (a)-(e), push, rebuild, re-bank md5s; fast G1 -> G2 parity (serve changed; mode=arena executes none of the new branches so 8c14097c/5994c3dc MUST stand byte-identical) -> G3 all phases bit-exact (note: blob_parts increments file_read_bytes_/reads_ not file_reads_; if g3.1 shows file_reads==0 with file_read_bytes>0, REPORT, do not touch expert_source.cpp) -> ONE armB-hybrid spot-check reporting PRIME, C1 dec, C4 dec/fleet/wall, bulk_close mean, residency warm/stage/issue ms, drop_file_cache fired? -> report for Round-2 G4 ARM GO or targeted cold-PRIME/PIN_MIB ruling. Bars unchanged. G4 evidence frozen: g4-freeze-manifest.txt sha256 636bc73e. Counter 256.
+
+<!-- entry:end -->
 
 ---
 
@@ -374,21 +388,5 @@ ROUND-3 ARM GO (Coordination, per §380 order): full Gates 1-4 on pair hydragen_
 
 ---
 
-<!-- entry:start id=entry-381-2 label=§381 -->
-<a id="entry-381-2"></a>
-## §381 — 353 Round-3 fix-verify PASS on new pair 3150e938/fbcfd56b at 0a9cd4b0
-
-census split proven (peak 210 active vs pool_kv_mib 852 disclosed), needle 12/12, codegen proof isolates the kernel change to HOST=true instantiations, C4 trio passes spot on thin margins; second paired spot ordered before ARM GO
-
-FIXES (feat/m2b-basinkv-353, commits 4b3cf758 + 0a9cd4b0, 2 files +64/-20 vs dfd7d698, 13-file set intact; disclosed: 4b3cf758 missed the function definition, rig build failed at serve.cpp:819, fixed forward not amended post-push). FIX 1 serve.cpp: basin_active_kv_mib sums active streams' non-kNoPage sealed+cur x page_bytes; peak_vram_kv_mib now reads it post-spill; whole-pool figure kept as new pool_kv_mib disclosure field; pre_kv_mib/ckpt_refused untouched. FIX 2 qsa_decode_attn.cu: constexpr kHostRowBit=1ll<<40 tagged once at row build inside HOST && page <= -2; three global page_table reloads (LANE_CELL K, warp K, V loops) replaced by srow bit-tests; mask tests srow<0 still correct (bit 40 keeps tagged rows positive); HOST=false folds at compile time.
-PAIR (clean rig checkout 0a9cd4b0, tree clean): hydragen_v2_serve 3150e9387e7189231a8f536ad6864708, hydragen_v2_core_test fbcfd56b8d545928bd4ca10d5cb94b65; LF source md5s serve cc2db9e49360762c7829fcf2bf3cf2af, decode 33b8c21bd4550f283f8e34a724783db4, prompt unchanged 10c395ae58c8df66e6e4433ea4294509; CRLF caveat as before.
-FIX-VERIFY (archive-r9-fixverify-pass-20261215T041547Z, manifest 48/48; spot = 4-named-change clone of frozen board g353r9_spot.sh cf5ef0cf, frozen board+scorer untouched, 15/15 harness re-asserted): UNIT rc=0. GATE 3 CORE PASS clause failures 0, 263 MiB high-water, probe log 285,610 bytes same size as banked run. CENSUS PROVEN on spilling arm: peak_vram_kv_mib=210.0 (hot window; <=450) with pool_kv_mib=852.0 and pre_kv_mib=852.0 side by side, streams_spilled 11 pages 10330 d2h 8473.8 MiB ckpt_refused 91 leaks 0; needle 12/12 FOUND 123,082 tokens. CODEGEN AB (sm_86, gated nvcc line): 28 instantiations, 27 identical REG/STACK/SHARED/LOCAL, exactly attn_chunk_kernel<KV_MODE=1,...,HOST=true> changed: REG 40->39, PTX 1496->1470, ld.global 32->24; every HOST=false path untouched at codegen level.
-TAX: T=1 gpu-ms ctl->bk +0.21 (r8 was +0.30; ctl itself drifted 18.63->18.71 so recovery ~0.1 is at noise floor), T=2 +0.88 (r8 +2.40). C4 SPOT paired residency-balanced (bulk_rows -0.4 pct, expert_rate +0.24 pp): dec 79.9->78.5 (bar 77.50, margin +1.0), fleet 74.9->73.6 (bar 73.4, margin +0.2), wall 109.3->111.3 (bar 111.8, margin 0.5 s) - trio passes on thin margins.
-DECISION (Coordination): margins + board n=1 + §380-named residency variance = bounded risk before burning a full Round-3: SECOND paired spot at waves 1,4 ordered (n=2 per arm, same lock/quiesce law); ARM GO for full Gates 1-4 Round-3 follows only if the two paired spots keep the trio clear. If spot 2 fails the trio on variance, Architect reboards gate shape (paired n=2 medians or residency-matched protocol) BEFORE any re-arm. Gates 1, 3 core, buildctl, Gate 2 PASS records stand from Round-2; Round-3 re-runs them on the new pair per ARM GO.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§606)](page-01.md#entry-606) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§607)](page-01.md#entry-607) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
