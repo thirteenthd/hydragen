@@ -363,7 +363,7 @@ console.log("OK");
         self.assertIn("static void test_m17b_pcie_and_tuneup()", ut)
         self.assertIn("[m17b pcie_and_tuneup]", ut)
         self.assertIn("test_m17b_pcie_and_tuneup();", ut)
-        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.4.1"', ut)
+        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.4.2"', ut)
 
         rep_path = REPO / "docs" / "reports" / "report-m17b-pcie-and-tuneup.md"
         self.assertTrue(rep_path.exists(), "missing docs/reports/report-m17b-pcie-and-tuneup.md")
