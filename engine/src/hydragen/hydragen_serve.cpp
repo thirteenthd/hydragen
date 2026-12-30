@@ -1235,6 +1235,11 @@ struct Engine {
     hydragen::SpecPilotCrossoverController sp_xover;
     hydragen::DraftConfAutotuner conf_tuner;
     bool prefix_tokens_auto = false;
+    int64_t total_vram_mib = 0;
+    double decode_hit_ewma = 0.0;
+    int64_t decode_hit_prev_hit = 0;
+    int64_t decode_hit_prev_look = 0;
+    bool decode_hit_ewma_init = false;
     bool il_smin_auto = false;
     bool co_defer_auto = false;
     double co_last_arrival_ms = 0.0;
@@ -1254,6 +1259,44 @@ void maybe_emit_live_census(Engine& E, double min_interval_ms = -1.0, bool force
 // declared here so the admission/coalesce/grow-back sites can call it.
 void pp_refresh_b(Engine& E);
 void ck_drop(Engine& E, uint64_t key, bool spill = false);
+
+void refresh_auto_prefix_tokens(Engine& E, int active_c) {
+    if (!E.prefix_tokens_auto) return;
+    if (E.total_vram_mib <= 0) {
+        size_t pf = 0, pt = 0;
+        if (cudaMemGetInfo(&pf, &pt) == cudaSuccess) E.total_vram_mib = (int64_t) (pt >> 20);
+    }
+    const int64_t live_slots = E.mc.expert_slots_live();
+    const int64_t slot_bytes = live_slots > 0 ? (E.mc.expert_tier_bytes() / live_slots) : 0;
+    const int64_t pool_free_bytes = E.pool.free_chunks() * E.pool.chunk_bytes();
+    const int64_t pinned_kv_bytes = E.ck_pages * E.geo.page_bytes;
+    E.o.prefix_cache_tokens = hydragen::v2_resolve_serve_auto_prefix_tokens(
+        E.total_vram_mib, E.geo.bytes_per_token_all_layers(), E.basin_spill_after,
+        active_c, live_slots, E.mc.expert_slots_allocated(),
+        slot_bytes, pool_free_bytes, pinned_kv_bytes);
+}
+
+void update_decode_hit_ewma(Engine& E) {
+    const CompositionHook::Stats& hs = E.hook.stats();
+    const int64_t hit = hs.hit_entries;
+    const int64_t look = hs.hit_entries + hs.miss_entries + hs.pcie_entries;
+    if (!E.decode_hit_ewma_init) {
+        E.decode_hit_ewma_init = true;
+        E.decode_hit_prev_hit = hit;
+        E.decode_hit_prev_look = look;
+        return;
+    }
+    const int64_t dhit = hit - E.decode_hit_prev_hit;
+    const int64_t dlook = look - E.decode_hit_prev_look;
+    E.decode_hit_prev_hit = hit;
+    E.decode_hit_prev_look = look;
+    if (dlook > 0 && dhit >= 0) {
+        const double w_hit = std::clamp((double) dhit / (double) dlook, 0.0, 1.0);
+        E.decode_hit_ewma = 0.85 * E.decode_hit_ewma + 0.15 * w_hit;
+        if (E.sp_sched) E.sp_sched->set_solo_miss_rate(1.0 - E.decode_hit_ewma);
+        if (E.decode_hit_ewma >= 0.78) E.sp_xover.set_high_vram(true);
+    }
+}
 
 // ------------------------------------------------------------------ sampling
 // The sampled path keeps at most 64 candidates, exactly as the shipped engine's does: one pass over the row
@@ -3685,16 +3728,9 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
             }
         }
     if (E.prefix_tokens_auto) {
-        size_t pf = 0, pt = 0;
-        if (cudaMemGetInfo(&pf, &pt) == cudaSuccess) {
-            const int64_t kv_free_bytes = E.pool.free_chunks() * E.pool.chunk_bytes();
-            int active_c = 0;
-            for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_c;
-            E.o.prefix_cache_tokens = hydragen::v2_compute_auto_prefix_tokens(
-                kv_free_bytes, E.geo.bytes_per_token_all_layers(), active_c,
-                E.mc.expert_slots_live(), E.mc.expert_slots_allocated(),
-                (int64_t) (pf >> 20), E.o.reserve_mib);
-        }
+        int active_c = 0;
+        for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_c;
+        refresh_auto_prefix_tokens(E, active_c);
     }
     if (announce) {
         E.live_census_dirty = true;
@@ -5357,6 +5393,7 @@ int sp_claim_ring(Engine& E, Slot& r) {
 void df_begin(Engine& E, Slot& r, int ring = 0) {
     if (r.df_started || !E.drafter) return;
     r.df_started = true;
+    if (E.sp_sched) E.sp_sched->note_solo_context_pos(r.pos);
     // §345 M4-3B / M11-A1: the ring argument names the pool slot this conversation owns (0 in solo mode;
     // in multi mode, since §v0.3.3 Stage A 3a-c, the E.sp_rings mapper's LRU ring - never the slot id).
     if (E.drafter->begin_turn(r.id, r.toks.data(), r.prompt_tokens, ring)) {
@@ -5374,6 +5411,7 @@ void df_begin(Engine& E, Slot& r, int ring = 0) {
 int df_draft(Engine& E, Slot& r, int32_t* out) {
     if (!E.drafter || !E.spec_sched) return 0;
     const int64_t pos0 = r.pos;
+    if (r.produced == 0 && E.sp_sched) E.sp_sched->note_solo_context_pos(pos0);
     if (!r.df_started) df_begin(E, r);
     const TapSpec ts = E.drafter->taps();
     const bool token_only = ts.token_only();
@@ -5458,11 +5496,24 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         row_cap = std::min(row_cap, (int) std::min<int64_t>(8, E.o.max_context - pos0 - 8));
     }
     row_cap = std::max(row_cap, 1);
-    const int kd = E.spec_sched->plan_solo(p, nd, row_cap);
+    int kd = 0;
+    if (E.o.cli_specpilot_mode == 2 && E.decode_hit_ewma >= 0.75) {
+        kd = std::min(nd, std::max(0, row_cap - 1));
+        const float cfloor = E.spec_sched->min_conf();
+        if (cfloor > 0.0f) {
+            double cum = 1.0;
+            for (int j = 0; j < kd; ++j) {
+                cum *= (double) p[j];
+                if (cum < (double) cfloor) { kd = j; break; }
+            }
+        }
+    } else {
+        kd = E.spec_sched->plan_solo(p, nd, row_cap);
+    }
     E.spec_sched->note_draft_ms(false, now_ms() - t0);
     if (kd < 1) {
         E.drafter->on_commit_rollback(r.id, 0, 0, nullptr, 0, 0, 0);
-        if (E.specpilot && row_cap >= 2) {
+        if (E.specpilot && E.o.cli_specpilot_mode != 2 && row_cap >= 2) {
             if (++r.sp_zero_streak >= 2) r.sp_cool = 4;
         }
         return 0;
@@ -5693,6 +5744,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
     if (E.specpilot && E.spec_sched) { E.spec_sched->note_window(1, (int) wrows.size(), st.ms_window); ++E.sp_solo_win; }
     sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
+    update_decode_hit_ewma(E);
     // Verify.  Read each row's OWN logits and sample with the slot's own sampler and rng - the exact k=1
     // sampler, consuming r.rng once per emitted token - so the emitted sequence follows the target model's
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.  Stop at the first
@@ -5746,7 +5798,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     if (E.drafter)
         E.drafter->on_commit_rollback(r.id, kd, n_keep - 1, emitted.data(), (int64_t) emitted.size(), pos0 + 1, 0);
     if (E.specpilot) {
-        if (n_keep <= 1) {
+        if (E.o.cli_specpilot_mode != 2 && n_keep <= 1) {
             if (++r.sp_zero_streak >= 2) r.sp_cool = 4;
         } else {
             r.sp_zero_streak = 0;
@@ -5798,13 +5850,14 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
                 const double wt = E.sp_sched->W_solo()[t];
                 if (wt > w1) min_dw = std::min(min_dw, (wt - w1) / (double) (t - 1));
             }
-            w2 = w1 + std::max(0.5, min_dw);
+            const double max_dw = (0.06 + 0.16 * (1.0 - E.decode_hit_ewma)) * std::max(1.0, w1);
+            w2 = w1 + std::clamp(min_dw, 0.5, std::max(0.5, max_dw));
         }
         if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
-            const float nc = E.conf_tuner.current_conf();
-            E.o.draft_conf = nc;
-            if (E.drafter) E.drafter->set_draft_conf(nc);
-            if (E.spec_sched) E.spec_sched->set_min_conf(nc);
+            const float cum_nc = E.conf_tuner.scheduler_cum_conf();
+            E.o.draft_conf = cum_nc;
+            if (E.drafter) E.drafter->set_draft_conf(cum_nc);
+            if (E.spec_sched) E.spec_sched->set_min_conf(cum_nc);
         }
     }
     if (E.sp_xover.enabled() && E.sp_sched) E.sp_xover.note_solo_w1(E.sp_sched->W_solo()[1]);
@@ -6175,6 +6228,7 @@ int run_spec_window_multi(Engine& E) {
     E.spec_sched->note_window(C, (int) wrows.size(), st.ms_window);
     ++E.sp_multi_win;
     sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
+    update_decode_hit_ewma(E);
     // ---- verify per stream, in canonical order: read each row's OWN logits and sample with the slot's
     // own sampler and rng - the exact k=1 sampler - so the emitted sequence follows the target model's
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.
@@ -6276,13 +6330,14 @@ int run_spec_window_multi(Engine& E) {
                         const double wt = E.sp_sched->W_solo()[t];
                         if (wt > w1) min_dw = std::min(min_dw, (wt - w1) / (double) (t - 1));
                     }
-                    w2 = w1 + std::max(0.5, min_dw);
+                    const double max_dw = (0.06 + 0.16 * (1.0 - E.decode_hit_ewma)) * std::max(1.0, w1);
+                    w2 = w1 + std::clamp(min_dw, 0.5, std::max(0.5, max_dw));
                 }
                 if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
-                    const float nc = E.conf_tuner.current_conf();
-                    E.o.draft_conf = nc;
-                    if (E.drafter) E.drafter->set_draft_conf(nc);
-                    if (E.spec_sched) E.spec_sched->set_min_conf(nc);
+                    const float cum_nc = E.conf_tuner.scheduler_cum_conf();
+                    E.o.draft_conf = cum_nc;
+                    if (E.drafter) E.drafter->set_draft_conf(cum_nc);
+                    if (E.spec_sched) E.spec_sched->set_min_conf(cum_nc);
                 }
             }
         }
@@ -6845,6 +6900,7 @@ bool run_window(Engine& E) {
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
+    update_decode_hit_ewma(E);
     if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)     // §348: the admit EWMA (inert when unset)
         E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
     // §345 M4-3B: fold this window's measured cost into the SpecPilot table when it was a pure decode
@@ -7488,6 +7544,7 @@ int main(int argc, char** argv) {
     E.n_qsa = E.geo.n_qsa_layers;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+    E.total_vram_mib = (int64_t) (total_b >> 20);
     g_reserve_mib = o.reserve_mib;
     const int64_t reserve = o.reserve_mib * (1 << 20);
     if (!E.pool.open((int64_t) free_b - reserve, 0, E.err)) { std::fprintf(stderr, "ERR pool open: %s\n", E.err.c_str()); return 3; }
@@ -8047,6 +8104,7 @@ int main(int argc, char** argv) {
     E.il_smin = hg_env_f64("HG_QASPLIT_SMIN", 0.25);
     E.il_smin_auto = hg_qasplit_smin_auto(); if (E.il_smin_auto) E.il_smin = 0.25;
     E.prefix_tokens_auto = hg_prefix_tokens_auto(o.prefix_tokens_auto);
+    refresh_auto_prefix_tokens(E, 1);
     E.co_defer_auto = hg_coalesce_defer_auto();
     {
         const bool xover_auto = E.pingpong && E.specpilot && E.draft_on &&
@@ -8057,6 +8115,11 @@ int main(int argc, char** argv) {
                                     ? (hi_vram ? 6 : 3)
                                     : (hi_vram ? 4 : 3);
         E.sp_xover.configure(xover_auto, xover_max_c, hi_vram, E.pp_min_t);
+        E.decode_hit_ewma = total_routed > 0
+            ? std::clamp((double) E.mc.expert_slots_live() / (double) total_routed, 0.0, 1.0)
+            : 1.0;
+        if (E.sp_sched) E.sp_sched->set_solo_miss_rate(1.0 - E.decode_hit_ewma);
+        if (E.decode_hit_ewma >= 0.78) E.sp_xover.set_high_vram(true);
     }
     {
         const int64_t il_env_slice = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0);
@@ -8237,7 +8300,7 @@ int main(int argc, char** argv) {
                         "cached turn starts at a sealed page boundary with the pages and the stream state "
                         "adopted)\n",
                 o.prefix_cache ? "on" : "off", (long long) o.prefix_cache_entries,
-                (long long) o.prefix_cache_depth, (long long) o.prefix_cache_tokens);
+                (long long) o.prefix_cache_depth, (long long) E.o.prefix_cache_tokens);
     // §335-P2B-2: the flipped prefix posture has to be readable from the log, not inferred from the binary.
     std::fprintf(stderr, "prefix levers (§335-P2B-2): entries %lld touch %d chunk_save %d no_reown %d touch_owner %d\n",
                  (long long) o.prefix_cache_entries, (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(),
