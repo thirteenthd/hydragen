@@ -339,18 +339,18 @@ console.log('V036_DOM_OK');
             "E.state_io.ram_conversations_held()",
             "sio.drops_disk",
             "sio.swept_disk",
-            '#define HYDRAGEN_VERSION "0.4.0"',
+            '#define HYDRAGEN_VERSION "0.4.1"',
         ):
             self.assertIn(tok, serve_cpp, tok)
 
         cm = (REPO_ROOT / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('set(HYDRAGEN_VERSION "0.4.0")', cm)
+        self.assertIn('set(HYDRAGEN_VERSION "0.4.1")', cm)
         self.assertIn("project(strata VERSION 0.1.60", cm)
 
-        self.assertIn('HG_VER="0.4.0"', (REPO_ROOT / "install.sh").read_text(encoding="utf-8"))
-        self.assertIn('$hgVer = "0.4.0"', (REPO_ROOT / "install.ps1").read_text(encoding="utf-8"))
-        self.assertIn("--tag v0.4.0", (REPO_ROOT / "update.sh").read_text(encoding="utf-8"))
-        self.assertIn("-Tag v0.4.0", (REPO_ROOT / "update.ps1").read_text(encoding="utf-8"))
+        self.assertIn('HG_VER="0.4.1"', (REPO_ROOT / "install.sh").read_text(encoding="utf-8"))
+        self.assertIn('$hgVer = "0.4.1"', (REPO_ROOT / "install.ps1").read_text(encoding="utf-8"))
+        self.assertIn("--tag v0.4.1", (REPO_ROOT / "update.sh").read_text(encoding="utf-8"))
+        self.assertIn("-Tag v0.4.1", (REPO_ROOT / "update.ps1").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
