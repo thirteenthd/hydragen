@@ -1421,7 +1421,7 @@ def update_config_file(
 ) -> dict[str, Any]:
     """Rewrite ``hydragen.json`` in place with refreshed policy keys (and optional model switch)."""
     path = Path(config_path)
-    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(cfg, dict):
         raise ValueError(f"{path} does not contain a JSON object")
 
@@ -1506,7 +1506,7 @@ def update_config_file(
 
 def verify_server(config_path: str | Path, timeout_sec: float = 60.0) -> tuple[bool, str]:
     """Poll ``/health`` until ``loaded: true``, then run a 16-token chat completion smoke test."""
-    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
     cfg_args = [str(a) for a in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
     la_path = _arg_value(cfg_args, "--loop-adapter")
     if la_path:
@@ -2495,7 +2495,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG_PATH
         if cfg_path.is_file():
             try:
-                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 cfg_data = None
                 print("configure.py: doctor: config unreadable, probing the host environment only", file=sys.stderr)

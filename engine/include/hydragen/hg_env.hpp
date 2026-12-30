@@ -429,6 +429,16 @@ inline int hg_pool_auto_tasks_min_rows() {
     return static_cast<int>(std::max<long long>(16, std::min<long long>(4096, n)));
 }
 
+inline int hg_pool_auto_tasks_for_pool_threads(int64_t pool_threads) {
+    const char* raw = hg_env("HG_POOL_AUTO_TASKS");
+    if (!raw || !*raw) return 0;
+    const std::string v = hg_env_detail::to_lower_ascii(raw);
+    if (v == "0" || v == "off" || v == "false" || v == "no") return 0;
+    if (v == "auto" || v == "1" || v == "on" || v == "true" || v == "yes")
+        return (pool_threads >= 16) ? 32 : 0;
+    return hg_pool_auto_tasks_min_rows();
+}
+
 inline int64_t v2_compute_auto_prefix_tokens(int64_t kv_free_bytes, int64_t kv_bytes_per_tok,
                                              int active_c, int64_t live_expert_slots,
                                              int64_t alloc_expert_slots, int64_t free_vram_mib,
@@ -442,6 +452,39 @@ inline int64_t v2_compute_auto_prefix_tokens(int64_t kv_free_bytes, int64_t kv_b
         return std::max<int64_t>(16384LL, std::min<int64_t>(49152LL, half_kv_toks));
     }
     return 65536LL;
+}
+
+inline int64_t v2_resolve_serve_auto_prefix_tokens(
+    int64_t total_vram_mib, int64_t kv_bytes_per_tok, int64_t basin_spill_after,
+    int active_c, int64_t live_expert_slots, int64_t alloc_expert_slots,
+    int64_t slot_bytes, int64_t pool_free_bytes, int64_t pinned_kv_bytes) {
+    const int64_t admit_floor_slots = (std::max<int64_t>(0, alloc_expert_slots) * 3) / 4;
+    const int64_t elastic_tier_bytes =
+        std::max<int64_t>(0, live_expert_slots - admit_floor_slots) * std::max<int64_t>(0, slot_bytes);
+    const int64_t eff_kv_bytes =
+        std::max<int64_t>(0, pool_free_bytes) + std::max<int64_t>(0, pinned_kv_bytes) + elastic_tier_bytes;
+    const int64_t bpt = std::max<int64_t>(1, kv_bytes_per_tok);
+    const int64_t half_toks = (eff_kv_bytes / (2 * bpt)) & ~63LL;
+    const int64_t spill_floor = std::max<int64_t>(16384LL, basin_spill_after & ~63LL);
+    if (active_c <= 2 && live_expert_slots >= admit_floor_slots) {
+        const int64_t hi = (total_vram_mib >= 20000) ? 131072LL : 65536LL;
+        const int64_t base_lo = (total_vram_mib >= 20000) ? 98304LL : 32768LL;
+        const int64_t lo = std::min<int64_t>(std::max<int64_t>(base_lo, spill_floor), hi);
+        return std::min<int64_t>(hi, std::max<int64_t>(lo, half_toks)) & ~63LL;
+    }
+    if (active_c == 3 && live_expert_slots >= admit_floor_slots) {
+        return ((total_vram_mib >= 20000) ? std::max<int64_t>(65536LL, spill_floor)
+                                          : std::max<int64_t>(32768LL, spill_floor)) & ~63LL;
+    }
+    const int64_t hi_p = (total_vram_mib >= 20000) ? 65536LL : 32768LL;
+    return std::min<int64_t>(hi_p, std::max<int64_t>(16384LL, std::max<int64_t>(spill_floor / 2, half_toks))) & ~63LL;
+}
+
+inline int hg_mtp_max_steps_cap(bool experts_in_vram) {
+    const char* raw = hg_env("HG_MTP_MAX_STEPS");
+    if (!raw || !*raw) return experts_in_vram ? 3 : 2;
+    if (hg_env_detail::to_lower_ascii(raw) == "auto") return experts_in_vram ? 3 : 2;
+    return std::max(1, std::min(7, static_cast<int>(std::atoll(raw))));
 }
 
 inline double v2_compute_auto_qasplit_smin(double ewma_tpot_ms, double sla_ms = 40.0) {
