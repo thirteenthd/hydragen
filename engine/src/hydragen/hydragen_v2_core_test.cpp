@@ -16689,7 +16689,7 @@ static void test_v042_autotune_and_park() {
         sp.note_solo_context_pos(56);
         sp.note_window(1, 1, 15.0);
         sp.note_solo_context_pos(83394);
-        for (int i = 0; i < 6; ++i) sp.note_window(1, 4, 38.0);
+        for (int i = 0; i < 12; ++i) sp.note_window(1, 4, 38.0);
         CHECK(sp.W_solo()[1] > 25.0 && sp.W_solo()[1] < sp.W_solo()[4],
               "v042(c) context-jump back-prop W_solo[1]=%.2f W_solo[4]=%.2f",
               sp.W_solo()[1], sp.W_solo()[4]);
@@ -16746,6 +16746,7 @@ static void test_v042_autotune_and_park() {
     }
 
     // Part (d): StateIOService::index_park_dir() fast metadata scan & 1-page spot-check.
+    double park_scan_ms = -1.0;
     {
         namespace fs = std::filesystem;
         std::string err;
@@ -16893,6 +16894,7 @@ static void test_v042_autotune_and_park() {
                     CHECK(sio.open(geo, c, err), "v042(d.3) open timed: %s", err.c_str());
                     const double elapsed_ms =
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    park_scan_ms = elapsed_ms;
                     CHECK(sio.census().swept_disk == 0,
                           "v042(d.3) bench swept_disk=%lld (want 0)",
                           (long long) sio.census().swept_disk);
@@ -16906,7 +16908,7 @@ static void test_v042_autotune_and_park() {
         }
     }
 
-    if (g_failures == f0) OK("v0.4.2 M19-H: elastic auto prefix, pool auto tasks gate, specpilot/conf/crossover/mtp cap, and metadata-first park scan verified");
+    if (g_failures == f0) OK("v0.4.2 M19-H: elastic auto prefix, pool auto tasks gate, specpilot/conf/crossover/mtp cap, and metadata-first park scan verified (2048-page scan %.2f ms)", park_scan_ms);
 }
 
 static void test_v041_strata_loop_adapter(int& fail) {
