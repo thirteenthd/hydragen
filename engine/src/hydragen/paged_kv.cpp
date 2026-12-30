@@ -353,6 +353,7 @@ bool PagedKvPool::ensure_group_backed(int64_t layer, int64_t group) {
     }
     group_mapped_[ggroup] = 1;
     in_lru_.erase(ggroup);
+    cudaStreamSynchronize((cudaStream_t) 0);
     return true;
 }
 

@@ -18593,6 +18593,7 @@ static void test_v050_m20_qsa_tail_residual() {
     };
 
     using namespace strata::kernels;
+    using hydragen::KvFormat;
     constexpr int64_t kPageTokens = 64;
     constexpr int64_t kGranule = 4;
     constexpr int64_t kGpp = kPageTokens / kGranule;  // 16
@@ -18851,23 +18852,23 @@ static void test_v050_m20_qsa_tail_residual() {
         CHECK(populate_pages(kv, fmt, shapes, n_pages_b, k_host, v_host,
                              pages, pt_host, slot_tab_host, d_pt, d_step, d_k, d_v, stream),
               "v050_m20(%s) populate_pages", fn);
-        CHECK(cudaMemcpy(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s) copy d_slot_tab", fn);
-        CHECK(cudaMemcpy(d_q, q_host.data(), q_host.size() * sizeof(float),
-                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s) copy d_q", fn);
+        CHECK(cudaMemcpyAsync(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(%s) copy d_slot_tab", fn);
+        CHECK(cudaMemcpyAsync(d_q, q_host.data(), q_host.size() * sizeof(float),
+                              cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(%s) copy d_q", fn);
         if (fmt == KvFormat::kQ4) {
             fwht256_inplace_cuda(d_q, n_q * kNHead, stream);
-            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(%s) sync q fwht", fn);
         }
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(%s) sync q", fn);
 
         // Part (a) Test 1: P = empty short context (n_kv = 512, width = 512, ids = [0..511])
         {
             std::vector<int32_t> ids_a((size_t) cap_a);
             std::iota(ids_a.begin(), ids_a.end(), 0);
             int32_t st_a[kStepCount] = {511, 512, 512 / kIdxBlock, 512};
-            CHECK(cudaMemcpy(d_ids, ids_a.data(), ids_a.size() * sizeof(int32_t),
-                             cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s)(a1) ids", fn);
-            CHECK(cudaMemcpy(d_steps, st_a, sizeof(st_a), cudaMemcpyHostToDevice) == cudaSuccess,
+            CHECK(cudaMemcpyAsync(d_ids, ids_a.data(), ids_a.size() * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(%s)(a1) ids", fn);
+            CHECK(cudaMemcpyAsync(d_steps, st_a, sizeof(st_a), cudaMemcpyHostToDevice, stream) == cudaSuccess,
                   "v050_m20(%s)(a1) steps", fn);
             QsaAttnPools p_base = make_pools(kv, fmt, d_pt, d_slot_tab, false, nullptr, 1.0f);
             QsaAttnPools p_m20 = make_pools(kv, fmt, d_pt, d_slot_tab, true, nullptr, 1.0f);
@@ -18888,9 +18889,9 @@ static void test_v050_m20_qsa_tail_residual() {
             std::vector<int32_t> ids_a2((size_t) cap_b);
             std::iota(ids_a2.begin(), ids_a2.end(), 0);
             int32_t st_a2[kStepCount] = {2047, 2048, 2048 / kIdxBlock, 512};
-            CHECK(cudaMemcpy(d_ids, ids_a2.data(), ids_a2.size() * sizeof(int32_t),
-                             cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s)(a2) ids", fn);
-            CHECK(cudaMemcpy(d_steps, st_a2, sizeof(st_a2), cudaMemcpyHostToDevice) == cudaSuccess,
+            CHECK(cudaMemcpyAsync(d_ids, ids_a2.data(), ids_a2.size() * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(%s)(a2) ids", fn);
+            CHECK(cudaMemcpyAsync(d_steps, st_a2, sizeof(st_a2), cudaMemcpyHostToDevice, stream) == cudaSuccess,
                   "v050_m20(%s)(a2) steps", fn);
             QsaAttnPools p_null_mom = make_pools(kv, fmt, d_pt, d_slot_tab, false, nullptr, 1.0f);
             QsaAttnPools p_null_tab = make_pools(kv, fmt, d_pt, nullptr, true, nullptr, 1.0f);
@@ -18999,10 +19000,10 @@ static void test_v050_m20_qsa_tail_residual() {
                     }
                 }
             }
-            CHECK(cudaMemcpy(d_ids, ids_b.data(), ids_b.size() * sizeof(int32_t),
-                             cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s)(b) copy d_ids", fn);
-            CHECK(cudaMemcpy(d_steps, steps_b.data(), steps_b.size() * sizeof(int32_t),
-                             cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(%s)(b) copy d_steps", fn);
+            CHECK(cudaMemcpyAsync(d_ids, ids_b.data(), ids_b.size() * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(%s)(b) copy d_ids", fn);
+            CHECK(cudaMemcpyAsync(d_steps, steps_b.data(), steps_b.size() * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(%s)(b) copy d_steps", fn);
 
             const float betas[2] = {1.0f, 0.5f};
             for (float beta : betas) {
@@ -19208,28 +19209,29 @@ static void test_v050_m20_qsa_tail_residual() {
         CHECK(populate_pages(kv, KvFormat::kInt8, shapes, n_pages_c, k_host, v_host,
                              pages, pt_host, slot_tab_host, d_pt, d_step, d_k, d_v, stream),
               "v050_m20(c) populate_pages");
-        CHECK(cudaMemcpy(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) copy slot_tab");
-        CHECK(cudaMemcpy(d_q, q_host.data(), q_host.size() * sizeof(float),
-                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) copy q");
+        CHECK(cudaMemcpyAsync(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(c) copy slot_tab");
+        CHECK(cudaMemcpyAsync(d_q, q_host.data(), q_host.size() * sizeof(float),
+                              cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(c) copy q");
 
         std::vector<int32_t> ids_full((size_t) cap_full), ids_sel((size_t) cap_sel);
         std::iota(ids_full.begin(), ids_full.end(), 0);
         std::iota(ids_sel.begin(), ids_sel.end(), 0);
-        CHECK(cudaMemcpy(d_ids_full, ids_full.data(), ids_full.size() * sizeof(int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) copy ids_full");
-        CHECK(cudaMemcpy(d_ids_sel, ids_sel.data(), ids_sel.size() * sizeof(int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) copy ids_sel");
+        CHECK(cudaMemcpyAsync(d_ids_full, ids_full.data(), ids_full.size() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(c) copy ids_full");
+        CHECK(cudaMemcpyAsync(d_ids_sel, ids_sel.data(), ids_sel.size() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(c) copy ids_sel");
 
         QsaAttnPools p_drop = make_pools(kv, KvFormat::kInt8, d_pt, d_slot_tab, false, nullptr, 1.0f);
         QsaAttnPools p_m20 = make_pools(kv, KvFormat::kInt8, d_pt, d_slot_tab, true, nullptr, 1.0f);
 
         int32_t st_full[kStepCount] = {(int32_t) (total_tok_c - 1), (int32_t) total_tok_c, (int32_t) (total_tok_c / kIdxBlock), (int32_t) cap_full};
-        CHECK(cudaMemcpy(d_steps, st_full, sizeof(st_full), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) st_full");
+        CHECK(cudaMemcpyAsync(d_steps, st_full, sizeof(st_full), cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(c) st_full");
         qsa_decode_attn_batch(d_q, p_drop, d_ids_full, d_steps, cap_full, shapes, d_scratch, d_out_full, 1, stream);
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(c) sync full");
 
         int32_t st_sel[kStepCount] = {(int32_t) (total_tok_c - 1), (int32_t) total_tok_c, (int32_t) (total_tok_c / kIdxBlock), (int32_t) cap_sel};
-        CHECK(cudaMemcpy(d_steps, st_sel, sizeof(st_sel), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(c) st_sel");
+        CHECK(cudaMemcpyAsync(d_steps, st_sel, sizeof(st_sel), cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(c) st_sel");
         qsa_decode_attn_batch(d_q, p_drop, d_ids_sel, d_steps, cap_sel, shapes, d_scratch, d_out_drop, 1, stream);
         qsa_decode_attn_batch(d_q, p_m20, d_ids_sel, d_steps, cap_sel, shapes, d_scratch, d_out_m20, 1, stream);
         CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(c) sync");
@@ -19338,13 +19340,13 @@ static void test_v050_m20_qsa_tail_residual() {
         CHECK(populate_pages(kv, KvFormat::kInt8, shapes, n_pages_d, k_host, v_host,
                              pages, pt_host, slot_tab_host, d_pt, d_step, d_k, d_v, stream),
               "v050_m20(d) populate_pages");
-        CHECK(cudaMemcpy(d_q, q_host.data(), q_host.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy q");
-        CHECK(cudaMemcpy(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy slot_tab");
+        CHECK(cudaMemcpyAsync(d_q, q_host.data(), q_host.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(d) copy q");
+        CHECK(cudaMemcpyAsync(d_slot_tab, slot_tab_host.data(), slot_tab_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(d) copy slot_tab");
         std::vector<int32_t> ids_d((size_t) cap_d);
         std::iota(ids_d.begin(), ids_d.end(), 0);
         int32_t st_d[kStepCount] = {(int32_t) (total_tok_d - 1), (int32_t) total_tok_d, (int32_t) (total_tok_d / kIdxBlock), (int32_t) cap_d};
-        CHECK(cudaMemcpy(d_ids, ids_d.data(), ids_d.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy ids");
-        CHECK(cudaMemcpy(d_steps, st_d, sizeof(st_d), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy steps");
+        CHECK(cudaMemcpyAsync(d_ids, ids_d.data(), ids_d.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(d) copy ids");
+        CHECK(cudaMemcpyAsync(d_steps, st_d, sizeof(st_d), cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(d) copy steps");
 
         QsaAttnPools p_before = make_pools(kv, KvFormat::kInt8, d_pt, d_slot_tab, true, nullptr, 1.0f);
         qsa_decode_attn_batch(d_q, p_before, d_ids, d_steps, cap_d, shapes, d_scratch, d_out, 1, stream);
@@ -19403,8 +19405,8 @@ static void test_v050_m20_qsa_tail_residual() {
             st2[(size_t) pg] = (int32_t) loc;
             for (int64_t g = 0; g < kGpp; ++g) pt2[(size_t) (pg * kGpp + g)] = (int32_t) (loc * kGpp + g);
         }
-        CHECK(cudaMemcpy(d_pt, pt2.data(), pt2.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy pt2");
-        CHECK(cudaMemcpy(d_slot_tab, st2.data(), st2.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "v050_m20(d) copy st2");
+        CHECK(cudaMemcpyAsync(d_pt, pt2.data(), pt2.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(d) copy pt2");
+        CHECK(cudaMemcpyAsync(d_slot_tab, st2.data(), st2.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "v050_m20(d) copy st2");
         QsaAttnPools p_after = make_pools(kv2, KvFormat::kInt8, d_pt, d_slot_tab, true, nullptr, 1.0f);
         qsa_decode_attn_batch(d_q, p_after, d_ids, d_steps, cap_d, shapes, d_scratch, d_out, 1, stream);
         CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "v050_m20(d) sync after");
@@ -19431,7 +19433,7 @@ static void test_v050_m20_qsa_tail_residual() {
             st_basin[(size_t) pg] = (int32_t) (-(h + 2));
             bh.push_back(h);
         }
-        CHECK(cudaMemcpy(d_slot_tab, st_basin.data(), st_basin.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+        CHECK(cudaMemcpyAsync(d_slot_tab, st_basin.data(), st_basin.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess,
               "v050_m20(d) copy st_basin");
         QsaAttnPools p_basin = make_pools(kv2, KvFormat::kInt8, d_pt, d_slot_tab, true, basin.moments_base(), 1.0f);
         qsa_decode_attn_batch(d_q, p_basin, d_ids, d_steps, cap_d, shapes, d_scratch, d_out, 1, stream);
