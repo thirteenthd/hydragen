@@ -1441,7 +1441,7 @@ int32_t sample_row_topk64(const float* top_val, const int32_t* top_id, Slot& s, 
 bool claim_page(Engine& E, Slot& r) {
     r.cur.assign((size_t) E.n_qsa, kNoPage);
     for (int64_t q = 0; q < E.n_qsa; ++q) {
-        r.cur[(size_t) q] = E.kv.alloc_page((int) q);
+        r.cur[(size_t) q] = E.kv.alloc_page((int) q, (void*) E.ex.stream());
         if (r.cur[(size_t) q] == kNoPage) {
             for (int64_t k = 0; k < q; ++k) {
                 E.kv.release_page(r.cur[(size_t) k]);
@@ -4746,10 +4746,10 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
         r.cur.reserve((size_t) (n_alloc * E.n_qsa));
         for (int64_t j = 0; j < n_alloc; ++j) {
             for (int64_t q = 0; q < E.n_qsa; ++q) {
-                PageId pg = E.kv.alloc_page((int) q);
+                PageId pg = E.kv.alloc_page((int) q, (void*) E.ex.stream());
                 for (int stage = 1; pg == kNoPage && stage <= 2; ++stage) {
                     if (reclaim_kv_on_pressure(E, &r, stage))
-                        pg = E.kv.alloc_page((int) q);
+                        pg = E.kv.alloc_page((int) q, (void*) E.ex.stream());
                 }
                 if (pg == kNoPage) {
                     r.cur.clear();
@@ -5061,10 +5061,10 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         r.cur.reserve((size_t) (n_pages * E.n_qsa));
         for (int64_t j = 0; j < n_pages; ++j)
             for (int64_t q = 0; q < E.n_qsa; ++q) {
-                PageId pg = E.kv.alloc_page((int) q);
+                PageId pg = E.kv.alloc_page((int) q, (void*) E.ex.stream());
                 for (int stage = 1; pg == kNoPage && stage <= 2; ++stage) {
                     if (reclaim_kv_on_pressure(E, &r, stage))
-                        pg = E.kv.alloc_page((int) q);
+                        pg = E.kv.alloc_page((int) q, (void*) E.ex.stream());
                 }
                 if (pg == kNoPage) {
                     r.cur.clear();

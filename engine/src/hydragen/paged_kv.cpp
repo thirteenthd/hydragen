@@ -362,7 +362,7 @@ void PagedKvPool::touch_group(int64_t ggroup) {
     in_lru_[ggroup] = true;
 }
 
-PageId PagedKvPool::alloc_page(int layer) {
+PageId PagedKvPool::alloc_page(int layer, void* stream) {
     if (!open_ || layer < 0 || layer >= geo_.n_qsa_layers) return kNoPage;
     auto clear_moment_if_mapped = [&](PageId pid) {
         if (!moments_enabled() || pid < 0 || pid >= slots_total()) return;
@@ -375,8 +375,16 @@ PageId PagedKvPool::alloc_page(int layer) {
         for (int64_t c = c0; c <= c1; ++c) {
             if (c >= (int64_t) moment_chunk_mapped_.size() || !moment_chunk_mapped_[(size_t) c]) return;
         }
-        if (cudaMemsetAsync(moment_addr(pid), 0, (size_t) moment_page_bytes_, (cudaStream_t) 0) != cudaSuccess) {
-            cudaGetLastError();
+        if (stream != nullptr) {
+            if (cudaMemsetAsync(moment_addr(pid), 0, (size_t) moment_page_bytes_,
+                                static_cast<cudaStream_t>(stream)) != cudaSuccess) {
+                cudaGetLastError();
+            }
+        } else {
+            if (cudaMemsetAsync(moment_addr(pid), 0, (size_t) moment_page_bytes_, (cudaStream_t) 0) != cudaSuccess) {
+                cudaGetLastError();
+            }
+            cudaStreamSynchronize((cudaStream_t) 0);
         }
     };
     // Reuse a cached slot in this layer first: its bytes are stale, so the owner overwrites them, but its
@@ -418,7 +426,6 @@ PageId PagedKvPool::alloc_page(int layer) {
     const int64_t id = layer * max_slots_per_layer_ + local;
     slot_state_[id] = 1; refs_[id] = 1; ++slot_gen_[id];   // §358 (b): a fresh slot is still an incarnation
     ++group_live_[layer * n_groups_ + group];
-    clear_moment_if_mapped((PageId) id);
     return (PageId) id;
 }
 
@@ -548,6 +555,7 @@ bool PagedKvPool::ensure_moment_mapped(PageId id) {
         moment_chunk_mapped_[(size_t) c] = 1;
         mapped_now.push_back(c);
     }
+    if (!mapped_now.empty()) cudaStreamSynchronize((cudaStream_t) 0);
     return true;
 }
 

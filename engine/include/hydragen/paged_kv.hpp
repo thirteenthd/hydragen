@@ -85,7 +85,7 @@ public:
     /// Unmaps everything back to the pool.  Returns the number of slots still claimed (the leak figure).
     int64_t close();
 
-    PageId alloc_page(int layer);                 ///< a free slot, minting a chunk if the arena needs one
+    PageId alloc_page(int layer, void* stream = nullptr);  ///< a free slot, minting a chunk if the arena needs one
     bool claim(PageId id);                        ///< an extra holder for an existing slot (re-backs it if evicted)
     void release_page(PageId id);                 ///< refcount==0 path: cached, LRU-eligible, address kept
     bool is_mapped(PageId id) const;              ///< its chunk is backed by physical VRAM

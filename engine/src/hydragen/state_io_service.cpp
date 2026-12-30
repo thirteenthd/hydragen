@@ -2008,7 +2008,7 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
     std::vector<uint8_t> tmp;                                // disk reads land here, reused per page
     for (size_t i = (size_t) (skip_logical * n_qsa_); i < r.page_keys.size(); ++i) {
         const int32_t layer = (int32_t) (i % (size_t) n_qsa_);
-        const PageId p = kv.alloc_page(layer);
+        const PageId p = kv.alloc_page(layer, (void*) dst_stream);
         if (p == kNoPage) {                                  // the pool refused: unwind everything
             std::fprintf(stderr, "SIO RESTORE FAIL: branch=alloc i=%zu key=%llx layer=%d\n",
                          i, (unsigned long long) r.page_keys[i], layer);

@@ -501,6 +501,7 @@ bool BasinKvHostArena::ensure_moment_mapped(long long h, int layer) {
         moment_chunk_mapped_[(size_t) c] = 1;
         mapped_now.push_back(c);
     }
+    if (!mapped_now.empty()) cudaStreamSynchronize((cudaStream_t) 0);
     return true;
 }
 
