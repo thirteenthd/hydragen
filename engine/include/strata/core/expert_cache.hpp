@@ -22,6 +22,7 @@
 // (Written when nothing consumed the slots yet and `--expert-cache` defaulted to 0; setup's configs use `auto`.)
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -175,12 +176,17 @@ public:
     /// releases physical backing during bulk prime, before grow() + refill at the prompt->decode transition).
     void clear_residency() {
         std::fill(residency_.begin(), residency_.end(), kNotResident);
+        std::fill(slot_occupied_.begin(), slot_occupied_.end(), 0);
         next_free_ = 0;
         admitted_ = 0;
-        for (int64_t l = 0; l < n_layers_; ++l) {
-            int64_t lo = 0, hi = 0;
-            layer_slot_range(l, lo, hi);
-            if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) lo;
+        if (!layer_slots_.empty()) {
+            std::fill(layer_next_.begin(), layer_next_.end(), 0);
+        } else {
+            for (int64_t l = 0; l < n_layers_; ++l) {
+                int64_t lo = 0, hi = 0;
+                layer_slot_range(l, lo, hi);
+                if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) lo;
+            }
         }
     }
 
@@ -194,16 +200,29 @@ public:
         if (slot < 0) slot = 0;
         int64_t dropped = 0;
         for (auto& r : residency_)
-            if (r >= slot) { r = kNotResident; ++dropped; }
+            if (r >= slot) {
+                if ((size_t) r < slot_occupied_.size()) slot_occupied_[(size_t) r] = 0;
+                r = kNotResident;
+                ++dropped;
+            }
         // resident() reports the counter, not the table: a drop that leaves the counter alone prints a
         // tier fuller than it is (measured: 2,625 of 3,840 entries live, `3840 resident` printed).
         if (per_layer_) admitted_ -= dropped; else next_free_ -= dropped;
-        for (int64_t l = 0; l < n_layers_; ++l) {
-            int64_t lo = 0, hi = 0;
-            layer_slot_range(l, lo, hi);
-            if (hi > live_slots_) hi = live_slots_;
-            if (hi < lo) hi = lo;
-            if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) hi;
+        if (!layer_slots_.empty()) {
+            const int64_t cap = std::min(slot, live_slots_);
+            for (int64_t l = 0; l < n_layers_; ++l) {
+                const auto& ls = layer_slots_[(size_t) l];
+                if ((size_t) l < layer_next_.size())
+                    layer_next_[(size_t) l] = (int32_t) (std::lower_bound(ls.begin(), ls.end(), (int32_t) cap) - ls.begin());
+            }
+        } else {
+            for (int64_t l = 0; l < n_layers_; ++l) {
+                int64_t lo = 0, hi = 0;
+                layer_slot_range(l, lo, hi);
+                if (hi > live_slots_) hi = live_slots_;
+                if (hi < lo) hi = lo;
+                if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) hi;
+            }
         }
     }
 
@@ -214,11 +233,15 @@ public:
     /// decode hits 920 against the control's 2,097).  The kept slice is the leading slots GLOBALLY and
     /// layer ranges are contiguous, so each layer's empty slots start at clamp(kept_slots, lo, hi).
     void rewind_admission_cursors(int64_t kept_slots) {
-        for (int64_t l = 0; l < n_layers_; ++l) {
-            int64_t lo = 0, hi = 0;
-            layer_slot_range(l, lo, hi);
-            int64_t c = kept_slots < lo ? lo : (kept_slots > hi ? hi : kept_slots);
-            if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) c;
+        if (!layer_slots_.empty()) {
+            std::fill(layer_next_.begin(), layer_next_.end(), 0);
+        } else {
+            for (int64_t l = 0; l < n_layers_; ++l) {
+                int64_t lo = 0, hi = 0;
+                layer_slot_range(l, lo, hi);
+                int64_t c = kept_slots < lo ? lo : (kept_slots > hi ? hi : kept_slots);
+                if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) c;
+            }
         }
     }
 
@@ -227,15 +250,32 @@ public:
         if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
         if (slot < 0 || slot >= live_slots_) return false;
         const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if (residency_[at] != kNotResident && residency_[at] != slot &&
+            (size_t) residency_[at] < slot_occupied_.size()) {
+            slot_occupied_[(size_t) residency_[at]] = 0;
+        }
         if (residency_[at] == kNotResident) ++admitted_;
         residency_[at] = slot;
+        if ((size_t) slot < slot_occupied_.size()) slot_occupied_[(size_t) slot] = 1;
         // Keep the per-layer cursor ahead of every occupied slot.  `admit` hands out `layer_next_[layer]++`
         // without consulting the table, so a refill that publishes slots and leaves the cursor behind would
         // later hand one occupied slot to a second expert - two experts sharing a slot is the read-back
         // mismatch class this project keeps paying for.
-        if (!layer_next_.empty() && (size_t) layer < layer_next_.size() &&
-            layer_next_[(size_t) layer] <= slot)
+        if (!layer_slots_.empty()) {
+            if (!layer_next_.empty() && (size_t) layer < layer_next_.size() &&
+                (size_t) layer < layer_slots_.size()) {
+                int32_t& cur = layer_next_[(size_t) layer];
+                const auto& ls = layer_slots_[(size_t) layer];
+                while (cur < (int32_t) ls.size() &&
+                       (size_t) ls[(size_t) cur] < slot_occupied_.size() &&
+                       slot_occupied_[(size_t) ls[(size_t) cur]]) {
+                    ++cur;
+                }
+            }
+        } else if (!layer_next_.empty() && (size_t) layer < layer_next_.size() &&
+                   layer_next_[(size_t) layer] <= slot) {
             layer_next_[(size_t) layer] = slot + 1;
+        }
         return true;
     }
 
@@ -267,6 +307,10 @@ public:
     /// re-divided tier is the shape of error this file keeps paying for.  The CALLER owns the byte invariant: a
     /// slot may only serve a layer whose blob fits its stride (v2 checks its strides before asking for this).
     bool set_layer_slot_counts(std::vector<int32_t> counts, std::string& err);
+    /// Interleaved per-layer slot ownership: slot s belongs to layer slot_layers[s].
+    bool set_slot_layer_owners(std::vector<int32_t> slot_layers, std::string& err);
+    bool has_interleaved_layer_slots() const { return !layer_slots_.empty(); }
+    const std::vector<int32_t>& layer_slots(int64_t layer) const;
     /// The slots layer `l` owns: the table above when set, the uniform q otherwise.
     int64_t layer_slot_count(int64_t layer) const;
 
@@ -361,6 +405,9 @@ private:
     /// division); `layer_lo_` is its prefix (n_layers+1 entries), built once the slot count is known.
     std::vector<int32_t> layer_counts_;
     std::vector<int64_t> layer_lo_;
+    std::vector<int32_t> slot_layers_;
+    std::vector<std::vector<int32_t>> layer_slots_;
+    std::vector<uint8_t> slot_occupied_;
     /// §328f: build `layer_lo_` from `layer_counts_`; false + `err` if the table does not cover the tier exactly.
     bool rebuild_layer_ranges(std::string& err);
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
