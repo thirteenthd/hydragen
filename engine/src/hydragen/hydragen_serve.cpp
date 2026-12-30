@@ -2617,7 +2617,7 @@ void emit_runtime_census(Engine& E, int64_t ck_entries, int64_t ck_pins, int64_t
                              "ram_manifest_bytes_live=%lld ram_convs_live=%lld drops_disk=%lld "
                              "swept_disk=%lld\n",
                      (int) E.state_io_on,
-                     (long long) (E.state_io.config().host_budget_bytes >> 20),
+                     E.state_io_on ? (long long) (E.state_io.host_budget_bytes() >> 20) : 0LL,
                      (int) E.state_io.disk_on(),
                      (long long) E.ck_async_saves,
                      E.ck_save_n ? E.ck_save_ms / (double) E.ck_save_n : 0.0,
@@ -7659,8 +7659,8 @@ int main(int argc, char** argv) {
                 host_mib = atoll(m);
             }
         }
+        const int64_t host_ram_mib = (int64_t) (strata::platform::total_physical_memory() >> 20);
         if (host_mib_auto) {
-            const int64_t host_ram_mib = (int64_t) (strata::platform::total_physical_memory() >> 20);
             int64_t arena_mib = E.mc.host_expert_arena_bytes() >> 20;
             if (arena_mib <= 0)
                 arena_mib = std::max<int64_t>(0, E.mc.host_expert_census().rss_anon_mib);
@@ -7671,6 +7671,9 @@ int main(int argc, char** argv) {
         if (o.park_budget > 0 && o.park_budget < host_bytes) host_bytes = o.park_budget;   // capped by --park-budget
         if (!E.state_io_on) host_bytes = 0;       // inert posture: the echo says 0 B, census stays all-zero
         sc.host_budget_bytes = host_bytes;
+        sc.auto_host_budget = host_mib_auto;
+        sc.total_host_ram_mib = host_ram_mib;
+        sc.min_free_ram_mib = hydragen::hg_state_io_min_free_ram_mib();
         sc.park_budget_bytes = o.park_budget;
         sc.park_min_tokens = o.park_min_tokens;
         sc.write_through = hg_park_write_through();
