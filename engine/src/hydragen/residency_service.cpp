@@ -535,14 +535,22 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
         // what the round budget leaves.  Order matters - a hole filled by the law's floor-2.0 candidate would
         // compete for the same budget as a hole filled by the profile's hottest pair.
         if (cache.resident() < live_slots) {
-            if (!fallback_ranking || fallback_ranking->empty()) {
-                const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
-                if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
-                for (size_t i = 0; i < total; ++i) twoscale_cnt_[i] = count_w_[i] + count_b_[i];
-                plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
-            } else {
-                plan_global(cache, res, cnt, fallback_ranking, budget, plan, /*seat_only=*/true);
+            const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+            if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
+            const bool has_fb = (fallback_ranking != nullptr && !fallback_ranking->empty());
+            for (size_t i = 0; i < total; ++i) {
+                const float u = (i < usage_.size()) ? usage_[i] : 0.0f;
+                const float sl = (i < slow_ewma_.size()) ? slow_ewma_[i] : 0.0f;
+                const float s = 0.70f * u + 0.30f * sl;
+                if (s > 0.0f) {
+                    twoscale_cnt_[i] = std::max<uint32_t>(
+                        1u, (uint32_t) std::min<double>(4.0e9, std::ceil((double) s * 1024.0)));
+                } else {
+                    twoscale_cnt_[i] = has_fb ? 0u : ((i < count_w_.size() ? count_w_[i] : 0u) +
+                                                      (i < count_b_.size() ? count_b_[i] : 0u));
+                }
             }
+            plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
         }
         const int64_t left = budget - (int64_t) plan.size();
         if (left > 0) plan_adapt_law(cache, res, left, plan, transition_refill);
@@ -560,39 +568,69 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
             : per_layer;
         const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
         int32_t* r = &res[(size_t) L * (size_t) n_expert_];
-        int64_t lo = 0, hi = 0;
-        cache.layer_slot_range(L, lo, hi);
-        if (hi > live_slots) hi = live_slots;
-        if (cfg_.refill_full && transition_refill) {
-            // 331h measured why the obvious version of this is wrong. Raising the cap to the GLOBAL
-            // budget (3,314 at a serve-shape refill) lets the early layers seat their whole want
-            // list - under the ewma rule that list is every expert seen in the last ~100 windows,
-            // hundreds per layer - and the pool is exhausted before layer 8. The arm that tried it
-            // (v2-331h-hit) seated resident == live yet hit 22.18%, with hit_layers down 61%
-            // (72,415 vs 187,961) and pool latency up to 0.441 ms/call. What a transition refill
-            // actually needs is a per-layer FLOOR at the layer's own range width: 3,314 live slots
-            // / 48 = 69 while layer_slot_range hands out 79, and a layer whose range fell past the
-            // live prefix (hi == lo) still gets its floor so a covered tier can seat it. The global
-            // budget still caps the total.
-            layer_budget = std::max(per_layer, hi - lo);
-        }
-
-        std::vector<uint8_t> slot_used((size_t) std::max<int64_t>(0, hi - lo), 0);
+        const bool interleaved = cache.has_interleaved_layer_slots();
         std::vector<uint8_t> expert_taken((size_t) n_expert_, 0);
-        want.clear(); held.clear();
-        for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
-            if (r[e] != sc::kNotResident) {
-                held.emplace_back((int64_t) c[e], e);
-                expert_taken[(size_t) e] = 1;
-                if (r[e] >= lo && r[e] < hi) slot_used[(size_t) (r[e] - lo)] = 1;
-            } else if (c[e] > 0) {
-                want.emplace_back((int64_t) c[e], e);
-            }
-        }
         std::vector<int32_t> empty_slots;
-        for (int64_t s = lo; s < hi; ++s)
-            if (!slot_used[(size_t) (s - lo)])
-                empty_slots.push_back((int32_t) s);
+        want.clear(); held.clear();
+        if (interleaved) {
+            const auto& ls = cache.layer_slots(L);
+            const auto live_end = std::lower_bound(ls.begin(), ls.end(), (int32_t) live_slots);
+            const int64_t live_layer_slots = (int64_t) (live_end - ls.begin());
+            if (cfg_.refill_full && transition_refill) {
+                layer_budget = std::max(per_layer, live_layer_slots);
+            }
+            std::vector<uint8_t> used_idx((size_t) live_layer_slots, 0);
+            for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
+                if (r[e] != sc::kNotResident) {
+                    held.emplace_back((int64_t) c[e], e);
+                    expert_taken[(size_t) e] = 1;
+                    if (r[e] >= 0 && r[e] < live_slots) {
+                        const auto it = std::lower_bound(ls.begin(), live_end, r[e]);
+                        if (it != live_end && *it == r[e]) {
+                            used_idx[(size_t) (it - ls.begin())] = 1;
+                        }
+                    }
+                } else if (c[e] > 0) {
+                    want.emplace_back((int64_t) c[e], e);
+                }
+            }
+            for (int64_t idx = 0; idx < live_layer_slots; ++idx) {
+                if (!used_idx[(size_t) idx]) {
+                    empty_slots.push_back(ls[(size_t) idx]);
+                }
+            }
+        } else {
+            int64_t lo = 0, hi = 0;
+            cache.layer_slot_range(L, lo, hi);
+            if (hi > live_slots) hi = live_slots;
+            if (cfg_.refill_full && transition_refill) {
+                // 331h measured why the obvious version of this is wrong. Raising the cap to the GLOBAL
+                // budget (3,314 at a serve-shape refill) lets the early layers seat their whole want
+                // list - under the ewma rule that list is every expert seen in the last ~100 windows,
+                // hundreds per layer - and the pool is exhausted before layer 8. The arm that tried it
+                // (v2-331h-hit) seated resident == live yet hit 22.18%, with hit_layers down 61%
+                // (72,415 vs 187,961) and pool latency up to 0.441 ms/call. What a transition refill
+                // actually needs is a per-layer FLOOR at the layer's own range width: 3,314 live slots
+                // / 48 = 69 while layer_slot_range hands out 79, and a layer whose range fell past the
+                // live prefix (hi == lo) still gets its floor so a covered tier can seat it. The global
+                // budget still caps the total.
+                layer_budget = std::max(per_layer, hi - lo);
+            }
+
+            std::vector<uint8_t> slot_used((size_t) std::max<int64_t>(0, hi - lo), 0);
+            for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
+                if (r[e] != sc::kNotResident) {
+                    held.emplace_back((int64_t) c[e], e);
+                    expert_taken[(size_t) e] = 1;
+                    if (r[e] >= lo && r[e] < hi) slot_used[(size_t) (r[e] - lo)] = 1;
+                } else if (c[e] > 0) {
+                    want.emplace_back((int64_t) c[e], e);
+                }
+            }
+            for (int64_t s = lo; s < hi; ++s)
+                if (!slot_used[(size_t) (s - lo)])
+                    empty_slots.push_back((int32_t) s);
+        }
 
         const bool has_fb = !fb_per_layer.empty() && !fb_per_layer[(size_t) L].empty();
         if (want.empty() && empty_slots.empty() && !has_fb) continue;

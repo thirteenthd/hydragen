@@ -627,12 +627,25 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                     if (cal_l < 0) cal_l = l;
                 }
             }
-            if (pcie_layers <= 0 || whole_step_graph_ || !res_owner_) {
+            bool wddm_inert = false;
+#if defined(_WIN32)
+            if (!hg_pcie_wddm_auto_on()) {
+                int cur_dev = 0;
+                cudaDeviceProp dprop{};
+                if (cudaGetDevice(&cur_dev) == cudaSuccess &&
+                    cudaGetDeviceProperties(&dprop, cur_dev) == cudaSuccess &&
+                    dprop.tccDriver == 0) {
+                    wddm_inert = true;
+                }
+            }
+#endif
+            if (wddm_inert || pcie_layers <= 0 || whole_step_graph_ || !res_owner_) {
                 pcie_auto_active_ = false;
                 disp_.pcie_num = 0;
                 std::fprintf(stderr, "hydragen v2 composition: PCIe auto-share inert "
-                                     "(pcie_layers=%lld/%lld, whole_step_graph=%d, 0 B staging)\n",
-                             (long long) pcie_layers, (long long) g.n_layers, (int) whole_step_graph_);
+                                     "(pcie_layers=%lld/%lld, whole_step_graph=%d, wddm_inert=%d, 0 B staging)\n",
+                             (long long) pcie_layers, (long long) g.n_layers, (int) whole_step_graph_,
+                             (int) wddm_inert);
             } else {
                 const auto& lay_cal = sk::cpu::expert_layout();
                 const int64_t max_blob = (int64_t) lay_cal.max_blob;

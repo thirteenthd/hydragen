@@ -711,11 +711,16 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     admitted_ = 0;
     // R4.2g: each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
     // stays allocation-free on the token path.
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
-    for (int64_t l = 0; l < n_layers; ++l) {
-        int64_t lo = 0, hi = 0;
-        layer_slot_range(l, lo, hi);
-        layer_next_[(size_t) l] = (int32_t) lo;
+    if (!slot_layers_.empty() && blob_bytes > 1 && (int64_t) slot_layers_.size() == n_slots) {
+        if (!rebuild_layer_ranges(err)) { close(); return false; }
+        layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
+    } else {
+        layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
+        for (int64_t l = 0; l < n_layers; ++l) {
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(l, lo, hi);
+            layer_next_[(size_t) l] = (int32_t) lo;
+        }
     }
     return true;
 }
@@ -747,11 +752,15 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
     // "slots", so its seeds are not slot indices
     if (!rebuild_layer_ranges(err)) { close(); return false; }   ///< §328f: an unequal split must cover this tier
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
-    for (int64_t l = 0; l < n_layers; ++l) {
-        int64_t lo = 0, hi = 0;
-        layer_slot_range(l, lo, hi);
-        layer_next_[(size_t) l] = (int32_t) lo;
+    if (!layer_slots_.empty()) {
+        layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
+    } else {
+        layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
+        for (int64_t l = 0; l < n_layers; ++l) {
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(l, lo, hi);
+            layer_next_[(size_t) l] = (int32_t) lo;
+        }
     }
     return true;
 }
@@ -767,6 +776,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {
+        if (base_ != nullptr) cudaDeviceSynchronize();
         vmm_.reset();   // unmaps and frees every chunk it still holds
         base_ = nullptr;
     } else if (base_ != nullptr) {
@@ -785,6 +795,8 @@ void ExpertCache::close() {
     sealed_ = false;
     layer_next_.clear();
     layer_lo_.clear();   ///< §328f: the prefix follows the tier; `layer_counts_` stays for the next open
+    layer_slots_.clear();
+    slot_occupied_.clear();
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
@@ -806,9 +818,16 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 }
 
 int64_t ExpertCache::layer_slot_count(int64_t layer) const {
+    if (!layer_slots_.empty())
+        return (layer >= 0 && (size_t) layer < layer_slots_.size()) ? (int64_t) layer_slots_[(size_t) layer].size() : 0;
     int64_t lo = 0, hi = 0;
     layer_slot_range(layer, lo, hi);
     return hi - lo;
+}
+
+const std::vector<int32_t>& ExpertCache::layer_slots(int64_t layer) const {
+    static const std::vector<int32_t> kEmpty;
+    return (layer >= 0 && (size_t) layer < layer_slots_.size()) ? layer_slots_[(size_t) layer] : kEmpty;
 }
 
 /// §328f.  Accept an unequal per-layer split.  Validated against the tier as it is open (or, before `open_sized`,
@@ -830,15 +849,74 @@ bool ExpertCache::set_layer_slot_counts(std::vector<int32_t> counts, std::string
               ", the tier has " + std::to_string(slots_) + " slots";
         return false;
     }
+    slot_layers_.clear();
+    layer_slots_.clear();
+    slot_occupied_.clear();
     layer_counts_ = std::move(counts);
     if (slots_ > 0) rebuild_layer_ranges(err);
     return err.empty();
+}
+
+bool ExpertCache::set_slot_layer_owners(std::vector<int32_t> slot_layers, std::string& err) {
+    if (slot_layers.empty()) {
+        slot_layers_.clear();
+        layer_slots_.clear();
+        slot_occupied_.clear();
+        return true;
+    }
+    for (int32_t l : slot_layers) {
+        if (l < 0 || (n_layers_ > 0 && (int64_t) l >= n_layers_)) {
+            err = "ExpertCache::set_slot_layer_owners: layer owner out of range";
+            return false;
+        }
+    }
+    if (slots_ > 0 && (int64_t) slot_layers.size() != slots_) {
+        err = "ExpertCache::set_slot_layer_owners: " + std::to_string(slot_layers.size()) +
+              " owners for " + std::to_string(slots_) + " slots";
+        return false;
+    }
+    slot_layers_ = std::move(slot_layers);
+    layer_counts_.clear();
+    layer_lo_.clear();
+    if (slots_ > 0) {
+        if (!rebuild_layer_ranges(err)) return false;
+        for (int32_t r : residency_) {
+            if (r >= 0 && (int64_t) r < slots_ && (size_t) r < slot_occupied_.size())
+                slot_occupied_[(size_t) r] = 1;
+        }
+        layer_next_.assign((size_t) (n_layers_ > 0 ? n_layers_ : 0), 0);
+    }
+    return true;
 }
 
 /// §328f: build the prefix from `layer_counts_` (and clear the table when there is none).  Called by both opens,
 /// once `slots_`/`n_layers_` are known, and by `set_layer_slot_counts` on a live tier.
 bool ExpertCache::rebuild_layer_ranges(std::string& err) {
     layer_lo_.clear();
+    layer_slots_.clear();
+    slot_occupied_.clear();
+    if (!slot_layers_.empty() && n_layers_ > 0 && slots_ > 0) {
+        if ((int64_t) slot_layers_.size() != slots_) {
+            err = "ExpertCache: the slot-layer owner table has " + std::to_string(slot_layers_.size()) +
+                  " entries, the tier has " + std::to_string(slots_) + " slots";
+            layer_slots_.clear();
+            slot_occupied_.clear();
+            return false;
+        }
+        layer_slots_.assign((size_t) n_layers_, {});
+        for (int64_t s = 0; s < slots_; ++s) {
+            const int32_t l = slot_layers_[(size_t) s];
+            if (l < 0 || (int64_t) l >= n_layers_) {
+                err = "ExpertCache: slot-layer owner out of range";
+                layer_slots_.clear();
+                slot_occupied_.clear();
+                return false;
+            }
+            layer_slots_[(size_t) l].push_back((int32_t) s);
+        }
+        slot_occupied_.assign((size_t) slots_, 0);
+        return true;
+    }
     if (layer_counts_.empty() || n_layers_ <= 0 || slots_ <= 0) return true;
     if ((int64_t) layer_counts_.size() != n_layers_) {
         err = "ExpertCache: the per-layer slot table is for " + std::to_string(layer_counts_.size()) +
@@ -872,6 +950,22 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
     // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
+        if (!layer_slots_.empty()) {
+            if (layer_next_.empty() || (size_t) layer >= layer_slots_.size()) return kNotResident;
+            const auto& ls = layer_slots_[(size_t) layer];
+            int32_t& cur = layer_next_[(size_t) layer];
+            while (cur < (int32_t) ls.size()) {
+                const int32_t s = ls[(size_t) cur];
+                if ((int64_t) s >= live_slots_) return kNotResident;
+                ++cur;
+                if ((size_t) s < slot_occupied_.size() && slot_occupied_[(size_t) s]) continue;
+                if ((size_t) s < slot_occupied_.size()) slot_occupied_[(size_t) s] = 1;
+                residency_[at] = s;
+                ++admitted_;
+                return s;
+            }
+            return kNotResident;
+        }
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);

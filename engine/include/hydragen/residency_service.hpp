@@ -252,12 +252,12 @@ public:
         // reason: a bulk pass runs with the tier released, so its mass is a corpus the tier is never asked about.
         if (win && cfg_.adapt_law == 1) {
             const size_t ubase = (size_t) layer * (size_t) n_expert_;
-            for (int64_t i = 0; i < n; ++i) usage_[ubase + (size_t) ids[i]] += 1.0f;
-        }
-        if (cfg_.adapt_law == 1 && !slow_ewma_.empty()) {
-            const size_t sbase = (size_t) layer * (size_t) n_expert_;
-            const float sw = (o == Origin::Window) ? 1.0f : cfg_.rerank_bulk_slow_weight;
-            for (int64_t i = 0; i < n; ++i) slow_ewma_[sbase + (size_t) ids[i]] += sw;
+            const bool has_slow = !slow_ewma_.empty();
+            for (int64_t i = 0; i < n; ++i) {
+                const size_t idx = ubase + (size_t) ids[i];
+                usage_[idx] += 1.0f;
+                if (has_slow) slow_ewma_[idx] += 1.0f;
+            }
         }
         if (cfg_.adapt_law == 2) {
             const size_t base = (size_t) layer * (size_t) n_expert_;

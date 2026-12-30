@@ -4422,12 +4422,18 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
     if (vram_guard()) {
         int active_non_hold = 0;
         for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_non_hold;
-        if (active_non_hold >= 2) {
+        const bool solo_multichunk = (active_non_hold < 2) && (need + rem > want_open);
+        if (active_non_hold >= 2 || solo_multichunk) {
             std::string gerr;
             const auto ps = E.pool.stats();
             const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
+            const int64_t target_toks = (active_non_hold >= 2)
+                ? std::min<int64_t>(want_open, need + rem)
+                : ((E.basin_on && E.basin_hot_tokens > 0)
+                    ? std::min<int64_t>(need + rem, E.basin_hot_tokens)
+                    : (need + rem));
             const int64_t kv_need = std::max<int64_t>(0,
-                std::min<int64_t>(want_open, need + rem) * E.geo.bytes_per_token_all_layers() - pool_free);
+                target_toks * E.geo.bytes_per_token_all_layers() - pool_free);
             if (!serve_ensure_vram_headroom(E, (512ll << 20) + kv_need, gerr))
                 std::fprintf(stderr, "v2 vram guard (bulk slot wave): shrink failed: %s\n", gerr.c_str());
             pp_refresh_b(E);   // §351 refresh point (c)
@@ -5497,8 +5503,9 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     }
     row_cap = std::max(row_cap, 1);
     int kd = 0;
-    const bool near_full_vram = E.decode_hit_ewma >= 0.93 &&
-                                (!E.sp_pool_ms_seen || E.sp_pool_ms_per_row_ewma < 1.5);
+    const bool near_full_vram =
+        (E.decode_hit_ewma >= 0.93 && (!E.sp_pool_ms_seen || E.sp_pool_ms_per_row_ewma < 1.5)) ||
+        (E.decode_hit_ewma >= 0.82 && E.sp_pool_ms_seen && E.sp_pool_ms_per_row_ewma < 2.2);
     if (E.o.cli_specpilot_mode == 2 && near_full_vram) {
         kd = std::min(nd, std::max(0, row_cap - 1));
         const float cfloor = E.spec_sched->min_conf();
@@ -6550,6 +6557,20 @@ bool run_window(Engine& E) {
         E.hook.set_external_pcie_busy(ext_dma);
     }
     reap_basin_spills(E, false);
+    {
+        bool any_first_decode = false;
+        for (const auto& s : E.slots) {
+            if (s.active && !s.co_hold && !s.bulk_yielded &&
+                s.pos >= s.prompt_tokens - 1 && s.produced <= 1) {
+                any_first_decode = true;
+                break;
+            }
+        }
+        if (any_first_decode) {
+            ck_drain_res(E, "pre_decode");
+            pp_refresh_b(E);
+        }
+    }
     // §v0.3.3 Stage A 3a-a (Architect ruling msg_735b365181ef): the SpecPilot / 2-lane ping-pong
     // concurrency-band split.  SpecPilot plans the band C = 1..sp_max_c; the ping-pong lane owns the
     // band above it.  sp_max_c is derived from the ping-pong threshold - pp_min_t - 1, capped at the
@@ -7842,13 +7863,23 @@ int main(int argc, char** argv) {
             if (hydragen::ResidencyService::load_usage_file(
                     E.expert_usage_path, E.rg.n_layers, E.rg.n_expert, E.usage_fingerprint,
                     E.boot_loaded_usage, &E.boot_loaded_usage_windows, uerr)) {
+                bool has_pos_usage = false;
+                for (float v : E.boot_loaded_usage) {
+                    if (std::isfinite(v) && v > 0.0f) { has_pos_usage = true; break; }
+                }
+                const bool override_profile = !o.expert_profile.empty() &&
+                    hydragen::hg_usage_override_profile_on() &&
+                    E.boot_loaded_usage_windows >= (uint64_t) hydragen::hg_usage_override_min_windows();
                 bool seeded_rank = false;
-                if (o.expert_profile.empty() && o.hits)
+                if (o.hits && has_pos_usage && (o.expert_profile.empty() || override_profile)) {
                     seeded_rank = E.mc.seed_ranking_from_usage(E.boot_loaded_usage, uerr);
-                std::fprintf(stderr, "hydragen serve expert-usage: loaded %s (windows=%llu, seeded_ranking=%d)\n",
+                }
+                std::fprintf(stderr,
+                             "hydragen serve expert-usage: loaded %s (windows=%llu, seeded_ranking=%d, override_profile=%d)\n",
                              E.expert_usage_path.c_str(),
                              (unsigned long long) E.boot_loaded_usage_windows,
-                             seeded_rank ? 1 : 0);
+                             seeded_rank ? 1 : 0,
+                             (seeded_rank && override_profile) ? 1 : 0);
             } else {
                 E.boot_loaded_usage.clear();
                 E.boot_loaded_usage_windows = 0;
