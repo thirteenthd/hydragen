@@ -10,7 +10,7 @@
 #
 # Usage:
 #   ./update.sh
-#   ./update.sh --tag v0.4.3
+#   ./update.sh --tag v0.4.4
 #   ./update.sh --main --no-restart
 #   ./update.sh --reconfigure
 #   ./update.sh --dry-run

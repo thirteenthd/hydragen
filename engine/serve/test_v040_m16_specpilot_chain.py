@@ -138,7 +138,7 @@ class TestM16SpecPilotAndChaining(unittest.TestCase):
         self.assertIn("static void test_m16_chain_corpus_specpilot()", ut)
         self.assertIn("[m16 chain_corpus_specpilot]", ut)
         self.assertIn("test_m16_chain_corpus_specpilot();", ut)
-        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.4.3"', ut)
+        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.4.4"', ut)
 
     def test_m16_files_hygiene_scoped(self) -> None:
         cjk_re = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")

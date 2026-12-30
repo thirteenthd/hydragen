@@ -128,13 +128,13 @@ class TestV044RankMajorResidency(unittest.TestCase):
         self.assertIn("E.sp_pool_ms_per_row_ewma < 2.2", serve_src)
         self.assertEqual(serve_src.count("serve_ensure_vram_headroom(E, "), 7)
 
-        # Version pin remains 0.4.3 during Phase 1.
+        # Version pin bumped to 0.4.4 for the v0.4.4 release cut.
         m_cmake = re.search(r'set\(HYDRAGEN_VERSION\s+"([^"]+)"\)', cmake_src)
         m_serve = re.search(r'#define\s+HYDRAGEN_VERSION\s+"([^"]+)"', serve_src)
         self.assertIsNotNone(m_cmake, "HYDRAGEN_VERSION missing in engine/CMakeLists.txt")
         self.assertIsNotNone(m_serve, "HYDRAGEN_VERSION fallback missing in hydragen_serve.cpp")
-        self.assertEqual(m_cmake.group(1), "0.4.3", "HYDRAGEN_VERSION must remain 0.4.3 in Phase 1")
-        self.assertEqual(m_serve.group(1), "0.4.3", "HYDRAGEN_VERSION fallback must remain 0.4.3 in Phase 1")
+        self.assertEqual(m_cmake.group(1), "0.4.4", "HYDRAGEN_VERSION must be 0.4.4 for v0.4.4 release")
+        self.assertEqual(m_serve.group(1), "0.4.4", "HYDRAGEN_VERSION fallback must be 0.4.4 for v0.4.4 release")
 
     def test_unit_registration_and_untouched_files(self) -> None:
         test_src = (REPO_ROOT / "engine/src/hydragen/hydragen_v2_core_test.cpp").read_text(encoding="utf-8")
