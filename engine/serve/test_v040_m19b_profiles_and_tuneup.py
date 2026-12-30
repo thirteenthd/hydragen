@@ -730,7 +730,7 @@ class TestFenceHygieneAndReportMarkers(unittest.TestCase):
                 self.assertIn(rel, M19B_FILES, f"unexpected file outside 9-file fence: {rel}")
 
         serve_src = _read_text("engine/src/hydragen/hydragen_serve.cpp")
-        self.assertIn('#define HYDRAGEN_VERSION "0.4.3"', serve_src)
+        self.assertIn('#define HYDRAGEN_VERSION "0.4.4"', serve_src)
 
     def test_pure_ascii_no_cjk_no_banned_tokens_and_report_markers(self) -> None:
         cjk_re = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
