@@ -1276,7 +1276,7 @@ void refresh_auto_prefix_tokens(Engine& E, int active_c) {
         slot_bytes, pool_free_bytes, pinned_kv_bytes);
 }
 
-void update_decode_hit_ewma(Engine& E) {
+void update_decode_hit_ewma(Engine& E, bool fold_ewma = true) {
     const CompositionHook::Stats& hs = E.hook.stats();
     const int64_t hit = hs.hit_entries;
     const int64_t look = hs.hit_entries + hs.miss_entries + hs.pcie_entries;
@@ -1290,7 +1290,7 @@ void update_decode_hit_ewma(Engine& E) {
     const int64_t dlook = look - E.decode_hit_prev_look;
     E.decode_hit_prev_hit = hit;
     E.decode_hit_prev_look = look;
-    if (dlook > 0 && dhit >= 0) {
+    if (fold_ewma && dlook > 0 && dhit >= 0) {
         const double w_hit = std::clamp((double) dhit / (double) dlook, 0.0, 1.0);
         E.decode_hit_ewma = 0.85 * E.decode_hit_ewma + 0.15 * w_hit;
         if (E.sp_sched) E.sp_sched->set_solo_miss_rate(1.0 - E.decode_hit_ewma);
@@ -6900,16 +6900,16 @@ bool run_window(Engine& E) {
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
-    update_decode_hit_ewma(E);
+    bool all_decode = true;
+    for (const auto& w : wrows)
+        if (w.pos < E.slots[(size_t) w.stream_id].prompt_tokens) { all_decode = false; break; }
+    update_decode_hit_ewma(E, all_decode);
     if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)     // §348: the admit EWMA (inert when unset)
         E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
     // §345 M4-3B: fold this window's measured cost into the SpecPilot table when it was a pure decode
     // window - the same quantity the allocator prices with.  Prefill rows make the sample meaningless
     // for the decode budget, so they are skipped.
     if (E.specpilot && E.spec_sched) {
-        bool all_decode = true;
-        for (const auto& w : wrows)
-            if (w.pos < E.slots[(size_t) w.stream_id].prompt_tokens) { all_decode = false; break; }
         if (all_decode) {
             int n_cls = 0;
             // v0.4.0 M13-A Lane 2: the plan is priced by the streams this window actually ran rows for.  A slot
