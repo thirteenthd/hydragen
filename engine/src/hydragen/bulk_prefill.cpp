@@ -3007,7 +3007,22 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
 
     for (int64_t layer = 0; layer < n_visits_; ++layer) {
         const int loop_pass = (layer >= 0 && layer < (int64_t) visit_repeat_.size()) ? visit_repeat_[(size_t) layer] : 0;
-        if (loop_on && pf_all_bypass && loop_pass >= 1) continue;
+        if (loop_on && pf_all_bypass && loop_pass >= 1) {
+            if (any_snap) {
+                const bool qsa_sk = visit_is_qsa_[(size_t) layer] != 0;
+                const int64_t qsa_i_sk = visit_qsa_ord_[(size_t) layer];
+                const int64_t gdn_i_sk = visit_gdn_ord_[(size_t) layer];
+                for (PfSeg& sg : segs) {
+                    if (!sg.snap_on) continue;
+                    if (!qsa_sk) {
+                        if (!snap_gdn(sg, gdn_i_sk)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
+                    } else if (has_idx) {
+                        if (!snap_qsa(sg, qsa_i_sk)) { err = "bulk snapshot: the indexer state copy failed"; return false; }
+                    }
+                }
+            }
+            continue;
+        }
         if (pf_dbg_) cudaEventRecord(p.te0, s);
         const int64_t phys = visit_phys_[(size_t) layer];
         const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
