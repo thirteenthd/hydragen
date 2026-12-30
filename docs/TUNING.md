@@ -1,4 +1,4 @@
-# HydraGen `v0.3.1` Tuning & Configuration Reference
+# HydraGen `v0.4.3` Tuning & Configuration Reference
 
 ## 1. Automatic Concurrency Batching (Only `--max-context` Required)
 
@@ -17,9 +17,9 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 
 ---
 
-## 2. Shipped `v0.3.1` Default Posture
+## 2. Shipped `v0.4.3` Default Posture
 
-| Knob | Default (`v0.3.1`) | Effect |
+| Knob | Default (`v0.4.3`) | Effect |
 |---|---|---|
 | `--batch` | `auto` | Automatic concurrency batching up to 16 slots driven by `--max-context` and live VRAM headroom (with `server.py` `engine_full` FIFO queue latch, auto-scaled `--prefix-cache-entries >= max(16, batch_slots)`, and HTTP `429`/`503` backpressure on overload). Pass a numeric `--batch N` to pin a fixed slot count. |
 | `--prefill-chunk` | `7168` | Default bulk-prefill chunk width (~2k tok/s on 12 GB); engages `BulkPrefillPass` automatically without needing an explicit flag. |
@@ -35,7 +35,8 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 | `HG_V021_PF_STAGE_BASIN` | `1` | Single-layer `BasinKV` H2D staging into idle `ST_QSA` transient VRAM slack during `bulk_prefill` (`+30.6%` 64K / `+50.2%` 126K cold prefill, `-39.6%` 64K warm TTFT, `+0 MiB` VRAM, bit-exact). Set `=0` to restore un-staged PCIe reads. |
 | `HG_HOST_EXPERT_MODE` | `arena` | Full host-RAM expert arena. `hybrid` caps pinned RAM via `HG_HOST_EXPERT_PIN_MIB` and streams cold experts via mmap; `mmap` streams experts from the mapped model file with zero pinned RAM and no `HG_HOST_EXPERT_PIN_MIB`. The `v0.3.3` configurator auto-selects `mmap` below 24576 MiB of host RAM and keeps `hybrid` at or above 24576 MiB for both the 35B and 100B tiers (Host-RAM Expert Tier Auto-Selection Law below). |
 | `HG_SPECPILOT` | `0` | Opt-in SpecPilot speculative controller (OFF by default). |
-| `--pool-affinity` / `HG_POOL_AFFINITY` | `auto` | P-core placement on hybrid CPUs (e.g., Intel 12th–14th gen); identical to `all` on uniform CPUs (e.g., AMD Ryzen). |
+| `--pool-affinity` / `HG_POOL_AFFINITY` | `auto` | P-core placement on hybrid CPUs (e.g., Intel 12th-14th gen); identical to `all` on uniform CPUs (e.g., AMD Ryzen). On hybrid CPUs with more E-cores than P-cores under default `auto` affinity without explicit `--pool-threads` or `HG_POOL_AFFINITY`, `HG_POOL_HYBRID_ECORES` automatically recruits E-cores via `PoolAffinity::All`. |
+| `HG_POOL_HYBRID_ECORES` | `1` (`auto`) | When `1`/`auto`, automatically recruits E-cores (`PoolAffinity::All`, `out_nw = 0`) on hybrid CPUs where `e_cores > p_cores` under default `Auto` affinity without explicit `--pool-threads` or `HG_POOL_AFFINITY`. Set `HG_POOL_HYBRID_ECORES=0` (or `off`/`false`/`no`) to stay P-core only. |
 | `--threads` / `HG_POOL_THREADS` | `auto` (`0`) | Resolves to `max(1, p_cores - 1)` on hybrid CPUs under `auto`/`p-cores`, or `11` on uniform CPUs. |
 | `HG_PF_TIER_KEEP_MIB` | `auto` | Keeps `4086` MiB on ≤ 8 GiB expert tiers (12 GB cards); on > 8 GiB tiers (24 GB+ cards) borrows only the exact pass footprint so warm expert slots stay resident. |
 
@@ -135,7 +136,7 @@ An explicit `HG_HOST_EXPERT_MODE` in `hydragen.json`'s `"env"` block overrides t
 ### Engine (`hydragen_serve`)
 - **Concurrency & Scheduling:** `HG_PINGPONG`, `HG_PINGPONG_MIN_T`, `HG_COALESCE_PREFILL`, `HG_COALESCE_DEFER`, `HG_COALESCE_DEFER_MS`, `HG_COALESCE_DEFER_TOKS`, `HG_ADMIT_MIN_TIER_MIB`, `HG_BULK_MIN_FREE_MIB`, `HG_SCHED_PREFILL_SHARE`.
 - **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_M9B_BASIN_DEDUP`, `HG_M9B_BASIN_CKPT`, `HG_M9B_BASIN_HYBRID_RESTORE`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`, `HG_HYBRID_SHRINK_GUARD_MIB` (default `2048`, `hybrid` only: MiB of elastic VRAM tail reserved so a shrink or a `bulk_prefill` borrow cannot strand its hot experts outside the pinned complement; `0` = today's behaviour), `HG_PARK_PAGECACHE_ISOLATION` (default `0`, Linux only: `1` releases a `--park` artifact's page-cache pages after the write is flushed and synced, so spills cannot crowd the arena into swap; the read path is deliberately untouched).
-- **CPU Pool, Speculation & Adapters:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_COMMIT_GRAPH`, `HG_DRAFT_VOCAB`, `HG_MTP_MAX_STEPS` (`auto` default: `2` when MTP experts are host-resident, `3` when VRAM-resident; explicit integer clamped `[1, 7]`), `HG_HYBRID_NGRAM_MIN_MATCH` (default `3`, minimum n-gram match for async neural consensus), `HG_HYBRID_NGRAM_SKIP_MIN` (default `8`, minimum verbatim match length to skip neural draft launch; `0` = always require consensus), `HG_DEC_GRAPH`, `HG_PARK_WRITE_THROUGH`, `HG_LOOP_SCHEDULE`, `HG_LAYER_SCHEDULE`, `HG_VISIT_LORA`.
+- **CPU Pool, Speculation & Adapters:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_POOL_HYBRID_ECORES` (default `1`/`auto`: recruits E-cores via `PoolAffinity::All` on hybrid CPUs with `e_cores > p_cores` under default `Auto` affinity without explicit `--pool-threads` or `HG_POOL_AFFINITY`; set `0`/`off`/`false`/`no` to stay P-core only), `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_COMMIT_GRAPH`, `HG_DRAFT_VOCAB`, `HG_MTP_MAX_STEPS` (`auto` default: `2` when MTP experts are host-resident, `3` when VRAM-resident; explicit integer clamped `[1, 7]`), `HG_HYBRID_NGRAM_MIN_MATCH` (default `3`, minimum n-gram match for async neural consensus), `HG_HYBRID_NGRAM_SKIP_MIN` (default `8`, minimum verbatim match length to skip neural draft launch; `0` = always require consensus), `HG_DEC_GRAPH`, `HG_PARK_WRITE_THROUGH`, `HG_LOOP_SCHEDULE`, `HG_LAYER_SCHEDULE`, `HG_VISIT_LORA`.
 - **Residency & Diagnostics:** `HG_RESIDENCY`, `HG_RES_ASYNC`, `HG_RES_ADAPT_LAW`, `HG_DECODE_TELE`, `HG_SERVE_TRACE`.
 
 ### HTTP Server (`engine/serve/server.py`)
@@ -220,18 +221,18 @@ introduces **`0` routing approximation** — MoE expert routing decisions remain
 
 ---
 
-## 9. Zero-Recapture Runtime Auto-Tuners (`M17`, `M19-1` & `v0.4.2` `M19-H`)
+## 9. Zero-Recapture Runtime Auto-Tuners (`M17`, `M19-1`, `v0.4.2` `M19-H` & `v0.4.3` `M19-P`)
 
 All runtime auto-tuners adapt in closed loop without CUDA graph recapture or session teardown:
 
 | Knob | `auto` Behavior |
 |---|---|
-| `--pcie-frac auto` | Closed-loop, concurrency-gated PCIe expert share during decode (`M17-2`). |
-| `--specpilot auto` | Dynamic 4-ring `SpecPilot` speculative depth controller (`M16` / `M19-1` / `v0.4.2` `M19-H`): resets solo window across context jumps (`>= 2048` tokens), applies residency/miss-rate-scaled slope and floor, disables solo `sp_cool = 4` lockout, and raises the unprobed `C=2` crossover acceptance guard from `0.35` to `0.85` on high-VRAM runs. |
+| `--pcie-frac auto` | Closed-loop, concurrency-gated PCIe expert share during decode (`M17-2` / `v0.4.3` `M19-P`): adds solo speculative-verify (`rows <= 8`) gating, barrier-synced `bw_cpu` calibration, gentle cold-start ramp (`min(0.12, 0.5 * pcie_frac_max_)`, cap `min(0.16, pcie_frac_max_)`), and empirical `ms/row` probe-off IMC contention guard (probes every 4th eligible window while `pcie_off_samples_ < 2`, every 12th thereafter) with fast multiplicative `0.35x` backoff. |
+| `--specpilot auto` | Dynamic 4-ring `SpecPilot` speculative depth controller (`M16` / `M19-1` / `v0.4.2` `M19-H` / `v0.4.3` `M19-P`): resets solo window across context jumps (`>= 2048` tokens), applies residency/miss-rate-scaled slope and floor, disables solo `sp_cool = 4` lockout, raises the unprobed `C=2` crossover guard from `0.35` to `0.85` on high-VRAM runs, tightens solo bypass to `near_full_vram` (`decode_hit_ewma >= 0.93 && (!sp_pool_ms_seen || sp_pool_ms_per_row_ewma < 1.5)`), and widens `max_dw` verify pricing to `(0.08 + 1.60 * (1.0 - decode_hit_ewma)) * max(1.0, w1)`. |
 | `--draft-conf auto` | Adaptive cumulative draft confidence cutoff based on live acceptance (`M19-1` / `v0.4.2` `M19-H`): maps `DraftConfAutotuner::scheduler_cum_conf()` into the bounded cumulative floor `[0.12, 0.25]`. |
 | `HG_MTP_MAX_STEPS` | `auto` default (`v0.4.2` `M19-H`): caps MTP draft steps to `2` when MTP experts are host-resident and `3` when VRAM-resident. Explicit integer values are clamped to `[1, 7]`. |
-| `--residency-epoch auto` | Self-tuning async expert residency adaptation epoch (`M19-1`). |
-| `--residency-swaps auto` | Self-tuning per-epoch expert swap budget (`M19-1`). |
+| `--residency-epoch auto` | Self-tuning async expert residency adaptation epoch (`M19-1` / `v0.4.3` `M19-P`): honors `Burst 12` / `Normal 32` / `Quiet 64` cadences under default `adapt_law == 1` (gating forced `cadence = 1` on `adapt_law > 0 && !auto_cadence`), boots at `Burst 12` (`eff_max_swaps_ = max(768, 2 * max_swaps_per_epoch)`), and applies `1.12x` steady-state hysteresis and `steady_cap = max(16, budget / (2 * max(1, active_concurrency_)))` on non-transition rounds. |
+| `--residency-swaps auto` | Self-tuning per-epoch expert swap budget (`M19-1` / `v0.4.3` `M19-P`): paired with `auto_cadence` steady-state `steady_cap` throttling (bypassed on explicit `break_epoch()` transition refills). |
 | `--prefix-cache-tokens auto` | Elastic expert-tier-aware prefix-cache token budget (`M19-1` / `v0.4.2` `M19-H`): resolves `[98,304, 131,072]` (64-token aligned) on 24 GB GPUs at `C <= 2`, honors `basin_spill_after` up to `65,536` on 12 GB `k8v4` (`>= 37,440..65,536`), holds `65,536` / `32,768` at `C == 3`, and shrinks cleanly inside `[16,384, hi_p]` under pressure, eliminating the `16,384` clamp. |
 | `HG_QASPLIT_SMIN=auto` | Adaptive minimum slice width for `QaSplit` prefill/decode interleaving (`M13` / `M19-1`). |
 | `HG_COALESCE_DEFER=auto` | Adaptive prefill coalescing deferral window (`M19-1`). |
