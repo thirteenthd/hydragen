@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 11 of 13)
 
-> Entries on this page: **25** (`§385 → §361`)
+> Entries on this page: **25** (`§386 → §362`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-386 label=§386 -->
+<a id="entry-386"></a>
+## 386. §351 Round-3 FINAL board: STRICT ZERO-FAIL PASS (126 lines 0 failing, n=3 pairs complete) - paired-delta medians all clear, v007 fleet 75.1 and wall 109.0 medians clear report-only; §384 pre-authorized merge window opens
+
+Round-3 board 17:13:59Z on the §385-frozen r3 set, six fresh paired arms g351r3-p{1,2,3}-{ctl,pp} on unchanged d8b6e4f0 / e4903460 / 9c52d462 bytes, each pp immediately after its own ctl in-session: DONE-M5A2R3-BOARD, GATE-CLAUSES 126 lines 0 failing, COMPLETE-PAIRS 3. Coordination re-verified on the rig: sentinel, clause count, all five median bars, all nine per-pair floors, record md5s. Integrity 100 pct on all six arms (PRIME 2018.2/2011.9/2010.4/2014.3/2013.8/2013.9, canary 5/5, cross_leaks 0, fills 1.00, mismatch 0, starts 1, leaks 0, NaN 0, plan_rejects 0, zero-IMA/OOM/boot-errors; ctl on=0 windows=0; pp on=1 windows 1978/1973/1973, hookb 20.0, spin/repatch/eager 0, capture_serial 1). Per-pair (ctl|pp): p1 C4 dec 75.8|80.3 fleet 71.3|75.3 wall 115.0|108.8; p2 76.3|80.0, 71.7|75.0, 114.3|109.2; p3 76.2|80.2, 71.6|75.1, 114.3|109.0. Median binding bars PASS: PRIME ratio 1.0000 (>=0.985); C1 dec delta +0.1 (>=-1.5); C4 dec ratio 1.0525 (>=1.05, per-pair 1.0594/1.0485/1.0525); C4 fleet delta +3.5 (>=+3.0, per-pair +4.0/+3.3/+3.5 all >=+2.0); C4 wall delta -5.3 s (<=-4.5, per-pair -6.2/-5.1/-5.3 all <=-3.0); dec strictly positive all 3 pairs. REPORT-only v007 absolutes: pp fleet median 75.1 clears 75.0; pp wall median 109.0 clears 109.5; pp dec median 80.2 vs 85.0 not cleared (report-only per the §384 re-anchor). Three-round record: R1 3 FAIL (one real miss 80.6 vs 85.0, two clause-proxy defects), R2 3 FAIL (paired terms 4/6, absolute floors inside the +/-1.5 noise band), R3 0 FAIL on paired-delta medians. Mechanism as measured, serve-side, n=3 paired: C4 dec +5.3 pct median, fleet +3.5 median, wall -5.3 s median, +22.6 pct at C8 (Arm C R2 STAND), zero integrity defects across 14 board runs on identical bytes. Records: clauses-g351r3-board.txt 0b75363e3cfd47e1adc22f3bbce2197a, table b9c71161624062381011ea8f95df7980, status 3f074dd2a6d818ecef19a1db2e55c31a, driver f3785047c86bc43dd4c77b9976986076; engine logs p1-ctl 27fbc41947a28914c76b29144cc66857 p1-pp 7f0c70c56a81788495da0da9a1213966 p2-ctl 08715e71c8540ebbf2faf2694b1bee13 p2-pp 114b11ec6c97087eedd3e9ef8b6cf5b3 p3-ctl 7b838e913bb65cedaeb6b4b8e63d2e1f p3-pp 32b70e525deaafa47d2c9352be96e0d8.
+
+MERGE WINDOW OPENS per §384 pre-authorization: worker drafts docs/reports/report-m5a2.md on feat/m5a2-pingpong-serve-351 as the single authorized push (report file only, hash reported); Coordination verifies scope, fetches tip AT merge time, merges --no-ff into hydragen-v2 carrying R1/R2/R3 disclosures + paired-delta re-anchor note + absolute v007 band; prune BOTH feat/m5a2-pingpong-serve-351 and exp/m5a-pingpong-probe-350 (local + origin); ff-sync ms01 ~/hydragen-sync180; release worker; close §351. counter 344.
+
+<!-- entry:end -->
 
 ---
 
@@ -393,19 +405,5 @@ WORKER CORRECTIONS TO COORDINATION NUMBERS (accepted, pinned before the wedge ru
 
 ---
 
-<!-- entry:start id=entry-361 label=§361 -->
-<a id="entry-361"></a>
-## 361. 349 s3b staged + read-only rescore: census fix alone does NOT clear wave-C6 (errs==0 on bench side); predicate question boarded
-
-S3B STAGED (not armed): m3c_clauses_s3b.py md5 d4606fa77fe3e2bd0e0f03e08e7748c1 built from ratified s3 e0ca3742 by printed cloner clone349_s3b.py md5 9e910c3329e0ccfbb679e897688c0306 (asserts source md5 before writing), 337 -> 350 lines, one edit region (source lines 234-238): grepc(L, ERR OVERLOADED) 1 -> 0, refusal count read from v2 serve admit: census refused_vram + refused_bulk; excuse predicate, status-shape/503-429 mapping, common_integrity, S3 scope all untouched. py_compile OK. Both staged in /var/tmp/m3c-logs/r1/; board scorer paths NOT swapped (board1 :210, board3 :157 still call s3). Timing note from worker: the live chain had already self-stopped at 23:41:44Z before any staging, so the mid-run edit rule was never at risk.
-
-READ-ONLY RESCORE (zero GPU, banked gate4 outputs): clauses-m3c-gate4-s3b-rescore.txt md5 8596be873c07720ec9702d5a9219bc5b, 86 lines, STILL 4 FAILING. wave-C6 now reads census-structured-refusals 32 (28+4) and still FAILs: the ratified excuse branch requires bench errs > 0, and the rig bench STREAMING path receives an admit refusal as a SHORT COMPLETION, not an error, so its errs counter never sees the 32 census refusals. s3b fixes the evidence SOURCE, not the counter that gates the excuse. Clearing C6 needs a second named change to the excuse PREDICATE (e.g. excuse a fill shortfall when census refusals >= number of short streams) - a BAR change, not an evidence-source fix; worker correctly declined to write it unruled. s3b cannot reach wave-C8 (no WAVE line - that is the wedge, ruled at 360). 4C near-misses unaffected by s3b.
-
-BOARDED TO ARCHITECT: the C6 predicate question, with the sequencing observation that the 360 BCO fix may itself change how refusals surface on the re-run (post-fix, admission evaluates the real BGEN and emits its single matched reply, so the bench may see structured errors and errs > 0, letting the ratified s3b excuse fire as-designed). Recommendation: re-run gate4a on the rebuilt binary FIRST (already in the 360 sequence as g349r2-auto-scale); only if C6 still shows fill < 1.0 with errs == 0 and census refusals > 0 does the predicate bar change bind. Deeper bar framing: fill 1.00 at C6/C8 vs designed VRAM-floor refusals under the 16-slot auto posture on a 12 GB card may be a genuine design tension - the pre-registered bar predates seeing the auto posture refuse 28 vram-floor requests at C6. counter 319.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)

@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 7 of 13)
 
-> Entries on this page: **25** (`§449 → §425`)
+> Entries on this page: **25** (`§450 → §426`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-450 label=§450 -->
+<a id="entry-450"></a>
+## §450 — M6-Win4 (§361) WORKER COMPLETE at feat/m6-v010-release-357 tip fe0012dc (2 commits on 69204c61)
+
+W1-Rel + W2-Parity-Audit PASS, pushed, worker released; HANDOFF to Architect live --unit + Tier-1 re-bench (must verify workers=7 affinity=auto hybrid=1 (p=8 e=12) startup log on i7-14700K); zero ms01, zero GPU load by worker
+
+COORDINATION VERIFICATION at origin: 9eea55cb (v2_resolve_pool_threads helper composition.hpp:79 + composition.cpp:98-103; Config::pool_threads default 11->0; owns_pool_ via detect_cpu_topology; --threads N parse + CLI>env HG_POOL_THREADS>auto; test_m6win4_pool_threads in core_test) -> fe0012dc (report sections 20-24); 5 files +270/-3 = EXACTLY the authorized set; forbidden grep 0; pool.cpp unedited with :793/:798 branch semantics quoted verbatim in the audit.
+W1-Rel PASS: clean Release+AVX2 rebuild build-m6-win-rel 150/150, 0 hydragen-TU warnings/errors, 433 out-of-scope (= §440 inventory), dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,372,864 B SHA256 276949fb1d382e1c17dfe070c8b7a7dac5a40e8f86822ee6f608af8e5136b227; hydragen_v2_core_test.exe 54,725,632 B SHA256 362bc5fcd5a0020fa58cd25a3a796bdc1b9975bcd50394d2fd750068176a1dbd.
+W2-Parity-Audit PASS: non-hybrid chain resolves 11 verbatim (helper table probe-graded); zero-GPU verbatim-extraction MSVC probe (enum+decl+def+CHECK macros+full test body, plain /W4) PASS 0 failures.
+DEVIATIONS BANKED (report §24): HG_POOL_THREADS non-positive warns + falls back to auto; --threads >INT_MAX clean parse error; --threads stays in takes_value() per --pool-affinity precedent; no live startup log yet (worker never launched serve per safety law - Architect verifies workers=7 at re-bench). Counter 300.
+
+<!-- entry:end -->
 
 ---
 
@@ -365,20 +380,5 @@ FIX DIRECTIONS (worker asked for Architect ruling rather than picking unilateral
 
 ---
 
-<!-- entry:start id=entry-425 label=§425 -->
-<a id="entry-425"></a>
-## §425 — M5-B (§356) POWER EVENT mid-Gate-2B
-
-ms01 down (coordination-confirmed no ARP/port-22 while gateway+agentserver01 answer = LAN healthy, box down); GATE 2A PASS banked verbatim; §422(b) TRACE-PIN DEFECT FOUND (oracle_route_match 0.0139 vs 1.0000); campaign STOPPED per owner power law pending owner power + PSU/outlet decision
-
-TIP CHAIN (coordination-verified at origin): ff32b6e5 (capture-once + routing pin) -> 7b2fc3f1 (define pin_over) -> 56b11c95 (--m5b-logits-dump) -> 43b83fae (--m5b-no-pin genuine unpinned for Gate 2A) -> a06df57b (fix --m5b-replay-only orphaned file arg - was the first Gate 2A rc=2 usage exit). 7b2fc3f1..a06df57b = core_test.cpp only +29/-4; full diff af06395f..a06df57b = exactly 5 authorized files +1111/-23; forbidden grep 0. MD5s at a06df57b: core_test 3d5f1ed7f44c0d6efc301fb99b61b7b1; serve.cpp.o c1a95a484dd1214e049311a1ab35d1b6 byte-identical to banked base (identity proof holds); serve binary 0be2aff80949884d25f56bca652ea827 (inert-symbol link shift, §383 law).
-GATE 2A PASS (verbatim, RES_ASYNC=0 real unpinned routing --m5b-no-pin, fresh processes, binary 3d5f1ed7, boot 42ceeb65 matched at launch, quiesce OK, lock held): base run-1 EXACT 0/292; base run-2 EXACT 0/292; clause1 base1-vs-base2 'LOGITCMP streams 4 vocab 248320 max_abs 0.000000e+00 rel_L2 0.000000e+00 bit_exact 1 nan 0'; clause2 base-vs-l3 identical LOGITCMP bit_exact 1. CONFIRMS: cudaEventQuery async race is the sole nondeterminism source AND L3 CPU prefetch alters zero bits of math.
-GATE 2B PIN DEFECT (not yet root-caused, rig down): RES_ASYNC=1 trace-pinned: capture a1 rc=0; base pinned rc=0 determinism EXACT 0/292 BUT oracle_route_match 0.0139 (about one window of 72 consumed) pin_over 0; res-tail same 0.0139; res-all starting when box dropped. Pin not consumed across full replay; pin_over==0 rules out shape overflow. Worker's honest note banked: determinism EXACT is NOT evidence the pin worked - teacher-forcing forces tokens independently of the routing pin. Unconfirmed static-analysis candidates (marked as such): (1) pingpong fork-join runs execute() on two lane threads concurrently while pin cursor pin_pos_/pin_matched_ are plain non-atomic process-statics (lost increments); (2) timed windows may drive a decode path that never reaches the execute() pin block. Gate 2A no-pin path unaffected.
-POWER LAW INVOKED: this is a power death with all mitigations in place (page-cache prewarm, settle pauses, board-only arms) during a moderate-load trace-pinned replay. Per owner standing rule: STOP, no relaunch loops, next step is owner-side (power button + PSU/outlet assessment). Worker correctly holding, will expect new boot id (breaker 42ceeb65 breaks), stale ~/g9/bench.lock, and will re-pin + re-verify clamp/driver on return. CLAMP NOTE for next boot: gpu-management.service is enabled and applies -lgc 210,1650 + 260 W at boot (coordination verified live pre-drop: clocks.sm=1650); worker's clocks.max.sm=2100 reading is the hardware-max field, not lock state - no owner sudo needed for the clamp. Rig state at drop: boot 42ceeb65, lock held by g356-gate2 (will be stale), mid-run res-all. Counter 275.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)

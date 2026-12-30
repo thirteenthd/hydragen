@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§474 → §450`)
+> Entries on this page: **25** (`§475 → §451`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-475 label=§475 -->
+<a id="entry-475"></a>
+## §475 — OWNER DIRECTIVE: cut v0.1.1 after M9-S lands (stability fixes ship as a patch, not v0.2.0); scope question sent to Architect pre-arm
+
+Landing chain updated: M9-S strict zero-fail + Architect review -> merge-window law -> --no-ff merge into main -> annotated tag v0.1.1 on the merge commit -> ff-sync ms01 -> prune feat/v020-stability-m9s-365 -> rebase feat/m7-decode-v020-362 onto new tip. Version string is compile-defined at engine/CMakeLists.txt:38 (HYDRAGEN_VERSION 0.1.0, read at serve.cpp:4759-4765 INFO line); v0.1.1 requires the one-line bump, which moves the serve binary md5, so the scope amendment (engine/CMakeLists.txt only) + a G3.1 clause (boot INFO line engine=0.1.1) went to the Architect as a question BEFORE any gate boots; worker ctx_785b3a5b4ab0 still coding, un-armed. If approved, directive lands via handoff before harness staging so one binary carries the whole G1-G4 chain and tagged tree == gated binary. Branch label v020 kept (semantic prefix rule); ledger records M9-S lands as v0.1.1. Counter 325.
+
+<!-- entry:end -->
 
 ---
 
@@ -339,20 +349,5 @@ ARCHITECT RECOMMENDED WINDOWS 24 GB POSTURE: --tier-mib 16384 --vram-reserve-mib
 
 ---
 
-<!-- entry:start id=entry-450 label=§450 -->
-<a id="entry-450"></a>
-## §450 — M6-Win4 (§361) WORKER COMPLETE at feat/m6-v010-release-357 tip fe0012dc (2 commits on 69204c61)
-
-W1-Rel + W2-Parity-Audit PASS, pushed, worker released; HANDOFF to Architect live --unit + Tier-1 re-bench (must verify workers=7 affinity=auto hybrid=1 (p=8 e=12) startup log on i7-14700K); zero ms01, zero GPU load by worker
-
-COORDINATION VERIFICATION at origin: 9eea55cb (v2_resolve_pool_threads helper composition.hpp:79 + composition.cpp:98-103; Config::pool_threads default 11->0; owns_pool_ via detect_cpu_topology; --threads N parse + CLI>env HG_POOL_THREADS>auto; test_m6win4_pool_threads in core_test) -> fe0012dc (report sections 20-24); 5 files +270/-3 = EXACTLY the authorized set; forbidden grep 0; pool.cpp unedited with :793/:798 branch semantics quoted verbatim in the audit.
-W1-Rel PASS: clean Release+AVX2 rebuild build-m6-win-rel 150/150, 0 hydragen-TU warnings/errors, 433 out-of-scope (= §440 inventory), dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,372,864 B SHA256 276949fb1d382e1c17dfe070c8b7a7dac5a40e8f86822ee6f608af8e5136b227; hydragen_v2_core_test.exe 54,725,632 B SHA256 362bc5fcd5a0020fa58cd25a3a796bdc1b9975bcd50394d2fd750068176a1dbd.
-W2-Parity-Audit PASS: non-hybrid chain resolves 11 verbatim (helper table probe-graded); zero-GPU verbatim-extraction MSVC probe (enum+decl+def+CHECK macros+full test body, plain /W4) PASS 0 failures.
-DEVIATIONS BANKED (report §24): HG_POOL_THREADS non-positive warns + falls back to auto; --threads >INT_MAX clean parse error; --threads stays in takes_value() per --pool-affinity precedent; no live startup log yet (worker never launched serve per safety law - Architect verifies workers=7 at re-bench). Counter 300.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

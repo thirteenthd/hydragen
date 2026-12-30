@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 1 of 13)
 
-> Entries on this page: **25** (`§600 → §576`)
+> Entries on this page: **25** (`§601 → §577`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-601 label=§601 -->
+<a id="entry-601"></a>
+## §601 — HYDRAGEN v0.4.2 STAGE M19-H: ELASTIC AUTO-PREFIX SIZING, POOL-THREAD AUTO-TASK GATE, SPECPILOT/MTP DECODE HOTFIXES, METADATA-FIRST PARK SCAN, AND BOM-TOLERANT CONFIGURE
+
+HydraGen v0.4.2 Stage M19-H landed as --no-ff merge 34a5e3ba of feat/v042-autotune-and-park-hotfix (9933fc6b, certified code 9e0a0202) onto main from ecf649ec (exact 11-file fence: 9 M + 2 A, +862 / -55; engine/src/kernels/cpu/pool.cpp 100% untouched; HYDRAGEN_VERSION == "0.4.1" preserved for the feature stage). Fixes five live production decode, prefix-cache, and Windows park-disk regressions caught during v0.4.0 --profile balanced dogfooding on 24 GB Windows (Qwen3.8-Flash-Next) and 12 GB Linux (40L Qwen4-35B-A3B built-in MTP).
+
+Five surgical fixes across 8 production files. (1) Elastic-tier-aware --prefix-cache-tokens auto: added pure CUDA-header-free v2_resolve_serve_auto_prefix_tokens(...) in engine/include/hydragen/hg_env.hpp (preserving v2_compute_auto_prefix_tokens verbatim) and wired refresh_auto_prefix_tokens(E, active_c) in engine/src/hydragen/hydragen_serve.cpp at boot (before printing the prefix cache banner) and end_slot, crediting elastic expert-tier headroom above the 75% admission floor and basin_spill_after so 24 GB GPUs resolve 98,304..131,072 tokens and 12 GB k8v4 resolves >= 37,440..65,536 instead of clamping to 16,384. (2) Active-pool-thread gate for HG_POOL_AUTO_TASKS=auto: added hg_pool_auto_tasks_for_pool_threads(int64_t pool_threads) in hg_env.hpp (preserving hg_pool_auto_tasks_min_rows verbatim) and wired CompositionHook::open in engine/src/hydragen/composition.cpp so symbolic auto/1/on returns 0 below 16 pool threads (preserving 3 * pool_threads divisibility on 8P and 12C CPUs) and 32 at >= 16 threads, while honoring explicit numeric overrides. (3) Solo --specpilot auto, DraftConfAutotuner cumulative floor, SpecPilotCrossoverController high-VRAM guard, and MtpAdapter step cap: added SpecPilotScheduler::set_solo_miss_rate, eff_solo_slope, eff_solo_dw_floor, >= 2048-token note_solo_context_pos reset, and bidirectional W_solo_ back-propagation corridor plus DraftConfAutotuner::scheduler_cum_conf() ([0.12f, 0.25f]) and SpecPilotCrossoverController::set_high_vram(bool) (0.85 vs 0.35 unprobed acceptance guard) in engine/include/hydragen/drafter_adapter.hpp and engine/src/hydragen/drafter_adapter.cpp; added hg_mtp_max_steps_cap(bool experts_in_vram) (2 host / 3 VRAM, clamped [1, 7]) in hg_env.hpp and applied it in MtpAdapter::draft_launch (!unit_no_kernels) in engine/src/hydragen/mtp_adapter.cpp; and wired all_decode-gated update_decode_hit_ewma, solo sp_cool=4 removal and >= 0.75-hit StaticK cumulative truncation under --specpilot auto, and min_dw clamp + scheduler_cum_conf() in hydragen_serve.cpp (keeping serve_ensure_vram_headroom count at exact 7). (4) Metadata-first StateIOService::index_park_dir(): added parse_park_page_filename in engine/src/hydragen/state_io_service.cpp for 0-fopen pages_root metadata scanning plus a single 1-page PageFileHdr spot-check per candidate manifest in ckpt_root, retaining full orphan and corrupt-manifest boot sweeping. (5) UTF-8-BOM tolerance: switched the 3 JSON config read sites in engine/tools/configure.py to encoding="utf-8-sig" while preserving BOM-free utf-8 writes.
+
+Dual-platform Stage 2.1 and live Stage 2.2 certification at 9e0a0202 (STRATA_ROUTE_PRIOR=0.0, 0 leaks, 23/23 offline Python suites 323/323 OK including test_v042_autotune_and_park.py, report docs/reports/report-v042-autotune-and-park.md). Windows x64 W1-Rel (T=16, sm_86): hydragen_serve.exe (50,260,992 B, md5 b898e6e49b80eb30a68a75a1fd49a41e), hydragen_v2_core_test.exe (51,823,616 B, md5 19f834d8cf7ee0eaab6e6054f63498e1), hydragen_train_drafter.exe (19,725,312 B, md5 34b19e564a008060d5229ceb339baf73) passed --unit with 0 failures (real Windows NTFS 2,048-page index_park_dir scan: 5.86 ms). Linux x64 Release (T=16): hydragen_serve (264,005,232 B, md5 ee6358638103ae3ad28d261427522d33), hydragen_v2_core_test (266,939,944 B, md5 2f58d3238bcc50640353f7ca12413e80), hydragen_train_drafter (116,767,536 B, md5 5eb4170e542ce00b79ac286ccb10e90d) passed 2x HG_RES_ASYNC=0 --unit (0 failures both runs; ext4 2,048-page index_park_dir scan: 24.15 ms / 24.61 ms), --mtp-pool-latch (PASS), ctest -L cpu -j 8 (162/162 PASS, 75.54 s), Gate 1 vs ecf649ec (RC=0, 282 registered, passA=28, passB=238, 192 s, exact {cuda_spill_guard, ple_parity}), and Gate 2 (8/8 PASS, x_pin/l_pin 8c14097c925655ef, x_up/l_up 5994c3dc0af604fc, nan=0, leaks=0, clearing=0). Live Stage 2.2 Leg A (Qwen3.8-Flash-Next-IQ3_XXS under --profile balanced + HG_POOL_AUTO_TASKS=auto): boot prefix=65,472 (post-run 59,392), 12C pool auto_tasks=0, cross-context jump 56 -> 20,186 -> 20,188 achieved Turn 2 adopted=20,160 (prefill 435 ms, 20x speedup), 55.28/54.79 tok/s, drafts_offered/rounds=3.81, 0 sp_cool starvation, 0 leaks. Live Stage 2.2 Leg B (40L Qwen4-35B-A3B built-in host MTP, --kv k8v4, --profile balanced): boot prefix=65,536 (47,168 at 2,400 slots, both >= 37,440); structured C++/JSON (~50% residency) improved +25.4% over pre-fix MTP=5/conf=0.42 (65.76 vs 52.46 tok/s, D_solo 8.46 -> 3.45 ms -59.2%, hybrid_chain_accepted=13/21, beating --drafter none 65.60 tok/s, 0 leaks) and open-ended <think> prose improved +18.2% (65.87 vs 55.72 tok/s, 0 leaks).
+
+<!-- entry:end -->
 
 ---
 
@@ -367,15 +381,5 @@ bot:Tester completed fresh upstream Strata (7c98495a, engine 0.1.89, md5 0e5631f
 
 ---
 
-<!-- entry:start id=entry-576 label=§576 -->
-<a id="entry-576"></a>
-## §576 — v0.2.1 PHASE 1b REVIEW FIXUPS COMPLETE & RE-GATED (Architect msg_f3de053478ae, HOLD)
-
-Applied all three Architect line-by-line review fixups offline on origin/feat/v021-post-bench-fixes (code+tests 93f177520365aef2248ca4abea85d8aa9f27014e, 8 files +218/-89; report addendum 7757d24b31b518f31c9221749cb7743de43aaf2f): (1) F5 persistent pinned host page-table buffer pf_stage_pt_host_ [n_qsa_ * 4 * max_granules] allocated in bulk_alloc (0 B when OFF, freed in bulk_free_buffers) for lifetime-safe non-blocking cudaMemcpyAsync across all 12 QSA layers & multi-segment waves with graceful null/cap/slack fallback; (2) F4b removed C++ n_bulk_ready==1 self-hold behind self.ctl, wired default-OFF HG_V021_C4_COALESCE in hg_env.py + server.py:_coalesce (min_reqs=2, HG_V021_C4_WAIT_MS=25ms when busy, delta-token COALESCE_TOKENS pricing via _est_delta_tokens, prompt= pass-through at _take_control after slot wait) + test_f4b_c4_coalesce_delta_pricing_and_pair_bco; (3) F3 mirrored 1/C fleet_decode_ms credit inside run_spec_window_multi. Windows W1-Rel re-gate PASS (BUILD_RC=0, 0 warnings in touched production TUs, 0 new warnings in hydragen_v2_core_test.cpp, dumpbin 0 nvcuda / 0 strata_engine, hydragen_serve.exe md5 30814CD4C57FEA73900CCF90193A00F8, hydragen_v2_core_test.exe md5 B96C0357324C59C740CE0FF6D4A0285D, --unit UNIT_RC=0 [v021 f4_f5] pinned async staged vs PCIe bit-exact 0.000e+00, 0 leaks, :8080 untouched); Python re-gate PASS (bench/agentic 175/175 RC=0; engine/serve targeted 465 run / 462 pass / 3 skip / 0 fail / 0 err RC=0, test_v021_fixes 4/4 PASS). ZERO ms01 touches (bot:Tester active on Strata 7c98495a). Holding for final Phase 1 sign-off. Counter 425.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)

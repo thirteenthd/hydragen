@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§374 → §386`)
+> Entries on this page: **25** (`§375 → §387`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-375-2 label=§375 -->
+<a id="entry-375-2"></a>
+## §375 — 353 R3 crash + R4 discriminator
+
+BasinKV wiring PROVEN BIT-EXACT under the V1 control leg; g3.2 red = kernel-family switch at the spill boundary (i8v3 vs v1 not interchangeable on SM86); host-aware i8v3 fix candidate pending Architect ruling
+
+R3 CRASH (probe-side, fixed): the indexer probe's idx_row_view dereferenced the cudaMalloc'd slot_tab from the host (addr2line: mov (%rcx,%rax,4),%eax at +0x1e56e1, PROBE-RC=139). Fixed at a1295c4d by D2H-copying the slot entry + row with bounds vs the real containers. Chain 4c682e83 -> c806371c (R3 discriminators: full prefill logits row compare, indexer host-hit counter, byte compare) -> a1295c4d; 5 files, all inside the §372 set. Worker dispatch note: predecessor ctx_7d5c9dd143e2 fenced by Coordination to clear a crossed queue; live dispatch ctx_8beac3f3bf85.
+R4 SCOREBOARD (verified by Coordination on rig; logs r4-probe-default.log 9536792c5024166cb75cc0226214faf4 / r4-probe-v1.log d6b2b09139bb89dbd7354c89c00ab86e / r4-unit.log 1bd231e84d1c1204a2036be26c161dc1; binaries core_test 4a8d61c012a351928ca475a71dcb9a3c / serve a913c7fa69d047f33e02b431136d5db6 at a1295c4d; harness 15/15 md5sum -c OK, AGG-ARMED a463fa05 unchanged; unit PASS; lock free): DEFAULT leg (reference i8v3 vs spilled v1 HOST=true): g3.1 32/32 0.000e+00; g3.2 prefill row max_abs 1.319e-01 rel_L2 3.099e-02, decode 0/32 max_abs 3.274e+01 rel_L2 1.214, FAIL x2. V1 CONTROL leg (STRATA_PROMPT_ATTN_V1=1, reference on the SAME v1 family): g3.2 prefill row 0.000e+00, decode 32/32 0.000e+00, PROBE PASS 0 failures. Indexer host gather byte-identical: 36,864 rows read back, 30,528 over host pages, 0 mismatched. g3.3 green in both legs (host reads prefill ~1.465e9, indexer host hits 4,271,616 prefill + 319,872 decode). Cross-process raw-row diff (r4_rowdiff.py 1de841e514299305bcc3acc69b44ccb2): i8v3-unspilled vs V1-unspilled prefill rel_L2 8.76e-02 / decode rel_L2 1.03 - the FAMILY gap exceeds the spill gap (3.10e-02 / 1.214); V1-unspilled vs HOST=true-spilled = 0.000e+00 on 248,320 prefill floats and 7,946,240 decode logits.
+VERDICT (Architect's decision tree, control leg decisive): BasinKV spill wiring, host arenas, page-table encoding, indexer host gather and decode host path are ALL proven bit-exact. The sole remaining g3.2 defect is that qsa_prompt_attn.cu:2585 routes any host-arena call to launch<1,false,true> (v1) while unspilled sm80+ defaults to launch_i8v3 - two families, not numerically interchangeable on SM86; the comment at :2604 claims ~1e-7 summation-order difference, measured here it is total divergence from the first decode token. Decode side needs NO change (HOST=true vs false is the same instantiation family, g3.1 bit-exact).
+FIX CANDIDATE (NOT applied, Architect ruling pending): make shipped i8v3 host-aware so the family never changes across the spill boundary - template prompt_attn_i8v3_kernel on HOST; row_of (:1253) tags page<=-2 with kHostRowBit as v1 does at :231; issue() (:1266) stages host rows via 16-byte __ldg + smem store instead of cp_async16 (cp.async cannot read PCIe-mapped host on SM86) and reads host scales at :1269; selection at :2585 calls the HOST instantiation. Same bytes into same smem slots -> MMA order and numerics identical to unspilled i8v3; HOST=false instantiation byte-identical (Gate 2 safe). FILE-SET EXPANSION REQUESTED: SYCL mirror engine/sycl/src/kernels/cuda/qsa_prompt_attn.dp.cpp needs the same treatment (14th file) - Architect authorization required before edit.
+PROCESS: fix-verify runs are not gate scores; after the ruling, engine fix + rebuild both binaries + unit + Gate 3 core fix-verify, then bank new pair + AGG and ARM GO the FULL Gates 1-4 Round-2 re-run. Bars unchanged verbatim.
+
+<!-- entry:end -->
 
 ---
 
@@ -357,17 +373,5 @@ Merge window executed per §384 pre-authorization on the Round-3 strict zero-fai
 
 ---
 
-<!-- entry:start id=entry-386 label=§386 -->
-<a id="entry-386"></a>
-## 386. §351 Round-3 FINAL board: STRICT ZERO-FAIL PASS (126 lines 0 failing, n=3 pairs complete) - paired-delta medians all clear, v007 fleet 75.1 and wall 109.0 medians clear report-only; §384 pre-authorized merge window opens
-
-Round-3 board 17:13:59Z on the §385-frozen r3 set, six fresh paired arms g351r3-p{1,2,3}-{ctl,pp} on unchanged d8b6e4f0 / e4903460 / 9c52d462 bytes, each pp immediately after its own ctl in-session: DONE-M5A2R3-BOARD, GATE-CLAUSES 126 lines 0 failing, COMPLETE-PAIRS 3. Coordination re-verified on the rig: sentinel, clause count, all five median bars, all nine per-pair floors, record md5s. Integrity 100 pct on all six arms (PRIME 2018.2/2011.9/2010.4/2014.3/2013.8/2013.9, canary 5/5, cross_leaks 0, fills 1.00, mismatch 0, starts 1, leaks 0, NaN 0, plan_rejects 0, zero-IMA/OOM/boot-errors; ctl on=0 windows=0; pp on=1 windows 1978/1973/1973, hookb 20.0, spin/repatch/eager 0, capture_serial 1). Per-pair (ctl|pp): p1 C4 dec 75.8|80.3 fleet 71.3|75.3 wall 115.0|108.8; p2 76.3|80.0, 71.7|75.0, 114.3|109.2; p3 76.2|80.2, 71.6|75.1, 114.3|109.0. Median binding bars PASS: PRIME ratio 1.0000 (>=0.985); C1 dec delta +0.1 (>=-1.5); C4 dec ratio 1.0525 (>=1.05, per-pair 1.0594/1.0485/1.0525); C4 fleet delta +3.5 (>=+3.0, per-pair +4.0/+3.3/+3.5 all >=+2.0); C4 wall delta -5.3 s (<=-4.5, per-pair -6.2/-5.1/-5.3 all <=-3.0); dec strictly positive all 3 pairs. REPORT-only v007 absolutes: pp fleet median 75.1 clears 75.0; pp wall median 109.0 clears 109.5; pp dec median 80.2 vs 85.0 not cleared (report-only per the §384 re-anchor). Three-round record: R1 3 FAIL (one real miss 80.6 vs 85.0, two clause-proxy defects), R2 3 FAIL (paired terms 4/6, absolute floors inside the +/-1.5 noise band), R3 0 FAIL on paired-delta medians. Mechanism as measured, serve-side, n=3 paired: C4 dec +5.3 pct median, fleet +3.5 median, wall -5.3 s median, +22.6 pct at C8 (Arm C R2 STAND), zero integrity defects across 14 board runs on identical bytes. Records: clauses-g351r3-board.txt 0b75363e3cfd47e1adc22f3bbce2197a, table b9c71161624062381011ea8f95df7980, status 3f074dd2a6d818ecef19a1db2e55c31a, driver f3785047c86bc43dd4c77b9976986076; engine logs p1-ctl 27fbc41947a28914c76b29144cc66857 p1-pp 7f0c70c56a81788495da0da9a1213966 p2-ctl 08715e71c8540ebbf2faf2694b1bee13 p2-pp 114b11ec6c97087eedd3e9ef8b6cf5b3 p3-ctl 7b838e913bb65cedaeb6b4b8e63d2e1f p3-pp 32b70e525deaafa47d2c9352be96e0d8.
-
-MERGE WINDOW OPENS per §384 pre-authorization: worker drafts docs/reports/report-m5a2.md on feat/m5a2-pingpong-serve-351 as the single authorized push (report file only, hash reported); Coordination verifies scope, fetches tip AT merge time, merges --no-ff into hydragen-v2 carrying R1/R2/R3 disclosures + paired-delta re-anchor note + absolute v007 band; prune BOTH feat/m5a2-pingpong-serve-351 and exp/m5a-pingpong-probe-350 (local + origin); ff-sync ms01 ~/hydragen-sync180; release worker; close §351. counter 344.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
