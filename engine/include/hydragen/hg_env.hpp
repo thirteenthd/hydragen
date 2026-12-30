@@ -545,4 +545,87 @@ inline int64_t hg_usage_override_min_windows() {
 }
 inline bool hg_pcie_wddm_auto_on() { return hg_env_bool_words("HG_PCIE_WDDM_AUTO", false); }
 
+// ------------------------------------------------------------------ v0.4.5 M19-S (auto state-io host MiB & concurrent prefill chunk)
+inline int64_t v2_compute_auto_state_io_host_mib(int64_t host_ram_mib, int64_t model_host_arena_mib) {
+    if (host_ram_mib <= 0) return 2048;
+    const int64_t avail_mib = host_ram_mib - std::max<int64_t>(0, model_host_arena_mib) - 8192;
+    const int64_t cap = (host_ram_mib >= 90000) ? 16384 : ((host_ram_mib >= 56000) ? 8192 : 4096);
+    const int64_t half = (avail_mib > 0) ? (avail_mib / 2) : 0;
+    const int64_t clamped = std::max<int64_t>(2048, std::min<int64_t>(cap, half));
+    return (clamped / 256) * 256;
+}
+
+inline bool hg_state_io_host_mib_env(bool& out_auto, int64_t& out_explicit_mib) {
+    out_auto = false;
+    out_explicit_mib = 0;
+    const char* raw = hg_env("HG_STATE_IO_HOST_MIB");
+    if (!raw || !*raw) return false;
+    const std::string v = hg_env_detail::to_lower_ascii(raw);
+    if (v == "auto") {
+        out_auto = true;
+        return true;
+    }
+    const long long val = std::atoll(raw);
+    if (val > 0) {
+        out_explicit_mib = static_cast<int64_t>(val);
+        return true;
+    }
+    return false;
+}
+
+inline int64_t hg_concurrent_prefill_chunk_tokens() {
+    const char* raw = hg_env("HG_CONCURRENT_PREFILL_CHUNK_TOKENS");
+    if (!raw || !*raw) return -1;
+    const std::string v = hg_env_detail::to_lower_ascii(raw);
+    if (v == "auto") return -1;
+    if (v == "0" || v == "off" || v == "false" || v == "no") return 0;
+    const long long val = std::atoll(raw);
+    if (val > 0) {
+        return static_cast<int64_t>(std::max<long long>(256, std::min<long long>(65536, val)));
+    }
+    return -1;
+}
+
+inline int64_t v2_resolve_concurrent_prefill_chunk(int64_t configured_chunk, int64_t total_vram_mib,
+                                                   int active_non_hold, int64_t env_setting) {
+    if (configured_chunk <= 0 || env_setting == 0 || active_non_hold < 2) return configured_chunk;
+    if (env_setting > 0) return std::min<int64_t>(configured_chunk, env_setting);
+    if (total_vram_mib > 0 && total_vram_mib < 15500) {
+        return std::min<int64_t>(configured_chunk, 4096);
+    }
+    return configured_chunk;
+}
+
+inline int64_t hg_state_io_min_free_ram_mib() {
+    const char* raw = hg_env("HG_STATE_IO_MIN_FREE_RAM_MIB");
+    if (!raw || !*raw) return 8192;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (end == raw) return 8192;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0' || val <= 0) return 8192;
+    return static_cast<int64_t>(std::max<long long>(1024, std::min<long long>(65536, val)));
+}
+
+inline int64_t v2_recalibrate_auto_state_io_host_mib(int64_t current_budget_mib, int64_t held_mib,
+                                                     int64_t avail_mib, int64_t total_host_ram_mib,
+                                                     int64_t reserve_floor_mib) {
+    if (avail_mib <= 0) return current_budget_mib > 0 ? current_budget_mib : 2048;
+    const int64_t max_cap_mib = (total_host_ram_mib >= 90000) ? 24576 : 16384;
+    const int64_t floor_mib = std::max<int64_t>(1024, reserve_floor_mib);
+    const int64_t cur_mib = (current_budget_mib > 0) ? current_budget_mib : 2048;
+    const int64_t h_mib = std::max<int64_t>(0, held_mib);
+    if (avail_mib < floor_mib) {
+        const int64_t raw = h_mib - (floor_mib - avail_mib);
+        const int64_t clamped = std::max<int64_t>(1024, std::min<int64_t>(max_cap_mib, raw));
+        return (clamped / 64) * 64;
+    }
+    const int64_t raw = h_mib + (avail_mib - floor_mib) / 2;
+    const int64_t clamped = std::max<int64_t>(2048, std::min<int64_t>(max_cap_mib, raw));
+    const int64_t target_mib = (clamped / 256) * 256;
+    const int64_t delta = (target_mib > cur_mib) ? (target_mib - cur_mib) : (cur_mib - target_mib);
+    if (delta >= 256) return target_mib;
+    return cur_mib;
+}
+
 }  // namespace hydragen

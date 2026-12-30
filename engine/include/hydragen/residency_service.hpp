@@ -230,6 +230,8 @@ public:
     bool export_usage_scores(std::vector<float>& scores_out,
                              uint64_t* total_windows_out = nullptr) const;
     void seed_usage_scores(const std::vector<float>& scores, uint64_t prior_windows = 0);
+    bool build_live_ranking(const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking,
+                            std::vector<std::pair<int32_t, int32_t>>& out) const;
 
     /// One layer-window's routed ids (`n` rows x topk).  Cheap: a u32 histogram the swap decision reads.
     void note(int layer, const int32_t* ids, int64_t n, Origin o = Origin::Bulk) {

@@ -547,7 +547,20 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
     return true;
 }
 
+int64_t ModelCore::host_expert_arena_bytes() const {
+    if (arena_src_) {
+        const uint64_t lay_total = strata::kernels::cpu::expert_layout().total;
+        return lay_total > 0 ? (int64_t) lay_total : (int64_t) arena_src_->pinned_arena_bytes();
+    }
+    return host_expert_census().resident_bytes;
+}
+
 bool ModelCore::fill_expert_tier(std::string& err) {
+    return fill_expert_tier_with_ranking(ranked_, err);
+}
+
+bool ModelCore::fill_expert_tier_with_ranking(const std::vector<std::pair<int32_t, int32_t>>& ranking,
+                                              std::string& err) {
     if (!loaded_) { err = "ModelCore::fill_expert_tier: the model is not loaded"; return false; }
     if (!cache_.valid()) { err = "ModelCore::fill_expert_tier: the tier is not open"; return false; }
     // "Already filled" is a question about the live ceiling, not about zero.  A §329 partial keep leaves the
@@ -564,17 +577,17 @@ bool ModelCore::fill_expert_tier(std::string& err) {
     // The arena is one mmap of the pack (open_expert_tier sized the tier to fit its RAM); touch the ranking in
     // blocks so the page cache has the blobs before each copy.  Without this the fill crawls at fault speed.
     std::vector<std::pair<int32_t, int32_t>> fill_order;
-    if (g_.n_layers > 0 && !ranked_.empty()) {
+    if (g_.n_layers > 0 && !ranking.empty()) {
         std::vector<std::vector<std::pair<int32_t, int32_t>>> by_layer((size_t) g_.n_layers);
         size_t max_len = 0;
-        for (const auto& pr : ranked_) {
+        for (const auto& pr : ranking) {
             if (pr.first >= 0 && pr.first < g_.n_layers) {
                 auto& bucket = by_layer[(size_t) pr.first];
                 bucket.push_back(pr);
                 if (bucket.size() > max_len) max_len = bucket.size();
             }
         }
-        fill_order.reserve(ranked_.size());
+        fill_order.reserve(ranking.size());
         for (size_t rank = 0; rank < max_len; ++rank) {
             for (int64_t l = 0; l < g_.n_layers; ++l) {
                 const auto& bucket = by_layer[(size_t) l];
@@ -584,7 +597,7 @@ bool ModelCore::fill_expert_tier(std::string& err) {
             }
         }
     }
-    const auto& order = fill_order.empty() ? ranked_ : fill_order;
+    const auto& order = fill_order.empty() ? ranking : fill_order;
     std::vector<std::pair<int32_t, int32_t>> block;
     std::pair<int32_t, int32_t> probe_pair{-1, -1};   // the first slot THIS call wrote
     int64_t filled = 0, bytes = 0;

@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -1093,6 +1094,97 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
         ++total_by_room[room];
         if (!used[(size_t) s]) free_by_room[room].push_back(s);
     }
+    if (seat_only && cache.has_interleaved_layer_slots()) {
+        std::vector<std::vector<int32_t>> empty_slots((size_t) n_layers_);
+        size_t max_empty = 0;
+        for (int64_t L = 0; L < n_layers_; ++L) {
+            const auto& ls = cache.layer_slots(L);
+            for (int32_t s : ls) {
+                if (s >= 0 && s < live && !used[(size_t) s]) {
+                    empty_slots[(size_t) L].push_back(s);
+                }
+            }
+            if (empty_slots[(size_t) L].size() > max_empty) max_empty = empty_slots[(size_t) L].size();
+        }
+        if (max_empty == 0) return true;
+
+        const size_t total_pairs = (size_t) n_layers_ * (size_t) n_expert_;
+        const int64_t kNoPrior = std::numeric_limits<int64_t>::max();
+        std::vector<int64_t> fb_rank(total_pairs, kNoPrior);
+        std::vector<std::vector<int32_t>> fb_per_layer((size_t) n_layers_);
+        if (fallback_ranking && !fallback_ranking->empty()) {
+            for (size_t i = 0; i < fallback_ranking->size(); ++i) {
+                const auto& pr = (*fallback_ranking)[i];
+                if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_) {
+                    const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                    if (fb_rank[idx] == kNoPrior) fb_rank[idx] = (int64_t) i;
+                    fb_per_layer[(size_t) pr.first].push_back(pr.second);
+                }
+            }
+        }
+
+        struct LayerCand {
+            uint32_t count;
+            uint32_t stamp;
+            int64_t fb_r;
+            int32_t expert;
+        };
+        std::vector<std::vector<int32_t>> cands_per_layer((size_t) n_layers_);
+        std::vector<LayerCand> tmp_cands;
+        std::vector<uint8_t> queued((size_t) n_expert_, 0);
+        for (int64_t L = 0; L < n_layers_; ++L) {
+            if (empty_slots[(size_t) L].empty()) continue;
+            const size_t base = (size_t) L * (size_t) n_expert_;
+            const uint32_t* c = &cnt[base];
+            const int32_t* r = &res[base];
+            tmp_cands.clear();
+            std::fill(queued.begin(), queued.end(), 0);
+            for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
+                if (r[e] != sc::kNotResident) continue;
+                if (c[e] > 0) {
+                    const uint32_t stamp = (adaptive_ && base + (size_t) e < last_.size())
+                        ? last_[base + (size_t) e] : 0u;
+                    tmp_cands.push_back({c[e], stamp, fb_rank[base + (size_t) e], e});
+                }
+            }
+            std::sort(tmp_cands.begin(), tmp_cands.end(), [](const LayerCand& a, const LayerCand& b) {
+                if (a.count != b.count) return a.count > b.count;
+                if (a.stamp != b.stamp) return a.stamp > b.stamp;
+                if (a.fb_r != b.fb_r) return a.fb_r < b.fb_r;
+                return a.expert < b.expert;
+            });
+            auto& out_c = cands_per_layer[(size_t) L];
+            out_c.reserve(empty_slots[(size_t) L].size());
+            for (const auto& tc : tmp_cands) {
+                out_c.push_back(tc.expert);
+                queued[(size_t) tc.expert] = 1;
+            }
+            for (int32_t e : fb_per_layer[(size_t) L]) {
+                if (r[e] != sc::kNotResident || queued[(size_t) e]) continue;
+                out_c.push_back(e);
+                queued[(size_t) e] = 1;
+            }
+        }
+
+        std::vector<size_t> e_cur((size_t) n_layers_, 0);
+        std::vector<size_t> c_cur((size_t) n_layers_, 0);
+        for (size_t round = 0; round < max_empty && budget > 0; ++round) {
+            bool any = false;
+            for (int64_t L = 0; L < n_layers_ && budget > 0; ++L) {
+                const auto& es = empty_slots[(size_t) L];
+                const auto& cs = cands_per_layer[(size_t) L];
+                if (e_cur[(size_t) L] >= es.size() || c_cur[(size_t) L] >= cs.size()) continue;
+                const int32_t slot = es[e_cur[(size_t) L]++];
+                const int32_t inc = cs[c_cur[(size_t) L]++];
+                used[(size_t) slot] = 1;
+                plan.push_back({(int32_t) L, -1, inc, slot});
+                --budget;
+                any = true;
+            }
+            if (!any) break;
+        }
+        return true;
+    }
     if (seat_only && free_by_room.empty()) return true;
     // A layer's own claim on the pool: how many slots in the WHOLE tier are sized for it (the smallest class
     // that fits its blob).  This replaces `hi - lo` from the per-layer pass, and it is the cap that keeps the
@@ -1688,6 +1780,83 @@ void ResidencyService::seed_usage_scores(const std::vector<float>& scores,
             }
         }
     }
+}
+
+bool ResidencyService::build_live_ranking(const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking,
+                                          std::vector<std::pair<int32_t, int32_t>>& out) const {
+    out.clear();
+    if (n_layers_ <= 0 || n_expert_ <= 0 || cfg_.adapt_law <= 0 || st_.windows_seen <= 0) return false;
+    const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+    std::vector<float> scores(total, 0.0f);
+    float max_s = 0.0f;
+    if (cfg_.adapt_law == 2) {
+        if (fast_ewma_.size() != total || slow_ewma_.size() != total) return false;
+        const float w_fast = cfg_.rerank_fast_weight;
+        const float w_slow = 1.0f - w_fast;
+        for (size_t i = 0; i < total; ++i) {
+            float s = w_fast * fast_ewma_[i] + w_slow * slow_ewma_[i];
+            if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
+            scores[i] = s;
+            if (s > max_s) max_s = s;
+        }
+    } else if (cfg_.adapt_law == 1) {
+        if (usage_.size() != total) return false;
+        for (size_t i = 0; i < total; ++i) {
+            const float sl = (i < slow_ewma_.size()) ? slow_ewma_[i] : 0.0f;
+            float s = 0.70f * usage_[i] + 0.30f * sl;
+            if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
+            scores[i] = s;
+            if (s > max_s) max_s = s;
+        }
+    } else {
+        return false;
+    }
+    if (max_s <= 0.0f) return false;
+
+    const int64_t kNoPrior = std::numeric_limits<int64_t>::max();
+    std::vector<int64_t> prior_rank(total, kNoPrior);
+    if (fallback_ranking && !fallback_ranking->empty()) {
+        for (size_t i = 0; i < fallback_ranking->size(); ++i) {
+            const auto& pr = (*fallback_ranking)[i];
+            if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_) {
+                const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (prior_rank[idx] == kNoPrior) prior_rank[idx] = (int64_t) i;
+            }
+        }
+    }
+
+    struct RankedEntry {
+        bool has_pos;
+        float score;
+        int64_t prior_r;
+        int32_t expert;
+    };
+    std::vector<std::vector<RankedEntry>> by_layer((size_t) n_layers_);
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        auto& bucket = by_layer[(size_t) L];
+        bucket.reserve((size_t) n_expert_);
+        const size_t base = (size_t) L * (size_t) n_expert_;
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t idx = base + (size_t) e;
+            const float s = scores[idx];
+            const bool has_pos = std::isfinite(s) && s > 0.0f;
+            bucket.push_back({has_pos, has_pos ? s : 0.0f, prior_rank[idx], (int32_t) e});
+        }
+        std::sort(bucket.begin(), bucket.end(), [](const RankedEntry& a, const RankedEntry& b) {
+            if (a.has_pos != b.has_pos) return a.has_pos;
+            if (a.has_pos && a.score != b.score) return a.score > b.score;
+            if (a.prior_r != b.prior_r) return a.prior_r < b.prior_r;
+            return a.expert < b.expert;
+        });
+    }
+
+    out.reserve(total);
+    for (int64_t rank = 0; rank < n_expert_; ++rank) {
+        for (int64_t L = 0; L < n_layers_; ++L) {
+            out.emplace_back((int32_t) L, by_layer[(size_t) L][(size_t) rank].expert);
+        }
+    }
+    return true;
 }
 
 /// §331c: the profile's standing claim on capacity, in the same 1024-per-sighting fixed point as `score_`.
