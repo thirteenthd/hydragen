@@ -18283,14 +18283,15 @@ static void test_v045_stateio_and_tier_retention() {
                   (long long) res_svc.stats().plan_rejects);
 
             for (int64_t l = 0; l < NL; ++l) {
-                const auto& ls = cache.layer_slots(l);
                 int64_t n_res = 0;
                 for (int64_t e = 0; e < NE; ++e) {
                     const int32_t s = cache.slot_of(l, e);
                     if (s != strata::core::kNotResident) {
                         ++n_res;
-                        CHECK(std::binary_search(ls.begin(), ls.end(), s),
-                              "v045(c) slot %d not in layer_slots(%lld)", (int) s, (long long) l);
+                        CHECK((int64_t) cache.slot_room(s) >= (int64_t) lay.blob_bytes(l),
+                              "v045(c) slot %d room %lld < blob %lld for layer %lld",
+                              (int) s, (long long) cache.slot_room(s),
+                              (long long) lay.blob_bytes(l), (long long) l);
                     }
                 }
                 CHECK(n_res == kPerLayer, "v045(c) layer %lld resident=%lld want %lld",
