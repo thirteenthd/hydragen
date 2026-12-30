@@ -1208,10 +1208,13 @@ bool CompositionHook::try_grow_expert_tier(int64_t headroom_bytes, int64_t min_d
     const auto t0 = std::chrono::steady_clock::now();
     xc.rewind_admission_cursors(old_slots);           // the regrown range must be fillable
     if (!res_.empty()) {
+        std::vector<std::pair<int32_t, int32_t>> live_rank;
+        const bool has_live = res_svc_.build_live_ranking(&model_->expert_ranking(), live_rank);
+        const auto& refill_rank = has_live ? live_rank : model_->expert_ranking();
         if (res_svc_.enabled()) {
             res_svc_.break_epoch(xc.slots() - old_slots);
             if (!res_svc_.epoch_window_end(xc, model_->expert_source(), res_, (void*) s, err,
-                                           &model_->expert_ranking()))
+                                           &refill_rank))
                 return false;
             st_.res_epochs = res_svc_.stats().epochs;
             st_.res_swaps = res_svc_.stats().swaps;
@@ -1219,7 +1222,7 @@ bool CompositionHook::try_grow_expert_tier(int64_t headroom_bytes, int64_t min_d
         } else {
             // Residency off (standalone --hits without HG_RESIDENCY): refill from the profile, the
             // shipped fallback.  The kept slice's entries are intact, so only the empty slots are written.
-            if (!model_->fill_expert_tier(err)) return false;
+            if (!model_->fill_expert_tier_with_ranking(refill_rank, err)) return false;
             const sc::ModelGeometry& g = model_->geometry();
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)
@@ -1253,10 +1256,13 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
         const int64_t borrowed = xc.slots() - kept;
         xc.rewind_admission_cursors(kept);
         if (!res_.empty()) {
+            std::vector<std::pair<int32_t, int32_t>> live_rank;
+            const bool has_live = res_svc_.build_live_ranking(&model_->expert_ranking(), live_rank);
+            const auto& refill_rank = has_live ? live_rank : model_->expert_ranking();
             if (res_svc_.enabled()) {
                 res_svc_.break_epoch(borrowed > 0 ? borrowed : 0);
                 if (!res_svc_.epoch_window_end(xc, model_->expert_source(), res_, (void*) s, err,
-                                               &model_->expert_ranking()))
+                                               &refill_rank))
                     return false;
                 st_.res_epochs = res_svc_.stats().epochs;
                 st_.res_swaps = res_svc_.stats().swaps;
@@ -1264,7 +1270,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
             } else {
                 // Residency off (standalone --hits without HG_RESIDENCY): refill from the profile, the
                 // shipped fallback.  The kept slice's entries are intact, so only the empty slots are written.
-                if (!model_->fill_expert_tier(err)) return false;
+                if (!model_->fill_expert_tier_with_ranking(refill_rank, err)) return false;
                 const sc::ModelGeometry& g = model_->geometry();
                 for (int64_t l = 0; l < g.n_layers; ++l)
                     for (int64_t e = 0; e < g.n_expert; ++e)
@@ -1323,17 +1329,20 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
         // A partial release left the kept slice's bytes and residency entries intact: wiping res_ here would
         // discard the warm entries and pay a full refill on every leg, which is the cost §329 is trying to remove.
         if (!partial_keep) std::fill(res_.begin(), res_.end(), sc::kNotResident);
+        std::vector<std::pair<int32_t, int32_t>> live_rank;
+        const bool has_live = res_svc_.build_live_ranking(&model_->expert_ranking(), live_rank);
+        const auto& refill_rank = has_live ? live_rank : model_->expert_ranking();
         if (res_svc_.enabled()) {
             res_svc_.break_epoch(partial_keep ? xc.slots() - tier_kept_slots_ : xc.slots());
             if (!res_svc_.epoch_window_end(xc, model_->expert_source(), res_, (void*) s, err,
-                                           &model_->expert_ranking())) {
+                                           &refill_rank)) {
                 return false;
             }
             st_.res_epochs = res_svc_.stats().epochs;
             st_.res_swaps = res_svc_.stats().swaps;
             st_.res_copy_bytes = res_svc_.stats().copy_bytes;
         } else {
-            if (!model_->fill_expert_tier(err)) return false;
+            if (!model_->fill_expert_tier_with_ranking(refill_rank, err)) return false;
             const sc::ModelGeometry& g = model_->geometry();
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)
