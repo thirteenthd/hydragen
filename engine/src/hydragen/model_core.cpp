@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <queue>
 
@@ -768,15 +769,21 @@ bool ModelCore::warmup_expert_tier_slice(int64_t max_slots,
         return true;
     }
 
+    const bool interleaved = cache_.has_interleaved_layer_slots();
     std::vector<int64_t> layer_cur((size_t) g_.n_layers, 0);
     std::vector<int64_t> layer_hi((size_t) g_.n_layers, 0);
     for (int64_t l = 0; l < g_.n_layers; ++l) {
-        int64_t lo = 0, hi = 0;
-        cache_.layer_slot_range(l, lo, hi);
-        lo = std::max<int64_t>(0, lo);
-        hi = std::max<int64_t>(lo, std::min<int64_t>(hi, live));
-        layer_cur[(size_t) l] = lo;
-        layer_hi[(size_t) l] = hi;
+        if (interleaved) {
+            layer_cur[(size_t) l] = 0;
+            layer_hi[(size_t) l] = (int64_t) cache_.layer_slots(l).size();
+        } else {
+            int64_t lo = 0, hi = 0;
+            cache_.layer_slot_range(l, lo, hi);
+            lo = std::max<int64_t>(0, lo);
+            hi = std::max<int64_t>(lo, std::min<int64_t>(hi, live));
+            layer_cur[(size_t) l] = lo;
+            layer_hi[(size_t) l] = hi;
+        }
     }
 
     struct AdmittedItem {
@@ -809,9 +816,24 @@ bool ModelCore::warmup_expert_tier_slice(int64_t max_slots,
         const int64_t nb = (int64_t) lay.blob_bytes(pr.first);
         int64_t& cur = layer_cur[(size_t) pr.first];
         const int64_t hi_l = layer_hi[(size_t) pr.first];
-        while (cur < hi_l && (slot_used[(size_t) cur] || (int64_t) cache_.slot_room((int32_t) cur) < nb)) ++cur;
-        if (cur >= hi_l) continue;
-        const int32_t slot = (int32_t) cur++;
+        int32_t slot = -1;
+        if (interleaved) {
+            const auto& ls = cache_.layer_slots(pr.first);
+            while (cur < hi_l) {
+                const int32_t cand = ls[(size_t) cur];
+                if (cand < 0 || (int64_t) cand >= live) { cur = hi_l; break; }
+                ++cur;
+                if (!slot_used[(size_t) cand] && (int64_t) cache_.slot_room(cand) >= nb) {
+                    slot = cand;
+                    break;
+                }
+            }
+            if (slot < 0) continue;
+        } else {
+            while (cur < hi_l && (slot_used[(size_t) cur] || (int64_t) cache_.slot_room((int32_t) cur) < nb)) ++cur;
+            if (cur >= hi_l) continue;
+            slot = (int32_t) cur++;
+        }
         slot_used[(size_t) slot] = 1;
         ++live_claimed;
         admitted.push_back({pr.first, pr.second, slot});
