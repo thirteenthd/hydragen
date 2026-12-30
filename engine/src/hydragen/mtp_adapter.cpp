@@ -2050,8 +2050,16 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
     const int64_t a = in.pos0;              // the first committed cell
     const int64_t P = a + in.n_new;         // the anchor cell (= the engine's r.pos)
     const int T = (int)in.n_new + 1;        // the committed rows + the anchor
-    const int max_steps = (int)std::min<int64_t>(
-        kMtpMaxDrafts, in.max_draft > 0 ? in.max_draft : kMtpMaxDrafts);
+    int max_steps = 0;
+    if (impl_->unit_no_kernels) {
+        max_steps = (int)std::min<int64_t>(
+            kMtpMaxDrafts, in.max_draft > 0 ? in.max_draft : kMtpMaxDrafts);
+    } else {
+        const int mtp_cap = hg_mtp_max_steps_cap(impl_->residency == MtpExpertsResidency::Vram);
+        const int cap_lim = (int) std::min<int64_t>(kMtpMaxDrafts, mtp_cap);
+        max_steps = (int) std::min<int64_t>(
+            cap_lim, in.max_draft > 0 ? in.max_draft : cap_lim);
+    }
     const int n_chain = max_steps - 1;
     const int64_t W = P + n_chain;          // the last cell this launch writes
 

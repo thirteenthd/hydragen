@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
@@ -573,7 +574,7 @@ public:
         static constexpr double kSoloNoMissScale[4] = {1.0, 1.0, 1.0, 1.0};
         const SpecPilotPlan pl =
             specpilot_allocate(1, sp_p, sp_avail, sp_cap, W_solo_, T_cap, conf_floor, D_solo_,
-                               kSoloNoMissScale, specpilot_dw_floor(W_solo_[1]));
+                               kSoloNoMissScale, eff_solo_dw_floor(W_solo_[1]));
         return std::max(0, pl.k[0] - 1);
     }
 
@@ -588,10 +589,34 @@ public:
 
     double sreq(int C) const override {
         if (C <= 1) {
-            return specpilot_sreq(C, W_solo_, D_solo_, specpilot_dw_floor(W_solo_[1]));
+            return specpilot_sreq(C, W_solo_, D_solo_, eff_solo_dw_floor(W_solo_[1]));
         }
         const double base = (C <= 8 && W_multi_[C] > 0.0) ? (W_multi_[C] / (double) C) : W_multi_[1];
         return specpilot_sreq(C, W_multi_, D_multi_, specpilot_dw_floor(base));
+    }
+
+    void set_solo_miss_rate(double miss_rate) {
+        solo_miss_rate_ = std::clamp(miss_rate, 0.0, 1.0);
+        has_solo_miss_rate_ = true;
+    }
+
+    double eff_solo_slope() const {
+        return has_solo_miss_rate_ ? std::clamp(0.04 + 0.14 * solo_miss_rate_, 0.04, 0.18)
+                                   : kSpecPilotSoloSlope;
+    }
+
+    double eff_solo_dw_floor(double w_base) const {
+        return has_solo_miss_rate_
+                   ? (w_base <= 0.0 ? 5.0
+                                    : std::min(5.0, std::max(0.4, (0.03 + 0.07 * solo_miss_rate_) * w_base)))
+                   : specpilot_dw_floor(w_base);
+    }
+
+    void note_solo_context_pos(int64_t pos0) {
+        if (last_solo_pos_ >= 0 && std::llabs(pos0 - last_solo_pos_) >= 2048) {
+            for (int t = 1; t <= 8; ++t) seen_solo_[t] = false;
+        }
+        last_solo_pos_ = pos0;
     }
 
     /// §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale for plan_multi.  All-1.0
@@ -607,7 +632,7 @@ public:
         const bool solo = (conc_class <= 1);
         double* W = solo ? W_solo_ : W_multi_;
         bool* seen = solo ? seen_solo_ : seen_multi_;
-        const double slope = solo ? kSpecPilotSoloSlope : kSpecPilotMultiSlope;
+        const double slope = solo ? eff_solo_slope() : kSpecPilotMultiSlope;
         seen[rows] = true;
         specpilot_note_window(W, rows, ms_window);
         int base_t = 0;
@@ -616,11 +641,22 @@ public:
         }
         if (base_t > 0) {
             const double w_base = solo ? W[base_t] : (W[base_t] / (double) base_t);
-            const double fl = specpilot_dw_floor(w_base);
+            const double fl = solo ? eff_solo_dw_floor(w_base) : specpilot_dw_floor(w_base);
             for (int t = base_t + 1; t <= 8; ++t) {
                 if (!seen[t]) {
                     W[t] = W[base_t] * (1.0 + slope * (double) (t - base_t));
                     W[t] = std::max(W[t], W[t - 1] + fl);
+                }
+            }
+        }
+        if (solo && has_solo_miss_rate_) {
+            for (int t = rows - 1; t >= 1; --t) {
+                if (!seen_solo_[t]) {
+                    W_solo_[t] = std::max(1.0, W_solo_[t + 1] / (1.0 + slope));
+                } else {
+                    const double lo = std::max(1.0, W_solo_[t + 1] / (1.0 + std::max(0.22, 1.5 * slope)));
+                    const double hi = std::max(lo, std::max(1.0, W_solo_[t + 1] - eff_solo_dw_floor(W_solo_[t + 1])));
+                    W_solo_[t] = std::clamp(W_solo_[t], lo, hi);
                 }
             }
         }
@@ -654,6 +690,9 @@ private:
     bool seen_multi_[9] = {};
     double D_solo_ = 0.0;
     double D_multi_ = 0.0;
+    double solo_miss_rate_ = 0.0;
+    bool has_solo_miss_rate_ = false;
+    int64_t last_solo_pos_ = -1;
     // §v0.3.3 Stage A 3b: the miss gate's per-stream marginal-cost scale (all-1.0 = the un-gated,
     // bit-identical posture until serve arms the gate and rewrites it every multi window).
     double miss_scale_[4] = {1.0, 1.0, 1.0, 1.0};
@@ -784,6 +823,7 @@ class SpecPilotCrossoverController {
 public:
     static constexpr int kMaxTrackedC = 8;
     void configure(bool enabled, int max_c, bool high_vram_85pct, int initial_min_t = 4);
+    void set_high_vram(bool hi) { high_vram_ = hi; }
     bool enabled() const { return enabled_; }
     int max_c() const { return max_c_; }
     int effective_min_t() const { return cur_min_t_; }
@@ -826,6 +866,9 @@ public:
     void configure(bool enabled, float init_conf = 0.25f);
     bool enabled() const { return enabled_; }
     float current_conf() const { return cur_conf_; }
+    float scheduler_cum_conf() const {
+        return enabled_ ? std::clamp(0.06f + 0.42f * cur_conf_, 0.12f, 0.25f) : cur_conf_;
+    }
     int64_t verify_windows() const { return verify_windows_; }
     int64_t recalibrations() const { return recalibrations_; }
     void note_verify(const float* probs, int kd, int n_accepted);
