@@ -133,8 +133,8 @@ class TestV044RankMajorResidency(unittest.TestCase):
         m_serve = re.search(r'#define\s+HYDRAGEN_VERSION\s+"([^"]+)"', serve_src)
         self.assertIsNotNone(m_cmake, "HYDRAGEN_VERSION missing in engine/CMakeLists.txt")
         self.assertIsNotNone(m_serve, "HYDRAGEN_VERSION fallback missing in hydragen_serve.cpp")
-        self.assertEqual(m_cmake.group(1), "0.4.4", "HYDRAGEN_VERSION must be 0.4.4 for v0.4.4 release")
-        self.assertEqual(m_serve.group(1), "0.4.4", "HYDRAGEN_VERSION fallback must be 0.4.4 for v0.4.4 release")
+        self.assertEqual(m_cmake.group(1), "0.4.5", "HYDRAGEN_VERSION must be 0.4.5 for v0.4.5 release")
+        self.assertEqual(m_serve.group(1), "0.4.5", "HYDRAGEN_VERSION fallback must be 0.4.5 for v0.4.5 release")
 
     def test_unit_registration_and_untouched_files(self) -> None:
         test_src = (REPO_ROOT / "engine/src/hydragen/hydragen_v2_core_test.cpp").read_text(encoding="utf-8")

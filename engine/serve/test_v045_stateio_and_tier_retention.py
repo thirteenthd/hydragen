@@ -250,8 +250,8 @@ class TestV045SourceContracts(unittest.TestCase):
 
         self.assertEqual(serve_src.count("serve_ensure_vram_headroom(E, "), 7)
         self.assertEqual(serve_src.count("HG_DECODE_STREAM_PRIO"), 0)
-        self.assertIn('#define HYDRAGEN_VERSION "0.4.4"', serve_src)
-        self.assertIn('set(HYDRAGEN_VERSION "0.4.4")', cmake_src)
+        self.assertIn('#define HYDRAGEN_VERSION "0.4.5"', serve_src)
+        self.assertIn('set(HYDRAGEN_VERSION "0.4.5")', cmake_src)
         self.assertIn('hg_env_f64("HG_QASPLIT_SMIN", 0.25)', serve_src)
         for sym in (
             "--state-io-host-mib",
