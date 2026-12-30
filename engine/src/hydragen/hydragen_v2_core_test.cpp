@@ -18737,7 +18737,7 @@ static void test_v050_m20_qsa_tail_residual() {
             const PageId pid = kv.alloc_page(0);
             if (pid == kNoPage) return false;
             pages_out.push_back(pid);
-            const int64_t loc = kv.local_of(pid);
+            const int64_t loc = kv.slot_local(pid);
             slot_tab_out[(size_t) pg] = (int32_t) loc;
             for (int64_t g = 0; g < kGpp; ++g) {
                 pt_host_out[(size_t) (pg * kGpp + g)] = (int32_t) (loc * kGpp + g);
@@ -19399,7 +19399,7 @@ static void test_v050_m20_qsa_tail_residual() {
 
         std::vector<int32_t> pt2((size_t) (n_pages_d * kGpp)), st2((size_t) n_pages_d);
         for (int64_t pg = 0; pg < n_pages_d; ++pg) {
-            const int64_t loc = kv2.local_of(restored[(size_t) pg]);
+            const int64_t loc = kv2.slot_local(restored[(size_t) pg]);
             st2[(size_t) pg] = (int32_t) loc;
             for (int64_t g = 0; g < kGpp; ++g) pt2[(size_t) (pg * kGpp + g)] = (int32_t) (loc * kGpp + g);
         }
