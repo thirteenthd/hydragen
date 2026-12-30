@@ -5497,7 +5497,9 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     }
     row_cap = std::max(row_cap, 1);
     int kd = 0;
-    if (E.o.cli_specpilot_mode == 2 && E.decode_hit_ewma >= 0.75) {
+    const bool near_full_vram = E.decode_hit_ewma >= 0.93 &&
+                                (!E.sp_pool_ms_seen || E.sp_pool_ms_per_row_ewma < 1.5);
+    if (E.o.cli_specpilot_mode == 2 && near_full_vram) {
         kd = std::min(nd, std::max(0, row_cap - 1));
         const float cfloor = E.spec_sched->min_conf();
         if (cfloor > 0.0f) {
@@ -5850,7 +5852,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
                 const double wt = E.sp_sched->W_solo()[t];
                 if (wt > w1) min_dw = std::min(min_dw, (wt - w1) / (double) (t - 1));
             }
-            const double max_dw = (0.06 + 0.16 * (1.0 - E.decode_hit_ewma)) * std::max(1.0, w1);
+            const double max_dw = (0.08 + 1.60 * (1.0 - E.decode_hit_ewma)) * std::max(1.0, w1);
             w2 = w1 + std::clamp(min_dw, 0.5, std::max(0.5, max_dw));
         }
         if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
@@ -6330,7 +6332,7 @@ int run_spec_window_multi(Engine& E) {
                         const double wt = E.sp_sched->W_solo()[t];
                         if (wt > w1) min_dw = std::min(min_dw, (wt - w1) / (double) (t - 1));
                     }
-                    const double max_dw = (0.06 + 0.16 * (1.0 - E.decode_hit_ewma)) * std::max(1.0, w1);
+                    const double max_dw = (0.08 + 1.60 * (1.0 - E.decode_hit_ewma)) * std::max(1.0, w1);
                     w2 = w1 + std::clamp(min_dw, 0.5, std::max(0.5, max_dw));
                 }
                 if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
