@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <queue>
 
 #ifdef _WIN32
 // M6-Win (§358): NOMINMAX keeps windows.h's min/max macros from breaking the std::min call below
@@ -285,9 +287,11 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
     // tier never claims more slots than the layer has experts.
     int64_t sum = 0;
     std::vector<int64_t> stride((size_t) g_.n_layers);
+    std::vector<int64_t> sbytes((size_t) g_.n_layers);
     for (int64_t l = 0; l < g_.n_layers; ++l) {
         stride[(size_t) l] = (int64_t) nib::slot_bytes(l);
-        sum += strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
+        sbytes[(size_t) l] = strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
+        sum += sbytes[(size_t) l];
     }
     const int64_t q = std::min<int64_t>(want / sum, g_.n_expert);
     if (q < 1) {
@@ -313,91 +317,217 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
         has_visit_weights = (mn >= 1 && mx > mn);
     }
     std::vector<int32_t> counts;
-    if (rebalance && !ranked_.empty()) {
-        const int64_t floor_slots = std::max<int64_t>(1, std::min<int64_t>((int64_t) min_slots_per_layer, g_.n_expert));
-        counts.assign((size_t) g_.n_layers, (int32_t) floor_slots);
-        int64_t used = 0;
-        for (int64_t l = 0; l < g_.n_layers; ++l) used += (int64_t) counts[(size_t) l] * stride[(size_t) l];
-        if (used > want) {
-            err = "ModelCore::open_expert_tier: the rebalance floor needs " + std::to_string(used >> 20) +
-                  " MiB, the tier budget is " + std::to_string(want >> 20) + " MiB";
-            return false;
-        }
-        std::vector<std::vector<int>> by_layer((size_t) g_.n_layers);
-        for (size_t i = 0; i < ranked_.size(); ++i) {
-            const int64_t l = ranked_[i].first;
-            if (l >= 0 && l < g_.n_layers) by_layer[(size_t) l].push_back((int) i);
-        }
-        auto weight = [&](int64_t l, int64_t k) -> double {
-            const std::vector<int>& v = by_layer[(size_t) l];
-            if (k >= (int64_t) v.size()) return 0.0;
-            const double vw = has_visit_weights ? (double) (*visit_weights)[(size_t) l] : 1.0;
-            return vw / (double) (v[(size_t) k] + 1);
-        };
-        for (;;) {
-            int best = -1;
-            double bestw = 0.0;
-            for (int64_t l = 0; l < g_.n_layers; ++l) {
-                if (counts[(size_t) l] >= g_.n_expert) continue;
-                if (used + stride[(size_t) l] > want) continue;
-                const double w = weight(l, counts[(size_t) l]) / (double) stride[(size_t) l];
-                if (w > bestw) { bestw = w; best = (int) l; }
+    if (hg_rank_major_tier_on()) {
+        const size_t total_pairs = (size_t) g_.n_layers * (size_t) g_.n_expert;
+        double total_mass = 0.0;
+        if (usage_scores_.size() == total_pairs) {
+            for (float s : usage_scores_) {
+                if (std::isfinite(s) && s > 0.0f) total_mass += (double) s;
             }
-            if (best < 0) break;
-            counts[(size_t) best]++;
-            used += stride[(size_t) best];
         }
-        slots.reserve((size_t) (used / (sum / g_.n_layers)));
-        for (int64_t l = 0; l < g_.n_layers; ++l)
-            for (int32_t s = 0; s < counts[(size_t) l]; ++s) slots.push_back(stride[(size_t) l]);
-        if (!cache_.set_layer_slot_counts(counts, err)) {
-            err = "ModelCore::open_expert_tier: " + err;
-            return false;
-        }
-        std::string shown;
-        for (int64_t l = 0; l < g_.n_layers; ++l) {
-            if (l) shown += " ";
-            shown += std::to_string(counts[(size_t) l]);
-        }
-        std::fprintf(stderr, "hydragen v2 tier: rebalanced by profile mass - %zu slots, per-layer counts %s "
-                             "(floor %lld, %lld of %lld MiB placed)\n",
-                     slots.size(), shown.c_str(), (long long) floor_slots,
-                     (long long) (used >> 20), (long long) (want >> 20));
-    } else if (has_visit_weights) {
-        // M12-A: allocate per-physical-layer slots proportionally to visit_count(phys) so looped core
-        // layers pin more experts once in VRAM without duplicating any physical expert slot.
-        counts.assign((size_t) g_.n_layers, 1);
-        int64_t used = 0;
-        for (int64_t l = 0; l < g_.n_layers; ++l) used += strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
-        for (;;) {
-            int best = -1;
-            double bestw = 0.0;
-            for (int64_t l = 0; l < g_.n_layers; ++l) {
-                if (counts[(size_t) l] >= g_.n_expert) continue;
-                const int64_t cs = strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
-                if (used + cs > want) continue;
-                const double w = (double) (*visit_weights)[(size_t) l] / (double) (counts[(size_t) l] + 1);
-                if (w > bestw) { bestw = w; best = (int) l; }
+        const bool has_usage_mass = (usage_scores_.size() == total_pairs && total_mass > 0.0);
+        const bool do_waterfill = has_usage_mass || (rebalance && !ranked_.empty()) || has_visit_weights;
+        if (do_waterfill) {
+            std::vector<std::vector<double>> by_layer_w((size_t) g_.n_layers,
+                                                        std::vector<double>((size_t) g_.n_expert, 0.0));
+            if (has_usage_mass) {
+                const double eps = std::max(1e-9, 1e-5 * (total_mass / (double) total_pairs));
+                std::vector<float> s_sorted((size_t) g_.n_expert);
+                for (int64_t l = 0; l < g_.n_layers; ++l) {
+                    const double vw = has_visit_weights ? (double) (*visit_weights)[(size_t) l] : 1.0;
+                    const size_t base = (size_t) l * (size_t) g_.n_expert;
+                    for (int64_t e = 0; e < g_.n_expert; ++e) {
+                        const float s = usage_scores_[base + (size_t) e];
+                        s_sorted[(size_t) e] = (std::isfinite(s) && s > 0.0f) ? s : 0.0f;
+                    }
+                    std::sort(s_sorted.begin(), s_sorted.end(), std::greater<float>());
+                    for (int64_t k = 0; k < g_.n_expert; ++k) {
+                        by_layer_w[(size_t) l][(size_t) k] =
+                            vw * ((double) s_sorted[(size_t) k] + eps / (double) (k + 1));
+                    }
+                }
+            } else if (!ranked_.empty()) {
+                std::vector<std::vector<int64_t>> global_ranks((size_t) g_.n_layers);
+                for (size_t idx = 0; idx < ranked_.size(); ++idx) {
+                    const int64_t l = ranked_[idx].first;
+                    if (l >= 0 && l < g_.n_layers) global_ranks[(size_t) l].push_back((int64_t) idx);
+                }
+                for (int64_t l = 0; l < g_.n_layers; ++l) {
+                    const double vw = has_visit_weights ? (double) (*visit_weights)[(size_t) l] : 1.0;
+                    const auto& gr_l = global_ranks[(size_t) l];
+                    for (int64_t k = 0; k < g_.n_expert; ++k) {
+                        const double gr = (k < (int64_t) gr_l.size()) ? (double) gr_l[(size_t) k]
+                                                                      : (double) (ranked_.size() + (size_t) k);
+                        by_layer_w[(size_t) l][(size_t) k] = vw / (gr + 1.0);
+                    }
+                }
+            } else {
+                for (int64_t l = 0; l < g_.n_layers; ++l) {
+                    const double vw = has_visit_weights ? (double) (*visit_weights)[(size_t) l] : 1.0;
+                    for (int64_t k = 0; k < g_.n_expert; ++k) {
+                        by_layer_w[(size_t) l][(size_t) k] = vw / (double) (k + 1);
+                    }
+                }
             }
-            if (best < 0) break;
-            counts[(size_t) best]++;
-            used += strata::core::ExpertCache::slot_stride(stride[(size_t) best], 0);
+
+            int64_t floor_slots = std::min<int64_t>(
+                q, std::max<int64_t>(1, std::max<int64_t>((int64_t) min_slots_per_layer, q / 4)));
+            while (floor_slots > 1 && floor_slots * sum > want) --floor_slots;
+            counts.assign((size_t) g_.n_layers, 0);
+            std::vector<int32_t> slot_layers;
+            int64_t used = 0;
+            for (int64_t k = 0; k < floor_slots; ++k) {
+                for (int64_t l = 0; l < g_.n_layers; ++l) {
+                    slots.push_back(stride[(size_t) l]);
+                    slot_layers.push_back((int32_t) l);
+                    counts[(size_t) l]++;
+                    used += sbytes[(size_t) l];
+                }
+            }
+
+            std::priority_queue<std::pair<double, int32_t>> pq;
+            for (int64_t l = 0; l < g_.n_layers; ++l) {
+                if (counts[(size_t) l] < g_.n_expert) {
+                    const double util =
+                        by_layer_w[(size_t) l][(size_t) counts[(size_t) l]] / (double) sbytes[(size_t) l];
+                    pq.emplace(util, -(int32_t) l);
+                }
+            }
+            while (!pq.empty()) {
+                const auto top = pq.top();
+                pq.pop();
+                const int64_t l = -(int64_t) top.second;
+                if (used + sbytes[(size_t) l] <= want) {
+                    slots.push_back(stride[(size_t) l]);
+                    slot_layers.push_back((int32_t) l);
+                    counts[(size_t) l]++;
+                    used += sbytes[(size_t) l];
+                    if (counts[(size_t) l] < g_.n_expert) {
+                        const double util =
+                            by_layer_w[(size_t) l][(size_t) counts[(size_t) l]] / (double) sbytes[(size_t) l];
+                        pq.emplace(util, -(int32_t) l);
+                    }
+                }
+            }
+
+            if (!cache_.set_slot_layer_owners(std::move(slot_layers), err)) {
+                err = "ModelCore::open_expert_tier: " + err;
+                return false;
+            }
+            int32_t min_c = counts.empty() ? 0 : counts[0];
+            int32_t max_c = counts.empty() ? 0 : counts[0];
+            for (int32_t c : counts) {
+                if (c < min_c) min_c = c;
+                if (c > max_c) max_c = c;
+            }
+            std::fprintf(stderr,
+                         "hydragen v2 tier: rank-major waterfill - %zu slots (floor %lld, min/max %d/%d per layer, "
+                         "%lld of %lld MiB placed)\n",
+                         slots.size(), (long long) floor_slots, min_c, max_c,
+                         (long long) (used >> 20), (long long) (want >> 20));
+        } else {
+            std::vector<int32_t> slot_layers;
+            slots.reserve((size_t) q * (size_t) g_.n_layers);
+            slot_layers.reserve((size_t) q * (size_t) g_.n_layers);
+            for (int64_t s = 0; s < q; ++s) {
+                for (int64_t l = 0; l < g_.n_layers; ++l) {
+                    slots.push_back(stride[(size_t) l]);
+                    slot_layers.push_back((int32_t) l);
+                }
+            }
+            if (!cache_.set_slot_layer_owners(std::move(slot_layers), err)) {
+                err = "ModelCore::open_expert_tier: " + err;
+                return false;
+            }
         }
-        int64_t total_slots = 0;
-        for (int32_t c : counts) total_slots += c;
-        slots.reserve((size_t) total_slots);
-        for (int64_t l = 0; l < g_.n_layers; ++l)
-            for (int32_t s = 0; s < counts[(size_t) l]; ++s) slots.push_back(stride[(size_t) l]);
-        if (!cache_.set_layer_slot_counts(counts, err)) {
-            err = "ModelCore::open_expert_tier: " + err;
-            return false;
-        }
-        std::fprintf(stderr, "hydragen v2 tier: M12-A visit-weighted allocation - %zu slots across %lld physical layers\n",
-                     slots.size(), (long long) g_.n_layers);
     } else {
-        slots.reserve((size_t) q * (size_t) g_.n_layers);
-        for (int64_t l = 0; l < g_.n_layers; ++l)
-            for (int64_t s = 0; s < q; ++s) slots.push_back((int64_t) nib::slot_bytes(l));
+        (void) cache_.set_slot_layer_owners({}, err);
+        if (rebalance && !ranked_.empty()) {
+            const int64_t floor_slots = std::max<int64_t>(1, std::min<int64_t>((int64_t) min_slots_per_layer, g_.n_expert));
+            counts.assign((size_t) g_.n_layers, (int32_t) floor_slots);
+            int64_t used = 0;
+            for (int64_t l = 0; l < g_.n_layers; ++l) used += (int64_t) counts[(size_t) l] * stride[(size_t) l];
+            if (used > want) {
+                err = "ModelCore::open_expert_tier: the rebalance floor needs " + std::to_string(used >> 20) +
+                      " MiB, the tier budget is " + std::to_string(want >> 20) + " MiB";
+                return false;
+            }
+            std::vector<std::vector<int>> by_layer((size_t) g_.n_layers);
+            for (size_t i = 0; i < ranked_.size(); ++i) {
+                const int64_t l = ranked_[i].first;
+                if (l >= 0 && l < g_.n_layers) by_layer[(size_t) l].push_back((int) i);
+            }
+            auto weight = [&](int64_t l, int64_t k) -> double {
+                const std::vector<int>& v = by_layer[(size_t) l];
+                if (k >= (int64_t) v.size()) return 0.0;
+                const double vw = has_visit_weights ? (double) (*visit_weights)[(size_t) l] : 1.0;
+                return vw / (double) (v[(size_t) k] + 1);
+            };
+            for (;;) {
+                int best = -1;
+                double bestw = 0.0;
+                for (int64_t l = 0; l < g_.n_layers; ++l) {
+                    if (counts[(size_t) l] >= g_.n_expert) continue;
+                    if (used + stride[(size_t) l] > want) continue;
+                    const double w = weight(l, counts[(size_t) l]) / (double) stride[(size_t) l];
+                    if (w > bestw) { bestw = w; best = (int) l; }
+                }
+                if (best < 0) break;
+                counts[(size_t) best]++;
+                used += stride[(size_t) best];
+            }
+            slots.reserve((size_t) (used / (sum / g_.n_layers)));
+            for (int64_t l = 0; l < g_.n_layers; ++l)
+                for (int32_t s = 0; s < counts[(size_t) l]; ++s) slots.push_back(stride[(size_t) l]);
+            if (!cache_.set_layer_slot_counts(counts, err)) {
+                err = "ModelCore::open_expert_tier: " + err;
+                return false;
+            }
+            std::string shown;
+            for (int64_t l = 0; l < g_.n_layers; ++l) {
+                if (l) shown += " ";
+                shown += std::to_string(counts[(size_t) l]);
+            }
+            std::fprintf(stderr, "hydragen v2 tier: rebalanced by profile mass - %zu slots, per-layer counts %s "
+                                 "(floor %lld, %lld of %lld MiB placed)\n",
+                         slots.size(), shown.c_str(), (long long) floor_slots,
+                         (long long) (used >> 20), (long long) (want >> 20));
+        } else if (has_visit_weights) {
+            // M12-A: allocate per-physical-layer slots proportionally to visit_count(phys) so looped core
+            // layers pin more experts once in VRAM without duplicating any physical expert slot.
+            counts.assign((size_t) g_.n_layers, 1);
+            int64_t used = 0;
+            for (int64_t l = 0; l < g_.n_layers; ++l) used += strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
+            for (;;) {
+                int best = -1;
+                double bestw = 0.0;
+                for (int64_t l = 0; l < g_.n_layers; ++l) {
+                    if (counts[(size_t) l] >= g_.n_expert) continue;
+                    const int64_t cs = strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
+                    if (used + cs > want) continue;
+                    const double w = (double) (*visit_weights)[(size_t) l] / (double) (counts[(size_t) l] + 1);
+                    if (w > bestw) { bestw = w; best = (int) l; }
+                }
+                if (best < 0) break;
+                counts[(size_t) best]++;
+                used += strata::core::ExpertCache::slot_stride(stride[(size_t) best], 0);
+            }
+            int64_t total_slots = 0;
+            for (int32_t c : counts) total_slots += c;
+            slots.reserve((size_t) total_slots);
+            for (int64_t l = 0; l < g_.n_layers; ++l)
+                for (int32_t s = 0; s < counts[(size_t) l]; ++s) slots.push_back(stride[(size_t) l]);
+            if (!cache_.set_layer_slot_counts(counts, err)) {
+                err = "ModelCore::open_expert_tier: " + err;
+                return false;
+            }
+            std::fprintf(stderr, "hydragen v2 tier: M12-A visit-weighted allocation - %zu slots across %lld physical layers\n",
+                         slots.size(), (long long) g_.n_layers);
+        } else {
+            slots.reserve((size_t) q * (size_t) g_.n_layers);
+            for (int64_t l = 0; l < g_.n_layers; ++l)
+                for (int64_t s = 0; s < q; ++s) slots.push_back((int64_t) nib::slot_bytes(l));
+        }
     }
 
     // VMM-backed in 2 MiB segments - the same granularity as VramPool - so the residency service can hand the
@@ -431,11 +561,33 @@ bool ModelCore::fill_expert_tier(std::string& err) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     // The arena is one mmap of the pack (open_expert_tier sized the tier to fit its RAM); touch the ranking in
     // blocks so the page cache has the blobs before each copy.  Without this the fill crawls at fault speed.
+    std::vector<std::pair<int32_t, int32_t>> fill_order;
+    if (g_.n_layers > 0 && !ranked_.empty()) {
+        std::vector<std::vector<std::pair<int32_t, int32_t>>> by_layer((size_t) g_.n_layers);
+        size_t max_len = 0;
+        for (const auto& pr : ranked_) {
+            if (pr.first >= 0 && pr.first < g_.n_layers) {
+                auto& bucket = by_layer[(size_t) pr.first];
+                bucket.push_back(pr);
+                if (bucket.size() > max_len) max_len = bucket.size();
+            }
+        }
+        fill_order.reserve(ranked_.size());
+        for (size_t rank = 0; rank < max_len; ++rank) {
+            for (int64_t l = 0; l < g_.n_layers; ++l) {
+                const auto& bucket = by_layer[(size_t) l];
+                if (rank < bucket.size()) {
+                    fill_order.push_back(bucket[rank]);
+                }
+            }
+        }
+    }
+    const auto& order = fill_order.empty() ? ranked_ : fill_order;
     std::vector<std::pair<int32_t, int32_t>> block;
     std::pair<int32_t, int32_t> probe_pair{-1, -1};   // the first slot THIS call wrote
     int64_t filled = 0, bytes = 0;
-    for (size_t i = 0; i < ranked_.size(); ++i) {
-        const auto& pr = ranked_[i];
+    for (size_t i = 0; i < order.size(); ++i) {
+        const auto& pr = order[i];
         // A refill runs beside a warm kept slice, and admit() hands an already-resident pair back its existing
         // slot: re-copying it would put the kept bytes on the wire again (2,625 slots = 4.4 GB on the measured
         // c4 keep).  The kept slice needs nothing; only the empty range does.
@@ -497,34 +649,46 @@ bool ModelCore::seed_ranking_from_usage(const std::vector<float>& scores, std::s
               std::to_string(scores.size()) + ", expected " + std::to_string(expected) + ")";
         return false;
     }
-    std::vector<std::vector<std::pair<float, int32_t>>> by_layer((size_t) g_.n_layers);
-    size_t max_len = 0;
-    size_t total = 0;
+    usage_scores_ = scores;
+    const int64_t kNoPrior = std::numeric_limits<int64_t>::max();
+    std::vector<int64_t> prior_rank((size_t) expected, kNoPrior);
+    for (size_t i = 0; i < ranked_.size(); ++i) {
+        const auto& pr = ranked_[i];
+        if (pr.first >= 0 && pr.first < g_.n_layers && pr.second >= 0 && pr.second < g_.n_expert) {
+            const size_t idx = (size_t) pr.first * (size_t) g_.n_expert + (size_t) pr.second;
+            if (prior_rank[idx] == kNoPrior) prior_rank[idx] = (int64_t) i;
+        }
+    }
+    struct RankedEntry {
+        bool has_pos;
+        float score;
+        int64_t prior_r;
+        int32_t expert;
+    };
+    std::vector<std::vector<RankedEntry>> by_layer((size_t) g_.n_layers);
     for (int64_t l = 0; l < g_.n_layers; ++l) {
         auto& bucket = by_layer[(size_t) l];
-        const size_t base = (size_t) (l * g_.n_expert);
+        bucket.reserve((size_t) g_.n_expert);
+        const size_t base = (size_t) l * (size_t) g_.n_expert;
         for (int64_t e = 0; e < g_.n_expert; ++e) {
-            const float s = scores[base + (size_t) e];
-            if (std::isfinite(s) && s > 0.0f) {
-                bucket.emplace_back(s, (int32_t) e);
-            }
+            const size_t idx = base + (size_t) e;
+            const float s = scores[idx];
+            const bool has_pos = std::isfinite(s) && s > 0.0f;
+            bucket.push_back({has_pos, has_pos ? s : 0.0f, prior_rank[idx], (int32_t) e});
         }
         std::sort(bucket.begin(), bucket.end(),
-                  [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-                      if (a.first != b.first) return a.first > b.first;
-                      return a.second < b.second;
+                  [](const RankedEntry& a, const RankedEntry& b) {
+                      if (a.has_pos != b.has_pos) return a.has_pos;
+                      if (a.has_pos && a.score != b.score) return a.score > b.score;
+                      if (a.prior_r != b.prior_r) return a.prior_r < b.prior_r;
+                      return a.expert < b.expert;
                   });
-        if (bucket.size() > max_len) max_len = bucket.size();
-        total += bucket.size();
     }
     ranked_.clear();
-    ranked_.reserve(total);
-    for (size_t rank = 0; rank < max_len; ++rank) {
+    ranked_.reserve((size_t) expected);
+    for (int64_t rank = 0; rank < g_.n_expert; ++rank) {
         for (int64_t l = 0; l < g_.n_layers; ++l) {
-            const auto& bucket = by_layer[(size_t) l];
-            if (rank < bucket.size()) {
-                ranked_.emplace_back((int32_t) l, bucket[rank].second);
-            }
+            ranked_.emplace_back((int32_t) l, by_layer[(size_t) l][(size_t) rank].expert);
         }
     }
     profile_slots_ = (int64_t) ranked_.size();
@@ -888,6 +1052,7 @@ void ModelCore::close() {
     fixed_bytes_ = 0;
     adapter_.reset();
     rg_ = RuntimeGeometry{};
+    usage_scores_.clear();
     warmup_order_.clear();
     warmup_cursor_ = 0;
     warmup_done_ = false;
