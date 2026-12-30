@@ -529,4 +529,12 @@ inline int64_t v2_compute_auto_coalesce_defer_ms(double inter_arrival_ewma_ms) {
     return std::max<int64_t>(4LL, std::min<int64_t>(25LL, ms));
 }
 
+// ------------------------------------------------------------------ v0.4.4 M19-R (rank-major tier & usage override)
+inline bool hg_rank_major_tier_on() { return hg_env_bool("HG_RANK_MAJOR_TIER", true); }
+inline bool hg_usage_override_profile_on() { return hg_env_bool("HG_USAGE_OVERRIDE_PROFILE", true); }
+inline int64_t hg_usage_override_min_windows() {
+    return std::max<int64_t>(1, (int64_t) hg_env_i64("HG_USAGE_OVERRIDE_MIN_WINDOWS", 64));
+}
+inline bool hg_pcie_wddm_auto_on() { return hg_env_bool("HG_PCIE_WDDM_AUTO", false); }
+
 }  // namespace hydragen

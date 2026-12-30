@@ -193,6 +193,7 @@ private:
     strata::core::NativeEmbed embed_;
     strata::core::ExpertCache cache_;
     std::vector<std::pair<int32_t, int32_t>> ranked_;   ///< the profile's ranking, for the residency service
+    std::vector<float> usage_scores_;
     int64_t profile_slots_ = 0;
     std::vector<std::pair<int32_t, int32_t>> warmup_order_;
     size_t warmup_cursor_ = 0;
