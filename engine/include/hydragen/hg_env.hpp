@@ -596,4 +596,36 @@ inline int64_t v2_resolve_concurrent_prefill_chunk(int64_t configured_chunk, int
     return configured_chunk;
 }
 
+inline int64_t hg_state_io_min_free_ram_mib() {
+    const char* raw = hg_env("HG_STATE_IO_MIN_FREE_RAM_MIB");
+    if (!raw || !*raw) return 8192;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (end == raw) return 8192;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0' || val <= 0) return 8192;
+    return static_cast<int64_t>(std::max<long long>(1024, std::min<long long>(65536, val)));
+}
+
+inline int64_t v2_recalibrate_auto_state_io_host_mib(int64_t current_budget_mib, int64_t held_mib,
+                                                     int64_t avail_mib, int64_t total_host_ram_mib,
+                                                     int64_t reserve_floor_mib) {
+    if (avail_mib <= 0) return current_budget_mib > 0 ? current_budget_mib : 2048;
+    const int64_t max_cap_mib = (total_host_ram_mib >= 90000) ? 24576 : 16384;
+    const int64_t floor_mib = std::max<int64_t>(1024, reserve_floor_mib);
+    const int64_t cur_mib = (current_budget_mib > 0) ? current_budget_mib : 2048;
+    const int64_t h_mib = std::max<int64_t>(0, held_mib);
+    if (avail_mib < floor_mib) {
+        const int64_t raw = h_mib - (floor_mib - avail_mib);
+        const int64_t clamped = std::max<int64_t>(1024, std::min<int64_t>(max_cap_mib, raw));
+        return (clamped / 64) * 64;
+    }
+    const int64_t raw = h_mib + (avail_mib - floor_mib) / 2;
+    const int64_t clamped = std::max<int64_t>(2048, std::min<int64_t>(max_cap_mib, raw));
+    const int64_t target_mib = (clamped / 256) * 256;
+    const int64_t delta = (target_mib > cur_mib) ? (target_mib - cur_mib) : (cur_mib - target_mib);
+    if (delta >= 256) return target_mib;
+    return cur_mib;
+}
+
 }  // namespace hydragen
