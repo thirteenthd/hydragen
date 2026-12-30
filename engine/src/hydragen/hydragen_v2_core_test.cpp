@@ -16911,6 +16911,393 @@ static void test_v042_autotune_and_park() {
     if (g_failures == f0) OK("v0.4.2 M19-H: elastic auto prefix, pool auto tasks gate, specpilot/conf/crossover/mtp cap, and metadata-first park scan verified (2048-page scan %.2f ms)", park_scan_ms);
 }
 
+static void test_v043_spec_verify_and_residency() {
+    std::printf("[v043 spec_verify_and_residency]\n");
+    const int f0 = g_failures;
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* p = std::getenv(k)) { had_prev = true; prev = p; }
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    // Part (a): Fix 1 (ResidencyService adapt_law == 1 + auto_cadence + hysteresis + steady_cap).
+    {
+        namespace fs = std::filesystem;
+        const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp = fs::temp_directory_path() / ("hg-v043-res-" + std::to_string(stamp));
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+
+        const fs::path p8 = tmp / "v043_res_8l.gguf";
+        m10b_synth::CpuModel ref_base;
+        CHECK(m12_synth::build_mapped_model(p8, true, 8, {0, 1, 2, 3, 4, 5, 6, 7}, ref_base),
+              "v043(a) build_mapped_model 8L failed");
+
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {p8.string()};
+        mcfg.threads = 4;
+        mcfg.include_ple_key = false;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+
+        ModelCore mc;
+        std::string err;
+        CHECK(mc.open(mcfg, err), "v043(a) mc.open failed: %s", err.c_str());
+
+        if (err.empty()) {
+            const auto& g = mc.geometry();
+            const int64_t NL = g.n_layers;
+            const int64_t NE = g.n_expert;
+            const int64_t total_pairs = NL * NE;
+            CHECK(NL == 8 && NE == 16,
+                  "v043(a) unexpected model shape NL=%lld NE=%lld", (long long) NL, (long long) NE);
+
+            std::vector<float> usage_scores((size_t) total_pairs, 0.0f);
+            for (int64_t l = 0; l < NL; ++l) {
+                for (int64_t e = 0; e < NE; ++e) {
+                    usage_scores[(size_t) (l * NE + e)] = 100.0f - (float) e;
+                }
+            }
+            CHECK(mc.seed_ranking_from_usage(usage_scores, err),
+                  "v043(a) seed_ranking_from_usage failed: %s", err.c_str());
+
+            int64_t max_blob = 0;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (int64_t l = 0; l < NL; ++l) {
+                max_blob = std::max<int64_t>(max_blob, (int64_t) lay.blob_bytes(l));
+            }
+            const int64_t slot_bytes = strata::core::ExpertCache::slot_stride(max_blob);
+            const int64_t partial_budget = (total_pairs / 2) * slot_bytes;
+            CHECK(mc.open_expert_tier(partial_budget, 0, err),
+                  "v043(a) open_expert_tier failed: %s", err.c_str());
+            CHECK(mc.fill_expert_tier(err),
+                  "v043(a) fill_expert_tier failed: %s", err.c_str());
+            CHECK(mc.experts().resident() == total_pairs / 2,
+                  "v043(a) expected half tier resident (%lld), got %lld",
+                  (long long) (total_pairs / 2), (long long) mc.experts().resident());
+
+            auto make_res_vec = [&]() {
+                std::vector<int32_t> r((size_t) total_pairs, strata::core::kNotResident);
+                for (int64_t l = 0; l < NL; ++l) {
+                    for (int64_t e = 0; e < NE; ++e) {
+                        r[(size_t) (l * NE + e)] = mc.experts().slot_of(l, e);
+                    }
+                }
+                return r;
+            };
+            auto layer_pairs = [&](const std::vector<int32_t>& r, int64_t l, bool want_res) {
+                std::vector<int32_t> out;
+                for (int32_t e = 0; e < (int32_t) NE; ++e) {
+                    const bool is_res = (r[(size_t) (l * NE + e)] != strata::core::kNotResident);
+                    if (is_res == want_res) out.push_back(e);
+                }
+                return out;
+            };
+
+            // (a.1) adapt_law == 1, auto_cadence == false -> fires every single window.
+            {
+                ResidencyService::Config rcfg;
+                rcfg.enabled = true;
+                rcfg.adapt_law = 1;
+                rcfg.auto_cadence = false;
+                rcfg.epoch_windows = 32;
+                rcfg.max_swaps_per_epoch = 0;
+
+                ResidencyService svc;
+                svc.open(rcfg, NL, NE);
+                auto res = make_res_vec();
+                for (int w = 0; w < 5; ++w) {
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                          "v043(a.1) window %d failed: %s", w, err.c_str());
+                }
+                CHECK(svc.stats().epochs == 5,
+                      "v043(a.1) adapt_law=1 auto_cadence=false expected 5 epochs, got %lld",
+                      (long long) svc.stats().epochs);
+                svc.close();
+            }
+
+            // (a.2) adapt_law == 1, auto_cadence == true -> respects eff_epoch_windows_ and break_epoch().
+            {
+                ResidencyService::Config rcfg;
+                rcfg.enabled = true;
+                rcfg.adapt_law = 1;
+                rcfg.auto_cadence = true;
+                rcfg.epoch_windows = 32;
+                rcfg.max_swaps_per_epoch = 0;
+
+                ResidencyService svc;
+                svc.open(rcfg, NL, NE);
+                auto res = make_res_vec();
+                for (int w = 0; w < 10; ++w) {
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                          "v043(a.2) window %d failed: %s", w, err.c_str());
+                }
+                CHECK(svc.stats().epochs == 0 && svc.stats().windows_seen == 10,
+                      "v043(a.2) expected epochs=0 windows=10, got epochs=%lld windows=%lld",
+                      (long long) svc.stats().epochs, (long long) svc.stats().windows_seen);
+                svc.break_epoch();
+                CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                      "v043(a.2) break_epoch window failed: %s", err.c_str());
+                CHECK(svc.stats().epochs == 1 && svc.stats().windows_seen == 11,
+                      "v043(a.2) break_epoch must fire immediately (epochs=%lld windows=%lld)",
+                      (long long) svc.stats().epochs, (long long) svc.stats().windows_seen);
+                svc.close();
+            }
+
+            // (a.3) Steady-state 1.12x hysteresis under auto_cadence == true && !transition_refill,
+            // plus break_epoch() bypass. Accounts for per-window usage_ *= 0.97f before plan_adapt_law.
+            {
+                ResidencyService::Config rcfg;
+                rcfg.enabled = true;
+                rcfg.adapt_law = 1;
+                rcfg.auto_cadence = true;
+                rcfg.epoch_windows = 32;
+                rcfg.max_swaps_per_epoch = 256;
+                rcfg.adapt_decay = 0.97f;
+                rcfg.adapt_gain = 1.5f;
+
+                auto prime_quiet = [](ResidencyService& svc) {
+                    svc.note_window_hit_stats(0, 0, true);
+                    svc.update_auto_cadence_epoch();
+                };
+
+                // Sub-test 1: 20 victim notes (-> 19.4), 22 cand notes (-> 21.34).
+                // Clears plain margin (20.9) but fails 1.12x steady hysteresis (23.228).
+                {
+                    ResidencyService svc;
+                    svc.open(rcfg, NL, NE);
+                    prime_quiet(svc);
+                    CHECK(svc.stats().effective_epoch_windows == 64 &&
+                          svc.stats().effective_max_swaps == 128,
+                          "v043(a.3.1) quiet prime mismatch (win=%lld swaps=%lld)",
+                          (long long) svc.stats().effective_epoch_windows,
+                          (long long) svc.stats().effective_max_swaps);
+                    auto res = make_res_vec();
+                    const auto res_l0 = layer_pairs(res, 0, true);
+                    const auto cand_l0 = layer_pairs(res, 0, false);
+                    CHECK(!res_l0.empty() && !cand_l0.empty(), "v043(a.3.1) layer 0 needs both res and cand");
+                    for (int w = 0; w < 63; ++w) {
+                        CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                              "v043(a.3.1) silent window %d failed: %s", w, err.c_str());
+                    }
+                    CHECK(svc.stats().epochs == 0, "v043(a.3.1) should not fire before window 64");
+                    for (int i = 0; i < 20; ++i) {
+                        svc.note(0, res_l0.data(), (int64_t) res_l0.size(), ResidencyService::Origin::Window);
+                    }
+                    for (int i = 0; i < 22; ++i) {
+                        svc.note(0, &cand_l0[0], 1, ResidencyService::Origin::Window);
+                    }
+                    svc.note_window_hit_stats(0, 0, true);
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                          "v043(a.3.1) epoch window failed: %s", err.c_str());
+                    CHECK(svc.stats().epochs == 1 && svc.stats().evict_swaps == 0 && svc.stats().law_pairs == 0,
+                          "v043(a.3.1) hysteresis must block 21.34 vs 19.4 (epochs=%lld swaps=%lld pairs=%lld)",
+                          (long long) svc.stats().epochs, (long long) svc.stats().evict_swaps,
+                          (long long) svc.stats().law_pairs);
+                    svc.close();
+                }
+
+                // Sub-test 2: 20 victim notes (-> 19.4), 25 cand notes (-> 24.25 > 23.228) -> swaps.
+                {
+                    ResidencyService svc;
+                    svc.open(rcfg, NL, NE);
+                    prime_quiet(svc);
+                    auto res = make_res_vec();
+                    const auto res_l0 = layer_pairs(res, 0, true);
+                    const auto cand_l0 = layer_pairs(res, 0, false);
+                    for (int w = 0; w < 63; ++w) {
+                        CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                              "v043(a.3.2) silent window %d failed: %s", w, err.c_str());
+                    }
+                    for (int i = 0; i < 20; ++i) {
+                        svc.note(0, res_l0.data(), (int64_t) res_l0.size(), ResidencyService::Origin::Window);
+                    }
+                    for (int i = 0; i < 25; ++i) {
+                        svc.note(0, &cand_l0[0], 1, ResidencyService::Origin::Window);
+                    }
+                    svc.note_window_hit_stats(0, 0, true);
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                          "v043(a.3.2) epoch window failed: %s", err.c_str());
+                    CHECK(svc.stats().epochs == 1 && svc.stats().evict_swaps == 1,
+                          "v043(a.3.2) candidate clearing 1.12x+1.5 must swap (epochs=%lld swaps=%lld)",
+                          (long long) svc.stats().epochs, (long long) svc.stats().evict_swaps);
+                    svc.close();
+                }
+
+                // Sub-test 3: break_epoch() (transition_refill == true) bypasses 1.12x hysteresis.
+                {
+                    ResidencyService svc;
+                    svc.open(rcfg, NL, NE);
+                    auto res = make_res_vec();
+                    const auto res_l0 = layer_pairs(res, 0, true);
+                    const auto cand_l0 = layer_pairs(res, 0, false);
+                    for (int i = 0; i < 20; ++i) {
+                        svc.note(0, res_l0.data(), (int64_t) res_l0.size(), ResidencyService::Origin::Window);
+                    }
+                    for (int i = 0; i < 22; ++i) {
+                        svc.note(0, &cand_l0[0], 1, ResidencyService::Origin::Window);
+                    }
+                    svc.break_epoch();
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                          "v043(a.3.3) break_epoch window failed: %s", err.c_str());
+                    CHECK(svc.stats().epochs == 1 && svc.stats().evict_swaps == 1,
+                          "v043(a.3.3) break_epoch must bypass 1.12x hysteresis (epochs=%lld swaps=%lld)",
+                          (long long) svc.stats().epochs, (long long) svc.stats().evict_swaps);
+                    svc.close();
+                }
+            }
+
+            // (a.4) steady_cap caps steady-state swaps to max(16, budget / (2 * max(1, active_c))) = 32
+            // when budget == 128, active_c == 2, and 64 pairs qualify; break_epoch() bypasses it.
+            {
+                ResidencyService::Config rcfg;
+                rcfg.enabled = true;
+                rcfg.adapt_law = 1;
+                rcfg.auto_cadence = true;
+                rcfg.epoch_windows = 32;
+                rcfg.max_swaps_per_epoch = 256;
+                rcfg.adapt_decay = 0.97f;
+                rcfg.adapt_gain = 1.5f;
+
+                // Steady-state cap.
+                {
+                    ResidencyService svc;
+                    svc.open(rcfg, NL, NE);
+                    svc.set_active_concurrency(2);
+                    svc.note_window_hit_stats(0, 0, true);
+                    svc.update_auto_cadence_epoch();
+                    auto res = make_res_vec();
+                    for (int w = 0; w < 63; ++w) {
+                        CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                              "v043(a.4.1) silent window %d failed: %s", w, err.c_str());
+                    }
+                    for (int64_t l = 0; l < NL; ++l) {
+                        const auto cands = layer_pairs(res, l, false);
+                        for (int i = 0; i < 20; ++i) {
+                            svc.note((int) l, cands.data(), (int64_t) cands.size(),
+                                     ResidencyService::Origin::Window);
+                        }
+                    }
+                    svc.note_window_hit_stats(0, 0, true);
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                          "v043(a.4.1) epoch window failed: %s", err.c_str());
+                    CHECK(svc.stats().epochs == 1 && svc.stats().law_pairs == 64 &&
+                          svc.stats().last_epoch_swaps == 32 && svc.stats().law_capped == 32,
+                          "v043(a.4.1) steady_cap mismatch (epochs=%lld pairs=%lld swaps=%lld capped=%lld)",
+                          (long long) svc.stats().epochs, (long long) svc.stats().law_pairs,
+                          (long long) svc.stats().last_epoch_swaps, (long long) svc.stats().law_capped);
+                    svc.close();
+                }
+
+                // Transition refill bypasses steady_cap.
+                {
+                    ResidencyService svc;
+                    svc.open(rcfg, NL, NE);
+                    svc.set_active_concurrency(2);
+                    svc.note_window_hit_stats(0, 0, true);
+                    svc.update_auto_cadence_epoch();
+                    auto res = make_res_vec();
+                    for (int64_t l = 0; l < NL; ++l) {
+                        const auto cands = layer_pairs(res, l, false);
+                        for (int i = 0; i < 20; ++i) {
+                            svc.note((int) l, cands.data(), (int64_t) cands.size(),
+                                     ResidencyService::Origin::Window);
+                        }
+                    }
+                    svc.note_window_hit_stats(0, 0, true);
+                    svc.break_epoch();
+                    CHECK(svc.epoch_window_end(mc.experts(), mc.expert_source(), res, nullptr, err),
+                          "v043(a.4.2) break_epoch window failed: %s", err.c_str());
+                    CHECK(svc.stats().epochs == 1 && svc.stats().law_pairs == 64 &&
+                          svc.stats().last_epoch_swaps == 64 && svc.stats().law_capped == 0,
+                          "v043(a.4.2) transition refill bypass mismatch (epochs=%lld pairs=%lld swaps=%lld capped=%lld)",
+                          (long long) svc.stats().epochs, (long long) svc.stats().law_pairs,
+                          (long long) svc.stats().last_epoch_swaps, (long long) svc.stats().law_capped);
+                    svc.close();
+                }
+            }
+
+            mc.close();
+        }
+        fs::remove_all(tmp, ec);
+    }
+
+    // Part (b): Fix 2 (CompositionHook::compute_auto_pcie_num with spec_solo).
+    {
+        double cur = 0.25, ewma = 0.45;
+        const int32_t want_n = (int32_t) std::llround(0.25 * 256.0);
+        CHECK(CompositionHook::compute_auto_pcie_num(1, 3, false, false, 0.50, cur, ewma, 5.0, 10.0, false) == want_n,
+              "v043(b.1) default spec_solo rows=3 must return >0");
+        CHECK(CompositionHook::compute_auto_pcie_num(1, 4, false, false, 0.50, cur, ewma, 5.0, 10.0, false) == 0,
+              "v043(b.1) default spec_solo rows=4 must gate to 0");
+        CHECK(CompositionHook::compute_auto_pcie_num(1, 4, false, false, 0.50, cur, ewma, 5.0, 10.0, false, false) == 0,
+              "v043(b.1) explicit spec_solo=false rows=4 must gate to 0");
+        for (int wn = 4; wn <= 8; ++wn) {
+            const int32_t got = CompositionHook::compute_auto_pcie_num(
+                1, wn, false, false, 0.50, cur, ewma, 5.0, 10.0, false, true);
+            CHECK(got == want_n, "v043(b.2) spec_solo=true rows=%d got=%d want=%d", wn, (int) got, (int) want_n);
+        }
+        CHECK(CompositionHook::compute_auto_pcie_num(1, 9, false, false, 0.50, cur, ewma, 5.0, 10.0, false, true) == 0,
+              "v043(b.3) spec_solo=true rows=9 must gate to 0");
+        CHECK(CompositionHook::compute_auto_pcie_num(4, 4, false, false, 0.50, cur, ewma, 5.0, 10.0, false, true) == 0,
+              "v043(b.4) spec_solo=true active_c=4 must gate to 0");
+        CHECK(CompositionHook::compute_auto_pcie_num(1, 4, true, false, 0.50, cur, ewma, 5.0, 10.0, false, true) == 0,
+              "v043(b.5) spec_solo=true ext_busy must gate to 0");
+        CHECK(CompositionHook::compute_auto_pcie_num(1, 4, false, true, 0.50, cur, ewma, 5.0, 10.0, false, true) == 0,
+              "v043(b.5) spec_solo=true res_async_pending must gate to 0");
+        CHECK(CompositionHook::compute_auto_pcie_num(1, 4, false, false, 0.0, cur, ewma, 5.0, 10.0, false, true) == 0,
+              "v043(b.5) spec_solo=true frac_max=0.0 must gate to 0");
+    }
+
+    // Part (c): Fix 4 (hg_pool_hybrid_ecores_on & v2_resolve_hybrid_pool_open truth table).
+    {
+        ScopedEnv e_ec("HG_POOL_HYBRID_ECORES", nullptr);
+        CHECK(hydragen::hg_pool_hybrid_ecores_on(), "v043(c.1) unset -> true");
+        for (const char* on_v : {"1", "on", "true", "auto"}) {
+            setenv("HG_POOL_HYBRID_ECORES", on_v, 1);
+            CHECK(hydragen::hg_pool_hybrid_ecores_on(), "v043(c.1) %s -> true", on_v);
+        }
+        for (const char* off_v : {"0", "off", "false", "no"}) {
+            setenv("HG_POOL_HYBRID_ECORES", off_v, 1);
+            CHECK(!hydragen::hg_pool_hybrid_ecores_on(), "v043(c.1) %s -> false", off_v);
+        }
+
+        int nw = -1, aff = -1;
+        // 1. Hybrid 8P+12E, explicit_threads=0, Auto(0), explicit_aff=false, hybrid_ecores_on=true -> (0, All=2)
+        hydragen::v2_resolve_hybrid_pool_open(0, true, 8, 12, 0, false, true, 11, nw, aff);
+        CHECK(nw == 0 && aff == 2, "v043(c.2.1) got nw=%d aff=%d (want 0, 2)", nw, aff);
+        // 2. Hybrid 8P+12E, explicit_threads=0, Auto(0), explicit_aff=false, hybrid_ecores_on=false -> (0, Auto=0)
+        hydragen::v2_resolve_hybrid_pool_open(0, true, 8, 12, 0, false, false, 11, nw, aff);
+        CHECK(nw == 0 && aff == 0, "v043(c.2.2) got nw=%d aff=%d (want 0, 0)", nw, aff);
+        // 3. Hybrid 8P+12E, explicit_threads=7, Auto(0), explicit_aff=false, hybrid_ecores_on=true -> (7, Auto=0)
+        hydragen::v2_resolve_hybrid_pool_open(7, true, 8, 12, 0, false, true, 11, nw, aff);
+        CHECK(nw == 7 && aff == 0, "v043(c.2.3) got nw=%d aff=%d (want 7, 0)", nw, aff);
+        // 4. Hybrid 8P+12E, explicit_threads=0, PCores(1), explicit_aff=true, hybrid_ecores_on=true -> (0, PCores=1)
+        hydragen::v2_resolve_hybrid_pool_open(0, true, 8, 12, 1, true, true, 11, nw, aff);
+        CHECK(nw == 0 && aff == 1, "v043(c.2.4) got nw=%d aff=%d (want 0, 1)", nw, aff);
+        // 5. Hybrid 8P+12E, explicit_threads=0, Auto(0), explicit_aff=true, hybrid_ecores_on=true -> (0, Auto=0)
+        hydragen::v2_resolve_hybrid_pool_open(0, true, 8, 12, 0, true, true, 11, nw, aff);
+        CHECK(nw == 0 && aff == 0, "v043(c.2.5) got nw=%d aff=%d (want 0, 0)", nw, aff);
+        // 6. Non-hybrid 12P+0E, explicit_threads=0, Auto(0), explicit_aff=false, hybrid_ecores_on=true -> (11, Auto=0)
+        hydragen::v2_resolve_hybrid_pool_open(0, false, 12, 0, 0, false, true, 11, nw, aff);
+        CHECK(nw == 11 && aff == 0, "v043(c.2.6) got nw=%d aff=%d (want 11, 0)", nw, aff);
+    }
+
+    if (g_failures == f0) {
+        OK("v0.4.3 M19-P: residency auto_cadence/hysteresis/steady_cap, spec_solo PCIe offload, and hybrid E-core pool truth table verified");
+    }
+}
+
 static void test_v041_strata_loop_adapter(int& fail) {
     std::printf("[v041 strata_loop_adapter]\n");
     const int f0 = fail;
@@ -17571,6 +17958,7 @@ int unit_tests() {
     test_m19a_runtime_autotuners();            // v0.4.0 M19-1: 6 closed-loop runtime auto-tuners & env truth tables
     test_v041_strata_loop_adapter(g_failures); // v0.4.1 M19-L: dual-coda loop adapter contract & GPU parity
     test_v042_autotune_and_park();             // v0.4.2 M19-H: elastic auto prefix, pool gate, specpilot/mtp cap, metadata park scan
+    test_v043_spec_verify_and_residency();     // v0.4.3 M19-P: residency auto_cadence/hysteresis, spec_solo PCIe, hybrid E-core pool
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
