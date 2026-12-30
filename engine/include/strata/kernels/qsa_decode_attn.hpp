@@ -20,6 +20,20 @@
 
 namespace strata::kernels {
 
+/// M20 (v0.5.0): compact per-page, per-KV-head empirical mean key and mean value in the native stored
+/// plane basis (k for fp16/int8/k8v4, H*k for q4; v for fp16/int8, H*v for k8v4/q4).  Co-resident in
+/// GPU VRAM alongside QSA metadata (<1.6% of a 64-token page) for 0-PCIe pruned-tail residual attention.
+struct alignas(16) QsaHeadMoment {
+    int8_t k_mu_q[256];   ///< symmetric INT8 mean key in stored K-plane basis
+    int8_t v_bar_q[256];  ///< symmetric INT8 mean value in stored V-plane basis
+    float k_scale;        ///< max_abs(k_mu) / 127.0f
+    float v_scale;        ///< max_abs(v_bar) / 127.0f
+    uint16_t n_tok;       ///< valid sealed tokens in page (e.g. 64; 0 = empty/unsealed)
+    uint16_t pad0;
+    uint32_t pad1;
+};
+static_assert(sizeof(QsaHeadMoment) == 528, "QsaHeadMoment must be 528 bytes (16-byte aligned)");
+
 struct QsaAttnPools {
     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8
     const uint16_t* v_pool = nullptr;
@@ -59,6 +73,16 @@ struct QsaAttnPools {
     // A non-zero posture requires k_q, v_q, k_scale and v_scale (and, for a spilled/BasinKV call, the four
     // host_* fields) to be set; the entry points that take it refuse an incomplete one.
     uint8_t kv_q4_split = 0;
+    // M20 (v0.5.0): Co-paged 1-slot pruned-tail value moment residual.  When tail_vram_moments or
+    // tail_slot_tab is null, qsa_decode_attn_* runs the shipped baseline merge kernels untouched
+    // (0.000e+00 bit-identical).  Layout of moment pools: [slot * tail_n_qsa_layers + tail_qsa_layer] * n_head_kv + kvh.
+    const QsaHeadMoment* tail_vram_moments = nullptr;
+    const QsaHeadMoment* tail_basin_moments = nullptr;
+    const int32_t* tail_slot_tab = nullptr;
+    int32_t tail_n_qsa_layers = 0;
+    int32_t tail_qsa_layer = 0;
+    int32_t tail_page_tokens = 64;
+    float tail_beta = 1.0f;
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
@@ -108,5 +132,20 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+
+/// M20: compute compact symmetric-INT8 (k_mu, v_bar, n_tok) moments in the native stored-plane basis
+/// for one sealed logical page `slot_local` across `n_head_kv` KV heads on `stream`.
+/// `kv_mode`: 0=fp16, 1=int8, 4=split K4V4 (q4), 5=split K8V4 (k8v4).
+void qsa_compute_page_moment(const void* k_base, const void* v_base,
+                             const uint16_t* k_scale, const uint16_t* v_scale,
+                             int kv_mode, int64_t slot_local, int64_t page_tokens,
+                             int64_t native_granule, int64_t n_head_kv,
+                             QsaHeadMoment* dst_moments, void* stream);
+
+/// M20: CPU helper computing `n_head_kv` QsaHeadMoment entries directly from a packed host KV page
+/// (`comp_off[0..3]` offsets for K, V, KS, VS; matching StateIOService / BasinKvHostArena packed layout).
+void qsa_compute_page_moment_cpu(const uint8_t* packed_page, const int64_t comp_off[4],
+                                 int kv_mode, int64_t page_tokens, int64_t native_granule,
+                                 int64_t n_head_kv, QsaHeadMoment* dst_host);
 
 }  // namespace strata::kernels

@@ -12,7 +12,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1440,6 +1442,285 @@ __global__ void __launch_bounds__(HD) attn_merge_multi_g_kernel(const float* __r
     attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
 }
 
+// M20 (v0.5.0): Co-paged 1-slot pruned-tail value moment residual helpers & fused merge kernel.
+constexpr int kTailMaxPages = 4096;
+
+inline bool tail_residual_active(const QsaAttnPools& p) {
+    return p.tail_vram_moments != nullptr && p.tail_slot_tab != nullptr && p.tail_n_qsa_layers > 0;
+}
+
+__device__ __forceinline__ float block_sum_256(float v, float* red8) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    v = warp_sum(v);
+    if (lane == 0) red8[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 8) ? red8[lane] : 0.0f;
+        s = warp_sum(s);
+        if (lane == 0) red8[0] = s;
+    }
+    __syncthreads();
+    const float out = red8[0];
+    __syncthreads();
+    return out;
+}
+
+__global__ void __launch_bounds__(HD) qsa_compute_page_moment_kernel(const void* __restrict__ k_base,
+                                                                     const void* __restrict__ v_base,
+                                                                     const uint16_t* __restrict__ k_scale,
+                                                                     const uint16_t* __restrict__ v_scale,
+                                                                     int kv_mode, int64_t slot_local,
+                                                                     int page_tokens, int native_granule,
+                                                                     int n_head_kv,
+                                                                     QsaHeadMoment* __restrict__ dst_moments) {
+    const int kvh = (int) blockIdx.y;
+    const int d = (int) threadIdx.x;
+    const int gpp = page_tokens / native_granule;
+    float k_sum = 0.0f;
+    float v_sum = 0.0f;
+    for (int t = 0; t < page_tokens; ++t) {
+        const int g = t / native_granule;
+        const int off = t % native_granule;
+        const long long row = (((long long) slot_local * gpp + g) * n_head_kv + kvh) * native_granule + off;
+        float kv_k = 0.0f;
+        float kv_v = 0.0f;
+        if (kv_mode == 0) {
+            const uint16_t* k_f16 = static_cast<const uint16_t*>(k_base);
+            const uint16_t* v_f16 = static_cast<const uint16_t*>(v_base);
+            kv_k = __half2float(__ushort_as_half(k_f16[row * HD + d]));
+            kv_v = __half2float(__ushort_as_half(v_f16[row * HD + d]));
+        } else if (kv_mode == 1) {
+            const int8_t* k_q = static_cast<const int8_t*>(k_base);
+            const int8_t* v_q = static_cast<const int8_t*>(v_base);
+            const float ksc = __half2float(__ushort_as_half(k_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
+            const float vsc = __half2float(__ushort_as_half(v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
+            kv_k = (float) k_q[row * HD + d] * ksc;
+            kv_v = (float) v_q[row * HD + d] * vsc;
+        } else if (kv_mode == 5) {
+            const int8_t* k_q = static_cast<const int8_t*>(k_base);
+            const int8_t* v_q = static_cast<const int8_t*>(v_base);
+            const float ksc = __half2float(__ushort_as_half(k_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
+            kv_k = (float) k_q[row * HD + d] * ksc;
+            kv_v = v1_q4_split(v_q, v_scale, row, d);
+        } else if (kv_mode == 4) {
+            const int8_t* k_q = static_cast<const int8_t*>(k_base);
+            const int8_t* v_q = static_cast<const int8_t*>(v_base);
+            kv_k = v1_q4_split(k_q, k_scale, row, d);
+            kv_v = v1_q4_split(v_q, v_scale, row, d);
+        }
+        k_sum += kv_k;
+        v_sum += kv_v;
+    }
+    const float inv_n = page_tokens > 0 ? (1.0f / (float) page_tokens) : 0.0f;
+    const float k_mean = k_sum * inv_n;
+    const float v_mean = v_sum * inv_n;
+
+    __shared__ float red_k[8];
+    __shared__ float red_v[8];
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    float k_amax = warp_max(fabsf(k_mean));
+    float v_amax = warp_max(fabsf(v_mean));
+    if (lane == 0) {
+        red_k[warp] = k_amax;
+        red_v[warp] = v_amax;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float mk = (lane < 8) ? red_k[lane] : 0.0f;
+        float mv = (lane < 8) ? red_v[lane] : 0.0f;
+        mk = warp_max(mk);
+        mv = warp_max(mv);
+        if (lane == 0) {
+            red_k[0] = mk;
+            red_v[0] = mv;
+        }
+    }
+    __syncthreads();
+    k_amax = red_k[0];
+    v_amax = red_v[0];
+
+    const float k_sc = k_amax > 0.0f ? (k_amax / 127.0f) : 0.0f;
+    const float v_sc = v_amax > 0.0f ? (v_amax / 127.0f) : 0.0f;
+    const int qk = k_sc > 0.0f ? max(-127, min(127, __float2int_rn(k_mean / k_sc))) : 0;
+    const int qv = v_sc > 0.0f ? max(-127, min(127, __float2int_rn(v_mean / v_sc))) : 0;
+    dst_moments[kvh].k_mu_q[d] = (int8_t) qk;
+    dst_moments[kvh].v_bar_q[d] = (int8_t) qv;
+    if (d == 0) {
+        dst_moments[kvh].k_scale = k_sc;
+        dst_moments[kvh].v_scale = v_sc;
+        dst_moments[kvh].n_tok = (uint16_t) page_tokens;
+        dst_moments[kvh].pad0 = 0;
+        dst_moments[kvh].pad1 = 0;
+    }
+}
+
+template <int GG, int U, bool V2>
+__global__ void __launch_bounds__(HD) attn_merge_tail_kernel(const float* __restrict__ part_acc,
+                                                             const float* __restrict__ part_m,
+                                                             const float* __restrict__ part_l, int n_chunks,
+                                                             const float* __restrict__ q, QsaAttnPools p,
+                                                             const int32_t* __restrict__ ids,
+                                                             const int32_t* __restrict__ steps, int n_kv_heads,
+                                                             int cap, float scale, float* __restrict__ attn,
+                                                             long long scratch_stride) {
+    part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
+    attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
+    q += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
+    ids += (size_t) blockIdx.y * (size_t) cap;
+    steps += (size_t) blockIdx.y * kStepCount;
+
+    const int h = blockIdx.x;
+    const int kvh = h / GG, hl = h % GG;
+    const int d = threadIdx.x;
+
+    float M = -FLT_MAX;
+    float L = 0.0f;
+    float acc = 0.0f;
+    if constexpr (V2 && GG == G) {
+        const int width_act = __ldg(steps + kStepWidth);
+        const int n_act = width_act > 0 ? min(n_chunks, (width_act - 1) / CHUNK + 1) : 0;
+        const size_t base = (size_t) kvh * (size_t) n_chunks * G + (size_t) hl;
+        const float* pm = part_m + base;
+        const float* pl = part_l + base;
+        const float* pa = part_acc + base * HD + (size_t) d;
+        const int n_full = n_act - n_act % U;
+        for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
+        if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
+        for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
+        if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
+    } else {
+        for (int c = 0; c < n_chunks; ++c) M = fmaxf(M, part_m[(kvh * n_chunks + c) * GG + hl]);
+        for (int c = 0; c < n_chunks; ++c) {
+            const int slot = kvh * n_chunks + c;
+            const float m = part_m[slot * GG + hl];
+            if (m == -FLT_MAX) continue;
+            const float w = __expf(m - M);
+            L = fmaf(part_l[slot * GG + hl], w, L);
+            acc = fmaf(part_acc[((size_t) slot * GG + hl) * HD + d], w, acc);
+        }
+    }
+
+    const int n_kv = __ldg(steps + kStepNKv);
+    const int width = __ldg(steps + kStepWidth);
+    const int pt = p.tail_page_tokens > 0 ? p.tail_page_tokens : 64;
+    if (width >= n_kv || n_kv < pt || !p.tail_vram_moments || !p.tail_slot_tab || p.tail_n_qsa_layers <= 0) {
+        attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+        return;
+    }
+
+    __shared__ uint32_t sel_cnt[kTailMaxPages];
+    __shared__ float red[8];
+    const int n_sealed = min(n_kv / pt, kTailMaxPages);
+    for (int pg = d; pg < n_sealed; pg += HD) sel_cnt[pg] = 0u;
+    __syncthreads();
+    for (int i = d; i < width; i += HD) {
+        const int cell = ids[i];
+        if (cell >= 0) {
+            const int pg = cell / pt;
+            if (pg < n_sealed) atomicAdd(&sel_cnt[pg], 1u);
+        }
+    }
+    __syncthreads();
+
+    const float qd = q[(size_t) h * HD + d];
+    const float beta = fminf(fmaxf(p.tail_beta, 0.05f), 2.0f);
+    const float log_beta = logf(beta);
+    float m_P = -FLT_MAX, S_P = 0.0f, v_P = 0.0f;
+    for (int pg = 0; pg < n_sealed; ++pg) {
+        const int sc = (int) sel_cnt[pg];
+        if (sc >= pt) continue;
+        const int32_t slot = __ldg(p.tail_slot_tab + pg);
+        if (slot == -1) continue;
+        const QsaHeadMoment* mom = nullptr;
+        if (slot >= 0) {
+            mom = p.tail_vram_moments +
+                  ((size_t) slot * (size_t) p.tail_n_qsa_layers + (size_t) p.tail_qsa_layer) * (size_t) n_kv_heads +
+                  (size_t) kvh;
+        } else if (slot <= -2 && p.tail_basin_moments != nullptr) {
+            const size_t hs = (size_t) (-(slot + 2));
+            mom = p.tail_basin_moments +
+                  (hs * (size_t) p.tail_n_qsa_layers + (size_t) p.tail_qsa_layer) * (size_t) n_kv_heads +
+                  (size_t) kvh;
+        } else {
+            continue;
+        }
+        const int n_tok = (int) mom->n_tok;
+        const int n_rem = n_tok - sc;
+        if (n_rem <= 0) continue;
+        const float kd = (float) mom->k_mu_q[d] * mom->k_scale;
+        const float dot = block_sum_256(qd * kd, red);
+        const float ell = scale * dot + logf((float) n_rem) + log_beta;
+        const float vd = (float) mom->v_bar_q[d] * mom->v_scale;
+        const float m_new = fmaxf(m_P, ell);
+        const float w_old = (m_P == -FLT_MAX) ? 0.0f : __expf(m_P - m_new);
+        const float w_cur = __expf(ell - m_new);
+        S_P = fmaf(S_P, w_old, w_cur);
+        v_P = fmaf(v_P, w_old, w_cur * vd);
+        m_P = m_new;
+    }
+
+    float out_d = 0.0f;
+    if (S_P > 0.0f && m_P != -FLT_MAX) {
+        const float log_Z_P = m_P + logf(S_P);
+        const float v_res = v_P / S_P;
+        if (L > 0.0f && M != -FLT_MAX) {
+            const float m_comb = fmaxf(M, log_Z_P);
+            const float w_E = __expf(M - m_comb);
+            const float alpha_E = L * w_E;
+            const float alpha_P = __expf(log_Z_P - m_comb);
+            const float denom = alpha_E + alpha_P;
+            out_d = denom > 0.0f ? (acc * w_E + alpha_P * v_res) / denom : 0.0f;
+        } else {
+            out_d = v_res;
+        }
+    } else {
+        out_d = L > 0.0f ? acc / L : 0.0f;
+    }
+    attn[(size_t) h * HD + d] = out_d;
+}
+
+inline float f16_to_f32_host(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h >> 15) << 31;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            exp = 127 - 15 + 1;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x3FFu;
+            out = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+inline float v1_q4_split_host(const int8_t* codes, const uint16_t* scales, int64_t row, int d) {
+    const int b = d / QK4_0;
+    const int rem = d % QK4_0;
+    const float sc = f16_to_f32_host(scales[row * (HD / QK4_0) + b]);
+    const int j = rem < 16 ? rem : rem - 16;
+    const uint8_t byte = (uint8_t) codes[row * (HD / 2) + b * (QK4_0 / 2) + j];
+    const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+    return (float) nibble * sc;
+}
+
 template <int GG, bool DENSE>
 void launch_multi_g_decode(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, cudaStream_t st) {
@@ -1475,6 +1756,14 @@ void launch_multi_g_decode(const float* q, const QsaAttnPools& pools, const int3
         STRATA_MG(3, false);
     }
 #undef STRATA_MG
+    if constexpr (!DENSE) {
+        if (tail_residual_active(pools)) {
+            attn_merge_tail_kernel<GG, kMergeU, false><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, q, pools, ids, steps, (int) s.n_head_kv, (int) cap, scale, attn,
+                stride);
+            return;
+        }
+    }
     attn_merge_multi_g_kernel<GG><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
         part_acc, part_m, part_l, n_chunks, attn, stride);
 }
@@ -1498,7 +1787,24 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     cudaStream_t st = (cudaStream_t) stream;
     if (g_ratio == G && !dense) {
         launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
-        launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+        if (tail_residual_active(pools)) {
+            const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+            const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+            const float* part_acc = scratch;
+            const float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+            const float* part_l = part_m + (size_t) n_chunks * s.n_head;
+            const float scale = 1.0f / sqrtf((float) HD);
+            if (attn_merge_v2())
+                attn_merge_tail_kernel<G, kMergeU, true><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
+                    part_acc, part_m, part_l, n_chunks, q, pools, ids, steps, (int) s.n_head_kv, (int) cap, scale,
+                    attn, stride);
+            else
+                attn_merge_tail_kernel<G, kMergeU, false><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
+                    part_acc, part_m, part_l, n_chunks, q, pools, ids, steps, (int) s.n_head_kv, (int) cap, scale,
+                    attn, stride);
+        } else {
+            launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+        }
     } else if (g_ratio == 8 && dense) {
         launch_multi_g_decode<8, true>(q, pools, nullptr, steps, cap, s, scratch, attn, n_q, st);
     } else if (g_ratio == 8 && !dense) {
@@ -1683,7 +1989,18 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     else
         STRATA_ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st);
+    if (tail_residual_active(pools)) {
+        if (attn_merge_v2())
+            attn_merge_tail_kernel<G, kMergeU, true><<<dim3((unsigned) s.n_head, 1u), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, q, pools, ids, step, (int) s.n_head_kv, (int) cap, scale, attn,
+                0);
+        else
+            attn_merge_tail_kernel<G, kMergeU, false><<<dim3((unsigned) s.n_head, 1u), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, q, pools, ids, step, (int) s.n_head_kv, (int) cap, scale, attn,
+                0);
+    } else {
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn: %s\n", cudaGetErrorString(e));
@@ -1722,6 +2039,102 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn_merge_only: %s\n", cudaGetErrorString(e));
         std::exit(1);
+    }
+}
+
+void qsa_compute_page_moment(const void* k_base, const void* v_base,
+                             const uint16_t* k_scale, const uint16_t* v_scale,
+                             int kv_mode, int64_t slot_local, int64_t page_tokens,
+                             int64_t native_granule, int64_t n_head_kv,
+                             QsaHeadMoment* dst_moments, void* stream) {
+    if (!k_base || !v_base || !dst_moments || slot_local < 0 ||
+        page_tokens <= 0 || native_granule <= 0 || (page_tokens % native_granule) != 0 || n_head_kv <= 0 ||
+        (kv_mode != 0 && kv_mode != 1 && kv_mode != 4 && kv_mode != 5) ||
+        (kv_mode != 0 && (!k_scale || !v_scale))) {
+        std::fprintf(stderr, "qsa_compute_page_moment: invalid arguments or missing buffers\n");
+        std::exit(1);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    qsa_compute_page_moment_kernel<<<dim3(1u, (unsigned) n_head_kv), HD, 0, st>>>(
+        k_base, v_base, k_scale, v_scale, kv_mode, slot_local, (int) page_tokens, (int) native_granule,
+        (int) n_head_kv, dst_moments);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_compute_page_moment: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void qsa_compute_page_moment_cpu(const uint8_t* packed_page, const int64_t comp_off[4],
+                                 int kv_mode, int64_t page_tokens, int64_t native_granule,
+                                 int64_t n_head_kv, QsaHeadMoment* dst_host) {
+    if (!packed_page || !comp_off || !dst_host ||
+        page_tokens <= 0 || native_granule <= 0 || (page_tokens % native_granule) != 0 || n_head_kv <= 0 ||
+        (kv_mode != 0 && kv_mode != 1 && kv_mode != 4 && kv_mode != 5)) {
+        return;
+    }
+    const uint8_t* k_raw = packed_page + comp_off[0];
+    const uint8_t* v_raw = packed_page + comp_off[1];
+    const uint16_t* k_scale = (kv_mode == 0) ? nullptr : reinterpret_cast<const uint16_t*>(packed_page + comp_off[2]);
+    const uint16_t* v_scale = (kv_mode == 0) ? nullptr : reinterpret_cast<const uint16_t*>(packed_page + comp_off[3]);
+    const uint16_t* k_f16 = (kv_mode == 0) ? reinterpret_cast<const uint16_t*>(k_raw) : nullptr;
+    const uint16_t* v_f16 = (kv_mode == 0) ? reinterpret_cast<const uint16_t*>(v_raw) : nullptr;
+    const int8_t* k_q = (kv_mode != 0) ? reinterpret_cast<const int8_t*>(k_raw) : nullptr;
+    const int8_t* v_q = (kv_mode != 0) ? reinterpret_cast<const int8_t*>(v_raw) : nullptr;
+    const float inv_n = 1.0f / (float) page_tokens;
+
+    for (int64_t kvh = 0; kvh < n_head_kv; ++kvh) {
+        float k_mean[HD] = {};
+        float v_mean[HD] = {};
+        for (int64_t t = 0; t < page_tokens; ++t) {
+            const int64_t g = t / native_granule;
+            const int64_t off = t % native_granule;
+            const int64_t row = (g * n_head_kv + kvh) * native_granule + off;
+            for (int d = 0; d < HD; ++d) {
+                float kv_k = 0.0f;
+                float kv_v = 0.0f;
+                if (kv_mode == 0) {
+                    kv_k = f16_to_f32_host(k_f16[row * HD + d]);
+                    kv_v = f16_to_f32_host(v_f16[row * HD + d]);
+                } else if (kv_mode == 1) {
+                    const float ksc = f16_to_f32_host(k_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]);
+                    const float vsc = f16_to_f32_host(v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]);
+                    kv_k = (float) k_q[row * HD + d] * ksc;
+                    kv_v = (float) v_q[row * HD + d] * vsc;
+                } else if (kv_mode == 5) {
+                    const float ksc = f16_to_f32_host(k_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]);
+                    kv_k = (float) k_q[row * HD + d] * ksc;
+                    kv_v = v1_q4_split_host(v_q, v_scale, row, d);
+                } else if (kv_mode == 4) {
+                    kv_k = v1_q4_split_host(k_q, k_scale, row, d);
+                    kv_v = v1_q4_split_host(v_q, v_scale, row, d);
+                }
+                k_mean[d] += kv_k;
+                v_mean[d] += kv_v;
+            }
+        }
+        float k_amax = 0.0f;
+        float v_amax = 0.0f;
+        for (int d = 0; d < HD; ++d) {
+            k_mean[d] *= inv_n;
+            v_mean[d] *= inv_n;
+            k_amax = std::max(k_amax, std::fabs(k_mean[d]));
+            v_amax = std::max(v_amax, std::fabs(v_mean[d]));
+        }
+        const float k_sc = k_amax > 0.0f ? (k_amax / 127.0f) : 0.0f;
+        const float v_sc = v_amax > 0.0f ? (v_amax / 127.0f) : 0.0f;
+        QsaHeadMoment& m = dst_host[kvh];
+        for (int d = 0; d < HD; ++d) {
+            const long qk = k_sc > 0.0f ? std::max(-127L, std::min(127L, std::lrintf(k_mean[d] / k_sc))) : 0L;
+            const long qv = v_sc > 0.0f ? std::max(-127L, std::min(127L, std::lrintf(v_mean[d] / v_sc))) : 0L;
+            m.k_mu_q[d] = (int8_t) qk;
+            m.v_bar_q[d] = (int8_t) qv;
+        }
+        m.k_scale = k_sc;
+        m.v_scale = v_sc;
+        m.n_tok = (uint16_t) page_tokens;
+        m.pad0 = 0;
+        m.pad1 = 0;
     }
 }
 

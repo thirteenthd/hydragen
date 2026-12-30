@@ -628,4 +628,25 @@ inline int64_t v2_recalibrate_auto_state_io_host_mib(int64_t current_budget_mib,
     return cur_mib;
 }
 
+// ------------------------------------------------------------------ v0.5.0 M20 (pruned-tail value moment residual)
+inline bool hg_qsa_tail_residual_on() {
+    const char* raw = hg_env("HG_QSA_TAIL_RESIDUAL");
+    if (!raw || !*raw) return true;
+    const std::string v = hg_env_detail::to_lower_ascii(raw);
+    if (v == "0" || v == "false" || v == "off" || v == "no") return false;
+    if (v == "1" || v == "true" || v == "on" || v == "yes" || v == "auto") return true;
+    return true;
+}
+
+inline float hg_qsa_tail_beta() {
+    const char* raw = hg_env("HG_QSA_TAIL_BETA");
+    if (!raw || !*raw) return 1.0f;
+    char* end = nullptr;
+    const double val = std::strtod(raw, &end);
+    if (end == raw) return 1.0f;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0' || !std::isfinite(val) || val <= 0.0) return 1.0f;
+    return std::max(0.05f, std::min(2.0f, static_cast<float>(val)));
+}
+
 }  // namespace hydragen
