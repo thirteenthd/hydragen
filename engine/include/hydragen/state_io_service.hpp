@@ -23,9 +23,11 @@
 #include <cuda_runtime_api.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -134,6 +136,11 @@ public:
         uint64_t schedule_seed = 0;        // M12-A: 0 for identity schedule (unchanged geo_hash); non-zero for looped schedules
         int64_t max_ram_manifests = 16;    // v0.3.6 S1: cap on RAM-resident checkpoint manifests
         int64_t max_disk_manifests = 64;   // v0.3.6 S2: cap on --park disk checkpoint manifests
+        bool auto_host_budget = false;     // M19-S: closed-loop MemAvailable/ullAvailPhys host-RAM elasticity
+        int64_t total_host_ram_mib = 0;    // M19-S: detected/configured total host RAM in MiB
+        int64_t min_free_ram_mib = 8192;   // M19-S: minimum free host RAM reserve floor in MiB
+        int64_t elastic_probe_interval_ms = 500; // M19-S: min interval between OS RAM probes (ms)
+        std::function<int64_t()> avail_ram_mib_probe; // M19-S: optional test probe (empty = OS probe)
     };
 
     /// The census, printed verbatim on the serve's exit line (all zeros when enabled == false).
@@ -168,6 +175,7 @@ public:
     /// v0.3.2 U5: lightweight thread-safe live RAM-tier occupancy getters (zero I/O, zero GPU sync).
     int64_t host_pages_held() const { return (open_ && cfg_.enabled) ? host_.pages() : 0; }
     int64_t host_bytes_held() const { return (open_ && cfg_.enabled) ? host_.bytes_held() : 0; }
+    int64_t host_budget_bytes() const { return (open_ && cfg_.enabled) ? live_host_budget_bytes_.load(std::memory_order_relaxed) : 0; }
     int64_t ram_manifests_held() const {
         if (!open_ || !cfg_.enabled) return 0;
         std::lock_guard<std::mutex> lk(manifest_mu_);
@@ -296,6 +304,8 @@ private:
     void disk_register_ckpt_locked(uint64_t key, int64_t sz, const std::vector<uint64_t>& page_keys);
     void recouple_host_budget(int64_t manifest_bytes_held);
     bool evict_oldest_ram_manifest_for_space(uint64_t protect_key, int64_t target_free_bytes);
+    void maybe_recalibrate_host_budget();
+    static int64_t probe_os_avail_ram_mib();
     bool page_present(const Hash64PageKey& k);   // takes disk_mu_ itself: callers must NOT hold it   // RAM or disk file (no read)
     void remember_manifest(uint64_t key, int64_t pos_next, const std::vector<uint64_t>& page_keys,
                            const uint8_t* state, int64_t state_bytes);
@@ -341,6 +351,11 @@ private:
     std::deque<uint64_t> manifest_lru_;
     int64_t manifest_bytes_held_ = 0;
     uint64_t manifest_seq_ = 0;
+
+    // M19-S: runtime elastic host-RAM budget state (worker thread updates, readers use atomic load).
+    std::atomic<int64_t> live_host_budget_bytes_{0};
+    std::chrono::steady_clock::time_point last_elastic_probe_{};
+    bool elastic_probe_seen_ = false;
 
     // The worker queue.
     std::mutex q_mu_;

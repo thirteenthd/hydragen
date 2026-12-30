@@ -15,6 +15,15 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -400,6 +409,8 @@ bool StateIOService::open(const KvPageGeometry& geo, const Config& cfg, std::str
     census_ = Census{};
     disk_on_ = false;
     stop_ = false;
+    live_host_budget_bytes_.store(cfg_.host_budget_bytes, std::memory_order_relaxed);
+    elastic_probe_seen_ = false;
     if (!cfg_.enabled) return true;                  // inert: 0 B, no stream, no thread
     geo_ = geo;
     geo_hash_ = geometry_hash(geo);
@@ -787,6 +798,8 @@ void StateIOService::close() {
     }
     disk_on_ = false;
     stop_ = false;
+    live_host_budget_bytes_.store(0, std::memory_order_relaxed);
+    elastic_probe_seen_ = false;
     census_.leaks = outstanding_claims_.load();       // must be 0: every temporary claim went back
     if (census_.leaks < 0) census_.leaks = 0;
 }
@@ -1023,7 +1036,9 @@ bool StateIOService::process_job(SpillJob& job) {
 
     int64_t copied = 0, deduped = 0;
     if (io_ok) {
-        if (cfg_.host_budget_bytes > 0) {
+        maybe_recalibrate_host_budget();
+        const int64_t host_budget = live_host_budget_bytes_.load(std::memory_order_relaxed);
+        if (host_budget > 0) {
             const int64_t incoming_bytes = (int64_t) (job.blocks.size() + job.host_blocks.size()) * packed;
             if (incoming_bytes > 0) {
                 evict_oldest_ram_manifest_for_space(/*protect_key=*/0, incoming_bytes);
@@ -1471,8 +1486,80 @@ void StateIOService::disk_enforce_budget_locked() {
     }
 }
 
+int64_t StateIOService::probe_os_avail_ram_mib() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return static_cast<int64_t>(ms.ullAvailPhys >> 20);
+    }
+    return -1;
+#elif defined(__linux__)
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    int64_t mem_avail_kib = -1;
+    int64_t mem_free_kib = -1;
+    int64_t cached_kib = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long long val = 0;
+        if (std::sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
+            mem_avail_kib = (int64_t) val;
+        } else if (std::sscanf(line, "MemFree: %llu kB", &val) == 1) {
+            mem_free_kib = (int64_t) val;
+        } else if (std::sscanf(line, "Cached: %llu kB", &val) == 1) {
+            cached_kib = (int64_t) val;
+        }
+    }
+    std::fclose(f);
+    if (mem_avail_kib >= 0) return mem_avail_kib / 1024;
+    if (mem_free_kib >= 0 && cached_kib >= 0) return (mem_free_kib + cached_kib) / 1024;
+    return -1;
+#else
+    return -1;
+#endif
+}
+
+void StateIOService::maybe_recalibrate_host_budget() {
+    if (!cfg_.auto_host_budget) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (cfg_.elastic_probe_interval_ms > 0 && elastic_probe_seen_) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - last_elastic_probe_).count();
+        if (elapsed_ms < cfg_.elastic_probe_interval_ms) return;
+    }
+    last_elastic_probe_ = now;
+    elastic_probe_seen_ = true;
+
+    const int64_t avail_mib = cfg_.avail_ram_mib_probe
+        ? cfg_.avail_ram_mib_probe()
+        : probe_os_avail_ram_mib();
+    if (avail_mib <= 0) return;
+
+    const int64_t cur_bytes = live_host_budget_bytes_.load(std::memory_order_relaxed);
+    const int64_t cur_mib = cur_bytes >> 20;
+    const int64_t held_mib = (host_.bytes_held() + ram_manifest_bytes_held()) >> 20;
+    const int64_t target_mib = v2_recalibrate_auto_state_io_host_mib(
+        cur_mib, held_mib, avail_mib, cfg_.total_host_ram_mib, cfg_.min_free_ram_mib);
+    const int64_t new_bytes = target_mib * (1ll << 20);
+    if (new_bytes == cur_bytes) return;
+
+    live_host_budget_bytes_.store(new_bytes, std::memory_order_relaxed);
+    if (new_bytes < cur_bytes) {
+        // Coherently evict oldest whole RamManifests (flushing each + 100% of its pages while pinned,
+        // then unpinning) until total RAM usage fits within new_bytes or no evictable manifests remain.
+        while (host_.bytes_held() + ram_manifest_bytes_held() > new_bytes) {
+            if (!evict_oldest_ram_manifest_for_space(/*protect_key=*/0, /*target_free_bytes=*/0)) break;
+        }
+        recouple_host_budget(ram_manifest_bytes_held());
+    } else {
+        recouple_host_budget(ram_manifest_bytes_held());
+    }
+}
+
 void StateIOService::recouple_host_budget(int64_t manifest_bytes_held) {
-    const int64_t pool_budget = std::max<int64_t>(0, cfg_.host_budget_bytes - manifest_bytes_held);
+    const int64_t host_budget = live_host_budget_bytes_.load(std::memory_order_relaxed);
+    const int64_t pool_budget = std::max<int64_t>(0, host_budget - manifest_bytes_held);
     std::vector<HostPagePool::EvictedPage> evicted_pages;
     host_.set_budget_bytes(pool_budget, &evicted_pages);
     if (!evicted_pages.empty()) {
@@ -1486,7 +1573,8 @@ void StateIOService::recouple_host_budget(int64_t manifest_bytes_held) {
 }
 
 bool StateIOService::evict_oldest_ram_manifest_for_space(uint64_t protect_key, int64_t target_free_bytes) {
-    if (cfg_.host_budget_bytes <= 0) return true;
+    const int64_t host_budget = live_host_budget_bytes_.load(std::memory_order_relaxed);
+    if (host_budget <= 0) return true;
     const int64_t need = std::max<int64_t>(0, target_free_bytes);
     for (;;) {
         const int64_t host_held = host_.bytes_held();
@@ -1499,7 +1587,7 @@ bool StateIOService::evict_oldest_ram_manifest_for_space(uint64_t protect_key, i
         bool popped = false;
         {
             std::lock_guard<std::mutex> lk(manifest_mu_);
-            if (pinned + manifest_bytes_held_ + need <= cfg_.host_budget_bytes) return true;
+            if (pinned + manifest_bytes_held_ + need <= host_budget) return true;
             if (manifest_lru_.empty()) return false;
             auto it = manifest_lru_.begin();
             while (it != manifest_lru_.end() && *it == protect_key) ++it;
@@ -1540,6 +1628,8 @@ bool StateIOService::evict_oldest_ram_manifest_for_space(uint64_t protect_key, i
 void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
                                        const std::vector<uint64_t>& page_keys,
                                        const uint8_t* state, int64_t state_bytes) {
+    maybe_recalibrate_host_budget();
+    const int64_t host_budget = live_host_budget_bytes_.load(std::memory_order_relaxed);
     const int64_t actual_state_bytes = (state_bytes > 0 && state) ? state_bytes : 0;
     const int64_t entry_bytes = (int64_t) page_keys.size() * (int64_t) sizeof(uint64_t) + actual_state_bytes;
 
@@ -1559,7 +1649,7 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
     int64_t held_after = 0;
     {
         std::lock_guard<std::mutex> lk(manifest_mu_);
-        if (cfg_.host_budget_bytes > 0 && entry_bytes > cfg_.host_budget_bytes) {
+        if (host_budget > 0 && entry_bytes > host_budget) {
             auto it = manifests_.find(key);
             if (it != manifests_.end()) {
                 manifest_bytes_held_ -= (int64_t) (it->second.page_keys.size() * 8 + it->second.state.size());
@@ -1645,13 +1735,13 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
             }
 
             const size_t max_ram = (size_t) std::max<int64_t>(1, cfg_.max_ram_manifests);
-            const int64_t manifest_cap = cfg_.host_budget_bytes > 0
-                ? std::max<int64_t>(entry_bytes, cfg_.host_budget_bytes / 3)
+            const int64_t manifest_cap = host_budget > 0
+                ? std::max<int64_t>(entry_bytes, host_budget / 3)
                 : 0;
             while (!manifest_lru_.empty() &&
                    (manifests_.size() > max_ram ||
-                    (cfg_.host_budget_bytes > 0 && manifest_bytes_held_ > manifest_cap) ||
-                    (cfg_.host_budget_bytes > 0 && host_bytes_snapshot + manifest_bytes_held_ > cfg_.host_budget_bytes))) {
+                    (host_budget > 0 && manifest_bytes_held_ > manifest_cap) ||
+                    (host_budget > 0 && host_bytes_snapshot + manifest_bytes_held_ > host_budget))) {
                 const uint64_t old = manifest_lru_.front();
                 manifest_lru_.pop_front();
                 if (old == key && manifests_.size() <= 1) {
