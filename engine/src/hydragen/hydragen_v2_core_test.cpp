@@ -15179,8 +15179,8 @@ static void test_m17a_warmup_and_rerank() {
             CHECK(s_l1[(size_t) (0 * NE + e_win)] > 10.0f,
                   "M17a(d5) adapt_law=1 slow_ewma_ must retain Window score > 10.0 after 200 windows (got %f)",
                   s_l1[(size_t) (0 * NE + e_win)]);
-            CHECK(s_l1[(size_t) (1 * NE + e_blk)] > 1.0f,
-                  "M17a(d5) adapt_law=1 slow_ewma_ must retain Bulk score > 1.0 after 200 windows (got %f)",
+            CHECK(s_l1[(size_t) (1 * NE + e_blk)] == 0.0f,
+                  "M17a(d5) adapt_law=1 slow_ewma_ must ignore Origin::Bulk (got %f)",
                   s_l1[(size_t) (1 * NE + e_blk)]);
             svc_l1.close();
         }
@@ -15561,6 +15561,7 @@ static void test_m17b_pcie_and_tuneup() {
             }
 
             {
+                ScopedEnv wddm_auto("HG_PCIE_WDDM_AUTO", "1");
                 CompositionHook hook;
                 WideBatchExecutor ex;
                 CompositionHook::Config hcfg;

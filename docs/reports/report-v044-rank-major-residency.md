@@ -13,7 +13,7 @@
 - Wave 1 Lane 3 (`278e95ff`, Pillar C): `engine/include/hydragen/residency_service.hpp` [M], `engine/src/hydragen/residency_service.cpp` [M]
 - Wave 1 Lane 4 (`44165cc9`, Pillar D): `engine/src/hydragen/composition.cpp` [M], `engine/src/hydragen/hydragen_serve.cpp` [M]
 - Wave 1 merge: `ad8d3233` (`ad8d3233b0b6da28e71daffee0b658a9f5c15316`)
-- Wave 2 Lane 5 (`thirteenthd/v044-m19r-l5`): `engine/src/hydragen/hydragen_v2_core_test.cpp` [M], `engine/serve/test_v044_rank_major_residency.py` [A], `docs/reports/report-v044-rank-major-residency.md` [A]
+- Wave 2 Lane 5 (`38abe4f1 + f453ff88`, merged at `00bbb8c0`): `engine/src/hydragen/hydragen_v2_core_test.cpp` [M], `engine/serve/test_v044_rank_major_residency.py` [A], `docs/reports/report-v044-rank-major-residency.md` [A]
 
 Total diff vs `58422814c7e554a559e9b056b74b434e775b6d10`: strictly 12 files (`10 M + 2 A`).
 
