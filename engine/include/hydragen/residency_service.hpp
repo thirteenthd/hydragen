@@ -353,7 +353,8 @@ private:
     /// round cap.  The slot is the victim's own, which is size-safe because the victim is a resident of the same
     /// layer (the §316 spill law), so this pass needs no size-class index.
     bool plan_adapt_law(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
-                        int64_t budget, std::vector<Swap>& plan);
+                        int64_t budget, std::vector<Swap>& plan,
+                        bool transition_refill = false);
     /// v0.4.0 M17-1: two-timescale concurrency-aware eviction planner (adapt_law == 2).
     bool plan_twoscale_law(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
                            int64_t budget, bool transition_refill, std::vector<Swap>& plan);
