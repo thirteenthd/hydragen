@@ -695,6 +695,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
 
     residency_.assign((size_t) (n_layers * n_expert), kNotResident);
+    if (blob_bytes > 1) slot_owner_.assign((size_t) n_slots, -1); else slot_owner_.clear();
     slots_ = n_slots;
     live_slots_ = n_slots;
     n_layers_ = n_layers;
@@ -740,6 +741,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
+    slot_owner_.assign((size_t) slots_, -1);
     blob_ = mx;
     off_ = std::move(off);
     guard_ = guard_req_;
@@ -797,6 +799,7 @@ void ExpertCache::close() {
     layer_lo_.clear();   ///< §328f: the prefix follows the tier; `layer_counts_` stays for the next open
     layer_slots_.clear();
     slot_occupied_.clear();
+    slot_owner_.clear();
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
@@ -880,9 +883,13 @@ bool ExpertCache::set_slot_layer_owners(std::vector<int32_t> slot_layers, std::s
     layer_lo_.clear();
     if (slots_ > 0) {
         if (!rebuild_layer_ranges(err)) return false;
-        for (int32_t r : residency_) {
-            if (r >= 0 && (int64_t) r < slots_ && (size_t) r < slot_occupied_.size())
-                slot_occupied_[(size_t) r] = 1;
+        slot_owner_.assign((size_t) slots_, -1);
+        for (size_t at = 0; at < residency_.size(); ++at) {
+            const int32_t r = residency_[at];
+            if (r >= 0 && (int64_t) r < slots_) {
+                if ((size_t) r < slot_occupied_.size()) slot_occupied_[(size_t) r] = 1;
+                slot_owner_[(size_t) r] = (int32_t) at;
+            }
         }
         layer_next_.assign((size_t) (n_layers_ > 0 ? n_layers_ : 0), 0);
     }
@@ -947,6 +954,13 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
+    if (slots_ > 0 && slot_owner_.size() != (size_t) slots_) {
+        slot_owner_.assign((size_t) slots_, -1);
+        for (size_t i = 0; i < residency_.size(); ++i) {
+            const int32_t r = residency_[i];
+            if (r >= 0 && (int64_t) r < slots_) slot_owner_[(size_t) r] = (int32_t) i;
+        }
+    }
     // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
     // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
@@ -961,6 +975,7 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
                 if ((size_t) s < slot_occupied_.size() && slot_occupied_[(size_t) s]) continue;
                 if ((size_t) s < slot_occupied_.size()) slot_occupied_[(size_t) s] = 1;
                 residency_[at] = s;
+                if (s >= 0 && (size_t) s < slot_owner_.size()) slot_owner_[(size_t) s] = (int32_t) at;
                 ++admitted_;
                 return s;
             }
@@ -970,13 +985,17 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
         if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
-        residency_[at] = layer_next_[(size_t) layer]++;
+        const int32_t s = layer_next_[(size_t) layer]++;
+        residency_[at] = s;
+        if (s >= 0 && (size_t) s < slot_owner_.size()) slot_owner_[(size_t) s] = (int32_t) at;
         ++admitted_;
-        return residency_[at];
+        return s;
     }
     if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
-    residency_[at] = (int32_t) next_free_;
-    return (int32_t) next_free_++;
+    const int32_t s = (int32_t) next_free_++;
+    residency_[at] = s;
+    if (s >= 0 && (size_t) s < slot_owner_.size()) slot_owner_[(size_t) s] = (int32_t) at;
+    return s;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {

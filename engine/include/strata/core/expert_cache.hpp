@@ -167,9 +167,31 @@ public:
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
-        residency_[(size_t) layer * n_expert_ + new_expert] = old;
-        old = kNotResident;
+        if (layer < 0 || layer >= n_layers_ || old_expert < 0 || old_expert >= n_expert_ ||
+            new_expert < 0 || new_expert >= n_expert_ || old_expert == new_expert) {
+            return;
+        }
+        const size_t old_at = (size_t) layer * (size_t) n_expert_ + (size_t) old_expert;
+        const size_t new_at = (size_t) layer * (size_t) n_expert_ + (size_t) new_expert;
+        const int32_t s = residency_[old_at];
+        if (s == kNotResident) return;
+        if (slots_ > 0 && slot_owner_.size() != (size_t) slots_) {
+            slot_owner_.assign((size_t) slots_, -1);
+            for (size_t i = 0; i < residency_.size(); ++i) {
+                const int32_t r = residency_[i];
+                if (r >= 0 && (int64_t) r < slots_) slot_owner_[(size_t) r] = (int32_t) i;
+            }
+        }
+        if (residency_[new_at] != kNotResident && residency_[new_at] != s) {
+            const int32_t prev_s = residency_[new_at];
+            if (prev_s >= 0 && (size_t) prev_s < slot_occupied_.size()) slot_occupied_[(size_t) prev_s] = 0;
+            if (prev_s >= 0 && (size_t) prev_s < slot_owner_.size() && slot_owner_[(size_t) prev_s] == (int32_t) new_at)
+                slot_owner_[(size_t) prev_s] = -1;
+            if (per_layer_) { if (admitted_ > 0) --admitted_; } else { if (next_free_ > 0) --next_free_; }
+        }
+        residency_[new_at] = s;
+        residency_[old_at] = kNotResident;
+        if (s >= 0 && (size_t) s < slot_owner_.size()) slot_owner_[(size_t) s] = (int32_t) new_at;
     }
 
     /// Clear the residency table and admission cursors without freeing the address range (used after shrink(0)
@@ -177,6 +199,7 @@ public:
     void clear_residency() {
         std::fill(residency_.begin(), residency_.end(), kNotResident);
         std::fill(slot_occupied_.begin(), slot_occupied_.end(), 0);
+        std::fill(slot_owner_.begin(), slot_owner_.end(), -1);
         next_free_ = 0;
         admitted_ = 0;
         if (!layer_slots_.empty()) {
@@ -202,6 +225,7 @@ public:
         for (auto& r : residency_)
             if (r >= slot) {
                 if ((size_t) r < slot_occupied_.size()) slot_occupied_[(size_t) r] = 0;
+                if ((size_t) r < slot_owner_.size()) slot_owner_[(size_t) r] = -1;
                 r = kNotResident;
                 ++dropped;
             }
@@ -249,14 +273,33 @@ public:
     bool assign_slot(int64_t layer, int32_t expert, int32_t slot) {
         if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
         if (slot < 0 || slot >= live_slots_) return false;
-        const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-        if (residency_[at] != kNotResident && residency_[at] != slot &&
-            (size_t) residency_[at] < slot_occupied_.size()) {
-            slot_occupied_[(size_t) residency_[at]] = 0;
+        if (slots_ > 0 && slot_owner_.size() != (size_t) slots_) {
+            slot_owner_.assign((size_t) slots_, -1);
+            for (size_t i = 0; i < residency_.size(); ++i) {
+                const int32_t r = residency_[i];
+                if (r >= 0 && (int64_t) r < slots_) slot_owner_[(size_t) r] = (int32_t) i;
+            }
         }
-        if (residency_[at] == kNotResident) ++admitted_;
+        const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if ((size_t) slot < slot_owner_.size() && slot_owner_[(size_t) slot] >= 0 &&
+            slot_owner_[(size_t) slot] != (int32_t) at) {
+            const int32_t prev_at = slot_owner_[(size_t) slot];
+            if (prev_at >= 0 && (size_t) prev_at < residency_.size() && residency_[(size_t) prev_at] == slot) {
+                residency_[(size_t) prev_at] = kNotResident;
+                if (per_layer_) { if (admitted_ > 0) --admitted_; } else { if (next_free_ > 0) --next_free_; }
+            }
+            slot_owner_[(size_t) slot] = -1;
+        }
+        if (residency_[at] != kNotResident && residency_[at] != slot) {
+            const int32_t old_s = residency_[at];
+            if (old_s >= 0 && (size_t) old_s < slot_occupied_.size()) slot_occupied_[(size_t) old_s] = 0;
+            if (old_s >= 0 && (size_t) old_s < slot_owner_.size() && slot_owner_[(size_t) old_s] == (int32_t) at)
+                slot_owner_[(size_t) old_s] = -1;
+        }
+        if (residency_[at] == kNotResident) { if (per_layer_) ++admitted_; else ++next_free_; }
         residency_[at] = slot;
         if ((size_t) slot < slot_occupied_.size()) slot_occupied_[(size_t) slot] = 1;
+        if ((size_t) slot < slot_owner_.size()) slot_owner_[(size_t) slot] = (int32_t) at;
         // Keep the per-layer cursor ahead of every occupied slot.  `admit` hands out `layer_next_[layer]++`
         // without consulting the table, so a refill that publishes slots and leaves the cursor behind would
         // later hand one occupied slot to a second expert - two experts sharing a slot is the read-back
@@ -408,6 +451,7 @@ private:
     std::vector<int32_t> slot_layers_;
     std::vector<std::vector<int32_t>> layer_slots_;
     std::vector<uint8_t> slot_occupied_;
+    std::vector<int32_t> slot_owner_;   ///< [slots_] -> (layer * n_expert_ + expert) or -1
     /// §328f: build `layer_lo_` from `layer_counts_`; false + `err` if the table does not cover the tier exactly.
     bool rebuild_layer_ranges(std::string& err);
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
