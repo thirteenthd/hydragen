@@ -127,7 +127,7 @@ class TestM17AWarmupAndRerank(unittest.TestCase):
         self.assertIn("static void test_m17a_warmup_and_rerank()", ut)
         self.assertIn("[m17a warmup_and_rerank]", ut)
         self.assertIn("test_m17a_warmup_and_rerank();", ut)
-        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.4.2"', ut)
+        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.4.3"', ut)
 
         rep = read("docs/reports/report-m17a-warmup-and-rerank.md")
         for marker in (

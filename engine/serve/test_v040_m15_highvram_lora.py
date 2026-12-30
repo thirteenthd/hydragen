@@ -144,7 +144,7 @@ class TestM15HighVramAndLora(unittest.TestCase):
         ut = read("engine/src/hydragen/hydragen_v2_core_test.cpp")
         self.assertIn("static void test_m15_high_vram_and_fused_lora()", ut)
         self.assertIn("test_m15_high_vram_and_fused_lora();", ut)
-        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.4.2"', ut)
+        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.4.3"', ut)
 
     def test_m15_files_hygiene_scoped(self) -> None:
         import subprocess

@@ -1326,7 +1326,7 @@ static void test_m6_hg_env() {
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
     // (4) the version cut the serve INFO line prints (engine=0.4.0): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.4.2", "HYDRAGEN_VERSION is the v0.4.2 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.4.3", "HYDRAGEN_VERSION is the v0.4.3 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
