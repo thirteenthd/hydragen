@@ -10921,8 +10921,8 @@ static void test_v032_state_io_live_stats() {
         CHECK(sio.host_pages_held() == page_cap && sio.host_bytes_held() == page_cap * packed,
               "v032 page LRU eviction bounds host tier (%lld / %lld)",
               (long long) sio.host_pages_held(), (long long) sio.host_bytes_held());
-        CHECK(sio.ram_manifests_held() == 2 && sio.ram_manifest_bytes_held() == 2 * want_m1,
-              "v032 two manifests held (%lld / %lld)",
+        CHECK(sio.ram_manifests_held() == 1 && sio.ram_manifest_bytes_held() == want_m1,
+              "v032 coherent manifest eviction bounds host tier (%lld / %lld)",
               (long long) sio.ram_manifests_held(), (long long) sio.ram_manifest_bytes_held());
 
         for (PageId p : p1) kv.release_page(p);

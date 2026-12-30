@@ -3249,7 +3249,7 @@ static bool state_io_adopt_resolved(Engine& E, Slot& r, const StateIOService::Re
     return true;
 }
 
-bool state_io_adopt(Engine& E, Slot& r) {
+[[maybe_unused]] bool state_io_adopt(Engine& E, Slot& r) {
     r.sio_adopt_attempted = true;   // sec 472 fix 3: one adopt attempt per request, before any lookup or page mint
     state_io_reap(E);                                   // sec 358 (c): pool work first, then the restore claims
     StateIOService::Restore rs;
