@@ -14,6 +14,7 @@
 #ifndef HYDRAGEN_RESIDENCY_SERVICE_HPP
 #define HYDRAGEN_RESIDENCY_SERVICE_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -290,6 +291,11 @@ public:
         if (min_swaps > force_swaps_) force_swaps_ = min_swaps;
     }
 
+    void reset_bulk_counts() {
+        std::fill(count_b_.begin(), count_b_.end(), 0u);
+        st_.mass_bulk = 0;
+    }
+
     /// v0.4.0 M19-1: accumulate per-window hit/lookup deltas and external PCIe busy flag for auto cadence.
     void note_window_hit_stats(int64_t delta_hits, int64_t delta_lookups, bool ext_pcie_busy);
     /// v0.4.0 M19-1: evaluate one phase-change cadence epoch (shared by sync/async epoch paths and tests).
@@ -356,10 +362,12 @@ private:
     /// layer (the §316 spill law), so this pass needs no size-class index.
     bool plan_adapt_law(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
                         int64_t budget, std::vector<Swap>& plan,
-                        bool transition_refill = false);
+                        bool transition_refill = false,
+                        const std::vector<uint8_t>* already_planned = nullptr);
     /// v0.4.0 M17-1: two-timescale concurrency-aware eviction planner (adapt_law == 2).
     bool plan_twoscale_law(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
-                           int64_t budget, bool transition_refill, std::vector<Swap>& plan);
+                           int64_t budget, bool transition_refill, std::vector<Swap>& plan,
+                           const std::vector<uint8_t>* already_planned = nullptr);
     /// §331c: seed `prior_` once from the profile ranking (rank WITHIN each layer), never again.
     void seed_prior(const std::vector<std::pair<int32_t, int32_t>>& ranking);
     /// §331 integrity: re-read the device slots published at the PREVIOUS boundary and compare each against the
@@ -405,6 +413,9 @@ private:
     int64_t eff_max_swaps_ = 384;
     int64_t cad_epochs_run_ = 0;
     int64_t cad_win_since_eval_ = 0;
+    int64_t spike_hits_ = 0;
+    int64_t spike_lookups_ = 0;
+    int64_t spike_wins_ = 0;
     std::vector<uint32_t> count_w_;   ///< per (layer, expert): window-side routing mass (the tier's own corpus)
     std::vector<uint32_t> count_b_;   ///< and bulk-prefill-side mass (combined into count_w_ when window_ranking is off)
     // Small pinned double-buffer for large tier refills (>= 64 blobs, e.g. prompt->decode restore after bulk

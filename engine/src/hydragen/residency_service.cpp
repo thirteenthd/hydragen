@@ -55,6 +55,23 @@ inline uint64_t get_le64(const uint8_t* in) {
     return v;
 }
 
+inline uint32_t layer_max_count(const std::vector<uint32_t>& counts, int64_t n_layers,
+                                int64_t n_expert, int64_t L) {
+    if ((int64_t) counts.size() != n_layers * n_expert) return 0u;
+    const size_t base = (size_t) L * (size_t) n_expert;
+    uint32_t max_b = 0u;
+    for (int64_t e = 0; e < n_expert; ++e) {
+        const uint32_t v = counts[base + (size_t) e];
+        if (v > max_b) max_b = v;
+    }
+    return max_b;
+}
+
+inline float prompt_count_bonus(bool use_prompt_bonus, uint32_t count_b_val, uint32_t max_b_l) {
+    if (!use_prompt_bonus || max_b_l == 0u || count_b_val == 0u) return 0.0f;
+    return 16.0f * ((float) count_b_val / (float) max_b_l);
+}
+
 constexpr size_t kUsageHeaderBytes = 48;
 constexpr uint32_t kUsageVersion = 1u;
 
@@ -217,6 +234,9 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
                                        : std::max<int64_t>(1, cfg_.max_swaps_per_epoch);
     cad_epochs_run_ = 0;
     cad_win_since_eval_ = 0;
+    spike_hits_ = 0;
+    spike_lookups_ = 0;
+    spike_wins_ = 0;
     st_.effective_epoch_windows = eff_epoch_windows_;
     st_.effective_max_swaps = eff_max_swaps_;
     verify_pending_.clear();
@@ -341,6 +361,9 @@ void ResidencyService::close() {
     eff_max_swaps_ = 384;
     cad_epochs_run_ = 0;
     cad_win_since_eval_ = 0;
+    spike_hits_ = 0;
+    spike_lookups_ = 0;
+    spike_wins_ = 0;
     cfg_ = Config{};
     // §336-C2 (3): the service does not own the copy stream or its events (the hook does, and destroys them in
     // its own close), so closing here only drops what it owns: the unpublished batch and the arm flags.
@@ -354,6 +377,16 @@ void ResidencyService::note_window_hit_stats(int64_t delta_hits, int64_t delta_l
     if (delta_lookups > 0) {
         cad_hits_ += delta_hits;
         cad_lookups_ += delta_lookups;
+        spike_hits_ += delta_hits;
+        spike_lookups_ += delta_lookups;
+        ++spike_wins_;
+        if (!ext_pcie_busy && !cad_ext_pcie_busy_ && cad_h_base_ > 0.0 &&
+            spike_wins_ >= 3 && spike_lookups_ > 0) {
+            const double h_recent = (double) spike_hits_ / (double) spike_lookups_;
+            if (h_recent < cad_h_base_ - 0.10) {
+                force_epoch_ = true;
+            }
+        }
     }
     cad_ext_pcie_busy_ = cad_ext_pcie_busy_ || ext_pcie_busy;
 }
@@ -414,6 +447,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     // `epoch_windows` by an integer shift, which turns every count of 1 into 0 and makes the tail of the
     // ranking pure noise.
     ++window_stamp_;
+    const bool had_prior_windows = (st_.windows_seen > 0);
     ++st_.windows_seen;   // §331d: swaps/window and ms/window are per WINDOW numbers; the epoch count is not enough
     if (cfg_.ewma_permille > 0) {
         const uint64_t d = (uint64_t) cfg_.ewma_permille;
@@ -458,6 +492,25 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     if (++windows_ < cadence && !force_epoch_) return true;
     windows_ = 0;
     force_epoch_ = false;
+    spike_hits_ = 0;
+    spike_lookups_ = 0;
+    spike_wins_ = 0;
+    if (!slow_ewma_.empty() && (int64_t) slow_ewma_.size() == n_layers_ * n_expert_) {
+        for (int64_t L = 0; L < n_layers_; ++L) {
+            const size_t base = (size_t) L * (size_t) n_expert_;
+            float max_l = 0.0f;
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const float v = slow_ewma_[base + (size_t) e];
+                if (std::isfinite(v) && v > max_l) max_l = v;
+            }
+            if (max_l > 8.0f) {
+                const float scale = 8.0f / max_l;
+                for (int64_t e = 0; e < n_expert_; ++e) {
+                    slow_ewma_[base + (size_t) e] *= scale;
+                }
+            }
+        }
+    }
     ++st_.epochs;
     st_.last_epoch_swaps = 0;
 
@@ -510,22 +563,54 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
             if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_)
                 fb_per_layer[(size_t) pr.first].push_back(pr.second);
     }
+    std::vector<uint8_t> live_used((size_t) live_slots, 0);
+    int64_t live_occ = 0;
+    for (int32_t s_id : res) {
+        if (s_id >= 0 && (int64_t) s_id < live_slots && !live_used[(size_t) s_id]) {
+            live_used[(size_t) s_id] = 1;
+            ++live_occ;
+        }
+    }
+    const int64_t hole_count = live_slots - live_occ;
+    const bool has_holes = (hole_count > 0);
+    const bool sync_hole_refill = transition_refill && has_holes;
     auto t_dec = std::chrono::steady_clock::now();
     if (cfg_.adapt_law == 2) {
-        if (cache.resident() < live_slots) {
+        if (has_holes) {
             const float w_fast = cfg_.rerank_fast_weight;
             const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
             if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
-            for (size_t i = 0; i < total; ++i) {
-                const float s = w_fast * fast_ewma_[i] + (1.0f - w_fast) * slow_ewma_[i];
-                twoscale_cnt_[i] = (s > 0.0f)
-                    ? std::max<uint32_t>(1u, (uint32_t) std::min<double>(4.0e9, std::ceil((double) s * 1024.0)))
-                    : (count_w_[i] + count_b_[i]);
+            const bool has_cb = ((int64_t) count_b_.size() == n_layers_ * n_expert_);
+            for (int64_t L = 0; L < n_layers_; ++L) {
+                const size_t base = (size_t) L * (size_t) n_expert_;
+                const uint32_t max_b_l = (had_prior_windows && has_cb)
+                    ? layer_max_count(count_b_, n_layers_, n_expert_, L)
+                    : 0u;
+                for (int64_t e = 0; e < n_expert_; ++e) {
+                    const size_t i = base + (size_t) e;
+                    const float bonus = prompt_count_bonus(
+                        had_prior_windows && has_cb, has_cb ? count_b_[i] : 0u, max_b_l);
+                    const float s = w_fast * fast_ewma_[i] + (1.0f - w_fast) * slow_ewma_[i] + bonus;
+                    twoscale_cnt_[i] = (s > 0.0f)
+                        ? std::max<uint32_t>(1u, (uint32_t) std::min<double>(4.0e9, std::ceil((double) s * 1024.0)))
+                        : (count_w_[i] + count_b_[i]);
+                }
             }
-            plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
+            const int64_t seat_budget = sync_hole_refill ? std::max(budget, hole_count) : budget;
+            plan_global(cache, res, twoscale_cnt_, fallback_ranking, seat_budget, plan, /*seat_only=*/true);
         }
-        const int64_t remaining = budget - (int64_t) plan.size();
-        if (remaining > 0) plan_twoscale_law(cache, res, remaining, transition_refill, plan);
+        if (!sync_hole_refill) {
+            std::vector<uint8_t> planned_inc((size_t) n_layers_ * (size_t) n_expert_, 0);
+            for (const auto& sw : plan) {
+                if (sw.layer >= 0 && sw.layer < n_layers_ && sw.incoming >= 0 && sw.incoming < n_expert_) {
+                    planned_inc[(size_t) sw.layer * (size_t) n_expert_ + (size_t) sw.incoming] = 1;
+                }
+            }
+            const int64_t remaining = budget - (int64_t) plan.size();
+            if (remaining > 0) {
+                plan_twoscale_law(cache, res, remaining, /*transition_refill=*/sync_hole_refill, plan, &planned_inc);
+            }
+        }
     }
     else if (cfg_.adapt_law > 0) {
         // §331d/§331e: the exact comparator law (generate.cpp:14366-14392) for the EVICTION RANKING only - the
@@ -535,26 +620,48 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
         // the holes first, from the same census and the profile fallback that §331c used, then let the law spend
         // what the round budget leaves.  Order matters - a hole filled by the law's floor-2.0 candidate would
         // compete for the same budget as a hole filled by the profile's hottest pair.
-        if (cache.resident() < live_slots) {
+        if (has_holes) {
             const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
             if (twoscale_cnt_.size() != total) twoscale_cnt_.assign(total, 0u);
             const bool has_fb = (fallback_ranking != nullptr && !fallback_ranking->empty());
-            for (size_t i = 0; i < total; ++i) {
-                const float u = (i < usage_.size()) ? usage_[i] : 0.0f;
-                const float sl = (i < slow_ewma_.size()) ? slow_ewma_[i] : 0.0f;
-                const float s = 0.70f * u + 0.30f * sl;
-                if (s > 0.0f) {
-                    twoscale_cnt_[i] = std::max<uint32_t>(
-                        1u, (uint32_t) std::min<double>(4.0e9, std::ceil((double) s * 1024.0)));
-                } else {
-                    twoscale_cnt_[i] = has_fb ? 0u : ((i < count_w_.size() ? count_w_[i] : 0u) +
-                                                      (i < count_b_.size() ? count_b_[i] : 0u));
+            const bool has_cb = ((int64_t) count_b_.size() == n_layers_ * n_expert_);
+            for (int64_t L = 0; L < n_layers_; ++L) {
+                const size_t base = (size_t) L * (size_t) n_expert_;
+                const uint32_t max_b_l = (had_prior_windows && has_cb)
+                    ? layer_max_count(count_b_, n_layers_, n_expert_, L)
+                    : 0u;
+                for (int64_t e = 0; e < n_expert_; ++e) {
+                    const size_t i = base + (size_t) e;
+                    const float u = (i < usage_.size()) ? usage_[i] : 0.0f;
+                    const float sl = (i < slow_ewma_.size()) ? slow_ewma_[i] : 0.0f;
+                    const float bonus = prompt_count_bonus(
+                        had_prior_windows && has_cb, has_cb ? count_b_[i] : 0u, max_b_l);
+                    const float s = 0.70f * u + 0.30f * sl;
+                    const float s_total = s + bonus;
+                    if (s_total > 0.0f) {
+                        twoscale_cnt_[i] = std::max<uint32_t>(
+                            1u, (uint32_t) std::min<double>(4.0e9, std::ceil((double) s_total * 1024.0)));
+                    } else {
+                        twoscale_cnt_[i] = has_fb ? 0u : ((i < count_w_.size() ? count_w_[i] : 0u) +
+                                                          (i < count_b_.size() ? count_b_[i] : 0u));
+                    }
                 }
             }
-            plan_global(cache, res, twoscale_cnt_, fallback_ranking, budget, plan, /*seat_only=*/true);
+            const int64_t seat_budget = sync_hole_refill ? std::max(budget, hole_count) : budget;
+            plan_global(cache, res, twoscale_cnt_, fallback_ranking, seat_budget, plan, /*seat_only=*/true);
         }
-        const int64_t left = budget - (int64_t) plan.size();
-        if (left > 0) plan_adapt_law(cache, res, left, plan, transition_refill);
+        if (!sync_hole_refill) {
+            std::vector<uint8_t> planned_inc((size_t) n_layers_ * (size_t) n_expert_, 0);
+            for (const auto& sw : plan) {
+                if (sw.layer >= 0 && sw.layer < n_layers_ && sw.incoming >= 0 && sw.incoming < n_expert_) {
+                    planned_inc[(size_t) sw.layer * (size_t) n_expert_ + (size_t) sw.incoming] = 1;
+                }
+            }
+            const int64_t left = budget - (int64_t) plan.size();
+            if (left > 0) {
+                plan_adapt_law(cache, res, left, plan, /*transition_refill=*/sync_hole_refill, &planned_inc);
+            }
+        }
     }
     else if (cfg_.global_slots) {
         // §331c: ONE pool, one decision.  The per-layer loop below is the shipped rule and stays byte-identical;
@@ -745,7 +852,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     // most one batch may be in flight (the eviction below is only safe while nothing else retargets slots), and
     // this must not be a transition refill - break_epoch seats hundreds of pairs at once and the tier restore's
     // publish is what the first decode window reads.  Either way the shipped publish runs, byte-identical.
-    const bool amode = async_copy_ != nullptr && !transition_refill && pending_.empty();
+    const bool amode = async_copy_ != nullptr && !sync_hole_refill && pending_.empty();
     if (amode &&
         cudaStreamWaitEvent(static_cast<cudaStream_t>(async_copy_),
                             static_cast<cudaEvent_t>(async_ev_start_), 0) != cudaSuccess) {
@@ -1334,7 +1441,8 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
 /// victim's own, so the swap is size-safe by the §316 spill law without a size-class lookup.
 bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_t>& res,
                                       int64_t budget, std::vector<Swap>& plan,
-                                      bool transition_refill) {
+                                      bool transition_refill,
+                                      const std::vector<uint8_t>* already_planned) {
     if (budget <= 0 || usage_.empty()) return true;
     if (cfg_.auto_cadence && !transition_refill) {
         const int64_t steady_cap = std::max<int64_t>(
@@ -1357,7 +1465,10 @@ bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_
         cand.clear();
         vict.clear();
         for (int32_t e = 0; e < n_expert_; ++e) {
-            if (r[e] == sc::kNotResident) { if (u[e] >= cfg_.adapt_floor) cand.emplace_back(u[e], e); }
+            if (r[e] == sc::kNotResident) {
+                if (already_planned && (*already_planned)[(size_t) L * (size_t) n_expert_ + (size_t) e]) continue;
+                if (u[e] >= cfg_.adapt_floor) cand.emplace_back(u[e], e);
+            }
             else vict.emplace_back(u[e], e);
         }
         if (cand.empty() || vict.empty()) continue;
@@ -1390,7 +1501,8 @@ bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_
 
 bool ResidencyService::plan_twoscale_law(sc::ExpertCache& cache, std::vector<int32_t>& res,
                                          int64_t budget, bool transition_refill,
-                                         std::vector<Swap>& plan) {
+                                         std::vector<Swap>& plan,
+                                         const std::vector<uint8_t>* already_planned) {
     if (budget <= 0 || fast_ewma_.empty() || slow_ewma_.empty()) return true;
     const int64_t empties = cache.slots() - cache.resident();
     if (empties > st_.law_empty_slots) st_.law_empty_slots = empties;
@@ -1418,6 +1530,7 @@ bool ResidencyService::plan_twoscale_law(sc::ExpertCache& cache, std::vector<int
         for (int32_t e = 0; e < n_expert_; ++e) {
             const float s = visit_w * (w_fast * fe[e] + w_slow * se[e]);
             if (r[e] == sc::kNotResident) {
+                if (already_planned && (*already_planned)[(size_t) L * (size_t) n_expert_ + (size_t) e]) continue;
                 if (s >= cfg_.rerank_cand_floor) cand.emplace_back(s, e);
             } else {
                 vict.emplace_back(s, e);
@@ -1698,24 +1811,53 @@ bool ResidencyService::build_live_ranking(const std::vector<std::pair<int32_t, i
     const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
     std::vector<float> scores(total, 0.0f);
     float max_s = 0.0f;
+    const bool has_cb = ((int64_t) count_b_.size() == n_layers_ * n_expert_);
     if (cfg_.adapt_law == 2) {
         if (fast_ewma_.size() != total || slow_ewma_.size() != total) return false;
         const float w_fast = cfg_.rerank_fast_weight;
         const float w_slow = 1.0f - w_fast;
-        for (size_t i = 0; i < total; ++i) {
-            float s = w_fast * fast_ewma_[i] + w_slow * slow_ewma_[i];
-            if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
-            scores[i] = s;
-            if (s > max_s) max_s = s;
+        for (int64_t L = 0; L < n_layers_; ++L) {
+            const size_t base = (size_t) L * (size_t) n_expert_;
+            float max_sl = 0.0f;
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const float v = slow_ewma_[base + (size_t) e];
+                if (std::isfinite(v) && v > max_sl) max_sl = v;
+            }
+            const float slow_scale_l = (max_sl > 8.0f) ? (8.0f / max_sl) : 1.0f;
+            const uint32_t max_b_l = has_cb ? layer_max_count(count_b_, n_layers_, n_expert_, L) : 0u;
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const size_t idx = base + (size_t) e;
+                const float sl = slow_ewma_[idx] * slow_scale_l;
+                const float bonus = prompt_count_bonus(has_cb, has_cb ? count_b_[idx] : 0u, max_b_l);
+                float s = w_fast * fast_ewma_[idx] + w_slow * sl + bonus;
+                if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
+                scores[idx] = s;
+                if (s > max_s) max_s = s;
+            }
         }
     } else if (cfg_.adapt_law == 1) {
         if (usage_.size() != total) return false;
-        for (size_t i = 0; i < total; ++i) {
-            const float sl = (i < slow_ewma_.size()) ? slow_ewma_[i] : 0.0f;
-            float s = 0.70f * usage_[i] + 0.30f * sl;
-            if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
-            scores[i] = s;
-            if (s > max_s) max_s = s;
+        const bool has_slow = ((int64_t) slow_ewma_.size() == n_layers_ * n_expert_);
+        for (int64_t L = 0; L < n_layers_; ++L) {
+            const size_t base = (size_t) L * (size_t) n_expert_;
+            float max_sl = 0.0f;
+            if (has_slow) {
+                for (int64_t e = 0; e < n_expert_; ++e) {
+                    const float v = slow_ewma_[base + (size_t) e];
+                    if (std::isfinite(v) && v > max_sl) max_sl = v;
+                }
+            }
+            const float slow_scale_l = (max_sl > 8.0f) ? (8.0f / max_sl) : 1.0f;
+            const uint32_t max_b_l = has_cb ? layer_max_count(count_b_, n_layers_, n_expert_, L) : 0u;
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const size_t idx = base + (size_t) e;
+                const float sl = has_slow ? (slow_ewma_[idx] * slow_scale_l) : 0.0f;
+                const float bonus = prompt_count_bonus(has_cb, has_cb ? count_b_[idx] : 0u, max_b_l);
+                float s = 0.70f * usage_[idx] + 0.30f * sl + bonus;
+                if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
+                scores[idx] = s;
+                if (s > max_s) max_s = s;
+            }
         }
     } else {
         return false;
