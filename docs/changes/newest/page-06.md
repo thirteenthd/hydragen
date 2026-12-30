@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§477 → §453`)
+> Entries on this page: **25** (`§478 → §454`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-478 label=§478 -->
+<a id="entry-478"></a>
+## §478 — M9-S session 1 partial
+
+4 fixes pushed bf06dd09/55f02dcd/19ef94ad (exactly 4 in-set engine files; kernel/prefill/include diff 0; helper run_parity_after_gate1.sh added-then-dropped, tree clean at tip); G1+G2 provisional PASS on 0.1.0 binary ae07790c; v0.1.1 bump MISSED (directive crossed in flight); follow-up msg_12fb57c0723a ordered
+
+Follow-up scope: land the three version edits citing the Architect ruling, rebuild gated binary from pushed tip + re-bank, re-run G1 fast + --unit + G2 full-64-hex on the POST-BUMP binary, re-point g357b lineage to m9s (g365-*, harness md5 disclosures), run G3.1 (incl engine=0.1.1 clause) G3.2 G3.3 G3.4 + G4, report + HOLD. Gate-evidence deviation disclosed to Architect pre-verdict: libstrata_kernels.a/libstrata_prefill.a md5s differ from cdae88d0/d17545a8 because nvcc embeds absolute build paths (new directory); source diff vs certified tree EMPTY (coord-verified) and compile commands identical; §464-era byte equality held only because that rebuild reused the same directory. G1 libs-byte-unchanged clause treated as satisfied by source identity unless Architect rules otherwise. Counter 328.
+
+<!-- entry:end -->
 
 ---
 
@@ -326,20 +338,5 @@ STATE: feat/m7-decode-v020-362 @ 587544f5 scaffold certified on GPU; M7-A A/B bi
 
 ---
 
-<!-- entry:start id=entry-453 label=§453 -->
-<a id="entry-453"></a>
-## §453 — M7-A + M7-B-Scaffold (§362) WORKER COMPLETE at feat/m7-decode-v020-362 tip 587544f5 (2 commits on fe0012dc)
-
-W1-Rel + W2-Audit + indexing proof + zero-CUDA probe ALL PASS, pushed, worker released; HANDOFF to Architect live --unit ([m7b] GPU + graph capture) + M7-A A/B (HG_M7A_FAST_COMBINE=1 vs 0, 0.000e+00 gate); frozen refs verified intact
-
-COORDINATION VERIFICATION at origin: 05985696 (all-hit combine + relaxed fused_hits guard behind HG_M7A_FAST_COMBINE default ON + dev_hit_plan kernel scaffold behind HG_DEV_HIT_PLAN default OFF) -> 587544f5 (report-m7-scaffold.md packet); 9 files +823/-4 = EXACTLY the authorized set; forbidden grep 0. FROZEN CONFIRMED: feat/m6-v010-release-357 = fe0012dc1c1fa34a97f7a2a6c7b5294fb2dcf649, hydragen-v2 = af06395fc57d9bfe885b3282606c7000f7ceb1e8, m6 worktree clean at fe0012dc.
-INDEXING PROOF PASS (quoted in report): expert_source.cpp:5132-5133 dst=entry i; iq_kernels.cu:2226 out[ent_dst[e]*n_embd]; native_moe.cu:113/118/132 row tk*KU+expert, KU=10 at :35 - all-hit arm feeds hit_out_ straight to native_moe_combine_multi.
-W1-Rel PASS: clean Release+AVX2 build build-m7-win-rel 151/151 (dev_hit_plan.cu added edge), 0 errors, 0 hydragen-TU source warnings, dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,379,520 B SHA256 91a1c72860056d4c7ea9d1a7cf8e749d6da88ffbfad31dfdb9c0773dfc236a38; hydragen_v2_core_test.exe 54,765,056 B SHA256 152a3911a620a3cef9f606f61ea6d3ca1dd31c74904d062f97d27ccbebaa1bec.
-W2-Audit PASS + zero-CUDA pure-CPU probe PASS 0 failures. DEVIATIONS BANKED: real kernel path is engine/src/kernels/cuda/native_moe.cu (contract cited engine/src/kernels/native_moe.cu - same file, read-not-edit respected); CUDA 13.5 lacks cudaGraphNodeTypeWaitClass so the [m7b] capture clause grades WaitEvent/ExtSemaphoreWait/Conditional node types instead. Counter 303.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

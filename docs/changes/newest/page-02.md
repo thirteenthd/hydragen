@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§578 → §554`)
+> Entries on this page: **25** (`§579 → §555`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-579 label=§579 -->
+<a id="entry-579"></a>
+## §579 — HYDRAGEN v0.2.1 RELEASED & TAGGED ON origin/main (Architect final sign-off msg_95a65278ef43)
+
+--no-ff merge feat/v021-post-bench-fixes (2bb4080d, gated code pin 04707110) -> main @ f1be6b8806bef03fc1be790f006dcaf6df94f685; annotated tag v0.2.1 (tag obj d110ee5e447adff3e0c436c6379b159b0ea8462b -> commit f1be6b8806bef03fc1be790f006dcaf6df94f685) created & pushed to origin (carrying gated Linux T=16 hydragen_serve md5 a6e209b0ec8c5be367ea87b324a56aff / sha256 a2f87274f3b3470d43b7845b9182763fc627cf2c1d3a9c7a425a7d0e226ba725 and Windows W1-Rel hydragen_serve.exe md5 299D39BE2E6F5F886EDF98535EEC259C). Ships F1 (BGEN reused accounting), F2 (/v1/models context_length + meta.n_ctx fallback), F3 (pure active/fleet/wall BDONE decode split + summary forwarding), F4a (auto --prefix-cache-entries >= max(16, batch_slots)), and F5 (HG_V021_PF_STAGE_BASIN default ON: +30.6% 64K cold prefill, -39.6% 64K warm TTFT, +50.2% 126K cold prefill, 0-bit diff, +0 MiB VRAM, 12/12 needles, 0 leaks); F4b preserved cleanly on origin/exp/v021-f4b-c4-coalesce (1922c283) + v021-f4b-578.bundle (32,006 B). ms01 ~/hydragen-sync180 fast-forwarded to f1be6b88 (exact tag v0.2.1); archive bundle C:/DevOps/HydraGen-archive/579-prune/v021-release-579.bundle (65,856 B); feat/v021-post-bench-fixes deleted (origin+local) and v021 worktree removed. Counter 428.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ worker ctx_c135cbae1db2 on single frozen binary hydragen_serve md5 3cb057c4194aa
 
 ---
 
-<!-- entry:start id=entry-554 label=§554 -->
-<a id="entry-554"></a>
-## §554 — M9-B PHASE 2 COMPLETE + COORD PRE-REVIEW AUDIT FIX 3 GATED + BOARDED FOR ARCHITECT REVIEW (origin/feat/m9b-basinkv-v020-374 @ 7d86d299, gated engine t
-
-ip 56d26831, worker ctx_c135cbae1db2 holding; Architect boarded msg_26f3d998dcdb): COMMITS (strictly locked 7 engine files + report, ZERO forbidden touches): 652d4e4d M9-B B1-B3 (HG_M9B_BASIN_DEDUP/CKPT/HYBRID_RESTORE default OFF, kept 1 cohesive engine commit + 50-hunk file:line map per coord ruling msg_e7758f0120ff); 262f33fc B4 post-error unwind audit + test_m9b_error_unwind_hygiene; b6c46073 fix 1 (unit test device-ptr + kNoPage copy test); d2ad5ba2 fix 2 (REAL prod bug caught by G1: BasinKvHostArena::release double-release on refs_==0 cached slot made inert preventing negative in_use/phantom free); 56d26831 fix 3 (5 REAL defects caught by coord line-by-line pre-review audit: (1) hydragen_serve.cpp:2017 ck_adopt early exit if(cells<=0 && !state_io_on) -> && !hybrid unblocking solo B2 with STATE_IO=0; (2) hydragen_serve.cpp:4845 E.basin.open(..., E.basin_dedup || basin_ckpt_on()) unblocking solo B2 add_ref while keyed spill dedup stays gated on E.basin_dedup + basin_kv.cpp:124,:199 ++slot_gen_[h] on every free_ pop per §358(b); (3) state_io_service.cpp:583-587 process_job --park disk_on_ loop now writes job.host_block_keys too, proven by new test_m9b_basin_park_disk arm; (4) hydragen_serve.cpp:1127-1136 ck_drop §358(d) deepest guard now ranks by ck_depth logical_pages*Q instead of VRAM-only keys.size() so 24K cannot veto 126K hybrid spill; (5) state_io_service.cpp:385-421 rem_hb shadow frees tail host_blocks on mid-loop malloc failure); f64b8219/7d86d299 reports. BATCH-END GATES ON 56d26831 STRICT ZERO-FAIL: Windows W1-Rel targeted RC=0, per-TU warning multiset IDENTICAL vs b076e979 control (45 vs 45, 0 new warnings); serve-suite parity on d2ad5ba2 (1550 tests, identical 10 failing names, 0 serve/*.py changes in fix 3); ms01 T=16 build-m9b2-tests WINDOW_MAX_T=16 asserted, CMakeCache deltas path-only, MD5S appended (serve md5 3cb057c4194aacfb389f7dc8beed768f, core_test md5 96414a1a4ad769016467aa0c163ecd91); G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0 (all 5 new M9-B unit arms PASS); G2 toggle-OFF 8/8 exact vs 8c14097c/5994c3dc r1==r2 x4 0 refused/leaks/spin_wait/split all lever censuses 0. Rig clean (lock free, 0 procs, port 8181 free). HOLDING for Architect line-by-line review + Phase 3 live arms GO on single frozen binary 3cb057c4194aacfb389f7dc8beed768f (Stages L1-L4 -> HOLD at breakdown table). Counter 403.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

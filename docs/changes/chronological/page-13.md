@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 13 of 13)
 
-> Entries on this page: **6** (`§598 → §603`)
+> Entries on this page: **7** (`§598 → §604`)
 
-[Jump to latest (§603)](../newest/page-01.md#entry-603) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](../newest/page-01.md#entry-604) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
 
 ---
@@ -87,5 +87,17 @@ Dual-platform Stage 2.1 and live 12 GB Linux Stage 2.2 certification at 0795f35f
 
 ---
 
-[Jump to latest (§603)](../newest/page-01.md#entry-603) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-604 label=§604 -->
+<a id="entry-604"></a>
+## §604 — HYDRAGEN v0.4.3 RELEASE CUT AND DUAL-PLATFORM HARDWARE CERTIFICATION ON QWEN3.8-FLASH-NEXT AND 40L QWEN4-35B-A3B
+
+HydraGen v0.4.3 landed as --no-ff merge 80f32567 of feat/v043-release (e0d9672f, certified code 3c0fb655 with 0 code edits after Stage 1-2 freeze) onto main from 5a47e8c3 (exact 22-file fence, +137 / -44): stamps HYDRAGEN_VERSION == "0.4.3" across engine/CMakeLists.txt, engine/src/hydragen/hydragen_serve.cpp, engine/src/hydragen/hydragen_v2_core_test.cpp, install.{sh,ps1}, update.{sh,ps1}, and the 11 current-cut offline Python version pins while leaving tools/package_release.py untouched; updates README.md, docs/TUNING.md (documenting HG_POOL_HYBRID_ECORES and Stage M19-P autotuner upgrades), and docs/AGENT_INSTALL.md for Stage M19-P (§603); and pins docs/reports/report-v043-release.md (pure ASCII, host-agnostic). Offline Stage 2 verification passed 24/24 campaign Python suites (299/299 tests OK, plus test_v032_live_census version pin OK), node --check engine/serve/web/app.js RC=0, bash -n tuneup.sh install.sh update.sh RC=0 (0 CR bytes, mode 100755, update.sh final line preserved verbatim), PowerShell 5.1 AST 0 errors on tuneup.ps1/install.ps1/update.ps1, and 0 hygiene hits.
+
+Dual-platform Stage 3 and Stage 4 certification at 3c0fb655 (STRATA_ROUTE_PRIOR=0.0, 0 leaks). Windows x64 W1-Rel (T=16, sm_86, 24 GB GPU): hydragen_serve.exe (50,262,528 B, md5 acee77434261471bc5cabc279b431158), hydragen_v2_core_test.exe (51,840,000 B, md5 0f24faa1d8b3dc9d6027eb6571d3bfb7), hydragen_train_drafter.exe (19,725,312 B, md5 e96d27058bb5a91a9dfd3270ec9982c2, --help RC=0), and CPU-default strata-vision.exe (5,273,088 B, md5 eab501353d780aa96eb273282c25679d) passed --unit with 0 failures (verifying HYDRAGEN_VERSION == "0.4.3", [v043 spec_verify_and_residency] PASS, and real NTFS 2,048-page index_park_dir scan in 5.69 ms). Linux x64 Release (T=16, fat multi-arch, 12 GB GPU): hydragen_serve (263,997,048 B, md5 befb5472613909181c517ab003bbb2b3), hydragen_v2_core_test (266,961,576 B, md5 cefd11fd300a6fece124fdd9d8d2035a), hydragen_train_drafter (116,763,440 B, md5 99b07978bd9f7eeb10e7f8a336137416, --help RC=0), and CPU-default strata-vision (8,549,528 B, md5 07e048ad0df96acf2b6f440bf35fd259) passed 2x HG_RES_ASYNC=0 --unit (0 failures both runs; ext4 2,048-page scan 24.49 ms / 24.51 ms), --mtp-pool-latch (PASS), ctest -L cpu -j 8 (162/162 PASS, 72.82 s), mandatory --full-slow-kernel Gate 1 vs 5a47e8c3 (RC=0, registered=282, gpu=120, cpu=162, slow_kernel=16, passA=44 in 758 s, passB=238 in 75 s, total=833 s, failing set exact {cuda_spill_guard, ple_parity}), and Gate 2 (8/8 PASS, x_pin/l_pin 8c14097c925655ef, x_up/l_up 5994c3dc0af604fc, nan=0, leaks=0, refused=0, clearing=0). Live Stage 4a Qwen3.8-Flash-Next (--profile balanced) passed configure.py --verify RC=0, server.py /health (loaded=true, engine=0.4.3, images=true), /v1/models, /metrics (7,619 B), elastic boot prefix=65,472 (post-run 58,944), hybrid draft mean_acc=4.40 (0.56 ms/r, 5 rollbacks), and 0 leaks (leaks_checked=7). Live Stage 4b 40L Qwen4-35B-A3B built-in host MTP (--kv k8v4, --profile balanced) passed configure.py --verify RC=0, server.py /health (loaded=true, engine=0.4.3), /v1/models, /metrics (7,747 B), elastic boot prefix=65,536 (>= 37,440), MTP experts=host (432 MiB), hybrid draft 3.61 ms/r (conf=0.201), and 0 leaks (leaks_checked=9). Cut annotated tag v0.4.3 for fat multi-arch CUDA packaging and GitHub Release publication.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§604)](../newest/page-01.md#entry-604) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »

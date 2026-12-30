@@ -1,9 +1,27 @@
 # HydraGen Change Log — Newest First (Page 12 of 13)
 
-> Entries on this page: **25** (`§363 → §334-B1`)
+> Entries on this page: **25** (`§364 → §334-B1b/B1c`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-364 label=§364 -->
+<a id="entry-364"></a>
+## 364. 349 M3-3 CLOSED: FULL PASS Gates 1-4 on the rebuilt binaries under R1; merged to hydragen-v2 at a946b239
+
+FULL R1 RE-GATE 2026-12-13T00:35:58Z -> 01:46:34Z, DONE-M3C-CHAIN, zero power-offs, breaker never tripped, boot id aad5bb3d unchanged, zero timeout lines fired. Swap driver m3c_swap_r2.sh bdce9dea73841f64e0c9eb539a977c16 (preconditions + .pre-r3 rotation + staged md5 equality); chain driver m3c_chain_r2.sh b595c6b8098e643876080f408067f0f6 = e96ede49 with two hunks (Gate 1 RUN not stand; chain clause calls via s3b_r3).
+
+GATE 1 C++ PASS 00:36:18-01:07:40Z on cand serve d2cc5fb4 / core_test 753519f2: ctest failing set exactly {142,338}; [m3_batch_auto_guard] with section (7), [coalesce_plan], [m3_admit_graph8 admit]; nm clean; 503TEST + AUTO503 14 units; graph8 bit-exact (captures 4 replays 104448 repatch_fail 0 spin 0). gate1-status.txt 26d63b31c67dac0cca14ef2e10f365bf.
+GATE 2 PASS 8/8 01:08:11-01:18:14Z: pinned sha256 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d and 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae byte-identical; refused 0 all 8 legs; refused_bulk 0 on 4 candidate legs. parity-m3c.out 998f41607bc147a5cb6000767b22df27.
+GATE 3 PASS 01:25:48Z (g349r3-p3-calib/q429): clauses-m3c-board2.txt 8d19c6a05fee019fb1c1b70c17cd07c2, 52 lines 0 failing. fill_200 1.0 on the STRICT branch (6/6 exact at 512, 0 guard lines - the S3 carve-out was NOT needed); 42+42 structured 503 Retry-After 1 overloaded, 24 structured 429 admission_full, refused_bulk 42, 0 OOM, starts 1, 0 leaks/400/conn-errors, walls 120.5/127.6 s.
+GATE 4 board1 PASS 01:42:23Z: clauses-m3c-board1.txt 598f6afd4a06d8f3398e6f8fa2dfd745, 86 lines 0 failing. 4C g349r2-coal: wall 115.7 <= 116.0, fleet 70.8 >= 70.5, dec 75.2, PRIME 2010.9 >= 2000 (ttft 8336.0, prompt 16763), coalesce_passes 3, live_slots_min 3311, canary 5/5, fills 1.00, verify MISMATCH 0, census all-zero - the 117.2/69.9 near-miss cleared on re-measure, recorded as variance-consistent, not a measured fix effect. 4A g349r2-auto-scale: waves C1,2,4,6,8 ALL fill 1.00 errs 0; THE C=8 WEDGE IS GONE (same posture that deadlocked pre-fix now completes); 35 census refusals (refused_vram 29 + refused_bulk 6) with ZERO stdout ERR (grep -ac = 0) and ZERO co_chunk stderr fallbacks - silent-skip invariant engaged, reader never desynced; auto-floor 4735 >= 4352; s3b reads census-structured-refusals 35 and passes on the strict branch; sequence-first predicate condition did NOT recur, no predicate change written.
+GATE 4 board3 PASS 01:46:34Z, FIRST-EVER 4B g349-auto-flood: clauses-m3c-board3.txt 358f802901a347d11e6a69cb4b305441, 97 lines 0 failing. --batch auto slots=16 FLOOD_C=12: 6x200 fill 1.0 strict, 66 structured 503, refused_bulk 66, census requests 74 refused 66 leaks 0, 0 OOM, starts 1, wall 126.6 s. Chain final clauses-m3c-chain-final.txt 358f8029 (coordination-verified md5sum), m3c-chain-status.txt cc360c765dad5c904ae15b793e8e54af.
+
+MERGED: --no-ff into hydragen-v2 at a946b239 (exactly the 5 authorized files, +2228/-44: report-m3c.md 1723, server.py 84, bulk_prefill.cpp 105, core_test.cpp 119, serve.cpp 241), pushed to origin; origin branch feat/m3-batch-auto-bulk-guard-349 pruned (local branch held by worker worktree m3c, pruned at worker release); ms01 ~/hydragen-sync180 ff-synced to a946b239. Merge message carries disclosures (i) server.py ignore_eos fix, (ii) BCO stdout-protocol desync fix, (iii) S3 #606 clone scorers (unused on final arms), (iv) R1 quiesce gate + power forensics context, (v) timeout harness, (vi) 4C variance-consistent near-miss. M3-3 scoreboard returned to the Architect for M3 certification. counter 322.
+
+<!-- entry:end -->
 
 ---
 
@@ -630,254 +648,5 @@ The launch-site change, not yet built, plus a correction to the VRAM claim above
 
 ---
 
-<!-- entry:start id=entry-334-b1 label=§334-B1 -->
-<a id="entry-334-b1"></a>
-## §334-B1 — dynamic pressure-driven prefix KV reclaim measured: it fires and pays in churn, but the expert-tier slot floor does not move because the freed 2 MiB chunks are parked, not returned (engine `bf0adf1d`, `feat/kvreclaim-334`)
-
-Owner Item #1 Option 1 funded §334 Track B: a single-writer reclaim callback registered from `Engine` and invoked by `restore_expert_tier()` before `xc.grow(want)`, env-gated default-OFF per #4402 (`HYDRAGEN_V2_PREFIX_RECLAIM_FLOOR_SLOTS=3600`), evicting ZERO prefix entries when free VRAM already covers `min(tier_target_bytes_, floor_bytes) + 512 MiB` and otherwise evicting the oldest non-active LRU prefix entries, honoring `ck_held_by_other`, until the protected floor (>= 3,600 live slots) is satisfied or one checkpoint remains. Implemented in the two Track B files only (`engine/src/hydragen/bulk_prefill.cpp` +32/-1, `engine/src/hydragen/hydragen_v2_serve.cpp` +82/-2): the callback is a `hydragen`-namespace `std::function<int64_t(int64_t)>` global defined in `bulk_prefill.cpp` (the TU that owns the call site) and declared locally in `hydragen_v2_serve.cpp`, so `composition.hpp` was never touched and Track A's file set stays disjoint. Instrumentation shipped with the feature: a `bulk: prefix reclaim:` line at the ask, `reclaim_floor/reclaim_calls/reclaim_evicts/reclaim_pages` on the prefix-cache census line, and a new `v2 serve vram pool:` chunk ledger - that ledger did not exist in any earlier log, which is why the 3,253-slot cost could not be read off a run before.
-
-
-
-Board: one binary (`/var/tmp/hydragen-334b/build-334b`, md5 `bc6b685c6c44b388e1b424a739d75efe`), the tcocs lever set in both arms (`PREFIX_TRACE=1 PREFIX_TOUCH=1 PREFIX_NO_REOWN=1 PREFIX_ENTRIES=12 PREFIX_TOUCH_OWNER=1 PREFIX_CHUNK_SAVE=1`), opt298 LEG B fixed-512 with `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400 WAVES_ARG=1,4 HYDRAGEN_V2_RES_VERIFY=2 HYDRAGEN_V2_RES_VERIFY_STRIDE=32 STRATA_ROUTE_PRIOR=0.8 HYDRAGEN_V2_RES_GLOBAL=1 HYDRAGEN_V2_RES_ADAPT_LAW=1 HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`. Arms `v2-334-off` (floor unset) and `v2-334-on` (floor 3600).
-
-
-
-| quantity | OFF | ON | gate |
-
-|---|---|---|---|
-
-| live-slot minimum over the 20 restores | 3,283 | 3,314 | >= 3,600 FAIL |
-
-| restores below the floor | - | 13 of 20 | FAIL |
-
-| conversation prefix hits | 20/20 | 19/20 | 20/20 FAIL |
-
-| canary (fixed-512) | 5/5 | 4/5 | 5/5 FAIL |
-
-| bulk rows | 79,680 | 75,776 | <= 87,040 PASS |
-
-| bulk wall / throughput | 69,352.8 ms / 1,148.9 tok/s | 66,686.9 ms / 1,136.3 tok/s | - |
-
-| churn MiB | 117,165 | 110,641 | <= 127,645 PASS |
-
-| gaps per request (wave 4) | 31.25 % | 27.62 % | - |
-
-| C4 decode | 45.4 tok/s | 49.9 tok/s | - |
-
-| C1 decode | 46.6 tok/s | 46.2 tok/s | >= 50.0 FAIL on both arms |
-
-| census hit rate | 87.94 % | 89.34 % | >= 90.0 FAIL on both arms |
-
-| fill C1 / C4 | 1.00 / 1.00 | 1.00 / 1.00 | PASS |
-
-| leaks / spin_wait_nodes / RES_VERIFY / plan_rejects / #2065 | 0 / 0 / 0 of 241 / 0 / 0 | 0 / 0 / 0 of 222 / 0 / 0 | PASS |
-
-| units | 337/339 control-identical, 1,293.34 s, 38 VIOLATION lines diff-empty vs `/var/tmp/opt330m/v-ctl.txt` | same binary | PASS |
-
-| reclaim counters | floor 0, calls 0, evicts 0, pages 0, zero prints | floor 3,600, calls 17, evicts 36, pages 1,248 | default-OFF inert PASS |
-
-
-
-Default-OFF is inert: with the env unset the hook is never registered, the call site short-circuits on the `std::function` test, no reclaim line appears, and the OFF arm reads inside the `8048c4cd` tcocs band (hits 20/20, rows 79,680, churn 117,165). The only unconditional additions on the branch are log text (the census suffix and the pool line).
-
-
-
-Mechanism finding 1 - the freed bytes never reach the expert tier. At the first four restore asks the ON arm's card free is identical to OFF (4,569 / 3,097 / 3,049 / 3,047 MiB) even though ON evicted 4 and 2 entries at those asks. `PagedKvPool::evict_cached` hands the 2 MiB chunks to `VramPool::unmap`, which parks them in `free_` (`engine/src/hydragen/vram_pool.cpp:86-98`); only `VramPool::close()` calls `vmm_chunk_free`, and `ExpertCache::grow` mints its segments straight from the driver (`engine/src/core/expert_cache.cpp:563`). Pool census: OFF minted 536 / kv 408 / free 128 chunks; ON minted 512 / kv 384 / free 128. So 1,248 pages of unmap requests bought 48 MiB net across the whole run, because the same run's later KV claims re-take the parked chunks. A pressure-driven reclaim converts prefix KV into expert slots only if the reclaimed chunks go back to the driver (`vmm_chunk_free` on parked chunks) or the tier's grow consumes pool chunks - both live in `vram_pool.cpp` / `expert_cache.cpp`, outside Track B's file ownership.
-
-
-
-Mechanism finding 2 - the reclaim is victim-limited, and the victim it takes is the shared prime. Evict histogram over the 20 asks: 3 evicted 0, 14 evicted exactly 2, one evicted 3, one evicted 4 - 36 entries for the whole run against a byte deficit of 1-2 GB at the ask. The loop is not ended by its byte condition; `ck_held_by_other` blocks the rest. Across a wave boundary the tier release leaves the shared prime's pages unheld, so the holder test - correct inside a wave - marks the most valuable entry evictable and LRU takes it first. That single effect is the ON arm's `prefix miss: slot 0 prompt 16832 radix_pages 261 present 0 entries 3` and the canary 4/5. A reclaim-immune pin on the prime boundary has to exist before pressure can be applied at all.
-
-
-
-Capacity arithmetic for the ruling: 3,600 slots = 5,946 MiB; the release keeps `HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`, so a restore needs about 1,860 MiB of growth and free at the ask was 2,439-3,345 MiB. Restores end at `card free -> 513 MiB`, i.e. the tier races the KV pool (408 chunks = 816 MiB) and the rest of the working set for the same bytes; the shortfall is a race, not a raw capacity hole. Lowering the keep ask would fit the growth, but that is the static partition the owner did not choose.
-
-
-
-Status: hard stop, nothing merged, §334-B2 not started (it was specified on the >= 3,600-slot base, which this does not produce). Fix funding - the `VramPool` `vmm_chunk_free` path, grow consuming pool chunks, and the prime pin - is the Architect's call. Artifacts: `/var/tmp/opt334b/{rows-334-off.json,rows-334-on.json,table334.py,boards334.sh,units334.sh,violations-334.txt,logs/}`, arms `/var/tmp/opt328/logs/strata-v2-334-{off,on}-fix.log`, tree `/var/tmp/hydragen-334b`.
-
-
-**§334-A board pair on 8048c4cd (applied from feat/cudagraph-334 eca8e96f by tail-append):**
----
-
-
-
-### §334-A — the T=1 block front captured as CUDA graphs replays every layer with bit-identical output and zero WAIT nodes, but the wall does not move: the control's own telemetry already shows host 19.12 ms < gpu 19.49 ms at T=1, so collapsing ~27 host launches per layer into one graph launch lands a +0.70 ms regression instead of the −1.5 ms target (branch `feat/cudagraph-334` @ `b765a956`, off `hydragen-v2 @ 8048c4cd`, arms `v2-334a-ctl` / `v2-334a-graph`)
-
-
-
-**What §334-A pre-registered for** (dev @ `fdf1aa3c`, counter 285): cut the T=1 decode host wall by capturing the
-
-per-layer non-expert GPU chain as CUDA graphs at T=1, with `fetch()` kept OUTSIDE the graph so the dynamic CPU-miss
-
-union and residency stay intact.  Gates: same-binary T=1 host delta >= −1.5 ms/win (target T=1 <= 17.5 ms, aim
-
-<= 16.5), C1 >= 54.45 on the >= 3,600-slot base (the Architect deferred that absolute check to the rebase onto merged
-
-334-B1b), T=4 <= 40.5 ms no regression, `spin_wait_nodes == 0` by census, default-OFF byte-identical (#4402),
-
-bit-identical token stream vs eager.
-
-
-
-**What was built** (`engine/src/hydragen/composition.cpp` +356/−12, `engine/include/hydragen/composition.hpp` +50,
-
-no other file touched — `hydragen_v2_serve.cpp`
-
-and `bulk_prefill.cpp` left to Track B): the whole T=1 block front (`execute_chain_`) captured per (T=1, layer);
-
-`fetch()` is a separate call and stays outside by construction; T>1 stays eager (the row count moves launch shapes)
-
-and layer 1 stays eager while PLE is open (per-stream PLE weights).  The nine dynamic arguments are the per-stream
-
-state slices — 2 GDN (`gdn_conv`, `gdn_state_f32`) plus the bf16 save slice, and 6 QSA (`page_table`, `idx_tail`,
-
-`idx_dead`, `idx_block_pos`, `idx_pooled`, the host state block) — found **by value** inside each kernel node's
-
-parameter bytes (`cuFuncGetParamInfo` for sizes) and rewritten with `cuGraphExecKernelNodeSetParams_v2`.  Driver entry
-
-points come from `dlopen("libcuda.so.1")`, never the link line, so CMakeLists is untouched and a driver without them
-
-leaves every layer eager.  Graphs keyed only by (T, layer) with a `cg_shape()` guard on the structural flags; a failed
-
-capture falls back to eager per layer, and a capture-invalidated stream hard-fails.
-
-
-
-**The capture-semantics finding (worth its own line).**  An event recorded inside a capture is capture-scoped: it does
-
-not become an external event-record node, and the host's `cudaEventSynchronize` on it fails.  The first smoke died
-
-exactly there — `fetch` layer 0, `ev_pub_`.  The three publish memcpys stay inside the graph; the publish event and the
-
-shared-expert join are taken on the stream after the replay, which is the same position in stream order and therefore
-
-the same wait.  The census confirms the fork and join became graph edges: 0 event-record nodes, 0 WAIT nodes.
-
-
-
-**Identity and census (ms01 `/var/tmp/opt334`, 7 arms, under `bench.lock` 23:11:41–23:15:32).**  Default-OFF sha
-
-`4362b631beca420af33db86d22e38821` identical to the base binary.  Graph-ON with residency LIVE (epoch 32, swaps 400)
-
-gives the SAME sha, hit rate 86.14 unchanged — the graph skips nothing.  Frozen pair `04c26ef9e68f4673f2b6533af372dfe9`
-
-at `--residency-swaps 0`.  Census: `captured layers 47 | replays 5922 (repatched 47) | eager 0 | capture failures 0 |
-
-nodes 1424 (kernel 1283, memcpy 141, memset 0, event-record 0, WAIT 0) | pointer edits 236` — 47 is 48 minus layer 1
-
-with PLE open, and `spin_wait_nodes == 0` is a measured figure, not an assertion.
-
-
-
-**Board (same binary `455ad3576a31e96aca72889396840287`, tcocs-on lever set, `8048c4cd` base, 334-B1b not merged).**
-
-
-
-| metric | ctl (graph off) | graph ON | delta |
-
-|---|---|---|---|
-
-| T=1 host ms/window | 19.12 | 19.82 | −0.70 (regression) |
-
-| T=1 gpu ms/window | 19.49 | 20.17 | −0.68 |
-
-| C1 decode tok/s | 49.5 | 47.6 | −1.9 |
-
-| T=4 host ms/window | 41.32 | 41.02 | +0.30 |
-
-| churn MiB | 105,295 | 111,430 | +6,135 |
-
-| C1-wave hit % | 89.51 | 86.83 | −2.68 |
-
-| swaps/window | 14.69 | 15.68 | +0.99 |
-
-| live slots (min restore) | 3,253 | 3,246 | −7 |
-
-
-
-Graph census on the board: 47 layers captured, 97,008 replays, 129 repatches, eager 0, capture failures 0, WAIT 0.
-
-Invariants hold in both arms: `spin_wait_nodes 0`, census leaks 0, `plan_rejects 0`, RES_VERIFY mismatches 0, `#2065`
-
-0 lines, `ERR ` 0 lines, fill 1.00/1.00, live slots >= 3,200, ALL-DONE failed=0.  Canary reads 4/5 in BOTH arms —
-
-inherited from this base (the §333-A tcocs arms read the same), not introduced here.  Units 337/339 control-identical
-
-(`142 ple_parity`, `338 cuda_spill_guard` are the permanent env failures), 38 VIOLATION lines identical to Track B's
-
-run on the same base.
-
-
-
-**Why the wall did not move.**  The control's own telemetry answers it: at T=1 the host is at 19.12 ms while the GPU
-
-chain is at 19.49 ms — the host is already behind the GPU, so removing ~27 host launches per layer buys nothing on the
-
-critical path.  What the graph adds is visible on the other side of the same line: gpu 19.49 → 20.17 ms, plus
-
-placement feedback through the residency law (churn +6,135 MiB, C1-wave hit −2.68 pts, swaps/window +0.99).  This is
-
-the §333-A wall met from the opposite direction: the T=1 wall is the eager 48-layer GPU chain, and neither a host-side
-
-bypass nor a host-side launch collapse can break it.  The lever that can is the GPU-side one already pre-registered as
-
-§334-C (non-expert kernel parity), not the launch mechanism.
-
-
-
-**Gate verdict.**  The −1.5 ms no-worse floor PASSES (regression 0.70 ms).  The target misses in the wrong direction:
-
-T=1 19.82 vs <= 17.5, and the delta sign is negative.  T=4 reads 41.02 ms against the 40.5 line, which FAILS on
-
-absolute value while showing no regression from this lever — the same-binary control on this base is 41.32 ms, so the
-
-40.5 line is a property of the `8048c4cd` + tcocs base, not of the graph; it is the merged-base board that can settle
-
-it.  HARD STOP for Architect review, nothing merged; the branch is banked at `b765a956` with the graph default-OFF and
-
-byte-identical when unset.
-
-
-
-**Options left to the Architect.**  (1) Retire unmerged on the structural argument above.  (2) Re-measure on the merged
-
-334-B1b >= 3,600-slot base, where the GPU floor and the host/GPU gap both change — the rebase board is already scripted
-
-(`/var/tmp/opt334/boards334a.sh` with `RECLAIM=1`).  (3) A repeat ctl/graph pair to bound the run-to-run spread before
-
-ruling: +0.70 ms is larger than the usual ±0.3–0.5 ms T=1 spread but not far outside it, and the churn/hit movement
-
-shows the two arms did not see identical placement.
-
-
-
-**Artifacts.**  Engine `feat/cudagraph-334` @ `b765a956` (parent `8048c4cd`; `186b2679` the graph path, `b765a956` the
-
-capture-scoped-event fix), `engine/src/hydragen/composition.cpp` +356/−12, `engine/include/hydragen/composition.hpp` +50,
-
-nothing else.  Build ms01 `/var/tmp/hydragen-332a/build-332a` (serve `455ad3576a31e96aca72889396840287`).  Scripts
-
-`/var/tmp/opt334/smoke_334a.py`, `boards334a.sh`, `units334a.sh`, `chain334a-units.sh`, `run334a.sh`, `table334a.py`;
-
-status `/var/tmp/opt334/status-334a-smoke.txt`, `status-334a-queue.txt`, `status-334a-boards.txt`,
-
-`status-334a-units.txt`, `violations-334a.txt`; arms `/var/tmp/opt328/logs/strata-v2-334a-ctl-fix.log`,
-
-`strata-v2-334a-graph-fix.log` with `v2-334a-ctl{,-fix}.out|.json`, `v2-334a-graph{,-fix}.out|.json`; ctest log
-
-`/var/tmp/opt334/logs/ctest-334a.log`.
-
-
-
-
-**§334-A disposition + §334-C1 pre-registered (Architect handoff, 2026-12-06):** 334-A RETIRED UNMERGED - archived origin exp/cudagraph-334 @ eca8e96f (engine b765a956). The bit-identical 3,792-slot smoke pair settled it with zero placement noise: exec 5.85 -> 2.65 ms (-3.20) while pub_wait absorbed +3.50 (9.15 -> 12.65) and T=1 gpu +0.24 - host submission is 100% hidden behind GPU kernel execution even at full slots; host-side bypass (333-A) AND host-side CUDA graphs (334-A) are both definitively closed on this chain. **§334-C1 (Track A, feat/prefill-perf-334 off 8048c4cd; owns bulk_prefill.cpp + pf_ffn.cu ONLY, NOT restore_expert_tier lines 80-395 until 334-B1b merges):** Phase 1 read-only call-shape audit + per-kernel cudaEvent breakdown of BulkPrefillPass (1,208 tok/s; non-expert 4,612 ms = GDN 1,370 + QSA 1,237 + HC 1,064 + norm+head+PLE 647 + shared 295) vs frozen build-303's 2,369 tok/s path (read-only reference, zero legacy edits) - every kernel/call-shape/dtype/layout/stream-sync mismatch explaining the 2.0x gap across the 5 stages; ranked fix plan with predicted ms to Architect BEFORE Phase 2 build/bench. Phase 2 gates (pre-register arms before running): PRIME >= 2,000 tok/s (aim 2,200+), unlocking C4 >= 72/75 and gaps < 12%; nsys timeline added only if owner installs it.
-
-**§334-B1b/B1c arm table (applied from feat/kvreclaim-334 ab6f25fb by tail-append):**
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)

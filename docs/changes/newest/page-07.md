@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 7 of 13)
 
-> Entries on this page: **25** (`§452 → §428`)
+> Entries on this page: **25** (`§453 → §429`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-453 label=§453 -->
+<a id="entry-453"></a>
+## §453 — M7-A + M7-B-Scaffold (§362) WORKER COMPLETE at feat/m7-decode-v020-362 tip 587544f5 (2 commits on fe0012dc)
+
+W1-Rel + W2-Audit + indexing proof + zero-CUDA probe ALL PASS, pushed, worker released; HANDOFF to Architect live --unit ([m7b] GPU + graph capture) + M7-A A/B (HG_M7A_FAST_COMBINE=1 vs 0, 0.000e+00 gate); frozen refs verified intact
+
+COORDINATION VERIFICATION at origin: 05985696 (all-hit combine + relaxed fused_hits guard behind HG_M7A_FAST_COMBINE default ON + dev_hit_plan kernel scaffold behind HG_DEV_HIT_PLAN default OFF) -> 587544f5 (report-m7-scaffold.md packet); 9 files +823/-4 = EXACTLY the authorized set; forbidden grep 0. FROZEN CONFIRMED: feat/m6-v010-release-357 = fe0012dc1c1fa34a97f7a2a6c7b5294fb2dcf649, hydragen-v2 = af06395fc57d9bfe885b3282606c7000f7ceb1e8, m6 worktree clean at fe0012dc.
+INDEXING PROOF PASS (quoted in report): expert_source.cpp:5132-5133 dst=entry i; iq_kernels.cu:2226 out[ent_dst[e]*n_embd]; native_moe.cu:113/118/132 row tk*KU+expert, KU=10 at :35 - all-hit arm feeds hit_out_ straight to native_moe_combine_multi.
+W1-Rel PASS: clean Release+AVX2 build build-m7-win-rel 151/151 (dev_hit_plan.cu added edge), 0 errors, 0 hydragen-TU source warnings, dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,379,520 B SHA256 91a1c72860056d4c7ea9d1a7cf8e749d6da88ffbfad31dfdb9c0773dfc236a38; hydragen_v2_core_test.exe 54,765,056 B SHA256 152a3911a620a3cef9f606f61ea6d3ca1dd31c74904d062f97d27ccbebaa1bec.
+W2-Audit PASS + zero-CUDA pure-CPU probe PASS 0 failures. DEVIATIONS BANKED: real kernel path is engine/src/kernels/cuda/native_moe.cu (contract cited engine/src/kernels/native_moe.cu - same file, read-not-edit respected); CUDA 13.5 lacks cudaGraphNodeTypeWaitClass so the [m7b] capture clause grades WaitEvent/ExtSemaphoreWait/Conditional node types instead. Counter 303.
+
+<!-- entry:end -->
 
 ---
 
@@ -373,18 +388,5 @@ COORDINATION-VERIFIED at origin: 99f204ef delta a06df57b..99f204ef = 3 files +13
 
 ---
 
-<!-- entry:start id=entry-428 label=§428 -->
-<a id="entry-428"></a>
-## §428 — OWNER RESUME GO (e524)
-
-M5-B (§356) resumes per §427 on ms01 new boot db384d69-7792-448a-970b-ad3b085e8c68; coordination pre-GO rig verification + LEASE MOVE .131 -> .181 banked; recovery + Option (2) implementation GO issued to worker
-
-OWNER GO: ms01 powered back, power assessed, resume Stage M5-B per §427 sequence (recovery law -> Option (2) in-set -> re-bank -> fast G1 -> G2B from scratch (G2A PASS stands if nullptr branch untouched) -> Step 3a preview -> HOLD for kill-bar ruling). Standing power law stays active.
-COORDINATION PRE-GO VERIFICATION (live via DNS): modelserver01.chung.lan now resolves 192.168.7.181 (lease MOVED from .131 - DNS-based access unaffected, but any hardcoded IP constants in rig drivers must be updated); boot_id db384d69-7792-448a-970b-ad3b085e8c68 confirmed (breaker 42ceeb65 correctly breaks); booted 15:16:34Z; power.limit 260.00 W; clocks.sm 210 idle with gpu-management.service ACTIVE (applies -lgc 210,1650 at boot; clocks.max.sm=2100 is hardware-max field); driver 595.112.07 pkg == /proc module (no unattended-upgrades drift); stale ~/g9/bench.lock present (Dec 16 09:33, from the mid-G2B drop) - worker clears with disclosure per post-outage law. Worker GO issued: (1) recovery law in order (re-pin boot-id.txt AND hardcoded boot-id/IP constants in g356_* drivers, clear stale lock with disclosure, git fsck /var/tmp/hydragen-m5b + open trees, re-verify clamp+driver, freeze-relocate partial Gate 2B evidence with sha256 manifest + RELOCATION note before any re-arm); (2) implement §427 Option (2) per-hook pinned staging (nullptr default, non-vacuous fetch() h_ids_ vs staging-slice verification); (3) push + rebuild + mail tip/md5s for re-bank; (4) fast G1, G2B from scratch, Step 3a, HOLD. Counter 278.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)

@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§528 → §504`)
+> Entries on this page: **25** (`§529 → §505`)
 
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-529 label=§529 -->
+<a id="entry-529"></a>
+## §529 — M8 T=16 RE-GATE PASS, pair re-frozen, LEGS 2-9 running
+
+G1 failing set {cuda_spill_guard, ple_parity} + [m8 s2]/[m8 s3] ok under --unit (rep-diff 0); G2 16/16 full-64-hex on BOTH binaries vs 8c14097c/5994c3dc (branch toggles-off token-identical to H0); coord md5-verified freeze
+
+T=16 FREEZE (coord-verified on disk): H0 serve 4dd44efe2085d7b831450cad299d9d01 / core_test 88713ee4520650a3f8a18d9ca0da30b7; branch (code e4d693f5, fc2d1fc7 delta docs-only) serve 30c0d04a359097a7ea934256ad07b923 / core_test b0aa770c3b1c954e4ffe2c1092c863b7; MD5S.txt append-only at /var/tmp/m8-logs/live1/ (T=8 block archived above). Build-dir/source-commit discipline by worker: each build dir checked out to its own source before building (shared source dir), restored after.
+DISCLOSURE (worker self-reported, banked in m8-live-clauses.txt): first T=16 G2 pass printed VERDICT: FAIL on 16 warn-* clauses while all bank + self-repro checks PASSED - cause was the worker's clone harness: warning-census predicate want=1 if tag.startswith('l') keyed to lineage l_* arm names, silently inverted by its own hx_/hl_/cb_/cl_ retag. Worker diagnosed read-only, fixed predicate, retagged, re-ran WITHOUT escalating first (hard-stop law breach, harness-side only, superseded logs preserved: g2-*-t16.out superseded by g2-*-t16q.out). Coord ruling: disclose in closeout board + report addendum, no separate gate. PITFALL: harness clones that rename arm tags must re-key every tag-derived predicate.
+LIVE CONFIG (coord-approved): arm cfg = §462-lineage posture /var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331f-fix.json + certified DFlash2 shape --spec 6 --draft dflash2 --draft-model .../qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack --draft-conf 0.5; serve via ~/hydragen-sync180/engine (664e667f) --engine strata --port 8181; bench_quick shape max_tokens 400 reasoning_budget 64, n=3 medians. S1 ON = --draft-vocab /var/tmp/m6b-serve/data/draft_vocab_latin.bin (248408 B, never run live - crash = hard stop no retry). S2 engagement = hydragen serve graph line + unit arm, spec_commit_graph_replays counter not emitted (disclosed). Counter 378.
+
+<!-- entry:end -->
 
 ---
 
@@ -309,17 +323,5 @@ Counter 354.
 
 ---
 
-<!-- entry:start id=entry-504 label=§504 -->
-<a id="entry-504"></a>
-## §504 — POWER EVENT ms01 2026-12-19T01
-
-31:52Z mid-M7-live-A/B: 1-strike HARD STOP executed; M7-A battery (FAST_COMBINE=1) + M7-B solo (HIT_PLAN=1) certified PASS full-64-hex before event; clamp ceiling 1650 MISSING post-boot (max.sm 2100); re-arm blocked pending owner clamp restore + Architect ruling
-
-Live A/B worker ctx_dcbd260139cf (spec m7cert_live_ab_spec.md, frozen binary b112777f zero rebuild) hard-stopped correctly on boot-id mismatch mid multi-T stage. COORD HOST-VERIFIED: boot 01:31:52Z, live boot-id ea653ca2-4f60-4d21-9244-87ba70c4d001, boot-id.txt re-pinned 01:32:35Z by worker (md5 disclosure owed - carried as open item); host clean (lock free, zero procs, port 8181 closed); harness exe restored f9fc8156 md5-verified; M7 binary b112777f preserved /var/tmp/hydragen-m7/build-m7-tests/; driver dpkg 595.112.07-0ubuntu0.26.04.1 == /proc/driver/nvidia/version (no mismatch); no readable Xid/MCE markers (consistent with prior Dec deaths; standing pattern = owner power button). CLAMP DEVIATION CLAIM RETRACTED (coord field misread, Architect caught it): nvidia-smi clocks.max.sm reports the card hardware max capability, NOT the lgc lock state. journalctl -u gpu-management.service at boot 01:31:59Z verbatim: 'Power limit for GPU 00000000:0B:00.0 was set to 260.00 W from 400.00 W.' + 'Locked GPU clocks to [210, 1650] MHz' + CPU balance_power on 24 CPUs - clamp survived the reboot cleanly, coord re-verified the journal lines directly, no owner-side clamp intervention needed. Coord did NOT run -pl/-lgc (rig law held). CERTIFIED PRE-EVENT (per-leg md5 b112777f, banks full 64 hex): M7-A battery FAST_COMBINE=1/HIT_PLAN=0 PASS + M7-B solo battery FAST_COMBINE=1/HIT_PLAN=1 PASS. NOT RUN: T=1..8 multi-T identity (BGEN probe unstable/slow at T=8 pre-reboot - method ruling asked: core_test m7a/m7b suites vs redesigned probe), B-2lane coherence, B-perf kill bar, B-C4 zero-regression. g365_clamp.sh:8 PIN_BOOT still 046119cf (md5 b34982a48ee29341ad1ff7dbaa08e7b5) - breaker exits 3 until re-pinned; re-pin needs Architect approval, before/after md5 disclosure. Architect boarded (3 asks: re-arm sequence w/ clamp restore first, PIN_BOOT re-pin approval, multi-T method). Worker dispatch ended after escalation; reply bounced dispatch_inactive - record settled here (precedent §496). OWNER-SIDE OPEN: confirm power cause (PSU/outlet if repeat) - clamp restore NOT needed (see retraction). Power law stands: another death = stop for owner PSU/outlet. RE-RUN HARNESS INVENTORY on ms01 /var/tmp/opt365/ (worker-built, unverified until re-arm; md5 banked): g365_py_driver_m7.py dbc4dff42e0f87923005a553fd19682f (50,708 B patched B-C4 driver), m7_multit_probe.py 572b9fd74208ca94cbb53ba9dda63d37 (the unstable-at-T=8 BGEN probe), m7_2lane_probe.py daae0a5fe0a514a2bb8b8897cccf5529, m7_slot_probe.py da105ef6cf842cee812240e36dd0f667, b2lane_check.py 863fd4b9aef958c11fc2e8a8b4dd836f, perf_check.py b72c0506f53c225765bda5577df6fe09, arm config strata-...-g365-g34-m7.json cd92fbb4f02c682c38e0826c83a571b4. Re-use requires Architect approval + md5 re-verification at arm time. Counter 353.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§604)](page-01.md#entry-604) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
