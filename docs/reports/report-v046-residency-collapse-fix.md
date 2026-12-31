@@ -111,7 +111,7 @@ Harness defect found and fixed in the same leg: the committed `BANK_PIN` constan
 
 ### 6.3 Live sustained-traffic arm
 
-Provenance: device-side certification run 2026-12-30/31, candidate binary md5 `742a449e157437a5d364428981fd48f4`, baseline v0.4.5 binary md5 `ad7d4fce9dd40aee79cc6a381b0119f8`.
+Provenance: device-side certification run 2026-12-30/31. Candidate binary md5 `742a449e157437a5d364428981fd48f4`, sha256 `191d554e7c0a28443cfa16edcb98287d81312edb808ef4fea911cbcbb92fdd4e`; both hashes name the same file, because the tester hashed `sha256sum /proc/<pid>/exe` while our receipts quote md5. That binary was built 2026-12-30 20:45Z and placed on the leg host by copy with mtime 2026-12-31 09:00:13Z, so the fresh mtime there is a copy, not a rebuild. Baseline v0.4.5 binary md5 `ad7d4fce9dd40aee79cc6a381b0119f8`.
 
 `scope=4k C=1/2/4/8/16 fixed+growth repeats=1 seed=1234 warm-cold label=m19x-live1`, launched 23:05:36Z, `S24_DONE` 00:33:35Z, client `rc=0`. Baseline comparison leg: `ms01-quick3` (`20261230-180625_ms01-quick3`, v0.4.5 binary).
 
