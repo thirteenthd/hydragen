@@ -99,11 +99,11 @@ Leg identity: RTX 3080 Ti 12 GB, boot id `b4e6096a-7a12-4466-a9f0-023e7da31bb0`,
 
 ### 6.2 Gate 2 8/8 parity, Ledger 609 banks
 
-Gate 2 re-anchored for Ledger 609 rather than reverting the hysteresis change. Observed banks, self-reproducing across both repeats of all four arms and identical between the branch-binary leg at 22:5x and the confirmation leg at 01:19:
+Gate 2 re-anchored for Ledger 609 rather than reverting the hysteresis change. Observed banks, self-reproducing across both repeats of all four arms and identical between the re-anchor leg (00:34-00:41) and the confirmation leg (01:19-01:26):
 
 - `_pin` arms: `sha256_T=a0a9b69306c00841f9d886f7b14837039be9bfb75984f2920160952cb436f3bc` (`n_T=128`, `nan=0`, `leaks=0`, `refused=0`, `clearing=0`)
 - `_up` arms: `sha256_T=d174232a8a03538ba607f17982340505c08cfeb95c41726e2c5a4343a1594860` (same shape)
-- Pre-fix Ledger 605 banks for reference: `ce221d263f0ae78e…` / `aee4757264436f52…`, reproduced bit-exactly by the v0.4.5 control leg the same day, which is what settled the move as code rather than environment.
+- Pre-fix Ledger 605 banks: pin `ce221d263f0ae78eb8a3b361d610af68f185275164756e4aac7733c5e4ac474a`, up `aee4757264436f52d14f1d7dd10082f6ff8afaf69bf48786a5d5013b5f6dde30`. The v0.4.5 control leg at 22:53 reproduced both bit-exactly with `G2-VERDICT: PASS (8/8)` on the pre-anchor harness, which is what settled the bank move as code rather than environment.
 
 `G2-VERDICT: PASS (8/8)` at 01:29:04Z. Attribution of the bank move is the law change — passing `transition_refill = sync_hole_refill` into `plan_adapt_law`, so steady-cap growth and the hysteresis bypass are reserved for hole refills — not the amode publish-path line; the two switches share one predicate.
 
