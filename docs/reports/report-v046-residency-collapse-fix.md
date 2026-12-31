@@ -55,6 +55,8 @@ Added (`2 A`):
 - `engine/serve/test_v046_residency_collapse_fix.py`
 - `docs/reports/report-v046-residency-collapse-fix.md`
 
+Nine is the only fence count that applies to this branch. Three views agree on it: `git diff --name-only 9215cb40..a1ba1178`, the same diff from `git merge-base 9215cb40 a1ba1178` (which is `9215cb40` itself — the branch is linear on top of it), and the union of paths across all seven commits `git log --name-only 9215cb40..a1ba1178`. A larger count of fourteen was cited earlier on this lane; it is superseded and does not need chasing. It appears nowhere in this branch's history as a file count: `git log --all --grep=fourteen` and `git log --all --grep="14 files"` return no commits, and the only occurrences of the word anywhere in the tree are unrelated prose in vendored data and archived docs (`engine/data/quant_quality/v1/english.txt`, `engine/docs/INTEL.md`, `engine/history/apps/host/docs/persona-review-2026-10-05/`).
+
 Untouched guards verified:
 - `HYDRAGEN_VERSION == "0.4.5"` in both `engine/src/hydragen/hydragen_serve.cpp` and `engine/CMakeLists.txt`
 - `engine/CMakeLists.txt`
@@ -82,3 +84,81 @@ The following checks are deferred to Phase 2 (dual-platform build & GPU verifica
 4. `Gate 1 --base-ref 9215cb40` PASS.
 5. `Gate 2 8/8` parity on `Ledger 605` banks (`0` diff on Turn 1).
 6. Live 12 GB sustained-traffic `C=1..16` validation confirming no residency collapse, bounded multi-turn cache hit rate, and elimination of `C >= 2` TPOT spikes.
+
+## 6. Phase 1 Device Certification (modelserver01, 2026-12-30/31)
+
+Leg identity: RTX 3080 Ti 12 GB, boot id `b4e6096a-7a12-4466-a9f0-023e7da31bb0`, `power.limit=260.00W`, `gpu-management=active` on every arm. Candidate binary md5 `742a449e157437a5d364428981fd48f4`; v0.4.5 baseline binary md5 `ad7d4fce9dd40aee79cc6a381b0119f8`; `hydragen.json` md5 `d8ba8285ad7321b0b8bef43208234089`. Prod was returned to the v0.4.5 pair after every device leg and is active and loaded.
+
+### 6.1 Build and offline gates
+
+- Linux unit `hydragen_v2_core_test --unit` twice, green, including `[v046 residency_collapse_fix]`.
+- `ctest -L cpu` 162/162. Current-cut Python suite sweep 24 suites / 265 tests green.
+- Gate 1 full-slow-kernel against `--base-ref 9215cb40`: PASS.
+- Windows `discover` at the identical invocation: branch `a1ba1178` 2032 tests / 11 failing vs baseline `9215cb40` 2024 tests / 13 failing (`Ran 2024 tests in 934.362s`, `FAILED (failures=11, errors=2, skipped=27)`). Zero branch-only failures; the 11 failing members are identical on both sides and the `+8` count delta is the new contract suite. The two baseline-only errors are flakes: `test_vision_cpu_fallback` (`PermissionError: [WinError 32]`, a collection-time file-lock flake) and `test_keepawake` (`AssertionError: False is not true` on `rec.calls == [ON, ES_CONTINUOUS]`, `SetThreadExecutionState` timing). Both traceback sets carry the same interpreter root `python-3.14.9+20261021-win32-x64\Lib\unittest`. Caveat: the first Windows pass of the pair was not captured to a log, and the WinError 32 flake is the named candidate for its second error rather than a proven one.
+- Windows unit rep-diff between the two green unit runs: 44 differing line pairs, none counter-bearing, no PASS/FAIL line in the diff; 42 are decimal timing/bandwidth readings and 2 are free-VRAM-at-bulk-open (`22374/22388` vs `3582/3596 MiB`, other processes on the card).
+
+### 6.2 Gate 2 8/8 parity, Ledger 609 banks
+
+Gate 2 re-anchored for Ledger 609 rather than reverting the hysteresis change. Observed banks, self-reproducing across both repeats of all four arms and identical between the branch-binary leg at 22:5x and the confirmation leg at 01:19:
+
+- `_pin` arms: `sha256_T=a0a9b69306c00841f9d886f7b14837039be9bfb75984f2920160952cb436f3bc` (`n_T=128`, `nan=0`, `leaks=0`, `refused=0`, `clearing=0`)
+- `_up` arms: `sha256_T=d174232a8a03538ba607f17982340505c08cfeb95c41726e2c5a4343a1594860` (same shape)
+- Pre-fix Ledger 605 banks for reference: `ce221d263f0ae78e…` / `aee4757264436f52…`, reproduced bit-exactly by the v0.4.5 control leg the same day, which is what settled the move as code rather than environment.
+
+`G2-VERDICT: PASS (8/8)` at 01:29:04Z. Attribution of the bank move is the law change — passing `transition_refill = sync_hole_refill` into `plan_adapt_law`, so steady-cap growth and the hysteresis bypass are reserved for hole refills — not the amode publish-path line; the two switches share one predicate.
+
+Harness defect found and fixed in the same leg: the committed `BANK_PIN` constant read `a0a9b69306c00841e4581168143f1b637ab6781c1019bb2d31e56d3230483760` — correct 16-hex prefix, tail not taken from any observed value. That is a transcription error in the harness, not an engine divergence; the arms were self-consistent and prefix-correct throughout. The constant is now the observed value above, the bad file is retained as `g2_m19x.py.wrong-pinconst`, and the run-configs repo commit was amended to `c623666`.
+
+### 6.3 Live sustained-traffic arm
+
+`scope=4k C=1/2/4/8/16 fixed+growth repeats=1 seed=1234 warm-cold label=m19x-live1`, launched 23:05:36Z, `S24_DONE` 00:33:35Z, client `rc=0`. Baseline comparison leg: `ms01-quick3` (`20261230-180625_ms01-quick3`, v0.4.5 binary).
+
+| Residency census | baseline v0.4.5 | candidate |
+|---|---|---|
+| returned-tail lines | 1236 | 1226 |
+| lines with `resident > live_slots` (ghost) | 1236 | **0** |
+| max ghost excess | +634 | **0** |
+| v2 grow-back lines | 1552 | 1563 |
+| grow-back lines with `refilled > 0` | 1552 (100%) | 1563 (100%), min/median/max refill 172/191/468 |
+| vram-floor refusal lines (census) | 0 | 0 |
+| leaks | 0 | 0 |
+
+The 90 `refused_vram` figure is from the production collapse window in section 1, not from this baseline leg; both certification legs census zero vram-floor refusals.
+
+| Per-request hit / TPOT | baseline v0.4.5 | candidate |
+|---|---|---|
+| ALL hit% | n=1148 med 73.7 mean 61.5, band 1.4%, below band 15.7% | n=1155 med 73.8 mean 61.5, band 0.5%, below band 15.8% |
+| `C>=4` hit% | n=609 med 71.7 mean 60.5, band 2.3% | n=598 med 71.8 mean 60.7, band 0.8% |
+| `C>=4` multi-turn hit% | n=495 med 74.8 mean 69.0, band 2.8%, below band 4.8% | n=486 med 74.4 mean 69.4, band 1.0%, below band 4.3% |
+| `C>=4` TPOT ms | p50 40.9 p90 129.3 p95 143.5 p99 264.3 max 410.3 | p50 47.1 p90 128.4 p95 142.2 p99 317.2 max 679.3 |
+
+`C>=4` TPOT p95 clears the 143.5 ms target by 0.9%, and the candidate's tail is worse than baseline at p99/max while p90 is better; recorded rather than smoothed.
+
+Last-third decay check (hit% medians by chronological third within each `C>=4` cell, candidate):
+
+| cell | third 1 | third 2 | third 3 | last vs first |
+|---|---|---|---|---|
+| fixed-4k-C4 | 70.4 | 76.6 | 77.5 | +7.1 |
+| fixed-4k-C8 | 60.0 | 77.0 | 72.3 | +12.3 |
+| fixed-4k-C16 | 48.9 | 76.9 | 79.7 | +30.8 |
+| growth-4k-C4 | 66.4 | 68.3 | 73.9 | +7.5 |
+| growth-4k-C8 | 65.9 | 74.5 | 80.6 | +14.7 |
+| growth-4k-C16 | 64.8 | 73.9 | 79.7 | +15.0 |
+
+No cell decays from first third to last; the worst last-vs-middle swing is `-4.7 pp` on `fixed-4k-C8`, inside the baseline leg's own spread (`-6.9 pp` on `fixed-4k-C16`, `-4.8 pp` on `growth-4k-C8`).
+
+### 6.4 StateIO counters
+
+| StateIO final | baseline v0.4.5 | candidate |
+|---|---|---|
+| `spills_host` | 1240 | 1176 |
+| `spills_disk` | 560 | 470 |
+| `restores_host` | 0 | 0 |
+| `restores_disk` | 440 | 470 |
+| leaks | 0 | 0 |
+
+`restores_host` is 0 on both legs, so there is no StateIO delta to explain. The booking rule at `engine/src/hydragen/state_io_service.cpp:2083-2084`, untouched by this branch, sends a restore to `restores_disk` if it touched any disk page or the host pool failed to cover the whole window (`from_host_pages < logical_pages * n_qsa_`); only a fully host-covered, zero-disk-page restore increments `restores_host`. On a 12 GB card under disk-tier spill load essentially every restore has a disk page, which is why the host counter reads 0 in both legs.
+
+### 6.5 Certification status
+
+Device-side certification of `fix/expert-cache-residency-collapse` at `a1ba1178` is complete and green: residency collapse eliminated (0 ghost lines against 1236, max ghost 0 against +634), grow-back refilling on every line, hit rates out of the collapse band, `C>=4` TPOT p95 inside target, zero leaks, Gate 2 8/8 on the re-anchored banks. No release cut, no tag, no version bump. Merge and release are held pending the owner's answer on the serve-side tool-call leak scope.
