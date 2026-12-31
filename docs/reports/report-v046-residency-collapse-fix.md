@@ -140,19 +140,21 @@ The 90 `refused_vram` figure is from the production collapse window in section 1
 
 Admission-refusal check first: the grader reports `refusals total = 0` on BOTH certification legs, and the census shows 0 vram-floor refusal lines on both, so the 90 refusals in section 1 (the production collapse window) are not part of either leg. The p50 comparison is like-for-like on admitted streams: the candidate is 15.2% slower at `C>=4` p50 (47.1 vs 40.9) and 3.3% slower pooled (37.3 vs 36.1). Flagged, not smoothed.
 
-Decomposition of that p50 delta by concurrency level, from the same two grader runs with no re-run, count-weighted across the fixed and growth cells at each level:
+Decomposition of that p50 delta by concurrency level, from the same two grader runs with no re-run, computed by `harness/m19x_p50_by_level.py` in the run-configs repo so the numbers are reproducible from the run dirs. Two statistics per level: pooled over all admitted requests at that C, and count-weighted mean of the per-cell medians. The script drops error records and requests with `completion_tokens < 2`, which is why these C=2 and C=4 columns differ slightly from the grader's own per-cell table, where the warmcold rows are split by turn kind inside one cell file.
 
-| level | base p50 ms | cand p50 ms | delta | n base/cand |
-|---|---|---|---|---|
-| C=1 | 17.9 | 17.9 | -0.2% | 178 / 172 |
-| C=2 | 35.3 | 36.0 | +1.9% | 361 / 385 |
-| C=4 | 51.8 | 51.2 | -1.1% | 175 / 169 |
-| C=8 | 41.1 | 46.2 | +12.3% | 187 / 205 |
-| C=16 | 37.1 | 43.4 | +16.9% | 247 / 224 |
+| level | n base/cand | pooled p50 base to cand | delta | cellmed p50 base to cand | delta |
+|---|---|---|---|---|---|
+| C=1 | 178 / 172 | 18.0 to 17.8 | -0.8% | 17.9 to 17.8 | -0.5% |
+| C=2 | 289 / 288 | 35.6 to 35.9 | +0.7% | 34.9 to 36.3 | +4.0% |
+| C=4 | 175 / 169 | 48.7 to 51.4 | +5.5% | 51.1 to 50.9 | -0.4% |
+| C=8 | 187 / 205 | 39.3 to 47.5 | +20.8% | 40.9 to 45.9 | +12.2% |
+| C=16 | 247 / 224 | 37.2 to 42.9 | +15.4% | 37.0 to 43.3 | +17.1% |
+
+Pooled p95 at the same levels moves the other way at the top of the range: C=8 149.3 to 138.7 (-7.1%) and C=16 146.2 to 142.5 (-2.5%), while C=4 is flat at 139.2 to 139.9.
 
 Per-cell `C>=4` p50 deltas: `fixed-4k-C4` -14.6% (61.5 to 52.5), `fixed-4k-C8` +33.9% (44.9 to 60.1), `fixed-4k-C16` +14.9% (36.3 to 41.7), `growth-4k-C4` +20.2% (41.5 to 49.9), `growth-4k-C8` -14.6% (37.6 to 32.1), `growth-4k-C16` +18.6% (38.1 to 45.2). Per-cell p95 moved the other way in four of six cells (`fixed-4k-C4` -2.5%, `fixed-4k-C8` -8.8%, `growth-4k-C8` -0.9%, `growth-4k-C16` +2.4%, `growth-4k-C4` +5.8%, `fixed-4k-C16` +16.1%).
 
-Shape of the effect: not concentrated at C=16, and not uniform either. It is graded by concurrency — flat at C<=4 (-0.2%, +1.9%, -1.1%) then +12.3% at C=8 and +16.9% at C=16. A fixed per-stream overhead in the new residency path would have shown at C=1 and did not. The other candidate mechanism, contention from admitting streams the baseline shed, is unavailable inside these legs because refusals are 0 on both. What the numbers support is a cost that scales with concurrent stream count, plus cell-level variance: the per-cell spread (-14.6% to +33.9%, 48.5 pp) is larger than the pooled +15.2%, so the pooled figure is a concurrency gradient superposed on wide cell-to-cell scatter, not one clean overhead constant. Investigation item for v0.5.0, named by the owner's high-concurrency target: per-stream TPOT cost that grows with concurrent stream count at C>=8 while p95 stays inside target.
+Shape of the effect: not concentrated at C=16, and not uniform either. It is graded by concurrency — flat at C<=4 on the cell-median statistic (-0.5%, +4.0%, -0.4%) and near-flat to mildly up on the pooled statistic (-0.8%, +0.7%, +5.5%) — then +12.2% at C=8 and +17.1% at C=16 on cell medians, +20.8% and +15.4% pooled. A fixed per-stream overhead in the new residency path would have shown at C=1 and did not. The other candidate mechanism, contention from admitting streams the baseline shed, is unavailable inside these legs because refusals are 0 on both. What the numbers support is a cost that scales with concurrent stream count, plus cell-level variance: the per-cell spread (-14.6% to +33.9%, 48.5 pp) is larger than the pooled +15.2%, so the pooled figure is a concurrency gradient superposed on wide cell-to-cell scatter, not one clean overhead constant. Investigation item for v0.5.0, named by the owner's high-concurrency target: per-stream TPOT cost that grows with concurrent stream count at C>=8 while p95 stays inside target.
 
 Last-third decay check (hit% medians by chronological third within each `C>=4` cell), baseline leg `20261230-180625_ms01-quick3` against candidate leg `20261230-230537_m19x-live1`, same grader (`/var/tmp/m19x_ctl/m19x_decay_check.py`) on both:
 
