@@ -458,8 +458,9 @@ class TheStripIsRelational(ServeCase):
 
     # The four dialects whose whole call sits in a wrapper the turn never closed.  With the arguments streamed, a
     # natural stop closes the argument object the native stream was building, a cut turn never sees that closer, so
-    # the stream ends one brace short.  Measured the same at f62bc4ed and after the fix: 240 of the 5880 matrix rows
-    # differ cut-vs-natural, in both trees, and the strip changes none of them.
+    # the stream ends one brace short.  Measured the same at f62bc4ed and after the fix: 240 of the 3630 cut-vs-natural
+    # comparisons with the arguments streamed (4 dialects x 2 whole-call shapes x 2 recovery settings x 3 feed chunk
+    # sizes x 5 cut reasons) differ, and the strip changes none of them.
     ARGS_CLOSE_ONLY_AT_A_NATURAL_STOP = ("wrapper-no-wrapper-close", "loose-equals-in-wrapper",
                                           "loose-colon-in-wrapper", "loose-name-in-wrapper")
 
@@ -602,6 +603,35 @@ class ACompleteCallInTheCut(ServeCase):
                         got = turn(PROSE + BLOCKS[name], reason, stream_tools=stream_tools, recover=recover)
                         self.assertEqual(got.content, CALLED)
                         self.assertEqual(got.calls, [])
+
+
+class AForcedCallCutShortIsSilentlyDropped(ServeCase):
+    """A reply the request forced to call, cut short: the drop the serve already had, pinned as it is today.
+
+    For ``tool_choice`` "required" ``serve/frontend.py`` writes the opener itself (``tool_choice_opener`` puts
+    ``<tool_call>`` in front of the model, plus ``<function=NAME>`` when the request declares exactly one tool), so a
+    turn the token limit caught is always inside a call.  On the live v0.4.5 serve every such turn - ``max_tokens`` 6,
+    12, 18 and 24 - answered with empty content and no ``tool_calls``, and so they do here, before this fix and after
+    it: measured the same at ``f62bc4ed``.  Pinned so that changing it later is a decision rather than a side effect.
+    Whether a dropped partial should surface something instead of nothing - the arguments the turn had built, or a call
+    named as dropped - is a v0.5.0 design question this lane records rather than answers.
+    """
+
+    SERVER_OPENER = "<tool_call>\n"                                     # what the serve writes for a forced call
+    OPENER_PLUS_NAME = "<tool_call>\n<function=get_weather>"          # ... and the model wrote the name
+    CUT_INSIDE_A_PARAMETER = OPENER_PLUS_NAME + "\n<parameter=city"
+    CUT_INSIDE_A_VALUE = OPENER_PLUS_NAME + "\n<parameter=city>\nOsaka"
+
+    def test_a_forced_call_cut_short_answers_empty_with_no_call(self):
+        for text in (self.SERVER_OPENER, self.OPENER_PLUS_NAME, self.CUT_INSIDE_A_PARAMETER, self.CUT_INSIDE_A_VALUE):
+            self.check(text, "", (), CUT_REASONS, ALL_FLAGS, STEPS, False, WEATHER_TOOLS)
+
+    def test_the_same_bytes_at_a_natural_stop_stay_answer_text(self):
+        # the model's own end of turn keeps what it was given, as it did before this fix: only the arguments streamed
+        # path holds the call back, and that is the pre-existing behaviour this lane does not touch
+        for text in (self.SERVER_OPENER, self.OPENER_PLUS_NAME, self.CUT_INSIDE_A_PARAMETER, self.CUT_INSIDE_A_VALUE):
+            for recover in (False, True):
+                self.check(text, text, (), NATURAL_REASONS, ((False, recover),), STEPS, False, WEATHER_TOOLS)
 
 
 class ProbeRowsAtTheParserLayer(ServeCase):
