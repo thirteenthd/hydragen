@@ -127,12 +127,14 @@ The 90 `refused_vram` figure is from the production collapse window in section 1
 
 | Per-request hit / TPOT | baseline v0.4.5 | candidate |
 |---|---|---|
-| ALL hit% | n=1148 med 73.7 mean 61.5, band 1.4%, below band 15.7% | n=1155 med 73.8 mean 61.5, band 0.5%, below band 15.8% |
+| ALL hit% | n=1148 med 73.7 mean 61.3, band 1.4%, below band 15.7% | n=1155 med 73.8 mean 61.5, band 0.5%, below band 15.8% |
 | `C>=4` hit% | n=609 med 71.7 mean 60.5, band 2.3% | n=598 med 71.8 mean 60.7, band 0.8% |
 | `C>=4` multi-turn hit% | n=495 med 74.8 mean 69.0, band 2.8%, below band 4.8% | n=486 med 74.4 mean 69.4, band 1.0%, below band 4.3% |
 | `C>=4` TPOT ms | p50 40.9 p90 129.3 p95 143.5 p99 264.3 max 410.3 | p50 47.1 p90 128.4 p95 142.2 p99 317.2 max 679.3 |
 
 `C>=4` TPOT p95 clears the 143.5 ms target by 0.9%, and the candidate's tail is worse than baseline at p99/max while p90 is better; recorded rather than smoothed.
+
+Admission-refusal check on the p50 delta: the grader reports `refusals total = 0` on BOTH certification legs, and the census shows 0 vram-floor refusal lines on both, so the 90 refusals in section 1 (the production collapse window) are not part of either leg. The p50 comparison is therefore like-for-like on admitted streams, and the candidate is 15.2% slower at `C>=4` p50 (47.1 vs 40.9) while being 3.3% slower pooled (37.3 vs 36.1). Flagged, not smoothed; no explanation is available from refusal shedding on these two legs.
 
 Last-third decay check (hit% medians by chronological third within each `C>=4` cell, candidate):
 
@@ -149,13 +151,16 @@ No cell decays from first third to last; the worst last-vs-middle swing is `-4.7
 
 ### 6.4 StateIO counters
 
-| StateIO final | baseline v0.4.5 | candidate |
+| StateIO final (`after_boot.log`, 00:33) | baseline v0.4.5 | candidate |
 |---|---|---|
-| `spills_host` | 1240 | 1176 |
-| `spills_disk` | 560 | 470 |
+| `spills_host` | 1240 | 1241 |
+| `spills_disk` | 560 | 511 |
 | `restores_host` | 0 | 0 |
-| `restores_disk` | 440 | 470 |
+| `restores_disk` | 440 | 476 |
+| `checksum_fails` | 0 | 0 |
 | leaks | 0 | 0 |
+
+Mid-run samples read lower on the candidate (1176/470/0/470 at the 00:19 poll); the table carries the arm-end census from `after_boot.log`, which is the receipt.
 
 `restores_host` is 0 on both legs, so there is no StateIO delta to explain. The booking rule at `engine/src/hydragen/state_io_service.cpp:2083-2084`, untouched by this branch, sends a restore to `restores_disk` if it touched any disk page or the host pool failed to cover the whole window (`from_host_pages < logical_pages * n_qsa_`); only a fully host-covered, zero-disk-page restore increments `restores_host`. On a 12 GB card under disk-tier spill load essentially every restore has a disk page, which is why the host counter reads 0 in both legs.
 
