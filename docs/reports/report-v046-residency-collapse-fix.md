@@ -55,7 +55,7 @@ Added (`2 A`):
 - `engine/serve/test_v046_residency_collapse_fix.py`
 - `docs/reports/report-v046-residency-collapse-fix.md`
 
-Nine is the only fence count that applies to this branch. Three views agree on it: `git diff --name-only 9215cb40..a1ba1178`, the same diff from `git merge-base 9215cb40 a1ba1178` (which is `9215cb40` itself — the branch is linear on top of it), and the union of paths across all seven commits `git log --name-only 9215cb40..a1ba1178`. A larger count of fourteen was cited earlier on this lane; it is superseded and does not need chasing. It appears nowhere in this branch's history as a file count: `git log --all --grep=fourteen` and `git log --all --grep="14 files"` return no commits, and the only occurrences of the word anywhere in the tree are unrelated prose in vendored data and archived docs (`engine/data/quant_quality/v1/english.txt`, `engine/docs/INTEL.md`, `engine/history/apps/host/docs/persona-review-2026-10-05/`).
+Nine is the only fence count that applies to this branch. Three views agree on it: `git diff --name-only 9215cb40..a1ba1178`, the same diff from `git merge-base 9215cb40 a1ba1178` (which is `9215cb40` itself -- the branch is linear on top of it), and the union of paths across all seven commits `git log --name-only 9215cb40..a1ba1178`. A larger count of fourteen was cited earlier on this lane; it is superseded and does not need chasing. It appears nowhere in this branch's history as a file count: `git log --all --grep=fourteen` and `git log --all --grep="14 files"` return no commits, and the only occurrences of the word anywhere in the tree are unrelated prose in vendored data and archived docs (`engine/data/quant_quality/v1/english.txt`, `engine/docs/INTEL.md`, `engine/history/apps/host/docs/persona-review-2026-10-05/`).
 
 Untouched guards verified:
 - `HYDRAGEN_VERSION == "0.4.5"` in both `engine/src/hydragen/hydragen_serve.cpp` and `engine/CMakeLists.txt`
@@ -85,7 +85,7 @@ The following checks are deferred to Phase 2 (dual-platform build & GPU verifica
 5. `Gate 2 8/8` parity on `Ledger 605` banks (`0` diff on Turn 1).
 6. Live 12 GB sustained-traffic `C=1..16` validation confirming no residency collapse, bounded multi-turn cache hit rate, and elimination of `C >= 2` TPOT spikes.
 
-## 6. Phase 1 Device Certification (modelserver01, 2026-12-30/31)
+## 6. Phase 1 Device Certification (12 GB RTX 3080 Ti leg host, 2026-12-30/31)
 
 Leg identity: RTX 3080 Ti 12 GB, boot id `b4e6096a-7a12-4466-a9f0-023e7da31bb0`, `power.limit=260.00W`, `gpu-management=active` on every arm. Candidate binary md5 `742a449e157437a5d364428981fd48f4`; v0.4.5 baseline binary md5 `ad7d4fce9dd40aee79cc6a381b0119f8`; `hydragen.json` md5 `d8ba8285ad7321b0b8bef43208234089`. Prod was returned to the v0.4.5 pair after every device leg and is active and loaded.
 
@@ -105,11 +105,13 @@ Gate 2 re-anchored for Ledger 609 rather than reverting the hysteresis change. O
 - `_up` arms: `sha256_T=d174232a8a03538ba607f17982340505c08cfeb95c41726e2c5a4343a1594860` (same shape)
 - Pre-fix Ledger 605 banks: pin `ce221d263f0ae78eb8a3b361d610af68f185275164756e4aac7733c5e4ac474a`, up `aee4757264436f52d14f1d7dd10082f6ff8afaf69bf48786a5d5013b5f6dde30`. The v0.4.5 control leg at 22:53 reproduced both bit-exactly with `G2-VERDICT: PASS (8/8)` on the pre-anchor harness, which is what settled the bank move as code rather than environment.
 
-`G2-VERDICT: PASS (8/8)` at 01:29:04Z. Attribution of the bank move is the law change — passing `transition_refill = sync_hole_refill` into `plan_adapt_law`, so steady-cap growth and the hysteresis bypass are reserved for hole refills — not the amode publish-path line; the two switches share one predicate.
+`G2-VERDICT: PASS (8/8)` at 01:29:04Z. Attribution of the bank move is the law change -- passing `transition_refill = sync_hole_refill` into `plan_adapt_law`, so steady-cap growth and the hysteresis bypass are reserved for hole refills -- not the amode publish-path line; the two switches share one predicate.
 
-Harness defect found and fixed in the same leg: the committed `BANK_PIN` constant read `a0a9b69306c00841e4581168143f1b637ab6781c1019bb2d31e56d3230483760` — correct 16-hex prefix, tail not taken from any observed value. That is a transcription error in the harness, not an engine divergence; the arms were self-consistent and prefix-correct throughout. The constant is now the observed value above, the bad file is retained as `g2_m19x.py.wrong-pinconst`, and the run-configs repo commit was amended to `c623666`.
+Harness defect found and fixed in the same leg: the committed `BANK_PIN` constant read `a0a9b69306c00841e4581168143f1b637ab6781c1019bb2d31e56d3230483760` -- correct 16-hex prefix, tail not taken from any observed value. That is a transcription error in the harness, not an engine divergence; the arms were self-consistent and prefix-correct throughout. The constant is now the observed value above, the bad file is retained as `g2_m19x.py.wrong-pinconst`, and the run-configs repo commit was amended to `c623666`.
 
 ### 6.3 Live sustained-traffic arm
+
+Provenance: device-side certification run 2026-12-30/31, candidate binary md5 `742a449e157437a5d364428981fd48f4`, baseline v0.4.5 binary md5 `ad7d4fce9dd40aee79cc6a381b0119f8`.
 
 `scope=4k C=1/2/4/8/16 fixed+growth repeats=1 seed=1234 warm-cold label=m19x-live1`, launched 23:05:36Z, `S24_DONE` 00:33:35Z, client `rc=0`. Baseline comparison leg: `ms01-quick3` (`20261230-180625_ms01-quick3`, v0.4.5 binary).
 
