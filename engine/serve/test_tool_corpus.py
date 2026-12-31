@@ -159,14 +159,15 @@ add("qwen-wrapper-close-left-out-two-calls-in-thinking", "Plan.\n\n" + qwen("rea
     reasoning="Plan.\n\n\n", source="the same inside the thinking")
 add("qwen-undeclared-name-is-text", qwen("format_disk", target="/"), content=qwen("format_disk", target="/"), unread=1,
     source="by design: a call for a tool the request did not declare comes back as text (and is counted)")
+# the three shapes of a turn the token limit cut inside a call.  #M19-X L5 retargets their `content`: the answer keeps
+# the prose the model got out, and the half of the call the cut left behind is not returned as answer text any more.
+# They still expect no `tool_call` (#211), and `finish="length"` is what tells the client the turn was cut.
 add("qwen-cut-inside-a-value", "<tool_call>\n<function=write_file>\n<parameter=path>\nout.txt\n</parameter>\n<parameter=content>\nhal",
-    content="<tool_call>\n<function=write_file>\n<parameter=path>\nout.txt\n</parameter>\n<parameter=content>\nhal",
-    finish="length", announced=True, source="an unterminated tag: the output stopped at the token limit; no call")
-add("qwen-cut-inside-the-opener", "Now.\n\n<tool_call>\n<function=writ", content="Now.\n\n<tool_call>\n<function=writ",
-    finish="length", source="cut inside the name")
+    content="", finish="length", announced=True, source="an unterminated tag: the output stopped at the token limit; no call")
+add("qwen-cut-inside-the-opener", "Now.\n\n<tool_call>\n<function=writ", content="Now.",
+    finish="length", source="cut inside the name: the answer is the prose before the cut")
 add("qwen-cut-after-function-close-on-length", "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>",
-    finish="length", content="<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>",
-    source="a turn cut by the token limit is not a natural stop: no call")
+    content="", finish="length", source="a turn cut by the token limit is not a natural stop: no call")
 add("qwen-quoted-in-a-fence", "Example:\n```\n" + qwen("read", path="a.txt") + "\n```", content="Example:\n```\n" + qwen("read", path="a.txt") + "\n```",
     source="#1058: a call in a code fence is a quote")
 add("qwen-prose-names-the-format", "Calls are written as <tool_call> blocks.", content="Calls are written as <tool_call> blocks.",

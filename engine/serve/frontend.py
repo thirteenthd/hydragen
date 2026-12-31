@@ -1182,6 +1182,68 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
     return ToolCall(name=name, arguments=args)
 
 
+# ------------------------------------------------------------------ a call the turn was cut inside (#M19-X L5)
+# When generation ends inside a tool call - max_tokens reached, the client hung up, the engine failed - OutputParser is
+# still holding the unfinished call back, and it flushed what it held verbatim.  On the live v0.4.5 serve that reached
+# the client as answer text at `tool_choice=auto`: `max_tokens=6` answered with the content
+# `<tool_call>\n<function=get_weather` and `max_tokens=24` with a whole terminated block, both at
+# `finish_reason=length` and with no `tool_calls` (report section 7).  In-process the same flush answers with
+# `<tool_call>\n<function=` for a turn that ends at "length" or "cancel".  What such a turn keeps now is the prose the
+# model got out before the cut; a turn that was nothing but the cut call keeps an empty message, and the finish reason
+# still says how the turn ended.
+# Two things keep the flushed text exactly as it was.  A turn that ended on its own (`finish()` with no reason, or
+# "stop") is the model's own output, markup included - only a turn the server cut short loses the markup it was cut
+# inside, which is the same rule the reasoning already uses for a call held to the end of the turn (#1058, #530).
+# And only a block that opens and never closes is dropped: a whole call, prose around a call, and a call the model
+# quoted and then went on talking about are untouched, in every dialect the parser reads a call in - the wrapper and
+# `<function=NAME>` (#210), `<parameter=NAME>` as the opener and the JSON form inside the wrapper (#2037), the
+# misspelt `<toolcall>` opener (#5276), the prefixed `<function=tools NAME>` name (#5409) and the drifted
+# `<=NAME>` / `<function:NAME>` / `<NAME>` openers (#3441).
+_FULL_TAG = re.compile(r"</?(?:tool[-_]?call|function|parameter)[^<>]*>|<=?[ \t]*[A-Za-z0-9_.\-]+[ \t]*>")
+_TAG_PART = re.compile(r"</?[A-Za-z0-9_.:\-= \t]*$")   # a tag, name, parameter or closer the turn stopped inside
+
+
+def _opens_and_never_closes(text: str) -> bool:
+    """`text` starts with tool-call markup and holds nothing but call markup from there to the end of the turn: whole
+    tags of the dialects above, a parameter's value, or the one tag or value the turn cut off mid-way.  False when prose
+    follows the markup: that is the model talking, not a call it was writing, and its text is left as it was."""
+    i = 0
+    while i < len(text):
+        m = _FULL_TAG.match(text, i)
+        if m:
+            i = m.end()
+            if m.group(0).startswith(PARAM_START):            # the value goes on to its own closer
+                j = text.find(PARAM_END, i)
+                if j < 0:
+                    return True                               # the value was cut: the rest of the turn is inside it
+                i = j + len(PARAM_END)
+            continue
+        if text[i] in " \t\r\n":
+            i += 1
+            continue
+        if text[i] == "{":        # the JSON form inside the wrapper (#2037)
+            try:                  # cut inside the JSON itself: the rest of the turn is inside the call
+                i = json.JSONDecoder().raw_decode(text, i)[1]     # raw_decode gives the index it stopped at
+            except ValueError:
+                return True
+            continue              # whole JSON: what follows it decides, as prose after markup always does
+        return _TAG_PART.match(text, i) is not None           # a tag the turn ended inside
+    return True
+
+
+def cut_call_markup(text: str, reason: str | None) -> str:
+    """The answer text a turn cut inside a tool call keeps from `text` (what the parser still held there): the whitespace
+    that was held ahead of the markup and nothing else when the held text is call markup that opened and never closed,
+    `text` itself when prose follows the markup.  `reason` is how the turn ended: a natural stop is the model's own
+    output and keeps everything, exactly as before."""
+    if reason in (None, "stop"):
+        return text
+    head = text.lstrip()
+    if head.startswith("<") and _opens_and_never_closes(head):
+        return text[:len(text) - len(head)]      # only the markup is dropped: the blank line before it stays
+    return text
+
+
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
@@ -2007,7 +2069,8 @@ class OutputParser:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content; one that was
         already announced stays unfinished: its JSON is not closed and no "tool_call" follows it, #211).  `reason` is
         how the turn ended: calls waiting from the reasoning become real calls only on a natural stop (None = stop);
-        a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
+        a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058) and drops answer text
+        that is only the markup of a call that opened and never closed (#M19-X L5)."""
         out = []
         if self._held:
             self.buf, self._held = self.buf + self._held, ""
@@ -2052,7 +2115,10 @@ class OutputParser:
                     pass
                 out.append(Event("tool_call", call=call))
             elif self.ss == "function_done":
-                out.append(Event("content", self._track(CALL_START + self.buf)))
+                # #M19-X L5: on a turn the server cut short, a call whose wrapper never closed is not answer text
+                text = cut_call_markup(self._track(CALL_START + self.buf), reason)
+                if text:
+                    out.append(Event("content", text))
             self.buf = ""
             self._reset_scan()
             return out
@@ -2062,7 +2128,10 @@ class OutputParser:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
             text = CALL_START + self.buf if self.state in ("call", "json") and not self.bare else self.buf
-            out.append(Event(kind, text))
+            if kind == "content":
+                text = cut_call_markup(text, reason)      # #M19-X L5: a cut call is not answer text
+            if text:
+                out.append(Event(kind, text))
             self.buf = ""
         return out
 
