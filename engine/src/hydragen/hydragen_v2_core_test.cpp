@@ -16748,6 +16748,27 @@ static void test_v042_autotune_and_park() {
         }
         CHECK(!xlo.should_use_pingpong(2), "v042(c) high_vram=false C=2 acc=0.50 stays SpecPilot");
 
+        // M19-Y: the C=2 probe.  Ping-pong is selected for C=2 and SpecPilot is no longer clearly behind it, but
+        // not by the flip-back margin either - the flip never fires, so after the probe window the selection is
+        // corrected to SpecPilot WITHOUT counting a flip (a correction of a stale selection, not a reversal).
+        hydragen::SpecPilotCrossoverController xpr;
+        xpr.configure(true, 4, false, 2);          // cur_min_t_=2: ping-pong selected for C=2 from the start
+        xpr.note_solo_w1(18.0);
+        // SP: 2*(1+0.50)/45 = 0.0667 tok/ms; PP: 2/32 = 0.0625 rows/ms.  SP leads but not by the 1.08 margin
+        // (0.0667 < 0.0675): the flip-back condition never fires, so the probe must correct the selection.
+        for (int w = 0; w < 142; ++w) {            // 15 dwell windows + 127 probe windows: still counting
+            xpr.note_specpilot_multi(2, 0.50, 45.0);
+            xpr.note_pingpong_window(2, 32.0);
+            (void) xpr.evaluate(2, 45.0);
+        }
+        CHECK(xpr.should_use_pingpong(2), "v046 M19-Y C=2 probe still counting at 127 windows");
+        xpr.note_specpilot_multi(2, 0.50, 45.0);
+        xpr.note_pingpong_window(2, 32.0);
+        (void) xpr.evaluate(2, 45.0);              // the 128th probe window: corrects the selection
+        CHECK(!xpr.should_use_pingpong(2), "v046 M19-Y C=2 probe corrects the stale ping-pong selection");
+        CHECK(xpr.flips() == 0, "v046 M19-Y probe correction is not a flip");
+        CHECK(xpr.effective_min_t() == 3, "v046 M19-Y probe recomputes cur_min_t_ (C=3 still ping-pong)");
+
         ScopedEnv e_ms("HG_MTP_MAX_STEPS", nullptr);
         CHECK(hg_mtp_max_steps_cap(false) == 2, "v042(c) mtp cap unset host==2");
         CHECK(hg_mtp_max_steps_cap(true) == 3, "v042(c) mtp cap unset vram==3");
@@ -18380,6 +18401,20 @@ static void test_v045_stateio_and_tier_retention() {
                   "v045(d.3) explicit cap");
             CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(2048, 12155, 4, -1) == 2048,
                   "v045(d.3) never raises above configured");
+            // M19-Y: the coalesced-wave bypass (5th arg).  A wave reads its prompts in ONE layer-major pass, so
+            // the sub-15500 MiB 4096 cap does not apply; an explicit env cap still wins over it.
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 12155, 2, -1, true) == 7168,
+                  "v046 M19-Y wave bypasses the <15500 MiB cap");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 24576, 4, -1, true) == 7168,
+                  "v046 M19-Y wave >=15500 MiB unchanged");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 12155, 4, 0, true) == 7168,
+                  "v046 M19-Y wave env=0 still disabled");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 24576, 2, 2048, true) == 2048,
+                  "v046 M19-Y wave explicit env cap still wins");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(2048, 12155, 4, -1, true) == 2048,
+                  "v046 M19-Y wave never raises above configured");
+            CHECK(hydragen::v2_resolve_concurrent_prefill_chunk(7168, 12155, 1, -1, true) == 7168,
+                  "v046 M19-Y wave solo untouched");
         }
 
         // 4. hg_state_io_min_free_ram_mib

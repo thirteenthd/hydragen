@@ -1316,7 +1316,14 @@ void update_decode_hit_ewma(Engine& E, bool fold_ewma = true) {
         const double w_hit = std::clamp((double) dhit / (double) dlook, 0.0, 1.0);
         E.decode_hit_ewma = 0.85 * E.decode_hit_ewma + 0.15 * w_hit;
         if (E.sp_sched) E.sp_sched->set_solo_miss_rate(1.0 - E.decode_hit_ewma);
-        if (E.decode_hit_ewma >= 0.78) E.sp_xover.set_high_vram(true);
+        if (E.decode_hit_ewma >= 0.78) {
+            // M19-Y: high-VRAM is a live measurement, not a one-way latch.  The startup path (configure) uses 85%
+            // of routed experts for the initial figure; this runtime re-evaluation uses 80% so the C=2 SpecPilot
+            // probe re-arms when the expert cache's residency falls back.
+            const int64_t total_routed = (int64_t) E.rg.n_layers * (int64_t) E.rg.n_expert;
+            const bool hi = total_routed > 0 && E.mc.expert_slots_live() * 100 >= total_routed * 80;
+            E.sp_xover.set_high_vram(hi);
+        }
     }
 }
 
@@ -5200,9 +5207,11 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_to
         int active_non_hold = 0;
         for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_non_hold;
         if (active_non_hold >= 2) {
+            // M19-Y: this is the coalesced-wave site (run_coalesce_wave): pend holds >= 2 prompts read in one
+            // layer-major pass, so the resolver's per-slot concurrent-prefill caps do not apply (is_coalesced_wave).
             eff_chunk = hydragen::v2_resolve_concurrent_prefill_chunk(
                 eff_chunk, E.total_vram_mib, active_non_hold,
-                hydragen::hg_concurrent_prefill_chunk_tokens());
+                hydragen::hg_concurrent_prefill_chunk_tokens(), pend.size() >= 2);
         }
     }
     int64_t want_open = std::min<int64_t>(eff_chunk, std::max<int64_t>(256, total_need));

@@ -587,9 +587,14 @@ inline int64_t hg_concurrent_prefill_chunk_tokens() {
 }
 
 inline int64_t v2_resolve_concurrent_prefill_chunk(int64_t configured_chunk, int64_t total_vram_mib,
-                                                   int active_non_hold, int64_t env_setting) {
+                                                   int active_non_hold, int64_t env_setting,
+                                                   bool is_coalesced_wave = false) {
     if (configured_chunk <= 0 || env_setting == 0 || active_non_hold < 2) return configured_chunk;
     if (env_setting > 0) return std::min<int64_t>(configured_chunk, env_setting);
+    // M19-Y: a coalesced wave (BCO prompts read in ONE layer-major pass) is not the per-slot concurrent prefill this
+    // resolver caps: its rows share one streamed expert read, so the sub-15500 MiB 4096 cap does not apply.  An
+    // explicit HG_CONCURRENT_PREFILL_CHUNK_TOKENS still wins above.
+    if (is_coalesced_wave) return configured_chunk;
     if (total_vram_mib > 0 && total_vram_mib < 15500) {
         return std::min<int64_t>(configured_chunk, 4096);
     }

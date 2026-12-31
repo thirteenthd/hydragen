@@ -81,6 +81,7 @@ void SpecPilotCrossoverController::configure(bool enabled, int max_c, bool high_
         flips_at_c_[c] = 0;
         use_pp_for_c_[c] = (c >= cur_min_t_);
         dwell_windows_[c] = 0;
+        pp_probe_windows_[c] = 0;
     }
 }
 
@@ -153,6 +154,25 @@ bool SpecPilotCrossoverController::evaluate(int active_c, double w_multi_est_ms)
         if (sp_rate_ewma_[active_c] > margin * pp_rate_ewma_[active_c]) {
             use_pp_for_c_[active_c] = false;
         } else {
+            // M19-Y: C=2 probe.  Ping-pong is selected for this C, yet SpecPilot does not beat it by the flip-back
+            // margin (sp_rate <= margin * pp_rate): the selection may be stale.  After a probe window (128 windows,
+            // scaled by the flips already seen at this C) force ping-pong off for this C and recompute cur_min_t_
+            // exactly like a flip - but do NOT count it as a flip: this is a correction of a stale selection, not
+            // a rate-driven reversal.
+            ++pp_probe_windows_[active_c];
+            if (pp_probe_windows_[active_c] >= 128 << std::min(2, std::max(0, flips_at_c_[active_c] - 1))) {
+                pp_probe_windows_[active_c] = 0;
+                dwell_windows_[active_c] = 0;
+                use_pp_for_c_[active_c] = false;
+                int next_min = max_c_ + 1;
+                for (int c = 2; c <= max_c_; ++c) {
+                    if (use_pp_for_c_[c]) {
+                        next_min = c;
+                        break;
+                    }
+                }
+                cur_min_t_ = next_min;
+            }
             return false;
         }
     }

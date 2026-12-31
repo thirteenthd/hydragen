@@ -857,6 +857,7 @@ private:
     int flips_at_c_[kMaxTrackedC + 1] = {};
     bool use_pp_for_c_[kMaxTrackedC + 1] = {};
     int dwell_windows_[kMaxTrackedC + 1] = {};
+    int pp_probe_windows_[kMaxTrackedC + 1] = {};   // M19-Y: windows where SP kept winning while ping-pong was selected
 };
 
 /// Controller 2: 8-bin unbiased conditional reliability curve for automatic draft confidence tuning.

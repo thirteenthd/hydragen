@@ -1921,6 +1921,11 @@ class StrataEngine:
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
+            # M19-Y: the last prompts this server read, newest last.  A multi-turn request whose conversation slot was
+            # overwritten (or whose turn ended on another engine process) still estimates what the engine must read:
+            # _estimate_uncached_tokens binary-searches this ring after the slots' held streams.  restart() clears it:
+            # a new engine process has read nothing, so no prompt is cached for it.
+            self._recent_prefixes: collections.deque = collections.deque(maxlen=64)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
             # §487 M7-C (Card 1.5): the engine_full latch.  The engine's own admission gate (the interactive-SLA and
@@ -2100,6 +2105,7 @@ class StrataEngine:
                 # §487 M7-C: the latch belongs to the engine process that refused; a new process has said nothing,
                 # so it falls and the queued requests go on with the new engine in their arrival order.
                 self.engine_full = False
+                self._recent_prefixes.clear()   # M19-Y: the new engine has read nothing: no prompt is cached for it
                 with self.slot_cv:               # #1012: wake the requests that waited through it: they go on with the
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
@@ -2828,29 +2834,83 @@ class StrataEngine:
             self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
             self.slot_cv.notify_all()
 
-    def _coalesce(self, cancel, lead_prompt):
+    def _estimate_uncached_tokens(self, prompt, preferred_slot=None):
+        """M19-Y: how many tokens of `prompt` the engine will actually read.  The longest leading match a slot's held
+        stream or a recent prompt already serves is read once for this prompt too (the wave's phase-1 dedup), so the
+        budget counts only the rest: the match rounded down to whole 64-token pages, never under 32.  preferred_slot:
+        the slot this request picked - its held stream is the conversation's own cache.  With nothing held anywhere the
+        whole prompt is read.  Never raises: an empty prompt estimates 0."""
+        n = len(prompt)
+        if n == 0:
+            return 0
+
+        def match_len(held):
+            lo, hi = 0, min(len(held), n)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if held[:mid] == prompt[:mid]:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return lo
+
+        best = 0
+        batch = self.batch or 0
+        if preferred_slot is not None and 0 <= preferred_slot < batch:
+            h = self.slot_held[preferred_slot]
+            if h:
+                best = match_len(h)
+        for b in range(batch):
+            if b == preferred_slot:
+                continue
+            h = self.slot_held[b]
+            if h:
+                best = max(best, match_len(h))
+        for h in self._recent_prefixes:
+            if h:
+                best = max(best, match_len(h))
+        if best == 0 and not any(self.slot_held) and not self._recent_prefixes:
+            return n                                 # nothing held anywhere: the whole prompt is read
+        return max(32, n - (best // 64) * 64)
+
+    def _coalesce(self, cancel, lead_prompt, lead_slot=None):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
-        same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
+        same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot.
+        M19-Y: the budget counts estimated UNcACHED tokens (what no slot's held stream and no recent prompt already
+        serves), and a follower already waiting makes the burst wait pointless: the wave goes now, with no sleep and no
+        COALESCE_MIN_REQS gate - C=2 (lead + one follower) coalesces instead of reading plainly."""
         picked = []
-        total = len(lead_prompt)
+        total = self._estimate_uncached_tokens(lead_prompt, lead_slot)
+        read_tokens = 0                             # the followers' actual prompt tokens (the log's count)
         def seen() -> int:
             now = time.monotonic()
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
         recent = seen()
-        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+        follower_ready = False
+        with self.slot_cv:
+            for e in self.wait_lens:
+                prompt = e[3] if len(e) > 4 else None
+                rq = e[4] if len(e) > 4 else None
+                if (prompt is not None and rq is not None and rq is not cancel and
+                        getattr(rq, "_strata_preslot", None) is None and not getattr(rq, "_strata_co", False)):
+                    follower_ready = True
+                    break
+        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0 and not follower_ready:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
-        if recent < COALESCE_MIN_REQS:
+        if recent < COALESCE_MIN_REQS and not follower_ready:
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
-        if COALESCE_WAIT_MS > 0:
+        if COALESCE_WAIT_MS > 0 and not follower_ready:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
-            if self.engine_full or self.full_q:
-                return      # §487 M7-C: the engine has refused admissions and requests are queued behind that:
-                #           pre-filling would hand slots to requests behind the queue's head and read prompts the
-                #           engine's own gate is refusing anyway
+            if self.engine_full:
+                return      # 487 M7-C: the engine has refused admissions: pre-filling would read prompts the
+                #           engine's own gate is refusing anyway.  (M19-Y: a queue behind that refusal no longer
+                #           blocks the wave, but a request queued BEHIND the queue's head is skipped per candidate.)
+            self._recent_prefixes.append(list(lead_prompt))   # M19-Y: the engine reads this prompt now; a follower
+                #           sharing its prefix reads the shared part once (the wave's phase-1 dedup)
             for e in list(self.wait_lens):
                 if len(picked) >= COALESCE_PREFILL - 1:
                     break
@@ -2858,17 +2918,24 @@ class StrataEngine:
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
                     continue
-                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                ticket = getattr(rq, "_strata_full_ticket", None)
+                if ticket is not None and ticket in self.full_q and self.full_q[0] is not ticket:
+                    continue     # M19-Y: queued behind the full_q head: no slot hand-outs ahead of the queue's head
+                if getattr(rq, "_strata_co", False) or len(prompt) < 32:
                     continue
                 slot = self.pick_slot(prompt)
                 if slot is None:
                     break
+                est_f = self._estimate_uncached_tokens(prompt, slot)
+                if total + est_f > COALESCE_TOKENS:
+                    continue
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
                 self.slot_held[slot] = []
                 rq._strata_preslot = slot
                 rq._strata_co = True
-                total += len(prompt)
+                total += est_f
+                read_tokens += len(prompt)
                 picked.append((slot, prompt, getattr(rq, "_strata_lora", None),
                                getattr(rq, "_strata_loop_passes", None)))
         for slot, prompt, lora_name, loop_p in picked:
@@ -2876,7 +2943,7 @@ class StrataEngine:
             pkey = f" loop_passes={loop_p}" if isinstance(loop_p, int) and not isinstance(loop_p, bool) and loop_p >= 1 else ""
             self._send(f"BCO {slot}{lkey}{pkey} {','.join(str(int(t)) for t in prompt)}")
         if picked:
-            print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
+            print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({read_tokens} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
 
     def _admit_next(self):
@@ -3102,11 +3169,13 @@ class StrataEngine:
                                     # run (or somebody is already queued behind that): this arrival queues too,
                                     # rather than sending a BGEN the engine has just said no to.
                                     full_ticket = self._full_join(len(prompt), refused=False)
+                                    cancel._strata_full_ticket = full_ticket   # M19-Y: _coalesce skips candidates queued behind the head
                                 slot = self._pick_turn(prompt, full_ticket)
                                 if slot is not None:
                                     if full_ticket is not None:
                                         self._full_take_slot(full_ticket)   # its turn: whoever is behind it waits
                                         full_ticket = None                  # for the next slot the engine frees
+                                        cancel._strata_full_ticket = None   # M19-Y: it holds a slot now: no longer queued
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
@@ -3140,7 +3209,13 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                # M19-Y: a request waiting for a slot is a coalesce candidate too: its prompt goes into
+                                # the wait queue's entry so a lead's _coalesce can see it (only while it has generated
+                                # nothing, is not an embeddings request, and holds no preslot of its own).
+                                co_vis = (not out and not embeddings and COALESCE_PREFILL > 1
+                                          and getattr(cancel, "_strata_preslot", None) is None)
+                                ok = yield from self._take_control(cancel, len(prompt),
+                                                                   prompt=prompt if co_vis else None)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -3153,7 +3228,12 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        # M19-Y: same visibility rule as the slot-wait re-acquire above: this request is a coalesce
+                        # candidate again while it has generated nothing and holds no preslot of its own.
+                        co_vis = (not out and not embeddings and COALESCE_PREFILL > 1
+                                  and getattr(cancel, "_strata_preslot", None) is None)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch,
+                                                           prompt=prompt if co_vis else None)
                         if not ok:
                             return
                         if self.gen != born:                    # #4451: the slot it holds was the old engine's
@@ -3173,7 +3253,7 @@ class StrataEngine:
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
-                        self._coalesce(cancel, prompt)
+                        self._coalesce(cancel, prompt, lead_slot=slot)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -3224,6 +3304,7 @@ class StrataEngine:
                         if not self._latch_behind_full(cancel):
                             raise
                         full_ticket = self._full_join(len(prompt), refused=True)
+                        cancel._strata_full_ticket = full_ticket   # M19-Y: _coalesce skips candidates queued behind the head
                         print(f"{log_prefix()} parallel: the engine refused admission ({e}); the request queues for the "
                               f"next slot it frees (§487 M7-C)", flush=True)
                         continue
@@ -3400,6 +3481,7 @@ class StrataEngine:
             if full_ticket is not None:                 # §487 M7-C: it never got its turn (cancelled, closed, or it
                 with self.slot_cv:                      # ended waiting): out of the queue, and the next in line
                     self._full_leave(full_ticket)       # becomes the head - the room the engine gave back is
+                    cancel._strata_full_ticket = None   # M19-Y: out of the queue: no ticket to skip by
                     self.slot_cv.notify_all()          # still there, so someone may well take it now
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
