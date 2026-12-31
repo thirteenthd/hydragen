@@ -138,7 +138,21 @@ The 90 `refused_vram` figure is from the production collapse window in section 1
 
 `C>=4` TPOT p95 clears the 143.5 ms target by 0.9%, and the candidate's tail is worse than baseline at p99/max while p90 is better; recorded rather than smoothed.
 
-Admission-refusal check on the p50 delta: the grader reports `refusals total = 0` on BOTH certification legs, and the census shows 0 vram-floor refusal lines on both, so the 90 refusals in section 1 (the production collapse window) are not part of either leg. The p50 comparison is therefore like-for-like on admitted streams, and the candidate is 15.2% slower at `C>=4` p50 (47.1 vs 40.9) while being 3.3% slower pooled (37.3 vs 36.1). Flagged, not smoothed; no explanation is available from refusal shedding on these two legs.
+Admission-refusal check first: the grader reports `refusals total = 0` on BOTH certification legs, and the census shows 0 vram-floor refusal lines on both, so the 90 refusals in section 1 (the production collapse window) are not part of either leg. The p50 comparison is like-for-like on admitted streams: the candidate is 15.2% slower at `C>=4` p50 (47.1 vs 40.9) and 3.3% slower pooled (37.3 vs 36.1). Flagged, not smoothed.
+
+Decomposition of that p50 delta by concurrency level, from the same two grader runs with no re-run, count-weighted across the fixed and growth cells at each level:
+
+| level | base p50 ms | cand p50 ms | delta | n base/cand |
+|---|---|---|---|---|
+| C=1 | 17.9 | 17.9 | -0.2% | 178 / 172 |
+| C=2 | 35.3 | 36.0 | +1.9% | 361 / 385 |
+| C=4 | 51.8 | 51.2 | -1.1% | 175 / 169 |
+| C=8 | 41.1 | 46.2 | +12.3% | 187 / 205 |
+| C=16 | 37.1 | 43.4 | +16.9% | 247 / 224 |
+
+Per-cell `C>=4` p50 deltas: `fixed-4k-C4` -14.6% (61.5 to 52.5), `fixed-4k-C8` +33.9% (44.9 to 60.1), `fixed-4k-C16` +14.9% (36.3 to 41.7), `growth-4k-C4` +20.2% (41.5 to 49.9), `growth-4k-C8` -14.6% (37.6 to 32.1), `growth-4k-C16` +18.6% (38.1 to 45.2). Per-cell p95 moved the other way in four of six cells (`fixed-4k-C4` -2.5%, `fixed-4k-C8` -8.8%, `growth-4k-C8` -0.9%, `growth-4k-C16` +2.4%, `growth-4k-C4` +5.8%, `fixed-4k-C16` +16.1%).
+
+Shape of the effect: not concentrated at C=16, and not uniform either. It is graded by concurrency — flat at C<=4 (-0.2%, +1.9%, -1.1%) then +12.3% at C=8 and +16.9% at C=16. A fixed per-stream overhead in the new residency path would have shown at C=1 and did not. The other candidate mechanism, contention from admitting streams the baseline shed, is unavailable inside these legs because refusals are 0 on both. What the numbers support is a cost that scales with concurrent stream count, plus cell-level variance: the per-cell spread (-14.6% to +33.9%, 48.5 pp) is larger than the pooled +15.2%, so the pooled figure is a concurrency gradient superposed on wide cell-to-cell scatter, not one clean overhead constant. Investigation item for v0.5.0, named by the owner's high-concurrency target: per-stream TPOT cost that grows with concurrent stream count at C>=8 while p95 stays inside target.
 
 Last-third decay check (hit% medians by chronological third within each `C>=4` cell), baseline leg `20261230-180625_ms01-quick3` against candidate leg `20261230-230537_m19x-live1`, same grader (`/var/tmp/m19x_ctl/m19x_decay_check.py`) on both:
 
