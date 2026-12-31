@@ -89,6 +89,8 @@ The following checks are deferred to Phase 2 (dual-platform build & GPU verifica
 
 Leg identity: RTX 3080 Ti 12 GB, boot id `b4e6096a-7a12-4466-a9f0-023e7da31bb0`, `power.limit=260.00W`, `gpu-management=active` on every arm. Candidate binary md5 `742a449e157437a5d364428981fd48f4`; v0.4.5 baseline binary md5 `ad7d4fce9dd40aee79cc6a381b0119f8`; `hydragen.json` md5 `d8ba8285ad7321b0b8bef43208234089`. Prod was returned to the v0.4.5 pair after every device leg and is active and loaded.
 
+The box never went down across the legs: boot `2026-12-26 04:11:50`, one boot id across both legs, and journal `00:15-00:52` carries zero MCE/NIC/nvme entries. The uptime and journal figures are the Architect's direct probe at 00:50Z; my own watcher independently read `up 4 days, 20:38` with `hydragen.service` active and prod md5 `ad7d4fce9dd40aee79cc6a381b0119f8` at 00:50:34Z. The `BrokenPipeError` lines at 00:33:41Z and 00:34:12Z are my own ssh/relay sessions dying in a brief reachability blip; the arm script kept running on the box throughout, which is why `s24_live2.log` ends with `client exit rc=0` at 00:33:35Z and a complete AFTER census.
+
 ### 6.1 Build and offline gates
 
 - Linux unit `hydragen_v2_core_test --unit` twice, green, including `[v046 residency_collapse_fix]`.
@@ -107,7 +109,9 @@ Gate 2 re-anchored for Ledger 609 rather than reverting the hysteresis change. O
 
 `G2-VERDICT: PASS (8/8)` at 01:29:04Z. Attribution of the bank move is the law change — passing `transition_refill = sync_hole_refill` into `plan_adapt_law`, so steady-cap growth and the hysteresis bypass are reserved for hole refills — not the amode publish-path line; the two switches share one predicate.
 
-Harness defect found and fixed in the same leg: the committed `BANK_PIN` constant read `a0a9b69306c00841e4581168143f1b637ab6781c1019bb2d31e56d3230483760` — correct 16-hex prefix, tail not taken from any observed value. That is a transcription error in the harness, not an engine divergence; the arms were self-consistent and prefix-correct throughout. The constant is now the observed value above, the bad file is retained as `g2_m19x.py.wrong-pinconst`, and the run-configs repo commit was amended to `c623666`.
+Harness defect found and fixed in the same leg: the committed `BANK_PIN` constant read `a0a9b69306c00841e4581168143f1b637ab6781c1019bb2d31e56d3230483760` — correct 16-hex prefix, tail not taken from any observed value. That is a transcription error in the harness, not an engine divergence; the arms were self-consistent and prefix-correct throughout. The constant is now the observed value above, the bad file is retained as `g2_m19x.py.wrong-pinconst`, and the run-configs repo commit was amended to `c623666`; the superseded `f70085e` is unreachable from `master` and its reflog entry reads `commit (amend)`. Constants are copied from the receipt's full 64-hex value from here on, never retyped.
+
+The re-score is a durable harness path rather than an ad hoc script: `harness/g2_m19x.py --rescore <results.json>` re-judges an existing receipt against the pinned constants with no arms and no device work (`verdict()` extracted so the arm runner and the re-score share one judgement path). Against `/var/tmp/m19x_g2/out/logs/g2-results.json` it prints `G2-VERDICT: PASS (8/8)` with exit 0 — receipt `/var/tmp/m19x_ctl/g2_rescore_final.txt` at 03:43:09Z, run-configs commit `658a1a3`.
 
 ### 6.3 Live sustained-traffic arm
 
@@ -136,18 +140,18 @@ The 90 `refused_vram` figure is from the production collapse window in section 1
 
 Admission-refusal check on the p50 delta: the grader reports `refusals total = 0` on BOTH certification legs, and the census shows 0 vram-floor refusal lines on both, so the 90 refusals in section 1 (the production collapse window) are not part of either leg. The p50 comparison is therefore like-for-like on admitted streams, and the candidate is 15.2% slower at `C>=4` p50 (47.1 vs 40.9) while being 3.3% slower pooled (37.3 vs 36.1). Flagged, not smoothed; no explanation is available from refusal shedding on these two legs.
 
-Last-third decay check (hit% medians by chronological third within each `C>=4` cell, candidate):
+Last-third decay check (hit% medians by chronological third within each `C>=4` cell), baseline leg `20261230-180625_ms01-quick3` against candidate leg `20261230-230537_m19x-live1`, same grader (`/var/tmp/m19x_ctl/m19x_decay_check.py`) on both:
 
-| cell | third 1 | third 2 | third 3 | last vs first |
-|---|---|---|---|---|
-| fixed-4k-C4 | 70.4 | 76.6 | 77.5 | +7.1 |
-| fixed-4k-C8 | 60.0 | 77.0 | 72.3 | +12.3 |
-| fixed-4k-C16 | 48.9 | 76.9 | 79.7 | +30.8 |
-| growth-4k-C4 | 66.4 | 68.3 | 73.9 | +7.5 |
-| growth-4k-C8 | 65.9 | 74.5 | 80.6 | +14.7 |
-| growth-4k-C16 | 64.8 | 73.9 | 79.7 | +15.0 |
+| cell | base t1 | base t2 | base t3 | base last-vs-first | cand t1 | cand t2 | cand t3 | cand last-vs-first |
+|---|---|---|---|---|---|---|---|---|
+| fixed-4k-C4 | 73.6 | 73.7 | 78.4 | +4.8 | 70.4 | 76.6 | 77.5 | +7.1 |
+| fixed-4k-C8 | 53.3 | 72.2 | 77.1 | +23.8 | 60.0 | 77.0 | 72.3 | +12.3 |
+| fixed-4k-C16 | 57.8 | 77.5 | 70.6 | +12.8 | 48.9 | 76.9 | 79.7 | +30.8 |
+| growth-4k-C4 | 65.7 | 74.5 | 73.9 | +8.2 | 66.4 | 68.3 | 73.9 | +7.5 |
+| growth-4k-C8 | 66.0 | 79.8 | 75.1 | +9.0 | 65.9 | 74.5 | 80.6 | +14.7 |
+| growth-4k-C16 | 57.4 | 74.1 | 76.8 | +19.4 | 64.8 | 73.9 | 79.7 | +15.0 |
 
-No cell decays from first third to last; the worst last-vs-middle swing is `-4.7 pp` on `fixed-4k-C8`, inside the baseline leg's own spread (`-6.9 pp` on `fixed-4k-C16`, `-4.8 pp` on `growth-4k-C8`).
+No cell decays from first third to last on either leg; the worst last-vs-middle swing is `-4.7 pp` on candidate `fixed-4k-C8`, inside the baseline leg's own spread (`-6.9 pp` on `fixed-4k-C16`, `-4.8 pp` on `growth-4k-C8`). Read with the caveat that both legs ran with `refusals total = 0`, so this check measures per-request decay over admitted traffic and cannot by itself demonstrate the fix — the ghost-resident and refusal counters in 6.3 carry that. The decay signature of the production window in section 1 was admission shedding, not intra-cell hit decay.
 
 ### 6.4 StateIO counters
 
@@ -166,4 +170,6 @@ Mid-run samples read lower on the candidate (1176/470/0/470 at the 00:19 poll); 
 
 ### 6.5 Certification status
 
-Device-side certification of `fix/expert-cache-residency-collapse` at `a1ba1178` is complete and green: residency collapse eliminated (0 ghost lines against 1236, max ghost 0 against +634), grow-back refilling on every line, hit rates out of the collapse band, `C>=4` TPOT p95 inside target, zero leaks, Gate 2 8/8 on the re-anchored banks. No release cut, no tag, no version bump. Merge and release are held pending the owner's answer on the serve-side tool-call leak scope.
+Device-side certification of `fix/expert-cache-residency-collapse` at `a1ba1178` is complete and green: residency collapse eliminated (0 ghost lines against 1236, max ghost 0 against +634), grow-back refilling on every line, hit rates out of the collapse band, `C>=4` TPOT p95 inside target, zero leaks, Gate 2 8/8 on the re-anchored banks. No release cut, no tag, no version bump.
+
+Owner GO on Item 52 stacks the serve-side tool-call truncation-leak fix on top of this branch. That leg runs on `fix/serve-toolcall-truncation-leak`, cut at the post-leg docs tip so the new commits stack without amending `a1ba1178`; worker dispatch `ctx_8dc1c8378966`, task `task_49d730cf881f`. Merge, tag and version bump stay held until that leg reports its gates and the coordinator's `S_T` device legs (unit x2, ctest, Gate 1, Gate 2 against the same constants, short tool-call-bearing leg on ms01) are in.
