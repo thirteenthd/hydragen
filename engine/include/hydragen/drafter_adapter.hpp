@@ -633,8 +633,14 @@ public:
         double* W = solo ? W_solo_ : W_multi_;
         bool* seen = solo ? seen_solo_ : seen_multi_;
         const double slope = solo ? eff_solo_slope() : kSpecPilotMultiSlope;
+        // v0.4.5 Stage C1.4: the first sight of a row seeds the EWMA table with the measured window
+        // directly (no boot-prior blend); later samples fold with alpha 0.08 as before.  A stale boot
+        // prior at a row the hardware has never run would otherwise hand the planner a fabricated
+        // cliff and starve deeper drafts.
+        const bool was_seen = seen[rows];
         seen[rows] = true;
-        specpilot_note_window(W, rows, ms_window);
+        if (!was_seen) W[rows] = ms_window;
+        else specpilot_note_window(W, rows, ms_window);
         int base_t = 0;
         for (int t = 1; t <= 8; ++t) {
             if (seen[t]) { base_t = t; break; }
@@ -646,6 +652,22 @@ public:
                 if (!seen[t]) {
                     W[t] = W[base_t] * (1.0 + slope * (double) (t - base_t));
                     W[t] = std::max(W[t], W[t - 1] + fl);
+                }
+            }
+        }
+        // v0.4.5 Stage C1.4: solo forward re-anchor.  The base_t extrapolation above anchors unseen
+        // entries to the FIRST seen row, which can sit far below `rows`; rebuild every entry above the
+        // fresh sample so a stale sample above `rows` can never hold an unphysical cliff that starves
+        // deeper drafts.  This runs AFTER the base_t loop on purpose - the base_t loop would otherwise
+        // clobber this fresh ramp.
+        if (solo) {
+            for (int t = rows + 1; t <= 8; ++t) {
+                const double fl = eff_solo_dw_floor(W[t - 1]);
+                if (!seen[t]) {
+                    W[t] = std::max(W[t - 1] + fl, W[t - 1] * (1.0 + slope));
+                } else {
+                    const double hi = W[t - 1] * (1.0 + std::max(0.22, 1.8 * slope));
+                    W[t] = std::clamp(W[t], W[t - 1] + fl, std::max(W[t - 1] + fl, hi));
                 }
             }
         }
@@ -836,7 +858,15 @@ public:
     double pp_rate_ewma(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? pp_rate_ewma_[c] : 0.0; }
     double sp_acc_ewma(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? sp_acc_ewma_[c] : 0.0; }
     int flips_at(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? flips_at_c_[c] : 0; }
+    // v0.4.5 Stage C1.3: probe-state accessors (the host-side unit tests pin the drain arithmetic).
+    int pp_init_probe_rem(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? pp_init_probe_rem_[c] : 0; }
+    int sp_reprobe_rem(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? sp_reprobe_rem_[c] : 0; }
+    int pp_since_reprobe(int c) const { return (c >= 0 && c <= kMaxTrackedC) ? pp_since_reprobe_[c] : 0; }
     bool should_use_pingpong(int active_c) const;
+    /// v0.4.5 Stage C1.3: the per-window mode predicate.  Non-const (it may ARM a probe) but it must
+    /// never DECREMENT a probe counter on read: both dispatch sites ask it on the same tick, so a read
+    /// side effect would fire twice per tick and land the 4th probe window in the wrong place.
+    bool should_run_pingpong_window(int active_c, bool can_engage_pp = true);
     void note_solo_w1(double w1_ms);
     void note_specpilot_multi(int active_c, double accepted_per_stream, double w_multi_ms);
     void note_pingpong_window(int active_c, double pp_window_ms);
@@ -857,7 +887,17 @@ private:
     int flips_at_c_[kMaxTrackedC + 1] = {};
     bool use_pp_for_c_[kMaxTrackedC + 1] = {};
     int dwell_windows_[kMaxTrackedC + 1] = {};
-    int pp_probe_windows_[kMaxTrackedC + 1] = {};   // M19-Y: windows where SP kept winning while ping-pong was selected
+    // v0.4.5 Stage C1.3: the guard-2 probe.  pp_init_probe_rem_ counts the initial calibration
+    // windows (ping-pong measured instead of trusting pp_win_prior); sp_reprobe_rem_ counts the
+    // recovery re-probe windows (SpecPilot re-measured while ping-pong is selected); pp_since_reprobe_
+    // is the backoff clock (128/256/512 windows since the last flip at this C).  pp_probe_c_ /
+    // sp_reprobe_c_ name the C each probe was armed at: the predicate is asked with n_act at site A
+    // and wrows.size() at site B, and a probe armed at one C and noted at another can never drain.
+    int pp_init_probe_rem_[kMaxTrackedC + 1] = {};
+    int sp_reprobe_rem_[kMaxTrackedC + 1] = {};
+    int pp_since_reprobe_[kMaxTrackedC + 1] = {};
+    int pp_probe_c_ = -1;
+    int sp_reprobe_c_ = -1;
 };
 
 /// Controller 2: 8-bin unbiased conditional reliability curve for automatic draft confidence tuning.

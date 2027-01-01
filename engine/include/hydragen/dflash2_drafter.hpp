@@ -238,6 +238,8 @@ public:
     int64_t graph_wait_nodes = 0;   // wait-class nodes; the v007 law says this must be 0
     // §343 M4-2 ring-continuity census: begin_turn adopt vs epoch-bump, and the multi-slot latch.
     int64_t turn_adopts = 0, turn_resets = 0, ring_invalidations = 0;
+    // v0.4.5 Stage C1.2: discarded-branch tags invalidated by begin_turn's branched-LCP retention.
+    int64_t tags_invalidated = 0;
     // §345: the mode-switch census (a switch bumps every ring once).
     int64_t mode_switches = 0;
     // M18-B: hot-reload counter.

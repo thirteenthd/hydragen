@@ -124,3 +124,147 @@ Phase 1 is complete and green offline: the build compiles, the new unit pins com
 suites pass. Device-side certification is NOT measured in this phase: the GPU is fully occupied by a live local
 serve, and executing any GPU binary is forbidden here. No release cut, no tag, no version bump. Merge and
 release are held pending Phase 2 device certification.
+
+## 7. Stage C1: Core + Autotuner Consolidation (C1.2 / C1.3 / C1.4)
+
+- Stage base commit: `c978136aaa744c8c4fa70f42126f9c054f088d35` (the C1.1 tip above)
+- Version pin: `HYDRAGEN_VERSION == "0.4.5"` (unchanged; no tag, no release cut)
+- Stage fence: 9 paths (`6 M + 1 M test + 1 A test + 1 M report`), kernel files explicitly out of fence
+
+### 7.1 Root Causes (one per C1 sub-stage)
+
+1. **C1.2 - branched conversations could never adopt (`dflash2_drafter.cpp`).** `begin_turn` adopted only
+   when the ring's recorded transcript was a TRUE PREFIX of the new turn's cells. A branched turn - a retry
+   or a second conversation that diverges before the end of the recorded context - failed that test, so the
+   ring was reset (O(1) epoch bump) and the whole prompt was re-fed even though a long shared prefix was
+   still valid. The M4-2 board measured `turn_adopts` only on unbranched traffic; branched traffic always
+   paid a full re-feed.
+2. **C1.3 - the C=2 correction measured nothing (`drafter_adapter.*`, `hydragen_serve.cpp`).** C1.1's
+   correction counted ping-pong windows while ping-pong was selected yet SpecPilot did not beat it by the
+   flip-back margin, then flipped the selection after a 128-window backoff. Two defects: (a) the counter was
+   mutated in `evaluate()`, the read path, so the two dispatch sites (the pure-decode tick and the window
+   tick) could double-count or disagree within one tick; (b) the comparison ran against a stale
+   `sp_rate_ewma_` that no real SpecPilot window had refreshed - the rate being judged was itself stale, so
+   the "correction" could flip on measurement noise. Separately, the one-way high-VRAM latch
+   (`set_high_vram`) forced ping-pong off with no measurement at all.
+3. **C1.4 - the solo planner was bypassed and the window table was never seeded (`drafter_adapter.hpp`,
+   `hydragen_serve.cpp`).** `df_draft` skipped the SpecPilot solo planner entirely on a `near_full_vram`
+   bypass, so deep-draft planning went dark exactly when the cache was hot. And `note_window` blended the
+   boot prior into the FIRST sight of a row forever (e.g. `W_solo_[2] = 26.0`), while the base_t
+   extrapolation anchored unseen rows to the FIRST seen row, which can sit far below the fresh sample: a
+   stale entry above `rows` could hold an unphysical cliff that starved deeper drafts.
+
+### 7.2 What Changed
+
+**C1.2 - branched-LCP KV ring retention (`engine/src/hydragen/dflash2_drafter.cpp`,
+`engine/include/hydragen/dflash2_drafter.hpp`).**
+- `begin_turn` now adopts on a branched LCP: the adopt branch runs when `lcp > 0` and either the ring has no
+  context yet (`have_ctx == 0`) or `lcp > ring_lo` with `ring_lo = max(0, have_ctx - slots)` - i.e. the
+  divergence sits inside the retained window, so no recorded cell sits past it.
+- Discarded branch tags (positions `lcp..wrap-1`, `wrap = ((lcp / slots) + 1) * slots`) are invalidated with
+  at most TWO stream-ordered `cudaMemsetAsync` 0xFF fills (int64 -1) on `cs_`, under a file-local `OnDevice`
+  RAII guard entered only when `device_ >= 0 && cs_ != nullptr && tag_ != nullptr`. `-1` is unreachable as a
+  tag: the kernel compares the tag against `lo + k` with `lo + k < max_context`.
+- On any memset failure (or the no-device path) the code falls through to the O(1) epoch reset, so adoption
+  is never attempted on a failed invalidation. New public counter `tags_invalidated`, incremented by
+  `n_disc` per successful invalidation (no getter, consistent with `turn_adopts`).
+
+**C1.3 - the guard-2 probe replaces the counter-only correction (`engine/include/hydragen/drafter_adapter.hpp`,
+`engine/src/hydragen/drafter_adapter.cpp`, `engine/src/hydragen/hydragen_serve.cpp`).**
+- Deleted: C1.1's `pp_probe_windows_` counter-only correction and every `set_high_vram` site (the startup
+  latch and the runtime re-evaluation); `configure` now passes `false` for the high-VRAM arg. Grep-verified:
+  zero `set_high_vram` / `near_full_vram` tokens remain in serve.
+- New non-const `should_run_pingpong_window(int active_c, bool can_engage_pp = true)`: read-only on probe
+  counters, so it is idempotent across site A (pure-decode tick) and site B (window tick) on one tick. It
+  arms a 4-window initial calibration probe when SpecPilot has >= 12 samples and ping-pong has none (12 + 4
+  = 16 = `need_dwell`, so `evaluate()` decides immediately instead of waiting another 16 windows), and arms
+  a 4-window recovery re-probe after `128 << min(2, max(0, flips_at_c - 1))` ping-pong windows since the
+  last flip at this C. Both dispatch sites call this one predicate.
+- C-consistency guard: a probe records the C it was armed at (`pp_probe_c_`, `sp_reprobe_c_`, init -1). The
+  predicate clears a probe armed at a DIFFERENT C (so it can re-arm rather than pin); the note methods
+  decrement only when `active_c` equals the armed C; the armed C clears when its remainder hits 0. Counter
+  mutation lives ONLY in `note_pingpong_window` / `note_specpilot_multi`.
+- `evaluate()` returns false while a probe is in flight (immediately after `++dwell_windows_`), so no
+  decision is made on a half-measured window.
+- Re-probe samples fold with `alpha = 0.50` (guarded by `sp_reprobe_rem_[active_c] > 0 &&
+  sp_reprobe_c_ == active_c`); the normal path is parameterized as `(1.0 - alpha)` with alpha 0.15 -
+  bit-identical to the old `0.85*old + 0.15*new`.
+- Engage-trap fix: site B passes `eff_pp_min_t = (sp_xover.enabled() && xover_allows_pp) ? min(E.pp_min_t, 2)
+  : E.pp_min_t` to `pingpong_engageable`, and the fold path carries `&& !xover_allows_pp`, so a probe armed
+  at C=2 cannot be trapped out by the engage test on the shipped `E.pp_min_t`.
+
+**C1.4 - the unified solo draft planner (`engine/include/hydragen/drafter_adapter.hpp`,
+`engine/src/hydragen/hydragen_serve.cpp`).**
+- `df_draft` now always goes through the SpecPilot solo planner: `const int kd = E.spec_sched->plan_solo(p,
+  nd, row_cap);` - the `near_full_vram` bypass branch is deleted (the probability variable is `p`).
+- `note_window` seeds the first sight of a row exactly (`W[rows] = ms_window`, no boot-prior blend); a later
+  sample at the same row folds with alpha 0.08 as before. A solo-only forward re-anchor loop then runs for
+  `t = rows+1..8` AFTER the base_t extrapolation (order essential - the base_t loop would otherwise clobber
+  the fresh ramp): unseen entries ramp `W[t] = max(W[t-1] + floor, W[t-1] * (1 + slope))`; seen entries are
+  clamped to `[W[t-1] + floor, max(W[t-1] + floor, W[t-1] * (1 + max(0.22, 1.8*slope)))]`. The backward
+  clamp loop is unchanged.
+
+### 7.3 Tests and Contracts Added / Amended
+
+- New host-side test function `test_v046_c1b_consolidation()` in `engine/src/hydragen/hydragen_v2_core_test.cpp`
+  (registered in the unit suite): five blocks - C1.3 initial probe, C1.3 trapped-C recovery, C1.3 stuck-probe
+  guard, C1.4 planner seeding + re-anchor, C1.2 host-side ring retention (no device touched).
+- Amended two existing CHECK blocks to the new counter names (see 7.6 deviations 1 and 3).
+- New offline suite `engine/serve/test_v046_core_consolidation.py` (7 tests): source contracts for C1.2 /
+  C1.3 / C1.4, the version pin, and ASCII/host-agnostic hygiene. Fully ASCII, CJK-free, banned-token-free.
+- Amended `test_pillar3_two_way_high_vram_and_c2_probe` in
+  `engine/serve/test_v046_multiturn_coalesce_and_c2_xover.py` to pin the C1.3 shape: zero `set_high_vram`
+  tokens in serve, `configure(xover_auto, xover_max_c, false, E.pp_min_t)`, the three probe counters declared
+  in the header and zeroed in `configure`, and the re-probe backoff pin kept verbatim. The other 14 test
+  methods are untouched; the hygiene and fence tests are not weakened.
+
+### 7.4 Measured on Windows (this stage)
+
+- Build gate: vcvars64 + cmake configure + ninja build of `hydragen_serve`, `hydragen_v2_core`,
+  `hydragen_v2_core_test` - compile and link only, exit 0. Final incremental run: `[4/4]` (recompile
+  `drafter_adapter.cpp`, relink all three targets). No new warnings in the modified translation units (only
+  pre-existing C4127/C4476/C4473/C4244/C4456 in untouched code). The test binary is NOT executed here.
+- Python gates (from `engine/`, PYTHONPATH cleared), all `OK`:
+  - Subset 1 (the four v046 modules): `Ran 67 tests in 8.371s OK` EXIT=0
+  - Subset 2 (parallel / replicas / runtime autotuners / stateio): `Ran 84 tests in 48.728s OK (skipped=2)`
+    EXIT=0 - matches the base control `Ran 84 tests in 48.595s OK (skipped=2)`
+  - Combined (the C1.1 control's seven modules plus the new suite): `Ran 151 tests in 57.222s OK
+    (skipped=2)` EXIT=0 - count >= 144 as required (control at the C1.1 tip: 144)
+- Hygiene: byte-wise diff of base `27238757` against the tip per touched path - every added line is ASCII
+  and banned-token-free; the authored suite is fully ASCII, CJK-free and banned-token-free.
+
+### 7.5 Explicitly NOT Measured (deferred)
+
+- Linux `hydragen_v2_core_test` x2 (the unit suite on the Linux leg, including the new
+  `test_v046_c1b_consolidation` block and the amended CHECKs).
+- Gate 1 (the ctest suite) and Gate 2 (the parity banks).
+- The live legs: sustained-traffic `C=1..16` validation, multi-turn hit rate out of the plain-read band,
+  C=2 wave coalescing under load, and the guard-2 probe correcting stale ping-pong selections on device.
+- No device numbers are reported in this stage: the GPU is fully occupied by the live local serve, and
+  executing any GPU binary is forbidden here. The C++ test logic is correct by inspection (compile-only
+  verification).
+
+### 7.6 Deviations From the Stage Brief
+
+1. **First-sight fold CHECK amended (`hydragen_v2_core_test.cpp`, "SpecPilot C1.4 first-sight seeds W[4]
+   exactly").** The seeding contract (first `note_window` seeds `W[4]` exactly, no boot-prior blend) breaks
+   the old first-sight fold CHECK. Amended per the brief's option B: the first call seeds `W[4] = 50.0`
+   exactly; the second call folds to `0.92*50.0 + 0.08*60.0 = 50.8`, preserving the "SpecPilot EWMA" CHECK.
+2. **`EXPECTED_M19Y_FILES` extended (`test_v046_multiturn_coalesce_and_c2_xover.py`).** The untouchable
+   fence test asserts every file changed vs `27238757` is in `EXPECTED_M19Y_FILES`, which lacked
+   `dflash2_drafter.cpp`, `dflash2_drafter.hpp` and the new test file. The module-level DATA constant (not a
+   test method) was extended with the three C1b-legitimate paths, so the fence stays meaningful and passes.
+   No test method other than `test_pillar3_two_way_high_vram_and_c2_probe` was modified.
+3. **C=2 probe CHECK block interpreted as trapped-C recovery (`hydragen_v2_core_test.cpp`).** The brief asks
+   to amend the four C=2 probe CHECKs, but the untouchable `test_unit_pins_and_untouched_guards` pins three
+   message strings via whole-file `assertIn`. Resolution: the amended block tests trapped-C recovery with
+   SpecPilot clearly winning (pp 90ms -> rate 0.0222; sp 45ms acc 1.50 -> rate 0.1111 > 1.08 * 0.0222); the
+   pinned strings are kept verbatim on honest CHECKs; `"v046 M19-Y probe correction is not a flip"` sits at
+   the re-probe ARM point, where `flips() == 0` is true (under C1.3 the pull-back IS a counted flip, unlike
+   C1.1's uncounted correction); the one unpinned message was reworded.
+4. **C-consistency guard implemented as armed-C tracking.** The predicate clears a probe armed at a
+   different C and the notes decrement only at the armed C, per the brief's counter-mutation rule; the
+   armed-C fields (`pp_probe_c_`, `sp_reprobe_c_`) are the mechanism.
+5. **Three serve comments reworded.** The residency-bypass comment, the 80% residency re-evaluation comment
+   and the engage-trap comment were reworded so the new contract suite's literal-absence assertions hold;
+   grep-verified zero `set_high_vram` / `near_full_vram` tokens remain in serve.

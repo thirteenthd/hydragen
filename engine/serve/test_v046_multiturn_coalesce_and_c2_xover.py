@@ -31,6 +31,10 @@ EXPECTED_M19Y_FILES = {
     "engine/src/hydragen/hydragen_v2_core_test.cpp",
     "engine/serve/test_v046_multiturn_coalesce_and_c2_xover.py",
     "docs/reports/report-v046-multiturn-coalesce-and-c2-xover.md",
+    # v0.4.5 Stage C1b: branched-LCP ring retention (C1.2) and its host-side contract suite.
+    "engine/src/hydragen/dflash2_drafter.cpp",
+    "engine/include/hydragen/dflash2_drafter.hpp",
+    "engine/serve/test_v046_core_consolidation.py",
 }
 
 
@@ -93,12 +97,17 @@ class TestV046MultiturnCoalesceContracts(unittest.TestCase):
         serve = (REPO_ROOT / "engine/src/hydragen/hydragen_serve.cpp").read_text(encoding="utf-8")
         hdr = (REPO_ROOT / "engine/include/hydragen/drafter_adapter.hpp").read_text(encoding="utf-8")
         cpp = (REPO_ROOT / "engine/src/hydragen/drafter_adapter.cpp").read_text(encoding="utf-8")
-        self.assertIn("E.sp_xover.set_high_vram(hi);", serve)
-        self.assertIn("E.mc.expert_slots_live() * 100 >= total_routed * 80", serve)
-        self.assertEqual(serve.count("if (E.decode_hit_ewma >= 0.78) E.sp_xover.set_high_vram(true);"), 1)
-        self.assertIn("int pp_probe_windows_[kMaxTrackedC + 1] = {};", hdr)
-        self.assertIn("pp_probe_windows_[c] = 0;", cpp)
-        self.assertIn("++pp_probe_windows_[active_c];", cpp)
+        # v0.4.5 Stage C1.3: the two-way residency set is gone - the crossover is pure-empirical, so
+        # serve carries no set_high_vram caller at all and configure passes false in the high-vram slot.
+        self.assertEqual(serve.count("set_high_vram"), 0)
+        self.assertIn("E.sp_xover.configure(xover_auto, xover_max_c, false, E.pp_min_t);", serve)
+        # The guard-2 probe replaces C1.1's counter-only correction: three counters, declared and zeroed.
+        self.assertIn("int pp_init_probe_rem_[kMaxTrackedC + 1] = {};", hdr)
+        self.assertIn("int sp_reprobe_rem_[kMaxTrackedC + 1] = {};", hdr)
+        self.assertIn("int pp_since_reprobe_[kMaxTrackedC + 1] = {};", hdr)
+        self.assertIn("pp_init_probe_rem_[c] = 0;", cpp)
+        self.assertIn("sp_reprobe_rem_[c] = 0;", cpp)
+        self.assertIn("pp_since_reprobe_[c] = 0;", cpp)
         self.assertIn("128 << std::min(2, std::max(0, flips_at_c_[active_c] - 1))", cpp)
 
     def test_unit_pins_and_untouched_guards(self) -> None:

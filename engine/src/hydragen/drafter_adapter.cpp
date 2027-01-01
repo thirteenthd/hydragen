@@ -81,8 +81,12 @@ void SpecPilotCrossoverController::configure(bool enabled, int max_c, bool high_
         flips_at_c_[c] = 0;
         use_pp_for_c_[c] = (c >= cur_min_t_);
         dwell_windows_[c] = 0;
-        pp_probe_windows_[c] = 0;
+        pp_init_probe_rem_[c] = 0;
+        sp_reprobe_rem_[c] = 0;
+        pp_since_reprobe_[c] = 0;
     }
+    pp_probe_c_ = -1;
+    sp_reprobe_c_ = -1;
 }
 
 bool SpecPilotCrossoverController::should_use_pingpong(int active_c) const {
@@ -90,6 +94,46 @@ bool SpecPilotCrossoverController::should_use_pingpong(int active_c) const {
     if (active_c <= 1) return false;
     if (active_c > max_c_) return true;
     return use_pp_for_c_[active_c];
+}
+
+bool SpecPilotCrossoverController::should_run_pingpong_window(int active_c, bool can_engage_pp) {
+    if (!enabled_) return active_c >= cur_min_t_;
+    if (active_c <= 1) return false;
+    if (active_c > max_c_) return true;
+    const int c = active_c;
+    // v0.4.5 Stage C1.3 C-consistency guard: the predicate is asked with n_act at site A and with the
+    // window row count at site B, while the notes are keyed on the window row count - those differ
+    // whenever an active slot rode no row.  A probe armed at another C can never drain, so clear it
+    // here (the note methods only decrement at the armed C) and let it re-arm at the C under discussion.
+    if (pp_probe_c_ >= 0 && pp_init_probe_rem_[pp_probe_c_] > 0 && pp_probe_c_ != c) {
+        pp_init_probe_rem_[pp_probe_c_] = 0;
+        pp_probe_c_ = -1;
+    }
+    if (sp_reprobe_c_ >= 0 && sp_reprobe_rem_[sp_reprobe_c_] > 0 && sp_reprobe_c_ != c) {
+        sp_reprobe_rem_[sp_reprobe_c_] = 0;
+        sp_reprobe_c_ = -1;
+    }
+    // Initial calibration probe: 12 SpecPilot windows with no ping-pong measurement yet.  The 12 is
+    // deliberate - 12 SP windows plus the 4 probe windows reach dwell_windows_[c] == 16 == need_dwell
+    // exactly as the 4th probe sample lands, so evaluate() decides immediately instead of waiting
+    // another 16 windows.  Arms once and only once per C (pp_samples_[c] == 0 gates the re-arm).
+    if (can_engage_pp && !use_pp_for_c_[c] && sp_samples_[c] >= 12 && pp_samples_[c] == 0 &&
+        pp_init_probe_rem_[c] == 0) {
+        pp_init_probe_rem_[c] = 4;
+        pp_probe_c_ = c;
+    }
+    if (pp_init_probe_rem_[c] > 0) return true;   // measure ping-pong on hardware, not on pp_win_prior
+    // Recovery re-probe: ping-pong has been selected for this C for a long time (128/256/512 windows
+    // since the last flip at this C).  Run 4 real SpecPilot windows so sp_rate_ewma_[c] reflects live
+    // acceptance (alpha 0.50 in note_specpilot_multi) before evaluate() judges the selection again.
+    if (can_engage_pp && use_pp_for_c_[c] && sp_reprobe_rem_[c] == 0 &&
+        pp_since_reprobe_[c] >= (128 << std::min(2, std::max(0, flips_at_c_[active_c] - 1)))) {
+        sp_reprobe_rem_[c] = 4;
+        sp_reprobe_c_ = c;
+        pp_since_reprobe_[c] = 0;
+    }
+    if (sp_reprobe_rem_[c] > 0) return false;     // refresh sp_rate_ewma_ with real SpecPilot windows
+    return should_use_pingpong(active_c);
 }
 
 void SpecPilotCrossoverController::note_solo_w1(double w1_ms) {
@@ -103,12 +147,21 @@ void SpecPilotCrossoverController::note_specpilot_multi(int active_c, double acc
     if (active_c < 2 || active_c > kMaxTrackedC || w_multi_ms <= 0.5) return;
     const double acc = std::max(0.0, accepted_per_stream);
     const double inst_rate = (double) active_c * (1.0 + acc) / std::max(0.5, w_multi_ms);
+    // v0.4.5 Stage C1.3: while a recovery re-probe is in flight AT THE ARMED C, drain it and fold the
+    // sample with alpha 0.50 instead of the normal 0.15, so the 4 fresh windows reflect live acceptance
+    // rather than the stale pre-flip EWMA.  Counter mutation lives ONLY here and in note_pingpong_window.
+    const bool reprobing = (sp_reprobe_rem_[active_c] > 0 && sp_reprobe_c_ == active_c);
+    if (reprobing) {
+        --sp_reprobe_rem_[active_c];
+        if (sp_reprobe_rem_[active_c] == 0) sp_reprobe_c_ = -1;
+    }
+    const double alpha = reprobing ? 0.50 : 0.15;
     if (sp_samples_[active_c] == 0) {
         sp_rate_ewma_[active_c] = inst_rate;
         sp_acc_ewma_[active_c] = acc;
     } else {
-        sp_rate_ewma_[active_c] = 0.85 * sp_rate_ewma_[active_c] + 0.15 * inst_rate;
-        sp_acc_ewma_[active_c] = 0.85 * sp_acc_ewma_[active_c] + 0.15 * acc;
+        sp_rate_ewma_[active_c] = (1.0 - alpha) * sp_rate_ewma_[active_c] + alpha * inst_rate;
+        sp_acc_ewma_[active_c] = (1.0 - alpha) * sp_acc_ewma_[active_c] + alpha * acc;
     }
     ++sp_samples_[active_c];
 }
@@ -122,12 +175,21 @@ void SpecPilotCrossoverController::note_pingpong_window(int active_c, double pp_
         pp_rate_ewma_[active_c] = 0.85 * pp_rate_ewma_[active_c] + 0.15 * inst_rate;
     }
     ++pp_samples_[active_c];
+    // v0.4.5 Stage C1.3: drain the initial calibration probe, but only at the C it was armed at -
+    // a probe armed at one C and noted at another can never drain, and a stuck counter would pin that
+    // C in Ping-Pong permanently (the predicate returns Ping-Pong while the counter is positive).
+    if (pp_init_probe_rem_[active_c] > 0 && pp_probe_c_ == active_c && --pp_init_probe_rem_[active_c] == 0) {
+        pp_probe_c_ = -1;
+    }
+    if (use_pp_for_c_[active_c]) ++pp_since_reprobe_[active_c];
 }
 
 bool SpecPilotCrossoverController::evaluate(int active_c, double w_multi_est_ms) {
     (void) w_multi_est_ms;
     if (!enabled_ || active_c < 2 || active_c > max_c_) return false;
     ++dwell_windows_[active_c];
+    // v0.4.5 Stage C1.3: never take a decision off a half-measured probe.
+    if (pp_init_probe_rem_[active_c] > 0 || sp_reprobe_rem_[active_c] > 0) return false;
     const int need_dwell = std::min(64, 16 << std::min(2, flips_at_c_[active_c]));
     if (dwell_windows_[active_c] < need_dwell) return false;
     const double margin = (flips_at_c_[active_c] >= 2) ? 1.20 : 1.08;
@@ -154,25 +216,10 @@ bool SpecPilotCrossoverController::evaluate(int active_c, double w_multi_est_ms)
         if (sp_rate_ewma_[active_c] > margin * pp_rate_ewma_[active_c]) {
             use_pp_for_c_[active_c] = false;
         } else {
-            // M19-Y: C=2 probe.  Ping-pong is selected for this C, yet SpecPilot does not beat it by the flip-back
-            // margin (sp_rate <= margin * pp_rate): the selection may be stale.  After a probe window (128 windows,
-            // scaled by the flips already seen at this C) force ping-pong off for this C and recompute cur_min_t_
-            // exactly like a flip - but do NOT count it as a flip: this is a correction of a stale selection, not
-            // a rate-driven reversal.
-            ++pp_probe_windows_[active_c];
-            if (pp_probe_windows_[active_c] >= 128 << std::min(2, std::max(0, flips_at_c_[active_c] - 1))) {
-                pp_probe_windows_[active_c] = 0;
-                dwell_windows_[active_c] = 0;
-                use_pp_for_c_[active_c] = false;
-                int next_min = max_c_ + 1;
-                for (int c = 2; c <= max_c_; ++c) {
-                    if (use_pp_for_c_[c]) {
-                        next_min = c;
-                        break;
-                    }
-                }
-                cur_min_t_ = next_min;
-            }
+            // v0.4.5 Stage C1.3: C1.1's counter-only correction (force ping-pong off after N windows
+            // with no measurement) is gone.  The guard-2 re-probe in should_run_pingpong_window arms
+            // after 128/256/512 windows at this C and re-measures sp_rate_ewma_ with alpha 0.50; this
+            // branch never forces a flip without a measurement.
             return false;
         }
     }

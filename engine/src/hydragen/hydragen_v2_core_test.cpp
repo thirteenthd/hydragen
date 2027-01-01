@@ -7681,9 +7681,12 @@ static void test_m11_spec_adapter() {
         const int av[4] = {5, 5, 1, 1}, cap[4] = {4, 4, 1, 1};
         const auto pl = sp_sched.plan_multi(2, mp, av, cap);
         CHECK(pl.T > 2 && pl.order[0] == 1 && pl.k[1] > pl.k[0], "SpecPilot multi canonical descending order");
-        const double w_before = sp_sched.W_solo()[4];
+        // v0.4.5 Stage C1.4: the first sight of a row seeds W[rows] with the measured window directly
+        // (no boot-prior blend); a later sample at the same row folds with alpha 0.08 as before.
         sp_sched.note_window(1, 4, 50.0);
-        CHECK(std::fabs(sp_sched.W_solo()[4] - (0.92 * w_before + 0.08 * 50.0)) < 1e-6, "SpecPilot EWMA");
+        CHECK(std::fabs(sp_sched.W_solo()[4] - 50.0) < 1e-6, "SpecPilot C1.4 first-sight seeds W[4] exactly");
+        sp_sched.note_window(1, 4, 60.0);
+        CHECK(std::fabs(sp_sched.W_solo()[4] - (0.92 * 50.0 + 0.08 * 60.0)) < 1e-6, "SpecPilot EWMA");
         sp_sched.note_draft_ms(false, 2.0);
         CHECK(sp_sched.D_solo() > 0.19, "SpecPilot D_solo EWMA");
         CHECK(sp_sched.sreq(2) > 0.0, "SpecPilot sreq > 0");
@@ -16748,25 +16751,34 @@ static void test_v042_autotune_and_park() {
         }
         CHECK(!xlo.should_use_pingpong(2), "v042(c) high_vram=false C=2 acc=0.50 stays SpecPilot");
 
-        // M19-Y: the C=2 probe.  Ping-pong is selected for C=2 and SpecPilot is no longer clearly behind it, but
-        // not by the flip-back margin either - the flip never fires, so after the probe window the selection is
-        // corrected to SpecPilot WITHOUT counting a flip (a correction of a stale selection, not a reversal).
+        // M19-Y Stage C1.3: the C=2 recovery re-probe.  Ping-pong is selected for C=2 and stays selected
+        // (no SpecPilot sample yet to beat it), so after the 128-window backoff the guard-2 re-probe arms,
+        // runs 4 real SpecPilot windows, and evaluate() pulls C=2 back when the fresh samples show
+        // SpecPilot clearly ahead.  Arming the probe is not itself a flip; the pull-back it enables is a
+        // measured, counted flip - C1.1's uncounted counter-only correction is gone.
         hydragen::SpecPilotCrossoverController xpr;
         xpr.configure(true, 4, false, 2);          // cur_min_t_=2: ping-pong selected for C=2 from the start
         xpr.note_solo_w1(18.0);
-        // SP: 2*(1+0.50)/45 = 0.0667 tok/ms; PP: 2/32 = 0.0625 rows/ms.  SP leads but not by the 1.08 margin
-        // (0.0667 < 0.0675): the flip-back condition never fires, so the probe must correct the selection.
-        for (int w = 0; w < 142; ++w) {            // 15 dwell windows + 127 probe windows: still counting
-            xpr.note_specpilot_multi(2, 0.50, 45.0);
-            xpr.note_pingpong_window(2, 32.0);
+        // 127 ping-pong windows at 90ms: PP rate 2/90 = 0.0222 rows/ms.  No SpecPilot sample yet, so
+        // evaluate() cannot flip; pp_since_reprobe_[2] counts up toward the 128-window backoff.
+        for (int w = 0; w < 127; ++w) {
+            xpr.note_pingpong_window(2, 90.0);
             (void) xpr.evaluate(2, 45.0);
         }
-        CHECK(xpr.should_use_pingpong(2), "v046 M19-Y C=2 probe still counting at 127 windows");
-        xpr.note_specpilot_multi(2, 0.50, 45.0);
-        xpr.note_pingpong_window(2, 32.0);
-        (void) xpr.evaluate(2, 45.0);              // the 128th probe window: corrects the selection
-        CHECK(!xpr.should_use_pingpong(2), "v046 M19-Y C=2 probe corrects the stale ping-pong selection");
+        CHECK(xpr.should_use_pingpong(2), "v046 M19-Y C=2 re-probe still counting at 127 windows");
+        xpr.note_pingpong_window(2, 90.0);         // the 128th window: backoff reached
+        // The re-probe arms here and wants SpecPilot for the next 4 windows.  Arming is not a flip.
+        CHECK(!xpr.should_run_pingpong_window(2, true), "v046 M19-Y C=2 re-probe arms and wants SpecPilot");
+        CHECK(xpr.sp_reprobe_rem(2) == 4, "v046 M19-Y C=2 re-probe arms 4 windows");
         CHECK(xpr.flips() == 0, "v046 M19-Y probe correction is not a flip");
+        // Drain the 4 re-probe windows with fresh high-acceptance SpecPilot samples: 2*(1+1.50)/45 = 0.1111
+        // tok/ms, folded at alpha 0.50.  evaluate() then sees SP ahead of 1.08 * PP and pulls C=2 back.
+        for (int w = 0; w < 4; ++w) {
+            xpr.note_specpilot_multi(2, 1.50, 45.0);
+            (void) xpr.evaluate(2, 45.0);
+        }
+        CHECK(xpr.sp_reprobe_rem(2) == 0, "v046 M19-Y C=2 re-probe drains to zero");
+        CHECK(!xpr.should_use_pingpong(2), "v046 M19-Y C=2 probe corrects the stale ping-pong selection");
         CHECK(xpr.effective_min_t() == 3, "v046 M19-Y probe recomputes cur_min_t_ (C=3 still ping-pong)");
 
         ScopedEnv e_ms("HG_MTP_MAX_STEPS", nullptr);
@@ -19117,6 +19129,130 @@ static void test_v046_residency_collapse_fix() {
     }
 }
 
+// v0.4.5 Stage C1b: the core + autotuner consolidation.  Host-side proofs for the three C1
+// sub-stages that need no device: the guard-2 crossover probe (C1.3), the solo planner's first-sight
+// seeding + forward re-anchor (C1.4), and branched-LCP ring retention (C1.2).  The on-device tag
+// invalidation memset path (C1.2) needs a loaded model; it is verified by inspection and pinned by the
+// Python source-text law, and executes only on the Linux leg behind the existing drafter guard.
+static void test_v046_c1b_consolidation() {
+    std::printf("[v046 c1b_consolidation]\n");
+    const int f0 = g_failures;
+
+    // ---- C1.3: the initial calibration probe arms once, is idempotent, and drains to a decision ----
+    {
+        hydragen::SpecPilotCrossoverController xpr;
+        xpr.configure(true, 4, false, 4);          // cur_min_t_=4: C=2 starts on the SpecPilot side
+        CHECK(!xpr.should_use_pingpong(2), "C1.3 C=2 starts on SpecPilot (min_t=4)");
+        // 12 high-acceptance SpecPilot windows, each with an evaluate tick (dwell 1..12, no flip: the
+        // probe guard and the dwell gate both hold, and w1_solo_ms_ is unset so the prior path defers).
+        for (int i = 0; i < 12; ++i) {
+            xpr.note_specpilot_multi(2, 1.5, 45.0);
+            (void) xpr.evaluate(2, 45.0);
+        }
+        CHECK(xpr.pp_init_probe_rem(2) == 0, "C1.3 probe not armed until the predicate is asked");
+        // Site A asks the predicate with can_engage_pp=true: the probe arms (4 windows).
+        CHECK(xpr.should_run_pingpong_window(2, true), "C1.3 initial probe arms at C=2 after 12 SP windows");
+        CHECK(xpr.pp_init_probe_rem(2) == 4, "C1.3 probe armed with 4 remaining");
+        CHECK(!xpr.should_use_pingpong(2), "C1.3 should_use_pingpong stays false while the probe is armed");
+        // Idempotence: site B asks the same tick - the read must not advance any counter.
+        CHECK(xpr.should_run_pingpong_window(2, true), "C1.3 idempotent second call returns the same mode");
+        CHECK(xpr.pp_init_probe_rem(2) == 4, "C1.3 idempotent: probe counter unchanged on a repeat read");
+        // Probe drain: 4 note_pingpong_window calls take rem 4 -> 0; with dwell reaching 16 the evaluate()
+        // on the 4th window decides in that same call.  High-acceptance SP wins, so the decision is no
+        // flip - reaching that decision (rather than the probe guard) is what the drain arithmetic pins.
+        for (int i = 0; i < 4; ++i) {
+            xpr.note_pingpong_window(2, 90.0);
+            (void) xpr.evaluate(2, 45.0);
+        }
+        CHECK(xpr.pp_init_probe_rem(2) == 0, "C1.3 probe drained to 0 after 4 ping-pong windows");
+        CHECK(xpr.flips() == 0, "C1.3 high-acceptance SP wins: the probe decides, no flip");
+        CHECK(!xpr.should_use_pingpong(2), "C1.3 should_use_pingpong still false after the probe (M19a(b) shape)");
+    }
+
+    // ---- C1.3: the trapped-C recovery re-probe (128-window backoff) ------------------------------
+    {
+        hydragen::SpecPilotCrossoverController xpr;
+        xpr.configure(true, 4, false, 2);          // cur_min_t_=2: ping-pong selected for C=2 from the start
+        CHECK(xpr.should_use_pingpong(2), "C1.3 recovery C=2 starts on ping-pong (min_t=2)");
+        xpr.note_solo_w1(18.0);
+        // 127 ping-pong windows at 90ms: PP rate 2/90 = 0.0222 rows/ms.  No SpecPilot sample yet, so
+        // evaluate() cannot flip; pp_since_reprobe_[2] counts up toward the 128-window backoff.
+        for (int w = 0; w < 127; ++w) {
+            xpr.note_pingpong_window(2, 90.0);
+            (void) xpr.evaluate(2, 45.0);
+        }
+        CHECK(xpr.pp_since_reprobe(2) == 127, "C1.3 recovery backoff clock at 127 (below the 128 arm)");
+        CHECK(xpr.sp_reprobe_rem(2) == 0, "C1.3 re-probe not armed at 127 windows");
+        xpr.note_pingpong_window(2, 90.0);         // the 128th window: backoff reached
+        // The re-probe arms here and wants SpecPilot for the next 4 windows.  Arming is not a flip.
+        CHECK(!xpr.should_run_pingpong_window(2, true), "C1.3 re-probe arms at the 128-window backoff and returns false");
+        CHECK(xpr.sp_reprobe_rem(2) == 4, "C1.3 re-probe armed with 4 remaining");
+        CHECK(xpr.flips() == 0, "C1.3 arming the re-probe is not itself a flip");
+        // Drain the 4 re-probe windows with fresh high-acceptance SpecPilot samples: 2*(1+1.50)/45 =
+        // 0.1111 tok/ms, folded at alpha 0.50.  evaluate() then sees SP ahead of 1.08 * PP and pulls back.
+        for (int w = 0; w < 4; ++w) {
+            xpr.note_specpilot_multi(2, 1.50, 45.0);
+            (void) xpr.evaluate(2, 45.0);
+        }
+        CHECK(xpr.sp_reprobe_rem(2) == 0, "C1.3 re-probe drains to 0 after 4 SpecPilot windows");
+        CHECK(!xpr.should_use_pingpong(2), "C1.3 trapped C=2 recovered: ping-pong deselected");
+        CHECK(xpr.effective_min_t() == 3, "C1.3 re-probe recomputes cur_min_t_ (C=3 still ping-pong)");
+        CHECK(xpr.flips() == 1, "C1.3 the pull-back is a counted flip");
+    }
+
+    // ---- C1.3: the stuck-probe guard (a probe armed at one C, asked at another) -----------------
+    {
+        hydragen::SpecPilotCrossoverController xpr;
+        xpr.configure(true, 4, false, 4);
+        for (int i = 0; i < 12; ++i) xpr.note_specpilot_multi(2, 1.5, 45.0);
+        CHECK(xpr.should_run_pingpong_window(2, true), "C1.3 stuck-probe: arm at C=2");
+        CHECK(xpr.pp_init_probe_rem(2) == 4, "C1.3 stuck-probe: C=2 armed");
+        // The active C moves to 3 (site A n_act vs site B row count differ).  Note SP at C=3 so it is
+        // re-armable there, then ask the predicate at C=3: the guard clears the stuck C=2 probe.
+        for (int i = 0; i < 12; ++i) xpr.note_specpilot_multi(3, 1.5, 45.0);
+        CHECK(xpr.should_run_pingpong_window(3, true), "C1.3 stuck-probe: predicate asked at C=3");
+        CHECK(xpr.pp_init_probe_rem(2) == 0, "C1.3 stuck-probe: the C=2 probe is cleared, never pinned");
+        CHECK(xpr.pp_init_probe_rem(3) == 4, "C1.3 stuck-probe: re-armed at C=3");
+    }
+
+    // ---- C1.4: solo planner first-sight seeding + forward re-anchor (host-side, no GPU) ---------
+    {
+        hydragen::SpecPilotScheduler sp(8, 0.0f);
+        // First sight of rows=2 seeds W[2] with the measured window directly.  The boot prior at row 2
+        // is 26.0; a blend would land between 26.0 and 30.0, so an exact 30.0 proves no boot blend.
+        sp.note_window(1, 2, 30.0);
+        CHECK(std::fabs(sp.W_solo()[2] - 30.0) < 1e-6, "C1.4 first-sight seeds W[2] exactly (no boot blend)");
+        // A later rows=3 sample re-anchors the deeper rows: W[4] stays within the physical band above
+        // W[3] (the per-row ramp), never the fabricated +16..21 ms cliff a stale boot prior would hand.
+        sp.note_window(1, 3, 36.0);
+        CHECK(sp.W_solo()[4] > sp.W_solo()[3], "C1.4 deeper rows still cost more after the re-anchor");
+        CHECK(sp.W_solo()[4] - sp.W_solo()[3] < 16.0, "C1.4 no +16..21 ms cliff: W[4] stays in the physical band");
+        CHECK(sp.W_solo()[4] <= sp.W_solo()[3] * 1.18 + 1e-6, "C1.4 W[4] bounded by the solo slope ramp");
+    }
+
+    // ---- C1.2: branched-LCP ring retention (host-side; the memset path needs a device) ----------
+    {
+        hydragen::Dflash2Drafter c12;              // device_ < 0: the adopt branch runs, no CUDA call
+        const std::vector<int32_t> p1 = {10, 11, 12, 13, 14};
+        const std::vector<int32_t> p2 = {10, 11, 99, 88};   // shares 10,11 then diverges: lcp=2 < 5
+        CHECK(!c12.begin_turn(p1.data(), (int64_t) p1.size(), 0), "C1.2 cold turn resets (nothing to adopt)");
+        CHECK(c12.turn_resets == 1 && c12.turn_adopts == 0, "C1.2 cold turn counted as a reset");
+        // Branched turn: 0 < lcp=2 < toks.size()=5.  Pre-C1.2 demanded lcp == toks.size() and would have
+        // reset; C1.2 adopts the shared prefix and keeps its K/V (the epoch is not bumped).
+        CHECK(c12.begin_turn(p2.data(), (int64_t) p2.size(), 0), "C1.2 branched turn adopts (lcp < toks.size())");
+        CHECK(c12.turn_adopts == 1, "C1.2 branched turn counted as an adopt");
+        CHECK(c12.tags_invalidated == 0, "C1.2 host path: no device, tags_invalidated stays 0");
+        CHECK(c12.ring_state(0).have_ctx == 0, "C1.2 host adopt keeps have_ctx == 0");
+        const std::vector<int32_t>& toks = c12.ring_state(0).toks;
+        CHECK(toks.size() == 4 && toks[0] == 10 && toks[1] == 11 && toks[2] == 99 && toks[3] == 88,
+              "C1.2 adopt transcript == the new prompt (prefix kept, branch replaced)");
+    }
+
+    if (g_failures == f0) {
+        OK("v0.4.5 Stage C1b: guard-2 crossover probe (arm-once / idempotent / drain / trapped-C recovery / stuck-probe), solo planner seeding + re-anchor, and branched-LCP retention verified");
+    }
+}
+
 static void test_v041_strata_loop_adapter(int& fail) {
     std::printf("[v041 strata_loop_adapter]\n");
     const int f0 = fail;
@@ -19781,6 +19917,7 @@ int unit_tests() {
     test_v044_rank_major_and_usage();          // v0.4.4 M19-R: interleaved ExpertCache, full-tail usage ranking, water-fill, slow_ewma_
     test_v045_stateio_and_tier_retention();    // v0.4.5 M19-S: deep StateIO restore, manifest coherence, live-EWMA refill, RAM elasticity
     test_v046_residency_collapse_fix();        // v0.4.6 M19-X: slot_owner_ bijection, sync_hole_refill, slow_ewma_ bound, miss-spike wakeup
+    test_v046_c1b_consolidation();             // v0.4.5 Stage C1b: guard-2 crossover probe, solo planner seeding + re-anchor, branched-LCP retention
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

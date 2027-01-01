@@ -1211,14 +1211,55 @@ bool Dflash2Drafter::begin_turn(const int32_t* prompt_ids, int64_t prompt_len, i
     // divergence, the epoch (and every adopted K/V slot) stays valid, and the clamped feeds record
     // only the new cells.  §345: the transcript and epoch are per-ring; the return value names
     // which branch ran so the SpecPilot census can count multi-ring adopts.
+    // v0.4.5 Stage C1.2: branched-LCP retention.  Adoption no longer demands the pure unbranched
+    // append (lcp == rs.toks.size()): a turn that strips a think block or branches after a tool call
+    // has 0 < lcp < rs.toks.size() and keeps the shared prefix's K/V.  The discarded branch's recorded
+    // cells [lcp, have_ctx) are invalidated on-device (tag := -1, at most two stream-ordered memsets
+    // wrapping at most once) BEFORE any later context_run / draft_launch on cs_.  Safety invariant:
+    // the kernel only accepts a slot whose tag equals (epoch | position) exactly, so a -1 tag never
+    // matches, and a sibling prefix-cache adoption of [lcp, prompt_len) re-records its own cells with
+    // the live epoch - it can never match a discarded branch's K/V.
     RingState& rs = rings_[ring];
     int64_t lcp = 0;
     const int64_t want = std::min(prompt_len, (int64_t) rs.toks.size());
     while (lcp < want && rs.toks[(size_t) lcp] == prompt_ids[(size_t) lcp]) ++lcp;
-    if (lcp > 0 && lcp == (int64_t) rs.toks.size()) {
-        ++turn_adopts;
-        rs.toks.insert(rs.toks.end(), prompt_ids + lcp, prompt_ids + prompt_len);
-        return true;
+    if (lcp > 0) {
+        const RingGeom g = geom_for(ring);
+        const int64_t ring_lo = std::max<int64_t>(0, rs.have_ctx - (int64_t) g.slots);
+        if (rs.have_ctx == 0 || lcp > ring_lo) {
+            bool invalidate_ok = true;
+            if (rs.have_ctx > lcp) {
+                if (device_ >= 0 && cs_ != nullptr && tag_ != nullptr) {
+                    const OnDevice on_device(device_);
+                    int64_t* const tb = tagbase(g);
+                    const int64_t n_disc = rs.have_ctx - lcp;
+                    // Positions [lcp, have_ctx) map to slots [lcp % slots, ...) and wrap at most once
+                    // (n_disc < g.slots because lcp > ring_lo); split the fill at the wrap point.
+                    const int64_t wrap = ((lcp / (int64_t) g.slots) + 1) * (int64_t) g.slots;
+                    const int64_t first_len = std::min(n_disc, wrap - lcp);
+                    invalidate_ok = cudaMemsetAsync(tb + (lcp % (int64_t) g.slots), 0xFF,
+                                                    (size_t) first_len * sizeof(int64_t), cs_) == cudaSuccess;
+                    if (invalidate_ok && n_disc > first_len) {
+                        invalidate_ok = cudaMemsetAsync(tb, 0xFF,
+                                                        (size_t) (n_disc - first_len) * sizeof(int64_t), cs_) == cudaSuccess;
+                    }
+                    if (invalidate_ok) tags_invalidated += n_disc;
+                } else {
+                    invalidate_ok = false;         // no device path to invalidate through: do not adopt
+                }
+            }
+            if (invalidate_ok) {
+                rs.have_ctx = std::min<int64_t>(rs.have_ctx, lcp);
+                rs.toks.resize((size_t) lcp);
+                rs.toks.insert(rs.toks.end(), prompt_ids + lcp, prompt_ids + prompt_len);
+                ++turn_adopts;
+                return true;
+            }
+            // memset failed (or no device path): never leave a half-invalidated ring adopted -
+            // fall through to the O(1) epoch reset below.
+        }
+        // Otherwise (lcp == 0 or lcp <= ring_lo, the discarded tail wrapped the whole ring): the
+        // existing O(1) reset path below.
     }
     ++turn_resets;
     ++rs.epoch;                                     // O(1): every stale slot of this ring stops matching its tag

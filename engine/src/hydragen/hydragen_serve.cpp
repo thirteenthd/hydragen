@@ -1316,14 +1316,10 @@ void update_decode_hit_ewma(Engine& E, bool fold_ewma = true) {
         const double w_hit = std::clamp((double) dhit / (double) dlook, 0.0, 1.0);
         E.decode_hit_ewma = 0.85 * E.decode_hit_ewma + 0.15 * w_hit;
         if (E.sp_sched) E.sp_sched->set_solo_miss_rate(1.0 - E.decode_hit_ewma);
-        if (E.decode_hit_ewma >= 0.78) {
-            // M19-Y: high-VRAM is a live measurement, not a one-way latch.  The startup path (configure) uses 85%
-            // of routed experts for the initial figure; this runtime re-evaluation uses 80% so the C=2 SpecPilot
-            // probe re-arms when the expert cache's residency falls back.
-            const int64_t total_routed = (int64_t) E.rg.n_layers * (int64_t) E.rg.n_expert;
-            const bool hi = total_routed > 0 && E.mc.expert_slots_live() * 100 >= total_routed * 80;
-            E.sp_xover.set_high_vram(hi);
-        }
+        // v0.4.5 Stage C1.3: the C1.1 two-way residency set (the 80% residency re-evaluation that
+        // re-armed the crossover's high-vram lever) is gone - the crossover controller is now
+        // pure-empirical (the guard-2 probe measures instead of reading residency).  The solo miss
+        // rate above still feeds the solo planner.
     }
 }
 
@@ -5552,23 +5548,13 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         row_cap = std::min(row_cap, (int) std::min<int64_t>(8, E.o.max_context - pos0 - 8));
     }
     row_cap = std::max(row_cap, 1);
-    int kd = 0;
-    const bool near_full_vram =
-        (E.decode_hit_ewma >= 0.93 && (!E.sp_pool_ms_seen || E.sp_pool_ms_per_row_ewma < 1.5)) ||
-        (E.decode_hit_ewma >= 0.82 && E.sp_pool_ms_seen && E.sp_pool_ms_per_row_ewma < 2.2);
-    if (E.o.cli_specpilot_mode == 2 && near_full_vram) {
-        kd = std::min(nd, std::max(0, row_cap - 1));
-        const float cfloor = E.spec_sched->min_conf();
-        if (cfloor > 0.0f) {
-            double cum = 1.0;
-            for (int j = 0; j < kd; ++j) {
-                cum *= (double) p[j];
-                if (cum < (double) cfloor) { kd = j; break; }
-            }
-        }
-    } else {
-        kd = E.spec_sched->plan_solo(p, nd, row_cap);
-    }
+    // v0.4.5 Stage C1.4: unified solo draft planner.  The residency bypass (cli mode 2 + high
+    // decode hit + low pool ms/row -> row_cap - 1 with a cumulative-confidence floor) is gone:
+    // plan_solo is now the ONLY planner for every solo draft decision.  Its own confidence handling
+    // subsumes the floor loop, and the residency heuristic that fed the bypass is gone with C1.3's
+    // pure-empirical crossover.  The sp_pool_ms_seen / sp_pool_ms_per_row_ewma fields stay - other
+    // code reads them.
+    const int kd = E.spec_sched->plan_solo(p, nd, row_cap);
     E.spec_sched->note_draft_ms(false, now_ms() - t0);
     if (kd < 1) {
         E.drafter->on_commit_rollback(r.id, 0, 0, nullptr, 0, 0, 0);
@@ -6669,7 +6655,16 @@ bool run_window(Engine& E) {
             // stream a ring in the pool regardless of its slot id, so the old slot-id guard (any active
             // slot at or past max_rings -> no multi mode) is discharged by construction and no longer
             // gates the flip or the engage.
-            const bool xover_pp = E.sp_xover.enabled() && n_act >= 2 && E.sp_xover.should_use_pingpong(n_act);
+            // v0.4.5 Stage C1.3: both dispatch sites ask the SAME per-window predicate.  Site A's
+            // can_engage_pp carries the engageable(n_act, 2, ...) term (coordinator ruling
+            // msg_7329728c6924): on a pure-decode tick wrows.size() == n_act, so sites A and B cannot
+            // disagree on one tick - which would otherwise arm the probe at one C and clear it at
+            // another.  The predicate is read-only on the probe counters (idempotent across the two
+            // calls); only the note methods mutate them.
+            const bool xover_pp = E.sp_xover.enabled() && n_act >= 2 &&
+                E.sp_xover.should_run_pingpong_window(
+                    n_act, pure_decode && E.pingpong && E.hook_b_open &&
+                           CompositionHook::pingpong_engageable(n_act, 2, E.hook_b.window_cap()));
             const bool want_multi = E.sp_xover.enabled() ? (n_act >= 2 && !xover_pp) : (n_act >= 2 && n_act <= sp_max_c);
             if (want_multi != E.sp_multi) {
                 if (E.df_inflight) {
@@ -6900,6 +6895,10 @@ bool run_window(Engine& E) {
     // with distinct stream ids.  A window that fails any test runs the shipped path below verbatim.
     bool pp = false;
     size_t nA = 0;
+    // v0.4.5 Stage C1.3: hoisted out of the hook-B block so the 0-accept fold path below can see it:
+    // a window the crossover intended for Ping-Pong must never be booked as a 0-accept SpecPilot
+    // sample.  Default false: with hook B closed no Ping-Pong window can run, so the fold stays legal.
+    bool xover_allows_pp = false;
     if (E.pingpong && E.hook_b_open) {
         const int n = (int) wrows.size();
         bool pure = true, distinct = true;
@@ -6908,11 +6907,25 @@ bool run_window(Engine& E) {
             for (int b = a + 1; b < n; ++b)
                 if (wrows[a].stream_id == wrows[b].stream_id) { distinct = false; break; }
         }
-        const bool xover_allows_pp = E.sp_xover.enabled()
-            ? E.sp_xover.should_use_pingpong(n)
+        // v0.4.5 Stage C1.3: site B asks the SAME per-window predicate as site A, with this window's
+        // own engage terms.  Read-only on the probe counters, so the two calls on one tick cannot
+        // double-advance a probe; only note_pingpong_window / note_specpilot_multi mutate them.
+        xover_allows_pp = E.sp_xover.enabled()
+            ? E.sp_xover.should_run_pingpong_window(n, pure && distinct && E.pingpong && E.hook_b_open)
             : (n > sp_max_c);
+        // v0.4.5 Stage C1.3 engage-trap fix: E.pp_min_t boots at 4 and only moves after an evaluate
+        // flips cur_min_t_.  During the C = 2 (or C = 3) initial calibration probe, before any flip,
+        // the engage test on E.pp_min_t fails on 2 < 4, so the window would drop to
+        // single-lane k = 1 AND the fold path below would book it as a 0-accept SpecPilot sample,
+        // poisoning sp_rate_ewma_[2] while pp_samples_[2] stays 0 forever.  Clamp the engage floor to
+        // 2 only when the crossover wants ping-pong for this window; E.pp_min_t itself is unchanged.
+        // On the crossover-disabled path xover_allows_pp == (n > sp_max_c) with
+        // sp_max_c = min(4, E.pp_min_t - 1), which already implies n >= E.pp_min_t, so the clamp
+        // cannot alter that path.
+        const int eff_pp_min_t = (E.sp_xover.enabled() && xover_allows_pp)
+            ? std::min(E.pp_min_t, 2) : E.pp_min_t;
         if (pure && distinct && xover_allows_pp &&
-            CompositionHook::pingpong_engageable(n, E.pp_min_t, E.hook_b.window_cap())) {
+            CompositionHook::pingpong_engageable(n, eff_pp_min_t, E.hook_b.window_cap())) {
             int a_i = 0, b_i = 0;
             CompositionHook::pingpong_split(n, a_i, b_i);
             pp = true; nA = (size_t) a_i;
@@ -6992,7 +7005,10 @@ bool run_window(Engine& E) {
                 if (r.active && !r.bulk_yielded && r.pos < (int64_t) r.toks.size()) ++n_cls;
             E.spec_sched->note_window(n_cls, (int) wrows.size(), st.ms_window);
             sp_note_window_telemetry(E, wrows);   // §v0.3.3 Stage A 3b: the miss gate's telemetry fold
-            if (!pp && E.sp_xover.enabled() && (int) wrows.size() >= 2) {
+            // v0.4.5 Stage C1.3: !xover_allows_pp - a window the crossover intended for Ping-Pong is
+            // never booked as a 0-accept SpecPilot sample (that would poison sp_rate_ewma_ while the
+            // probe measures pp_rate_ewma_).
+            if (!pp && !xover_allows_pp && E.sp_xover.enabled() && (int) wrows.size() >= 2) {
                 E.sp_xover.note_specpilot_multi((int) wrows.size(), 0.0, st.ms_window);
                 const int prev_min_t = E.pp_min_t;
                 E.sp_xover.evaluate((int) wrows.size(), st.ms_window);
@@ -8221,12 +8237,14 @@ int main(int argc, char** argv) {
         const int xover_max_c = (E.drafter && E.drafter->taps().token_only())
                                     ? (hi_vram ? 6 : 3)
                                     : (hi_vram ? 4 : 3);
-        E.sp_xover.configure(xover_auto, xover_max_c, hi_vram, E.pp_min_t);
+        // v0.4.5 Stage C1.3: the crossover controller is pure-empirical now - high_vram_ only seeds
+        // the pp_win_prior fallback for a C with no ping-pong samples yet, and the guard-2 probe
+        // measures that C on hardware instead.  The startup figure no longer latches the selector.
+        E.sp_xover.configure(xover_auto, xover_max_c, false, E.pp_min_t);
         E.decode_hit_ewma = total_routed > 0
             ? std::clamp((double) E.mc.expert_slots_live() / (double) total_routed, 0.0, 1.0)
             : 1.0;
         if (E.sp_sched) E.sp_sched->set_solo_miss_rate(1.0 - E.decode_hit_ewma);
-        if (E.decode_hit_ewma >= 0.78) E.sp_xover.set_high_vram(true);
     }
     {
         const int64_t il_env_slice = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0);
