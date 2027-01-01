@@ -47,6 +47,7 @@
 #include "hydragen/mtp_adapter.hpp"
 
 #include "hydragen/hg_env.hpp"
+#include "hydragen/v2_kernels.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/native_head.hpp"
@@ -74,6 +75,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -785,6 +787,15 @@ struct MtpAdapter::Impl {
         int32_t* row_dev = nullptr;   // {anchor row, seed row}
         int32_t* out_ids_dev = nullptr;
         float* probs_dev = nullptr;
+        // Stage C2: T > 0 proposal sampling scratch and per-step DraftStepDist snapshots.
+        float* topk_scratch_val = nullptr;
+        int32_t* topk_scratch_id = nullptr;
+        float* h_topk_val = nullptr;
+        int32_t* h_topk_id = nullptr;
+        float* d_topk_val = nullptr;
+        int32_t* d_topk_id = nullptr;
+        int32_t* h_pick_stage = nullptr;
+        DraftStepDist step_dists[kMtpMaxDrafts] = {};
         float* Rin = nullptr;  // the front cells' hidden inputs (HC*N per row)
 
         // mapped host staging (the kernels read it in place; draft_finish reads h_out/h_prob)
@@ -812,7 +823,8 @@ struct MtpAdapter::Impl {
             if (v_pool) cudaFree(v_pool);
             arena.release();
             for (void* p : {(void*)h_tok,   (void*)h_step,      (void*)h_pos,        (void*)h_step_attn,
-                            (void*)h_ids_attn, (void*)h_out, (void*)h_prob})
+                            (void*)h_ids_attn, (void*)h_out, (void*)h_prob,
+                            (void*)h_topk_val, (void*)h_topk_id, (void*)h_pick_stage})
                 if (p) cudaFreeHost(p);
         }
     };
@@ -1557,6 +1569,8 @@ bool mtp_stream_alloc(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, s
     if (!take(2 * 4, (void**)&st.row_dev)) return false;
     if (!take((size_t)kMtpMaxDrafts * 4, (void**)&st.out_ids_dev)) return false;
     if (!take((size_t)kMtpMaxDrafts * 4, (void**)&st.probs_dev)) return false;
+    if (!take((size_t)v2k::kTopkBlocksPerRow * v2k::kTopk * 4, (void**)&st.topk_scratch_val)) return false;
+    if (!take((size_t)v2k::kTopkBlocksPerRow * v2k::kTopk * 4, (void**)&st.topk_scratch_id)) return false;
     if (!take((size_t)kMtpMaxFront * HCN * 4, (void**)&st.Rin)) return false;
     if (!take((size_t)kMtpMaxFront * HCN * 4, (void**)&st.R0)) return false;
     if (!take((size_t)kMtpMaxFront * N * 4, (void**)&st.emb)) return false;
@@ -1638,8 +1652,16 @@ bool mtp_stream_alloc(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, s
         !mk((void**)&st.h_step_attn, (size_t)kMtpMaxDrafts * 4 * 4) ||
         !mk((void**)&st.h_ids_attn, (size_t)kMtpMaxDrafts * kMtpAttnWindow * 4) ||
         !mk((void**)&st.h_out, (size_t)kMtpMaxDrafts * 4) ||
-        !mk((void**)&st.h_prob, (size_t)kMtpMaxDrafts * 4)) {
+        !mk((void**)&st.h_prob, (size_t)kMtpMaxDrafts * 4) ||
+        !mk((void**)&st.h_topk_val, (size_t)v2k::kTopk * 4) ||
+        !mk((void**)&st.h_topk_id, (size_t)v2k::kTopk * 4) ||
+        !mk((void**)&st.h_pick_stage, 4)) {
         err = "mtp: the mapped staging allocation failed";
+        return false;
+    }
+    if (cudaHostGetDevicePointer((void**)&st.d_topk_val, st.h_topk_val, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**)&st.d_topk_id, st.h_topk_id, 0) != cudaSuccess) {
+        err = cuda_err("mtp: mapped topk device pointer");
         return false;
     }
     return true;
@@ -1694,6 +1716,7 @@ void MtpAdapter::invalidate_stream(int64_t stream_id) {
         st.mrope_delta = 0;  // v0.3.5 V1.5: the re-seeded ring restarts the stream's cells at 0, and the old
                              // prompt's rotary shift goes with them (the caller re-sets it after the new
                              // prompt's prefill - the same law as CompositionHook's load_state reset).
+        for (int j = 0; j < kMtpMaxDrafts; ++j) st.step_dists[j].count = 0;
     }
     impl_->ring_invalidations += 1;
 }
@@ -1705,6 +1728,7 @@ void MtpAdapter::invalidate_all() {
         mtp_reset_stream_context(st.ring_last, st.ring_valid, st.pre_base, st.pre_last, st.feed_dirty,
                                  st.transcript);
         st.mrope_delta = 0;  // v0.3.5 V1.5: same re-seed reset as in invalidate_stream
+        for (int j = 0; j < kMtpMaxDrafts; ++j) st.step_dists[j].count = 0;
     }
     impl_->ring_invalidations += 1;
 }
@@ -1920,7 +1944,8 @@ bool mtp_front(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, int T, c
 /// mixer, the trunk head, and the pick + probability.  `pos_st` is the attended cell's rope positions;
 /// `step_attn_st`/`ids_attn_st` its staged step record and window ids.
 bool mtp_rest(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, const int32_t* pos_st,
-              const int32_t* step_attn_st, const int32_t* ids_attn_st, cudaStream_t cs, std::string& err) {
+              const int32_t* step_attn_st, const int32_t* ids_attn_st, cudaStream_t cs, std::string& err,
+              const DraftSampling* samp = nullptr, int step_idx = 0) {
     // §v0.3.3 Stage B 4b (defect 2b): the blanket `using namespace strata::kernels;` that stood here is
     // replaced by the file-scope alias + explicit using-declarations at the top of namespace hydragen.
     const MtpGeometry& g = im.geo;
@@ -1992,15 +2017,87 @@ bool mtp_rest(MtpAdapter::Impl& im, MtpAdapter::Impl::StreamState& st, const int
             st.dummy_inj, cs);
     native_quantize_q8_1(st.sample, st.xq, (int)N, 1, cs);
     native_mmvq(im.head->type(), im.head->weights(), st.xq, st.head_logits, (int)N, (int)im.vocab, 1, cs);
-    // The pick: the shipped arm - argmax_rows where wanted, the greedy sampler elsewhere; the probability
-    // from row_top_prob(_split).  draft_vocab.bin is never read: nv is the TRUNK's vocab.
-    if (argmax_rows_wanted()) {
-        argmax_rows(st.head_logits, 1, (int)im.vocab, st.arg_scratch, st.out_ids_dev, cs);
+    // The pick: at T <= 0 stay byte-identical to the shipped arm (argmax_rows where wanted, greedy sampler
+    // elsewhere); at T > 0 extract top-64, cap the proposal support to 16 so DraftStepDist holds q losslessly,
+    // sample from q with splitmix64 keyed by in.sampling.seed, and keep raw T=1.0 prob in st.probs_dev.
+    if (samp == nullptr || !(samp->temperature > 0.0f)) {
+        if (step_idx >= 0 && step_idx < kMtpMaxDrafts) st.step_dists[step_idx].count = 0;
+        if (argmax_rows_wanted()) {
+            argmax_rows(st.head_logits, 1, (int)im.vocab, st.arg_scratch, st.out_ids_dev, cs);
+        } else {
+            SamplerParams sp;
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+            sample_tokens(st.head_logits, 1, (int)im.vocab, nullptr, 0, sp, st.out_ids_dev, cs);
+        }
     } else {
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(st.head_logits, 1, (int)im.vocab, nullptr, 0, sp, st.out_ids_dev, cs);
+        if (!v2k::logits_topk64_rows(st.head_logits, 1, (int64_t)im.vocab, st.topk_scratch_val, st.topk_scratch_id,
+                                     st.d_topk_val, st.d_topk_id, cs)) {
+            err = "mtp: logits_topk64_rows failed";
+            return false;
+        }
+        if (cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = cuda_err("mtp: topk64 sampling sync");
+            return false;
+        }
+        int avail = 0;
+        while (avail < 16 && st.h_topk_id[avail] >= 0) ++avail;
+        int want = (samp->top_k > 0) ? std::min(samp->top_k, 16) : 16;
+        want = std::min(want, avail);
+        int32_t pick_tok = (avail > 0) ? st.h_topk_id[0] : 0;
+        DraftStepDist& sd = st.step_dists[step_idx];
+        sd.count = 0;
+        if (want > 0) {
+            double lg[16];
+            for (int k = 0; k < want; ++k) lg[k] = (double)st.h_topk_val[k] / (double)samp->temperature;
+            const double mx = lg[0];
+            double sum = 0.0;
+            for (int k = 0; k < want; ++k) sum += std::exp(lg[k] - mx);
+            int keep = want;
+            double cut = sum;
+            if (samp->top_p > 0.0f && samp->top_p < 1.0f) {
+                double acc = 0.0;
+                const double thresh = (double)samp->top_p * sum;
+                for (int k = 0; k < want; ++k) {
+                    acc += std::exp(lg[k] - mx);
+                    if (acc >= thresh) {
+                        keep = k + 1;
+                        cut = acc;
+                        break;
+                    }
+                }
+            }
+            if (!(cut > 0.0) || !std::isfinite(cut)) {
+                sd.count = 1;
+                sd.tok[0] = st.h_topk_id[0];
+                sd.q[0] = 1.0f;
+                pick_tok = sd.tok[0];
+            } else {
+                sd.count = keep;
+                for (int k = 0; k < keep; ++k) {
+                    sd.tok[k] = st.h_topk_id[k];
+                    sd.q[k] = (float)(std::exp(lg[k] - mx) / cut);
+                }
+                uint64_t s = samp->seed ^ ((uint64_t)(step_idx + 1) * 0x9e3779b97f4a7c15ULL);
+                s += 0x9e3779b97f4a7c15ULL;
+                s = (s ^ (s >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                s = (s ^ (s >> 27)) * 0x94d049bb133111ebULL;
+                s = s ^ (s >> 31);
+                const double u = (double)(s >> 11) * (1.0 / 9007199254740992.0);
+                double cdf = 0.0;
+                int pick_k = keep - 1;
+                for (int k = 0; k < keep; ++k) {
+                    cdf += (double)sd.q[k];
+                    if (u < cdf) { pick_k = k; break; }
+                }
+                pick_tok = sd.tok[pick_k];
+            }
+        }
+        *st.h_pick_stage = pick_tok;
+        if (cudaMemcpyAsync(st.out_ids_dev, st.h_pick_stage, 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            err = cuda_err("mtp: sampled pick upload");
+            return false;
+        }
     }
     if (multi_block_head_ops())
         row_top_prob_split(st.head_logits, 1, (int)im.vocab, st.out_ids_dev, st.probs_dev, st.top_scratch, cs);
@@ -2255,7 +2352,9 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
         copy_row_to_first(st.row_dev, st.R0, HCN, st.inj, (int64_t)HC, st.mixed, N, cs);
         native_quantize_q8_1(st.mixed, st.xq, (int)N, 1, cs);
     }
-    if (!mtp_rest(*impl_, st, st.h_pos + (size_t)(T - 1) * NH, st.h_step_attn, st.h_ids_attn, cs, err)) {
+    const DraftSampling* samp_ptr = (in.sampling.temperature > 0.0f) ? &in.sampling : nullptr;
+    if (!mtp_rest(*impl_, st, st.h_pos + (size_t)(T - 1) * NH, st.h_step_attn, st.h_ids_attn, cs, err,
+                  samp_ptr, 0)) {
         restore_ring_err();
         return false;
     }
@@ -2269,13 +2368,14 @@ bool MtpAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std
             return false;
         }
         if (!mtp_rest(*impl_, st, st.h_pos + (size_t)row * NH, st.h_step_attn + (size_t)j * 4,
-                      st.h_ids_attn + (size_t)j * kMtpAttnWindow, cs, err)) {
+                      st.h_ids_attn + (size_t)j * kMtpAttnWindow, cs, err, samp_ptr, j)) {
             restore_ring_err();
             return false;
         }
         mtp_select(st.R0, HCN, st.out_ids_dev, st.row_dev + 1, st.Rin, st.tok_dev, st.h_out, j, cs, st.probs_dev,
                    st.h_prob);
     }
+    for (int j = max_steps; j < kMtpMaxDrafts; ++j) st.step_dists[j].count = 0;
     if (cudaStreamSynchronize(cs) != cudaSuccess) {
         restore_ring_err();
         err = cuda_err("mtp: the draft chain");
@@ -2305,6 +2405,14 @@ int64_t MtpAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, float* out
     }
     st.pending_n = 0;
     return n;
+}
+
+const DraftStepDist* MtpAdapter::step_dist(int64_t stream_id, int step) const {
+    if (!open_ || step < 0 || step >= kMtpMaxDrafts) return nullptr;
+    auto it = impl_->states.find(stream_id);
+    if (it == impl_->states.end()) return nullptr;
+    const DraftStepDist& d = it->second.step_dists[step];
+    return d.count > 0 ? &d : nullptr;
 }
 
 // The rollback is bookkeeping only: the ring is keyed by absolute cell, the committed rows are re-fed

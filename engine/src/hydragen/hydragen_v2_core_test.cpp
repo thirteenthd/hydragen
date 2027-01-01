@@ -19831,6 +19831,230 @@ static void test_v041_strata_loop_adapter(int& fail) {
     if (fail == f0) OK("v041 strata_loop_adapter: header/schedule, control laws, prefix seeds, and GPU parity verified");
 }
 
+// v0.4.6 Stage C2 (G11): CPU-only 50,000-trial Leviathan/Chen stochastic speculative sampling test
+// plus DraftConfAutotuner isotonic calibration checks.  Allocates zero device memory and needs no CUDA.
+static void test_v046_leviathan_spec_sampling() {
+    std::printf("[v046 leviathan_spec_sampling]\n");
+    const int f0 = g_failures;
+
+    auto build_ref_topk64 = [](const float* top_val, const int32_t* top_id, double temperature,
+                               int top_k, double top_p, int32_t* out_ids, double* out_probs) -> int {
+        int avail = 0;
+        while (avail < 64 && top_id[avail] >= 0) ++avail;
+        int want = top_k > 0 ? std::min(top_k, 64) : 64;
+        want = std::min(want, avail);
+        if (want <= 0) return 0;
+        std::vector<std::pair<float, int>> top;
+        top.reserve((size_t) want);
+        for (int j = want; j-- > 0;)
+            top.push_back({top_val[j] / (float) temperature, (int) top_id[j]});
+        const double mx = (double) top.back().first;
+        double sum = 0.0;
+        for (auto& c : top) sum += std::exp((double) c.first - mx);
+        double cut = sum;
+        size_t keep_start = 0;
+        if (top_p < 1.0) {
+            double acc = 0.0;
+            for (size_t i = top.size(); i-- > 0;) {
+                acc += std::exp((double) top[i].first - mx);
+                if (acc >= top_p * sum) {
+                    cut = acc;
+                    keep_start = i;
+                    break;
+                }
+            }
+        }
+        int n = 0;
+        for (size_t i = top.size(); i-- > keep_start;) {
+            out_ids[n] = (int32_t) top[i].second;
+            out_probs[n] = std::exp((double) top[i].first - mx) / cut;
+            ++n;
+        }
+        return n;
+    };
+
+    auto verify_step_cpu = [](const int32_t* p_ids, const double* p_probs, int p_count,
+                              int32_t draft_tok, const hydragen::DraftStepDist* q_dist,
+                              std::mt19937_64& rng, bool& accepted_out) -> int32_t {
+        double p_d = 0.0;
+        for (int k = 0; k < p_count; ++k) {
+            if (p_ids[k] == draft_tok) { p_d = p_probs[k]; break; }
+        }
+        double q_d = 0.0;
+        bool q_det = (q_dist == nullptr || q_dist->count <= 0);
+        if (!q_det) {
+            for (int k = 0; k < q_dist->count; ++k) {
+                if (q_dist->tok[k] == draft_tok && q_dist->q[k] > 0.0f) {
+                    q_d += (double) q_dist->q[k];
+                }
+            }
+            if (q_d <= 0.0) q_det = true;
+        }
+        if (q_det) q_d = 1.0;
+
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const double u = u01(rng);
+        const double alpha = std::min(1.0, p_d / q_d);
+        if (u < alpha) {
+            accepted_out = true;
+            return draft_tok;
+        }
+        accepted_out = false;
+        double res[64];
+        double rsum = 0.0;
+        for (int k = 0; k < p_count; ++k) {
+            double qv = 0.0;
+            if (q_det) {
+                qv = (p_ids[k] == draft_tok) ? 1.0 : 0.0;
+            } else {
+                for (int m = 0; m < q_dist->count; ++m) {
+                    if (q_dist->tok[m] == p_ids[k] && q_dist->q[m] > 0.0f) {
+                        qv += (double) q_dist->q[m];
+                    }
+                }
+            }
+            res[k] = std::max(0.0, p_probs[k] - qv);
+            rsum += res[k];
+        }
+        if (!(rsum > 0.0)) return p_ids[0];
+        std::uniform_real_distribution<double> ur(0.0, rsum);
+        const double pick = ur(rng);
+        double acc = 0.0;
+        for (int k = 0; k < p_count; ++k) {
+            acc += res[k];
+            if (acc >= pick) return p_ids[k];
+        }
+        return p_ids[p_count - 1];
+    };
+
+    constexpr int kTrials = 50000;
+    constexpr int kVocab = 12;
+    const float logits[kVocab] = {3.2f, 2.9f, 2.5f, 2.1f, 1.7f, 1.3f, 0.9f, 0.4f, -0.2f, -0.8f, -1.5f, -2.0f};
+    const int32_t ids[kVocab] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+
+    auto run_mc = [&](const char* label, double temp, int top_k, double top_p,
+                      const hydragen::DraftStepDist* q_dist, bool fixed_det_draft, int32_t fixed_tok,
+                      uint64_t seed) {
+        float tv[64];
+        int32_t ti[64];
+        for (int i = 0; i < 64; ++i) {
+            tv[i] = (i < kVocab) ? logits[i] : -1e30f;
+            ti[i] = (i < kVocab) ? ids[i] : -1;
+        }
+        int32_t pids[64];
+        double pprobs[64];
+        const int np = build_ref_topk64(tv, ti, temp, top_k, top_p, pids, pprobs);
+
+        double p_map[64] = {};
+        for (int k = 0; k < np; ++k) p_map[pids[k]] = pprobs[k];
+
+        double expected_acc = 0.0;
+        if (fixed_det_draft) {
+            expected_acc = (fixed_tok >= 0 && fixed_tok < 64) ? p_map[fixed_tok] : 0.0;
+        } else {
+            double q_map[64] = {};
+            for (int k = 0; k < q_dist->count; ++k) {
+                if (q_dist->tok[k] >= 0 && q_dist->tok[k] < 64)
+                    q_map[q_dist->tok[k]] += (double) q_dist->q[k];
+            }
+            for (int v = 0; v < 64; ++v) expected_acc += std::min(p_map[v], q_map[v]);
+        }
+
+        std::mt19937_64 draft_rng(seed ^ 0x9e3779b97f4a7c15ULL);
+        std::mt19937_64 verify_rng(seed);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        int counts[64] = {};
+        int accepted_n = 0;
+        for (int t = 0; t < kTrials; ++t) {
+            int32_t dtok = fixed_tok;
+            if (!fixed_det_draft) {
+                const double u = u01(draft_rng);
+                double cdf = 0.0;
+                dtok = q_dist->tok[q_dist->count - 1];
+                for (int k = 0; k < q_dist->count; ++k) {
+                    cdf += (double) q_dist->q[k];
+                    if (u < cdf) { dtok = q_dist->tok[k]; break; }
+                }
+            }
+            bool acc = false;
+            const int32_t out = verify_step_cpu(pids, pprobs, np, dtok, q_dist, verify_rng, acc);
+            if (out >= 0 && out < 64) ++counts[out];
+            if (acc) ++accepted_n;
+        }
+
+        double tv_dist = 0.0;
+        for (int v = 0; v < 64; ++v) {
+            const double emp = (double) counts[v] / (double) kTrials;
+            tv_dist += std::abs(emp - p_map[v]);
+        }
+        tv_dist *= 0.5;
+        const double emp_acc = (double) accepted_n / (double) kTrials;
+        CHECK(tv_dist < 0.015, (std::string(label) + " TV distance < 0.015").c_str());
+        CHECK(std::abs(emp_acc - expected_acc) < 0.015,
+              (std::string(label) + " empirical acceptance matches sum min(p,q)").c_str());
+    };
+
+    // Case 1: T = 0.6 with top_k=8, top_p=0.9 and skewed q
+    hydragen::DraftStepDist q_skew;
+    q_skew.count = 6;
+    q_skew.tok[0] = 10; q_skew.q[0] = 0.45f;
+    q_skew.tok[1] = 11; q_skew.q[1] = 0.25f;
+    q_skew.tok[2] = 12; q_skew.q[2] = 0.15f;
+    q_skew.tok[3] = 13; q_skew.q[3] = 0.08f;
+    q_skew.tok[4] = 14; q_skew.q[4] = 0.05f;
+    q_skew.tok[5] = 15; q_skew.q[5] = 0.02f;
+    run_mc("T=0.6 skewed_q", 0.6, 8, 0.9, &q_skew, false, 10, 0xC2001ULL);
+
+    // Case 2: T = 1.0 with skewed q
+    run_mc("T=1.0 skewed_q", 1.0, 16, 1.0, &q_skew, false, 10, 0xC2002ULL);
+
+    // Case 3: Divergent q (contains out-of-target token 30 and omits target peaks)
+    hydragen::DraftStepDist q_div;
+    q_div.count = 4;
+    q_div.tok[0] = 30; q_div.q[0] = 0.40f;
+    q_div.tok[1] = 15; q_div.q[1] = 0.30f;
+    q_div.tok[2] = 12; q_div.q[2] = 0.20f;
+    q_div.tok[3] = 17; q_div.q[3] = 0.10f;
+    run_mc("T=1.0 divergent_q", 1.0, 16, 1.0, &q_div, false, 12, 0xC2003ULL);
+
+    // Case 4: Deterministic q = 1 ngram case (nullptr)
+    run_mc("T=0.6 ngram_q1", 0.6, 16, 1.0, nullptr, true, 10, 0xC2004ULL);
+
+    // Case 5: G13 degenerate fallback when q_dist != nullptr but q(draft_tok) == 0.0
+    hydragen::DraftStepDist q_missing;
+    q_missing.count = 2;
+    q_missing.tok[0] = 10; q_missing.q[0] = 0.60f;
+    q_missing.tok[1] = 11; q_missing.q[1] = 0.40f;
+    run_mc("T=1.0 g13_q_zero_fallback", 1.0, 16, 1.0, &q_missing, true, 14, 0xC2005ULL);
+
+    // ---- G9: DraftConfAutotuner isotonic PAV calibration ----------------------------------------
+    {
+        hydragen::DraftConfAutotuner off_tuner;
+        off_tuner.configure(false, 0.25f);
+        CHECK(off_tuner.calibrate_prob(0.37f) == 0.37f, "G9 disabled autotuner returns raw prob");
+
+        hydragen::DraftConfAutotuner tuner;
+        tuner.configure(true, 0.25f);
+        // Feed inverted hit rates: high raw prob rejects, low raw prob accepts -> PAV must flatten monotonically.
+        const float hi_p[1] = {0.90f};
+        const float lo_p[1] = {0.10f};
+        for (int i = 0; i < 64; ++i) {
+            tuner.note_verify(hi_p, 1, 0);
+            tuner.note_verify(lo_p, 1, 1);
+        }
+        (void) tuner.recalibrate_now(10.0, 14.0);
+        float prev = 0.0f;
+        for (int s = 0; s <= 20; ++s) {
+            const float c = tuner.calibrate_prob((float) s / 20.0f);
+            CHECK(c >= 0.02f && c <= 0.99f, "G9 calibrated prob clamped to [0.02, 0.99]");
+            CHECK(c >= prev - 1e-6f, "G9 calibrated curve is monotone non-decreasing");
+            prev = c;
+        }
+    }
+
+    if (g_failures == f0) OK("v046 leviathan_spec_sampling: 50k MC TV/acceptance exactness and PAV calibration passed");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -19918,6 +20142,7 @@ int unit_tests() {
     test_v045_stateio_and_tier_retention();    // v0.4.5 M19-S: deep StateIO restore, manifest coherence, live-EWMA refill, RAM elasticity
     test_v046_residency_collapse_fix();        // v0.4.6 M19-X: slot_owner_ bijection, sync_hole_refill, slow_ewma_ bound, miss-spike wakeup
     test_v046_c1b_consolidation();             // v0.4.5 Stage C1b: guard-2 crossover probe, solo planner seeding + re-anchor, branched-LCP retention
+    test_v046_leviathan_spec_sampling();       // v0.4.6 Stage C2: T > 0 Leviathan/Chen MC exactness + PAV isotonic calibration
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

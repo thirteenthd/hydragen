@@ -916,6 +916,141 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
     }
 }
 
+// ---- the sampled selector's walk (Stage C2): one block of 256 threads; byte-identical argmax when !(temp > 0)
+template <bool Q4>
+__global__ void select_sampled_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
+                                      const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
+                                      const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob,
+                                      const int32_t* __restrict__ samp_meta, int32_t* __restrict__ out_cand_tok,
+                                      float* __restrict__ out_cand_q) {
+    __shared__ float vp[256];
+    __shared__ float sc[kDf2TopK];
+    __shared__ int prev;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (tid == 0) prev = *anchor_tok;
+    __syncthreads();
+    for (int i = 0; i < rows; ++i) {
+        if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
+        else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
+        __syncthreads();
+        for (int j = w * 2; j < w * 2 + 2; ++j) {
+            const int t = tok[i * kDf2TopK + j];
+            float acc = 0.0f;
+            if (Q4) {
+                const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+            } else {
+                const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
+                const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
+                    acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
+                }
+            }
+            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            if (lane == 0) sc[j] = unary[i * kDf2TopK + j] + acc;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float temp = samp_meta ? __int_as_float(samp_meta[0]) : 0.0f;
+            if (!(temp > 0.0f)) {
+                int bj = 0;
+                float bv = sc[0];
+                for (int j = 1; j < kDf2TopK; ++j)
+                    if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                float z = 0.0f;
+                for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
+                out_tok[i] = tok[i * kDf2TopK + bj];
+                out_prob[i] = 1.0f / z;
+                prev = out_tok[i];
+            } else {
+                // Raw T=1.0 peak prob for DraftConfAutotuner certainty binning (G4).
+                int bj = 0;
+                float bv = sc[0];
+                for (int j = 1; j < kDf2TopK; ++j)
+                    if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                float z_raw = 0.0f;
+                for (int j = 0; j < kDf2TopK; ++j) z_raw += __expf(sc[j] - bv);
+                out_prob[i] = 1.0f / z_raw;
+
+                const int top_k = samp_meta[1];
+                const float top_p = __int_as_float(samp_meta[2]);
+                const uint64_t seed = (uint64_t) (uint32_t) samp_meta[3] | ((uint64_t) (uint32_t) samp_meta[4] << 32);
+
+                int ord[kDf2TopK];
+                for (int j = 0; j < kDf2TopK; ++j) ord[j] = j;
+                for (int a = 0; a < kDf2TopK; ++a) {
+                    for (int b = a + 1; b < kDf2TopK; ++b) {
+                        const float sb = sc[ord[b]], sa = sc[ord[a]];
+                        if (sb > sa || (sb == sa && ord[b] < ord[a])) {
+                            const int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp;
+                        }
+                    }
+                }
+                const int want = (top_k > 0 && top_k < kDf2TopK) ? top_k : kDf2TopK;
+                double lg[kDf2TopK];
+                for (int k = 0; k < want; ++k) lg[k] = (double) sc[ord[k]] / (double) temp;
+                const double mx = lg[0];
+                double sum = 0.0;
+                for (int k = 0; k < want; ++k) sum += exp(lg[k] - mx);
+                int keep = want;
+                double cut = sum;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    double acc = 0.0;
+                    const double thresh = (double) top_p * sum;
+                    for (int k = 0; k < want; ++k) {
+                        acc += exp(lg[k] - mx);
+                        if (acc >= thresh) {
+                            keep = k + 1;
+                            cut = acc;
+                            break;
+                        }
+                    }
+                }
+                float q_val[kDf2TopK];
+                if (!(cut > 0.0) || !isfinite(cut)) {
+                    keep = 1;
+                    q_val[0] = 1.0f;
+                    for (int k = 1; k < kDf2TopK; ++k) q_val[k] = 0.0f;
+                } else {
+                    for (int k = 0; k < keep; ++k) q_val[k] = (float) (exp(lg[k] - mx) / cut);
+                    for (int k = keep; k < kDf2TopK; ++k) q_val[k] = 0.0f;
+                }
+                if (out_cand_tok && out_cand_q) {
+                    int32_t* ct = out_cand_tok + i * kDf2TopK;
+                    float* cq = out_cand_q + i * kDf2TopK;
+                    for (int k = 0; k < keep; ++k) {
+                        ct[k] = tok[i * kDf2TopK + ord[k]];
+                        cq[k] = q_val[k];
+                    }
+                    for (int k = keep; k < kDf2TopK; ++k) {
+                        ct[k] = -1;
+                        cq[k] = 0.0f;
+                    }
+                }
+                // splitmix64 proposal draw keyed by request draft seed and step index.
+                uint64_t s = seed ^ ((uint64_t) (i + 1) * 0x9e3779b97f4a7c15ULL);
+                s += 0x9e3779b97f4a7c15ULL;
+                s = (s ^ (s >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                s = (s ^ (s >> 27)) * 0x94d049bb133111ebULL;
+                s = s ^ (s >> 31);
+                const double u = (double) (s >> 11) * (1.0 / 9007199254740992.0);
+                double cdf = 0.0;
+                int pick_k = keep - 1;
+                for (int k = 0; k < keep; ++k) {
+                    cdf += (double) q_val[k];
+                    if (u < cdf) { pick_k = k; break; }
+                }
+                out_tok[i] = tok[i * kDf2TopK + ord[pick_k]];
+                prev = out_tok[i];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
@@ -1199,6 +1334,19 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
     if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
     else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
     check("select");
+}
+
+void df2_select_sampled(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                        const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, const int32_t* samp_meta, int32_t* out_cand_tok,
+                        float* out_cand_q, void* stream, bool cb_q4) {
+    if (rank != 256) throw std::invalid_argument("df2_select_sampled: the selector rank must be 256");
+    if (cb_q4)
+        select_sampled_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok,
+                                                                          out_tok, out_prob, samp_meta, out_cand_tok, out_cand_q);
+    else
+        select_sampled_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok,
+                                                                           out_tok, out_prob, samp_meta, out_cand_tok, out_cand_q);
+    check("select_sampled");
 }
 
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {

@@ -149,6 +149,22 @@ struct DrafterOpenConfig {
     float draft_conf = 0.0f;          ///< M16: optional draft confidence floor forwarded to adapters
 };
 
+/// Per-round sampling parameters forwarded to drafters when temperature > 0.
+struct DraftSampling {
+    float temperature = 0.0f;
+    int top_k = -1;
+    float top_p = 1.0f;
+    uint64_t seed = 0;
+};
+
+/// Per-step proposal distribution q(v) emitted by a neural drafter at T > 0 (Stage C2).
+/// `count == 0` (or a nullptr return from IDrafterAdapter::step_dist) means deterministic q = 1.0.
+struct DraftStepDist {
+    int count = 0;
+    int32_t tok[16] = {};
+    float q[16] = {};
+};
+
 /// Per-round inputs for IDrafterAdapter::draft_launch().
 struct DraftLaunchInput {
     const void* dev_tap_row = nullptr;///< opaque device tap pointer (E.hook.tap_row), nullptr for token-only
@@ -158,6 +174,7 @@ struct DraftLaunchInput {
     int64_t max_draft = 0;            ///< maximum drafts requested for this round (0 = adapter ceiling)
     int ring = 0;                     ///< ring slot (0 in solo mode, slot_id in multi mode)
     void* device_stream = nullptr;    ///< opaque cudaStream_t (optional)
+    DraftSampling sampling;           ///< defaulted to greedy (temperature = 0)
 };
 
 /// Uniform drafter lifecycle contract (M11). All device pointers are opaque so CPU drafters, schedulers,
@@ -240,6 +257,13 @@ public:
     virtual void set_ring_owner(int ring, int64_t stream_id) { (void) ring; (void) stream_id; }
     virtual void invalidate_stream(int64_t stream_id) { (void) stream_id; }
     virtual void invalidate_all() {}
+
+    /// Optional per-step proposal distribution q(v) for T > 0 speculative verification (Stage C2, G10b).
+    /// Base returns nullptr (deterministic q = 1.0, the ngram case).  `draft_finish`'s signature stays frozen.
+    virtual const DraftStepDist* step_dist(int64_t stream_id, int step) const {
+        (void) stream_id; (void) step;
+        return nullptr;
+    }
 
     /// Launch one draft round for `stream_id` beside the verifier.
     virtual bool draft_launch(int64_t stream_id, const DraftLaunchInput& in, std::string& err) = 0;
@@ -916,14 +940,19 @@ public:
     bool maybe_recalibrate(double w1_ms, double w2_ms);
     float recalibrate_now(double w1_ms, double w2_ms);
     double bin_rate(int b) const;
+    float calibrate_prob(float raw) const;
 
 private:
+    void rebuild_isotonic();
     bool enabled_ = false;
     float cur_conf_ = 0.25f;
     int64_t verify_windows_ = 0;
     int64_t recalibrations_ = 0;
     double trials_[kBins] = {};
     double hits_[kBins] = {};
+    double prob_sum_[kBins] = {};
+    float iso_x_[kBins] = {};
+    float iso_y_[kBins] = {};
 };
 
 }  // namespace hydragen

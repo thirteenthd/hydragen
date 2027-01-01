@@ -803,10 +803,17 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped(32 * 4, &hd, &dd)) { err = "dflash2 drafter: mapped meta staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2 drafter: mapped output"; return false; }
+    // Pinned mapped output (512 ints = 2,048 bytes):
+    //   ints +0..+15    = out_tok_       (7 picks used)
+    //   ints +16..+31   = out_prob_      (floats: raw T=1.0 peak probs)
+    //   ints +32..+159  = out_cand_tok_  (8 rows x 16, row i at +32 + 16*i, i in 0..6)
+    //   ints +160..+287 = out_cand_q_    (8 rows x 16 floats, row i at +160 + 16*i, i in 0..6)
+    if (!mapped(512 * 4, &hd, &dd)) { err = "dflash2 drafter: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
-    out_tok_ = (int32_t*) dd;         // the selector writes its 7 picks here (host-visible through h_out_) ...
-    out_prob_ = (float*) dd + 16;     // ... and their probabilities at +16 ints
+    out_tok_ = (int32_t*) dd;
+    out_prob_ = (float*) dd + 16;
+    out_cand_tok_ = (int32_t*) dd + 32;
+    out_cand_q_ = (float*) dd + 160;
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     sk::df2_rope_inv(idx_.theta, rope_inv_, nullptr);
@@ -1052,9 +1059,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
         const auto* pred = idx_.find("candidate_selector.predecessor_codebook");
         const auto* succ = idx_.find("candidate_selector.successor_codebook");
         if (!pred || !succ) throw std::runtime_error("dflash2 drafter: the pack has no candidate selector");
-        sk::df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + pred->off),
-                       reinterpret_cast<const uint16_t*>(blob_ + succ->off), idx_.rank, ndraft_, d_meta_ + 16,
-                       out_tok_, out_prob_, cs, pred->dtype == "q4_0");
+        sk::df2_select_sampled(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + pred->off),
+                               reinterpret_cast<const uint16_t*>(blob_ + succ->off), idx_.rank, ndraft_, d_meta_ + 16,
+                               out_tok_, out_prob_, d_meta_ + 19, out_cand_tok_, out_cand_q_, cs, pred->dtype == "q4_0");
     } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
 }
@@ -1292,15 +1299,32 @@ void Dflash2Drafter::note_tokens(const int32_t* ids, int64_t n, int64_t pos0, in
 
 // ---- one draft round ----------------------------------------------------------------------------------------------------
 
-bool Dflash2Drafter::draft_launch_common(int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring) {
+bool Dflash2Drafter::draft_launch_common(int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring,
+                                         float temperature, int top_k, float top_p, uint64_t seed) {
     const int64_t s = pos0 + n_new;
     for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[8 + i] = (int32_t) (s + i); }
     h_meta_[16] = anchor;
     h_meta_[17] = (int32_t) s;
     h_meta_[18] = rings_[ring].epoch;
+    int32_t temp_bits = 0, top_p_bits = 0;
+    std::memcpy(&temp_bits, &temperature, sizeof(temp_bits));
+    std::memcpy(&top_p_bits, &top_p, sizeof(top_p_bits));
+    h_meta_[19] = temp_bits;
+    h_meta_[20] = (int32_t) top_k;
+    h_meta_[21] = top_p_bits;
+    h_meta_[22] = (int32_t) (seed & 0xffffffffull);
+    h_meta_[23] = (int32_t) ((seed >> 32) & 0xffffffffull);
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = idx_.mask_token;
-    for (int i = 0; i < kDrafts; ++i) ((volatile int32_t*) h_out_)[i] = -1;
+    for (int i = 0; i < kDrafts; ++i) {
+        ((volatile int32_t*) h_out_)[i] = -1;
+        volatile int32_t* ct = (volatile int32_t*) h_out_ + 32 + i * sk::kDf2TopK;
+        volatile float* cq = (volatile float*) h_out_ + 160 + i * sk::kDf2TopK;
+        for (int j = 0; j < sk::kDf2TopK; ++j) {
+            ct[j] = -1;
+            cq[j] = 0.0f;
+        }
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     cudaGraphExec_t* slot = multi_ ? &exec_multi_[ring][n_new] : &exec_solo_[n_new];
     if (!*slot) {
@@ -1313,7 +1337,8 @@ bool Dflash2Drafter::draft_launch_common(int n_new, int64_t pos0, int32_t anchor
     return true;
 }
 
-bool Dflash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring) {
+bool Dflash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring,
+                                  float temperature, int top_k, float top_p, uint64_t seed) {
     if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
     if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2 drafter: draft rows out of range"; return false; }
@@ -1326,10 +1351,11 @@ bool Dflash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
         err = "dflash2 drafter: the tap rows' copy into the landing";
         return false;
     }
-    return draft_launch_common(n_new, pos0, anchor, err, ring);
+    return draft_launch_common(n_new, pos0, anchor, err, ring, temperature, top_k, top_p, seed);
 }
 
-bool Dflash2Drafter::draft_launch_host(const float* taps_host, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring) {
+bool Dflash2Drafter::draft_launch_host(const float* taps_host, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring,
+                                       float temperature, int top_k, float top_p, uint64_t seed) {
     if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
     if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2 drafter: draft rows out of range"; return false; }
@@ -1341,15 +1367,24 @@ bool Dflash2Drafter::draft_launch_host(const float* taps_host, int n_new, int64_
         err = "dflash2 drafter: the tap rows' upload";
         return false;
     }
-    return draft_launch_common(n_new, pos0, anchor, err, ring);
+    return draft_launch_common(n_new, pos0, anchor, err, ring, temperature, top_k, top_p, seed);
 }
 
-bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
+bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err,
+                                  int32_t* cand_tok, float* cand_q) {
     const OnDevice on_device(device_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     for (int i = 0; i < kDrafts; ++i) {
         drafts[i] = ((volatile int32_t*) h_out_)[i];
         if (probs) probs[i] = ((volatile float*) h_out_)[16 + i];
+        if (cand_tok) {
+            const volatile int32_t* ct = (const volatile int32_t*) h_out_ + 32 + i * sk::kDf2TopK;
+            for (int j = 0; j < sk::kDf2TopK; ++j) cand_tok[i * sk::kDf2TopK + j] = ct[j];
+        }
+        if (cand_q) {
+            const volatile float* cq = (const volatile float*) h_out_ + 160 + i * sk::kDf2TopK;
+            for (int j = 0; j < sk::kDf2TopK; ++j) cand_q[i * sk::kDf2TopK + j] = cq[j];
+        }
     }
     ++rounds;
     return true;

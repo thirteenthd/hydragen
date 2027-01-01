@@ -410,6 +410,18 @@ int64_t HybridDrafterAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, 
     return 0;
 }
 
+const DraftStepDist* HybridDrafterAdapter::step_dist(int64_t stream_id, int step) const {
+    if (!neural_active_ || !neural_) return nullptr;
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return nullptr;
+    const StreamState& st = it->second;
+    // G13: only pure-neural steps carry the neural proposal distribution; ngram rounds and chained
+    // ngram-tail tokens must return nullptr so verify treats them as deterministic q = 1.0.
+    if (st.source != RoundSource::kNeural) return nullptr;
+    if (st.chained_len > 0 && step >= st.neural_prefix_len) return nullptr;
+    return neural_->step_dist(stream_id, step);
+}
+
 void HybridDrafterAdapter::on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted,
                                               const int32_t* committed_tokens, int64_t n_committed,
                                               int64_t pos_first_emitted, int ring) {

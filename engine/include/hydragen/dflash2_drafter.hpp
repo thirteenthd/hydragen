@@ -218,17 +218,21 @@ public:
     /// own landing for a host-fed caller) into tap_landing_, then replay the ring's exec_[n_new].  The
     /// block's anchor token sits at position pos0 + n_new.  Asynchronous: draft_finish collects.
     /// §345: a multi-ring launch replays exec_multi_[ring][n_new], captured lazily on first use.
-    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring);
+    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring,
+                      float temperature = 0.0f, int top_k = -1, float top_p = 1.0f, uint64_t seed = 0);
     /// The host-fed variant (a bulk-captured prompt's last row): copy the row H2D into tap_landing_.
-    bool draft_launch_host(const float* taps_host, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring);
+    bool draft_launch_host(const float* taps_host, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring,
+                           float temperature = 0.0f, int top_k = -1, float top_p = 1.0f, uint64_t seed = 0);
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
         return draft_launch(taps_dev, n_new, pos0, anchor, err, 0);
     }
     bool draft_launch_host(const float* taps_host, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
         return draft_launch_host(taps_host, n_new, pos0, anchor, err, 0);
     }
-    /// Drain cs_ and read the 7 picks + their selector probabilities out of the mapped output.
-    bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    /// Drain cs_ and read the 7 picks + their selector probabilities (and optional 7 x 16 proposal distributions)
+    /// out of the mapped output.  When non-null, `cand_tok` and `cand_q` each hold kDrafts * 16 elements.
+    bool draft_finish(int32_t* drafts, float* probs, std::string& err,
+                      int32_t* cand_tok = nullptr, float* cand_q = nullptr);
 
     // census counters (the serve's draft line reads these)
     int64_t rounds = 0;
@@ -262,7 +266,8 @@ private:
     bool record_block(cudaStream_t cs, std::string& err, bool rope, const RingGeom& g);
     bool capture(cudaGraphExec_t* slot, const RingGeom& g, int n, std::string& err);
     bool context_run(const float* taps_dev, int64_t n, int64_t pos0, std::string& err, int ring);
-    bool draft_launch_common(int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring);
+    bool draft_launch_common(int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring,
+                             float temperature = 0.0f, int top_k = -1, float top_p = 1.0f, uint64_t seed = 0);
 
     struct EmbedFn {
         strata::core::NativeEmbed* e = nullptr;
@@ -298,12 +303,19 @@ private:
     bool fork_ = false;                            // set only while capturing the fork/join body
 
     // device buffers (the reference's names, kept so the kernel call sequence reads against the docs)
-    int32_t* d_meta_ = nullptr;                    // [0..7] ctx pos, [8..15] block pos, 16 anchor, 17 s, 18 epoch, 24..31 block toks
+    int32_t* d_meta_ = nullptr;                    // [0..7] ctx pos, [8..15] block pos, 16 anchor, 17 s, 18 epoch, [19..23] samp_meta, 24..31 block toks
     int32_t* m_meta_ = nullptr;                    // the mapped host meta's device alias
     int32_t* h_meta_ = nullptr;                    // pinned mapped host meta
-    int32_t* h_out_ = nullptr;                     // pinned mapped output: 7 picks, probs at +16 ints
+    // Pinned mapped output (512 ints = 2048 B):
+    //   +0..+15    out_tok_       (7 picks used)
+    //   +16..+31   out_prob_      (floats: raw T=1.0 peak probs for certainty binning)
+    //   +32..+159  out_cand_tok_  (8 rows x 16 candidate token ids, row i at +32 + 16*i, i in 0..6)
+    //   +160..+287 out_cand_q_    (8 rows x 16 proposal q floats,    row i at +160 + 16*i, i in 0..6)
+    int32_t* h_out_ = nullptr;
     int32_t* out_tok_ = nullptr;                   // h_out_'s device alias
     float* out_prob_ = nullptr;
+    int32_t* out_cand_tok_ = nullptr;
+    float* out_cand_q_ = nullptr;
     uint8_t* xq_ = nullptr;  float* xd_ = nullptr; // the head's q8_1 activations
     uint8_t* xil_ = nullptr;                       // its interleaved copy (native_mmvq_il)
     uint8_t* xqp_ = nullptr; float* xdp_ = nullptr;  // block scratch (planar q8)

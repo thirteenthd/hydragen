@@ -248,6 +248,9 @@ void DraftConfAutotuner::configure(bool enabled, float init_conf) {
         const double c_b = ((double) b + 0.5) / (double) kBins;
         trials_[b] = 4.0;
         hits_[b] = 4.0 * c_b;
+        prob_sum_[b] = 4.0 * c_b;
+        iso_x_[b] = (float) c_b;
+        iso_y_[b] = std::clamp((float) c_b, 0.02f, 0.99f);
     }
 }
 
@@ -263,7 +266,9 @@ void DraftConfAutotuner::note_verify(const float* probs, int kd, int n_accepted)
         if (b >= kBins) b = kBins - 1;
         trials_[b] *= 0.995;
         hits_[b] *= 0.995;
+        prob_sum_[b] *= 0.995;
         trials_[b] += 1.0;
+        prob_sum_[b] += (double) p;
         if (j < clamped_acc) hits_[b] += 1.0;
     }
     ++verify_windows_;
@@ -274,7 +279,72 @@ double DraftConfAutotuner::bin_rate(int b) const {
     return hits_[b] / std::max(1e-6, trials_[b]);
 }
 
+void DraftConfAutotuner::rebuild_isotonic() {
+    int ord[kBins];
+    double mean_x[kBins];
+    for (int b = 0; b < kBins; ++b) {
+        ord[b] = b;
+        mean_x[b] = (trials_[b] > 1e-6) ? (prob_sum_[b] / trials_[b])
+                                        : (((double) b + 0.5) / (double) kBins);
+    }
+    for (int a = 0; a < kBins; ++a) {
+        for (int b = a + 1; b < kBins; ++b) {
+            if (mean_x[ord[b]] < mean_x[ord[a]]) {
+                const int tmp = ord[a];
+                ord[a] = ord[b];
+                ord[b] = tmp;
+            }
+        }
+    }
+    // Pool-adjacent-violators forcing monotone non-decreasing accept probability over bins ordered by mean raw prob.
+    struct PavBlock {
+        double w = 0.0;
+        double h = 0.0;
+        int start = 0;
+        int end = 0;
+    };
+    PavBlock blk[kBins];
+    int nb = 0;
+    for (int i = 0; i < kBins; ++i) {
+        const int b = ord[i];
+        blk[nb++] = {std::max(1e-6, trials_[b]), hits_[b], i, i};
+        while (nb >= 2) {
+            const double r_prev = blk[nb - 2].h / blk[nb - 2].w;
+            const double r_curr = blk[nb - 1].h / blk[nb - 1].w;
+            if (r_prev <= r_curr) break;
+            blk[nb - 2].w += blk[nb - 1].w;
+            blk[nb - 2].h += blk[nb - 1].h;
+            blk[nb - 2].end = blk[nb - 1].end;
+            --nb;
+        }
+    }
+    for (int k = 0; k < nb; ++k) {
+        const float val = std::clamp((float) (blk[k].h / blk[k].w), 0.02f, 0.99f);
+        for (int i = blk[k].start; i <= blk[k].end; ++i) {
+            iso_x_[i] = (float) mean_x[ord[i]];
+            iso_y_[i] = val;
+        }
+    }
+}
+
+float DraftConfAutotuner::calibrate_prob(float raw) const {
+    if (!enabled_) return raw;
+    const float x = std::clamp(raw, 0.0f, 1.0f);
+    if (x <= iso_x_[0]) return iso_y_[0];
+    if (x >= iso_x_[kBins - 1]) return iso_y_[kBins - 1];
+    for (int i = 0; i < kBins - 1; ++i) {
+        if (x <= iso_x_[i + 1]) {
+            const float dx = iso_x_[i + 1] - iso_x_[i];
+            if (dx <= 1e-6f) return iso_y_[i + 1];
+            const float t = (x - iso_x_[i]) / dx;
+            return std::clamp(iso_y_[i] + t * (iso_y_[i + 1] - iso_y_[i]), 0.02f, 0.99f);
+        }
+    }
+    return iso_y_[kBins - 1];
+}
+
 float DraftConfAutotuner::recalibrate_now(double w1_ms, double w2_ms) {
+    rebuild_isotonic();
     const double p_req = (w1_ms > 0.5 && w2_ms > w1_ms)
                              ? std::clamp((w2_ms - w1_ms) / w2_ms, 0.10, 0.45)
                              : 0.20;

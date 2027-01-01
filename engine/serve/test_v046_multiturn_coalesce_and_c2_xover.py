@@ -35,6 +35,16 @@ EXPECTED_M19Y_FILES = {
     "engine/src/hydragen/dflash2_drafter.cpp",
     "engine/include/hydragen/dflash2_drafter.hpp",
     "engine/serve/test_v046_core_consolidation.py",
+    # v0.4.6 Stage C2: T > 0 Leviathan/Chen stochastic speculative sampling + isotonic calibration.
+    "engine/include/strata/kernels/dflash2.hpp",
+    "engine/src/kernels/cuda/dflash2.cu",
+    "engine/include/hydragen/dflash2_adapter.hpp",
+    "engine/src/hydragen/dflash2_adapter.cpp",
+    "engine/include/hydragen/hybrid_drafter_adapter.hpp",
+    "engine/src/hydragen/hybrid_drafter_adapter.cpp",
+    "engine/include/hydragen/mtp_adapter.hpp",
+    "engine/src/hydragen/mtp_adapter.cpp",
+    "engine/serve/test_v046_leviathan_spec_sampling.py",
 }
 
 

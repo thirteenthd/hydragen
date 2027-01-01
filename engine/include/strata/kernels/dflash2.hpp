@@ -126,6 +126,16 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
 
+/// Sampled variant of df2_select for T > 0 speculative drafting (Stage C2).  Reads 5 int32 words from `samp_meta`:
+///   [0] bit-cast float temperature, [1] top_k, [2] bit-cast float top_p, [3] seed low 32, [4] seed high 32.
+/// When !(temperature > 0.0f) executes the exact greedy argmax path of df2_select.  When temperature > 0.0f, filters
+/// the 16 candidates by top_k and top_p, writes the normalized proposal distribution q to out_cand_tok/out_cand_q
+/// (rows x kDf2TopK), samples with Philox/splitmix64 seeded from samp_meta[3..4] and row index, and keeps the raw
+/// T=1.0 peak probability 1.0f / z in out_prob[i] for DraftConfAutotuner certainty binning.
+void df2_select_sampled(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                        const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, const int32_t* samp_meta, int32_t* out_cand_tok,
+                        float* out_cand_q, void* stream, bool cb_q4 = false);
+
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows
 /// `inj_stride`, out rows `out_stride`.

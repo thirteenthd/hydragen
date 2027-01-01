@@ -93,6 +93,7 @@ public:
     bool draft_launch(int64_t stream_id, const DraftLaunchInput& in, std::string& err) override;
     int64_t draft_finish(int64_t stream_id, int32_t* out_ids, float* out_probs, int64_t out_cap,
                          std::string& err) override;
+    const DraftStepDist* step_dist(int64_t stream_id, int step) const override;
 
     void on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted,
                             const int32_t* committed_tokens, int64_t n_committed,

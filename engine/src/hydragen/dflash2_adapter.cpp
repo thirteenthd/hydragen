@@ -3,6 +3,7 @@
 #include "hydragen/dflash2_drafter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -164,6 +165,12 @@ struct Dflash2Adapter::Impl {
     // answers stream_miss_ewma() with the cold prior would let the gate read 0.0 forever and never
     // throttle a stream whose experts are missing.  Same prior and alpha as the ngram and hybrid folds.
     std::unordered_map<int64_t, double> streams;
+    // Stage C2 (G12): per-stream snapshot of the 7 rows x 16 proposal distributions copied inside
+    // draft_finish (never read live from Dflash2Drafter's single-buffered h_out_).
+    struct StreamDist {
+        std::array<DraftStepDist, Dflash2Drafter::kDrafts> steps;
+    };
+    std::unordered_map<int64_t, StreamDist> step_dists;
 };
 
 Dflash2Adapter::Dflash2Adapter() : impl_(std::make_unique<Impl>()) {}
@@ -188,6 +195,7 @@ bool Dflash2Adapter::open(const DrafterOpenConfig& cfg, std::string& err) {
     // open() is this adapter's session boundary (IDrafterAdapter has no close()), so a re-open starts with
     // no per-stream telemetry instead of carrying the previous pack's EWMAs into the new one.
     impl_->streams.clear();
+    impl_->step_dists.clear();
     draft_conf_ = std::clamp(cfg.draft_conf, 0.0f, 1.0f);
     if (cfg.model_path.empty()) {
         err = "dflash2 adapter: --draft-model <DF2P pack> is required";
@@ -283,6 +291,7 @@ bool Dflash2Adapter::bind_stream(int64_t stream_id, std::string&) {
 
 void Dflash2Adapter::unbind_stream(int64_t stream_id) {
     impl_->streams.erase(stream_id);
+    impl_->step_dists.erase(stream_id);
 }
 
 // §v0.3.3 Stage A 3b (ruling iii): the miss-EWMA fold for the standalone dflash2 arm.  The engine folds
@@ -334,6 +343,7 @@ void Dflash2Adapter::set_ring_owner(int ring, int64_t stream_id) {
 }
 
 void Dflash2Adapter::invalidate_stream(int64_t stream_id) {
+    impl_->step_dists.erase(stream_id);
     if (!open_) return;
     if (impl_->drafter.multi_mode()) {
         for (int r = 0; r < Dflash2Drafter::kRings; ++r) {
@@ -347,6 +357,7 @@ void Dflash2Adapter::invalidate_stream(int64_t stream_id) {
 }
 
 void Dflash2Adapter::invalidate_all() {
+    impl_->step_dists.clear();
     if (!open_) return;
     if (impl_->drafter.multi_mode()) {
         for (int r = 0; r < Dflash2Drafter::kRings; ++r) {
@@ -361,15 +372,34 @@ bool Dflash2Adapter::draft_launch(int64_t, const DraftLaunchInput& in, std::stri
     if (!open_) { err = "dflash2 adapter: not open"; return false; }
     if (!in.dev_tap_row || in.n_new < 1) { err = "dflash2 adapter: missing tap row"; return false; }
     return impl_->drafter.draft_launch(static_cast<const float*>(in.dev_tap_row), (int) in.n_new,
-                                       in.pos0, in.anchor_token, err, in.ring);
+                                       in.pos0, in.anchor_token, err, in.ring,
+                                       in.sampling.temperature, in.sampling.top_k,
+                                       in.sampling.top_p, in.sampling.seed);
 }
 
-int64_t Dflash2Adapter::draft_finish(int64_t, int32_t* out_ids, float* out_probs, int64_t out_cap,
+int64_t Dflash2Adapter::draft_finish(int64_t stream_id, int32_t* out_ids, float* out_probs, int64_t out_cap,
                                      std::string& err) {
     if (!open_) { err = "dflash2 adapter: not open"; return -1; }
     int32_t tmp_ids[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
     float tmp_probs[8] = {};
-    if (!impl_->drafter.draft_finish(tmp_ids, tmp_probs, err)) return -1;
+    int32_t cand_tok[Dflash2Drafter::kDrafts * 16] = {};
+    float cand_q[Dflash2Drafter::kDrafts * 16] = {};
+    if (!impl_->drafter.draft_finish(tmp_ids, tmp_probs, err, cand_tok, cand_q)) return -1;
+    // Snapshot all 7 rows x 16 pairs for this stream before any subsequent launch overwrites h_out_.
+    Impl::StreamDist& sd = impl_->step_dists[stream_id];
+    for (int r = 0; r < Dflash2Drafter::kDrafts; ++r) {
+        DraftStepDist& d = sd.steps[(size_t) r];
+        d.count = 0;
+        for (int k = 0; k < 16; ++k) {
+            const int32_t tid = cand_tok[r * 16 + k];
+            const float qv = cand_q[r * 16 + k];
+            if (tid >= 0 && qv > 0.0f) {
+                d.tok[d.count] = tid;
+                d.q[d.count] = qv;
+                ++d.count;
+            }
+        }
+    }
     const int64_t lim = std::min<int64_t>(out_cap, impl_->drafter.ndraft());
     int64_t count = 0;
     for (int64_t j = 0; j < lim; ++j) {
@@ -379,6 +409,14 @@ int64_t Dflash2Adapter::draft_finish(int64_t, int32_t* out_ids, float* out_probs
         ++count;
     }
     return count;
+}
+
+const DraftStepDist* Dflash2Adapter::step_dist(int64_t stream_id, int step) const {
+    if (step < 0 || step >= Dflash2Drafter::kDrafts) return nullptr;
+    auto it = impl_->step_dists.find(stream_id);
+    if (it == impl_->step_dists.end()) return nullptr;
+    const DraftStepDist& d = it->second.steps[(size_t) step];
+    return d.count > 0 ? &d : nullptr;
 }
 
 void Dflash2Adapter::on_commit_rollback(int64_t, int64_t proposed, int64_t accepted,

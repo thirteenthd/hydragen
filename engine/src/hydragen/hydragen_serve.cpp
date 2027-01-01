@@ -825,6 +825,7 @@ struct Slot {
     double top_p = 1.0;
     uint64_t seed = 0;
     std::mt19937_64 rng;                       // seeded at request start: a `seed=` request is reproducible
+    std::mt19937_64 draft_rng;                 // Stage C2 (G3): proposal RNG, never perturbs request rng
     CompositionHook::Stats start_stats{};      // the hook counters at request start, for the DONE deltas
     // §331d: the widest window this request rode.  The bench runs its waves at a fixed concurrency, but a request
     // that straddles a wave boundary rides both, and the frozen gate's "hit >= 85% at C1" clause is a per-wave
@@ -1411,7 +1412,182 @@ int32_t sample_row_topk64(const float* top_val, const int32_t* top_id, Slot& s, 
     return (int32_t) top.back().second;
 }
 
-// ------------------------------------------------------------------ pages
+// Stage C2 (G2): exact double-precision mirror of sample_row's filter (top_k, top_p prefix, denominator = cut).
+int build_target_dist_full(const float* logits, int64_t n_vocab, double temperature, int top_k, double top_p,
+                           int32_t* out_ids, double* out_probs) {
+    if (temperature <= 0.0 || n_vocab <= 0) return 0;
+    const int want = top_k > 0 ? std::min(top_k, 64) : 64;
+    std::vector<std::pair<float, int>> top;
+    top.reserve((size_t) want + 1);
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        const float lg = logits[v] / (float) temperature;
+        if ((int) top.size() < want) {
+            size_t at = 0;
+            while (at < top.size() && top[at].first < lg) ++at;
+            top.insert(top.begin() + (long) at, {lg, (int) v});
+        } else if (lg > top.front().first) {
+            size_t at = 1;
+            while (at < top.size() && top[at].first < lg) ++at;
+            top.front() = {lg, (int) v};
+            std::rotate(top.begin(), top.begin() + 1, top.begin() + (long) at);
+        }
+    }
+    if (top.empty()) return 0;
+    const double mx = (double) top.back().first;
+    double sum = 0.0;
+    for (auto& c : top) sum += std::exp((double) c.first - mx);
+    double cut = sum;
+    size_t keep_start = 0;
+    if (top_p < 1.0) {
+        double acc = 0.0;
+        for (size_t i = top.size(); i-- > 0;) {
+            acc += std::exp((double) top[i].first - mx);
+            if (acc >= top_p * sum) {
+                cut = acc;
+                keep_start = i;
+                break;
+            }
+        }
+    }
+    if (!(cut > 0.0) || !std::isfinite(cut)) {
+        out_ids[0] = (int32_t) top.back().second;
+        out_probs[0] = 1.0;
+        return 1;
+    }
+    int n = 0;
+    for (size_t i = top.size(); i-- > keep_start;) {
+        out_ids[n] = (int32_t) top[i].second;
+        out_probs[n] = std::exp((double) top[i].first - mx) / cut;
+        ++n;
+    }
+    return n;
+}
+
+// Stage C2 (G2): exact double-precision mirror of sample_row_topk64's filter (top_k, top_p prefix, denominator = cut).
+int build_target_dist_topk64(const float* top_val, const int32_t* top_id, double temperature, int top_k, double top_p,
+                             int32_t* out_ids, double* out_probs) {
+    if (temperature <= 0.0) return 0;
+    int avail = 0;
+    while (avail < 64 && top_id[avail] >= 0) ++avail;
+    int want = top_k > 0 ? std::min(top_k, 64) : 64;
+    want = std::min(want, avail);
+    if (want <= 0) return 0;
+    std::vector<std::pair<float, int>> top;
+    top.reserve((size_t) want);
+    for (int j = want; j-- > 0;)
+        top.push_back({top_val[j] / (float) temperature, (int) top_id[j]});
+    const double mx = (double) top.back().first;
+    double sum = 0.0;
+    for (auto& c : top) sum += std::exp((double) c.first - mx);
+    double cut = sum;
+    size_t keep_start = 0;
+    if (top_p < 1.0) {
+        double acc = 0.0;
+        for (size_t i = top.size(); i-- > 0;) {
+            acc += std::exp((double) top[i].first - mx);
+            if (acc >= top_p * sum) {
+                cut = acc;
+                keep_start = i;
+                break;
+            }
+        }
+    }
+    if (!(cut > 0.0) || !std::isfinite(cut)) {
+        out_ids[0] = (int32_t) top.back().second;
+        out_probs[0] = 1.0;
+        return 1;
+    }
+    int n = 0;
+    for (size_t i = top.size(); i-- > keep_start;) {
+        out_ids[n] = (int32_t) top[i].second;
+        out_probs[n] = std::exp((double) top[i].first - mx) / cut;
+        ++n;
+    }
+    return n;
+}
+
+// Stage C2 (G3/G4/G13): one Leviathan/Chen stochastic speculative verify step.
+// Uses `rng` (Slot::rng) for both accept and residual draws.  When q_dist is null, empty, or q(draft_tok) <= 0,
+// treats the step as deterministic q = 1.0 at draft_tok (never divides by 1e-12).
+int32_t verify_spec_step(const int32_t* p_ids, const double* p_probs, int p_count,
+                         int32_t draft_tok, const DraftStepDist* q_dist,
+                         std::mt19937_64& rng, bool& accepted_out) {
+    if (p_count <= 0) {
+        accepted_out = false;
+        return 0;
+    }
+    double p_d = 0.0;
+    for (int k = 0; k < p_count; ++k) {
+        if (p_ids[k] == draft_tok) { p_d = p_probs[k]; break; }
+    }
+    double q_d = 0.0;
+    bool q_det = (q_dist == nullptr || q_dist->count <= 0);
+    if (!q_det) {
+        for (int k = 0; k < q_dist->count; ++k) {
+            if (q_dist->tok[k] == draft_tok && q_dist->q[k] > 0.0f) {
+                q_d += (double) q_dist->q[k];
+            }
+        }
+        if (q_d <= 0.0) q_det = true;
+    }
+    if (q_det) q_d = 1.0;
+
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const double u = u01(rng);
+    const double alpha = std::min(1.0, p_d / q_d);
+    if (u < alpha) {
+        accepted_out = true;
+        return draft_tok;
+    }
+    accepted_out = false;
+    double res[64];
+    double rsum = 0.0;
+    for (int k = 0; k < p_count; ++k) {
+        double qv = 0.0;
+        if (q_det) {
+            qv = (p_ids[k] == draft_tok) ? 1.0 : 0.0;
+        } else {
+            for (int m = 0; m < q_dist->count; ++m) {
+                if (q_dist->tok[m] == p_ids[k] && q_dist->q[m] > 0.0f) {
+                    qv += (double) q_dist->q[m];
+                }
+            }
+        }
+        const double w = std::max(0.0, p_probs[k] - qv);
+        res[k] = w;
+        rsum += w;
+    }
+    if (!(rsum > 0.0) || !std::isfinite(rsum)) {
+        double psum = 0.0;
+        for (int k = 0; k < p_count; ++k) psum += p_probs[k];
+        std::uniform_real_distribution<double> up(0.0, std::max(1e-300, psum));
+        const double pick = up(rng);
+        double acc = 0.0;
+        for (int k = 0; k < p_count; ++k) {
+            acc += p_probs[k];
+            if (acc >= pick) return p_ids[k];
+        }
+        return p_ids[0];
+    }
+    std::uniform_real_distribution<double> ur(0.0, rsum);
+    const double pick = ur(rng);
+    double acc = 0.0;
+    for (int k = 0; k < p_count; ++k) {
+        acc += res[k];
+        if (acc >= pick) return p_ids[k];
+    }
+    return p_ids[p_count - 1];
+}
+
+// Stage C2 (G3): populate DraftLaunchInput::sampling from Slot::draft_rng only when T > 0 and knob is ON.
+void fill_draft_sampling(DraftLaunchInput& in, Slot& r) {
+    if (r.temperature > 0.0 && hg_spec_sampling_on()) {
+        in.sampling.temperature = (float) r.temperature;
+        in.sampling.top_k = r.top_k;
+        in.sampling.top_p = (float) r.top_p;
+        in.sampling.seed = r.draft_rng();
+    }
+}
 bool claim_page(Engine& E, Slot& r) {
     r.cur.assign((size_t) E.n_qsa, kNoPage);
     for (int64_t q = 0; q < E.n_qsa; ++q) {
@@ -4075,6 +4251,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
                 ar.seed = rq.seed;
                 if (force_temp0()) ar.temperature = 0.0;
                 ar.rng.seed(rq.seed ? rq.seed : (uint64_t) (E.requests * 1000003u + (unsigned) rq.slot + 0x5deece66dull));
+                ar.draft_rng.seed((rq.seed ? rq.seed : (uint64_t) (E.requests * 1000003u + (unsigned) rq.slot + 0x5deece66dull)) ^ 0x9e3779b97f4a7c15ULL);
                 ar.start_stats = E.hook.stats();
                 ar.t_start = now_ms();
                 trace_in("co-adopt BGEN", line);
@@ -4183,6 +4360,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     if (force_temp0()) r.temperature = 0.0;   // §334-B3 parity instrument; unset, the request's keys stand
     r.seed = rq.seed;
     r.rng.seed(rq.seed ? rq.seed : (uint64_t) (E.requests * 1000003u + (unsigned) slot + 0x5deece66dull));
+    r.draft_rng.seed((rq.seed ? rq.seed : (uint64_t) (E.requests * 1000003u + (unsigned) slot + 0x5deece66dull)) ^ 0x9e3779b97f4a7c15ULL);
     r.start_stats = E.hook.stats();
     r.t_start = now_ms();
     if (r.prompt_tokens > E.o.max_context) {
@@ -5519,6 +5697,7 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         in.max_draft = E.k_draft_max;
         in.ring = 0;
         in.device_stream = (void*) E.ex.stream();
+        fill_draft_sampling(in, r);
         if (!E.drafter->draft_launch(r.id, in, derr)) {
             std::fprintf(stderr, "v2 draft: launch failed: %s\n", derr.c_str());
             return 0;
@@ -5554,7 +5733,10 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     // subsumes the floor loop, and the residency heuristic that fed the bypass is gone with C1.3's
     // pure-empirical crossover.  The sp_pool_ms_seen / sp_pool_ms_per_row_ewma fields stay - other
     // code reads them.
-    const int kd = E.spec_sched->plan_solo(p, nd, row_cap);
+    float p_plan[8] = {};
+    for (int j = 0; j < nd; ++j)
+        p_plan[j] = E.conf_tuner.enabled() ? E.conf_tuner.calibrate_prob(p[j]) : p[j];
+    const int kd = E.spec_sched->plan_solo(p_plan, nd, row_cap);
     E.spec_sched->note_draft_ms(false, now_ms() - t0);
     if (kd < 1) {
         E.drafter->on_commit_rollback(r.id, 0, 0, nullptr, 0, 0, 0);
@@ -5804,6 +5986,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     std::vector<int32_t> greedy_ids;
     emitted.reserve((size_t) kd + 1);
     if (E.tap_rec_on && r.tap_record_turn) greedy_ids.reserve((size_t) kd + 1);
+    const bool spec_sample = (r.temperature > 0.0) && hg_spec_sampling_on();
     int n_keep = kd + 1;
     for (int j = 0; j <= kd; ++j) {
         const float* lg = E.hook.logits_row((size_t) j);
@@ -5812,19 +5995,38 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         if (gtopk) { if (!tv || !ti) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; } }
         else if (!lg) { emit_slot_err(E, r, "no logits for slot %d", r.id); return false; }
         int32_t t;
+        bool accepted = false;
         if (gtopk) {
             if (j == 0) { std::memcpy(first_val, tv, sizeof first_val); std::memcpy(first_id, ti, sizeof first_id); }
-            t = sample_row_topk64(tv, ti, r, r.rng);
+            if (spec_sample && j < kd) {
+                int32_t pids[64];
+                double pprobs[64];
+                const int np = build_target_dist_topk64(tv, ti, r.temperature, r.top_k, r.top_p, pids, pprobs);
+                const DraftStepDist* qd = E.drafter ? E.drafter->step_dist(r.id, j) : nullptr;
+                t = verify_spec_step(pids, pprobs, np, drafts[j], qd, r.rng, accepted);
+            } else {
+                t = sample_row_topk64(tv, ti, r, r.rng);
+                accepted = (j < kd && t == drafts[j]);
+            }
         } else {
             cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
             if (j == 0) first_row = row;
-            t = sample_row(row.data(), n_vocab, r, r.rng);
+            if (spec_sample && j < kd) {
+                int32_t pids[64];
+                double pprobs[64];
+                const int np = build_target_dist_full(row.data(), n_vocab, r.temperature, r.top_k, r.top_p, pids, pprobs);
+                const DraftStepDist* qd = E.drafter ? E.drafter->step_dist(r.id, j) : nullptr;
+                t = verify_spec_step(pids, pprobs, np, drafts[j], qd, r.rng, accepted);
+            } else {
+                t = sample_row(row.data(), n_vocab, r, r.rng);
+                accepted = (j < kd && t == drafts[j]);
+            }
         }
         emitted.push_back(t);
         if (E.tap_rec_on && r.tap_record_turn)
             greedy_ids.push_back(gtopk ? ti[0] : (r.temperature <= 0.0 ? t : argmax_row(row.data(), n_vocab)));
         n_keep = j + 1;
-        if (j < kd && t != drafts[j]) break;
+        if (j < kd && !accepted) break;
         if (std::find(E.eos_ids.begin(), E.eos_ids.end(), t) != E.eos_ids.end() && !r.ignore_eos) break;
         if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
     }
@@ -5866,6 +6068,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         kin.max_draft = E.k_draft_max;
         kin.ring = 0;
         kin.device_stream = (void*) E.ex.stream();
+        fill_draft_sampling(kin, r);
         if (E.drafter->draft_launch(r.id, kin, derr)) {
             ++E.df_launches;
             E.df_inflight = true;
@@ -5902,7 +6105,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             const float cum_nc = E.conf_tuner.scheduler_cum_conf();
             E.o.draft_conf = cum_nc;
             if (E.drafter) E.drafter->set_draft_conf(cum_nc);
-            if (E.spec_sched) E.spec_sched->set_min_conf(cum_nc);
+            if (E.spec_sched) E.spec_sched->set_min_conf(E.sp_sched ? 0.0f : cum_nc);
         }
     }
     if (E.sp_xover.enabled() && E.sp_sched) E.sp_xover.note_solo_w1(E.sp_sched->W_solo()[1]);
@@ -6089,6 +6292,7 @@ int run_spec_window_multi(Engine& E) {
             in.max_draft = nd_max;
             in.ring = ring;
             in.device_stream = (void*) E.ex.stream();
+            fill_draft_sampling(in, r);
             if (E.drafter->draft_launch(r.id, in, derr)) {
                 ++E.df_launches; ++E.sp_launches;
                 got = E.drafter->draft_finish(r.id, d, p, 7, derr);
@@ -6152,7 +6356,12 @@ int run_spec_window_multi(Engine& E) {
         if (gated) ++E.sp_miss_gate_windows;
     }
     if (E.sp_sched) E.sp_sched->set_miss_scale(dW_scale);
-    const hydragen::SpecPilotPlan pl = E.spec_sched->plan_multi(C, prob, avail_rows, cap_rows);
+    double prob_plan[4][7] = {};
+    for (int i = 0; i < C; ++i) {
+        for (int j = 0; j < avail[i]; ++j)
+            prob_plan[i][j] = E.conf_tuner.enabled() ? (double) E.conf_tuner.calibrate_prob((float) prob[i][j]) : prob[i][j];
+    }
+    const hydragen::SpecPilotPlan pl = E.spec_sched->plan_multi(C, prob_plan, avail_rows, cap_rows);
     if (pl.T <= C) {
         for (int i = 0; i < C; ++i) {
             if (avail[i] > 0) {
@@ -6295,6 +6504,7 @@ int run_spec_window_multi(Engine& E) {
         std::vector<int32_t> greedy_ids;
         emitted.reserve((size_t) k + 1);
         if (E.tap_rec_on && r.tap_record_turn) greedy_ids.reserve((size_t) k + 1);
+        const bool spec_sample = (r.temperature > 0.0) && hg_spec_sampling_on();
         int n_keep = k + 1;
         for (int j = 0; j <= k; ++j) {
             const float* lg = E.hook.logits_row((size_t) base + j);
@@ -6304,21 +6514,40 @@ int run_spec_window_multi(Engine& E) {
             else if (!lg) { E.err = "spec window logits row missing"; return -1; }
             const double tl0 = now_ms();
             int32_t t;
+            bool accepted = false;
             if (gtopk) {
                 if (j == 0) { std::memcpy(first_val, tv, sizeof first_val); std::memcpy(first_id, ti, sizeof first_id); }
-                t = sample_row_topk64(tv, ti, r, r.rng);
+                if (spec_sample && j < k) {
+                    int32_t pids[64];
+                    double pprobs[64];
+                    const int np = build_target_dist_topk64(tv, ti, r.temperature, r.top_k, r.top_p, pids, pprobs);
+                    const DraftStepDist* qd = E.drafter ? E.drafter->step_dist(r.id, j) : nullptr;
+                    t = verify_spec_step(pids, pprobs, np, dset[i][j], qd, r.rng, accepted);
+                } else {
+                    t = sample_row_topk64(tv, ti, r, r.rng);
+                    accepted = (j < k && t == dset[i][j]);
+                }
                 E.ms_logits_sum += now_ms() - tl0;   // §346: the actual post-sync topk-read + sample time
             } else {
                 cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
                 E.ms_logits_sum += now_ms() - tl0;
                 if (j == 0) first_row = row;
-                t = sample_row(row.data(), n_vocab, r, r.rng);
+                if (spec_sample && j < k) {
+                    int32_t pids[64];
+                    double pprobs[64];
+                    const int np = build_target_dist_full(row.data(), n_vocab, r.temperature, r.top_k, r.top_p, pids, pprobs);
+                    const DraftStepDist* qd = E.drafter ? E.drafter->step_dist(r.id, j) : nullptr;
+                    t = verify_spec_step(pids, pprobs, np, dset[i][j], qd, r.rng, accepted);
+                } else {
+                    t = sample_row(row.data(), n_vocab, r, r.rng);
+                    accepted = (j < k && t == dset[i][j]);
+                }
             }
             emitted.push_back(t);
             if (E.tap_rec_on && r.tap_record_turn)
                 greedy_ids.push_back(gtopk ? ti[0] : (r.temperature <= 0.0 ? t : argmax_row(row.data(), n_vocab)));
             n_keep = j + 1;
-            if (j < k && t != dset[i][j]) break;
+            if (j < k && !accepted) break;
             if (std::find(E.eos_ids.begin(), E.eos_ids.end(), t) != E.eos_ids.end() && !r.ignore_eos) break;
             if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
         }
@@ -6348,6 +6577,7 @@ int run_spec_window_multi(Engine& E) {
             // v0.3.3 Stage A 3a-c: reuse the ring resolved above (never the slot id).
             kin.ring = ring;
             kin.device_stream = (void*) E.ex.stream();
+            fill_draft_sampling(kin, r);
             if (E.drafter->draft_launch(r.id, kin, derr)) {
                 ++E.df_launches; ++E.sp_launches;
                 E.df_inflight = true; E.df_inflight_slot = r.id;
@@ -6382,7 +6612,7 @@ int run_spec_window_multi(Engine& E) {
                     const float cum_nc = E.conf_tuner.scheduler_cum_conf();
                     E.o.draft_conf = cum_nc;
                     if (E.drafter) E.drafter->set_draft_conf(cum_nc);
-                    if (E.spec_sched) E.spec_sched->set_min_conf(cum_nc);
+                    if (E.spec_sched) E.spec_sched->set_min_conf(E.sp_sched ? 0.0f : cum_nc);
                 }
             }
         }

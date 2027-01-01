@@ -268,3 +268,100 @@ release are held pending Phase 2 device certification.
 5. **Three serve comments reworded.** The residency-bypass comment, the 80% residency re-evaluation comment
    and the engage-trap comment were reworded so the new contract suite's literal-absence assertions hold;
    grep-verified zero `set_high_vram` / `near_full_vram` tokens remain in serve.
+
+## 8. Stage C2: T > 0 Leviathan/Chen Stochastic Speculative Sampling and Isotonic Calibration
+
+### 8.1 Summary of Changes
+
+Implemented T > 0 Leviathan/Chen stochastic speculative sampling and isotonic probability calibration on top
+of `272ad6684678dd08bee33de8e3a8a3e5c95fc40d` while keeping `engine/CMakeLists.txt:38` at
+`set(HYDRAGEN_VERSION "0.4.5")`:
+
+- **G1 / G5 / G8 (`dflash2.hpp`, `dflash2.cu`, `dflash2_drafter.hpp/cpp`).** Kept the 12-arg `df2_select`
+  declaration and definition byte-identical. Added `df2_select_sampled` reading the 5 free meta slots
+  `d_meta_[19..23]` (`temperature` bits, `top_k`, `top_p` bits, `seed` low/high 32), branching on
+  `!(temp > 0.0f)` to execute the exact existing 7-line argmax assignment. At `temp > 0.0f`, writes the
+  normalized top_k/top_p proposal distribution `q` into `out_cand_tok_` / `out_cand_q_`, draws with
+  splitmix64 keyed by the draft seed and row index, and retains the raw T=1.0 peak probability `1.0f / z_raw`
+  in `out_prob_` for `DraftConfAutotuner` certainty binning.
+- **G6 (`dflash2_drafter.hpp/cpp`).** Widened pinned mapped output from `mapped(64 * 4, ...)` to
+  `mapped(512 * 4, ...)` (2,048 bytes): `+0..+15` `out_tok_`, `+16..+31` `out_prob_`, `+32..+159`
+  `out_cand_tok_` (8 x 16), `+160..+287` `out_cand_q_` (8 x 16 floats). Poisoned all 7 rows of candidate
+  slices (`-1` tokens, `0.0f` q) per round in `draft_launch_common`.
+- **G2 / G3 / G4 / G7 (`hg_env.hpp`, `hydragen_serve.cpp`).** Added `hg_spec_sampling_on()` defaulting ON
+  (`HG_SPEC_SAMPLING`). Added `Slot::draft_rng` seeded with `base_seed ^ 0x9e3779b97f4a7c15ULL` at both
+  request-start sites (`ar.rng.seed` and `r.rng.seed`). Added `fill_draft_sampling` across all 4
+  `DraftLaunchInput` sites; `r.rng` is never touched on the draft path. Added `build_target_dist_topk64`
+  and `build_target_dist_full` (exact double-precision mirrors of `sample_row_topk64` / `sample_row`,
+  denominator = `cut`, no `min_p`) and `verify_spec_step` consuming `r.rng` for accept and residual draws.
+  Gating on `r.temperature > 0.0 && hg_spec_sampling_on()` restores exact pre-C2 greedy-match verify when OFF.
+  For C3 certification, run one leg with `HG_SPEC_SAMPLING=1` and one with `HG_SPEC_SAMPLING=0` because
+  frozen bench clients share temperature 0.2.
+- **G9 (`drafter_adapter.hpp/cpp`, `hydragen_serve.cpp`).** Accumulated `prob_sum_` in
+  `DraftConfAutotuner::note_verify` using raw probs only (`r.df_last_probs` unchanged). Added
+  `rebuild_isotonic()` using pool-adjacent-violators ordered by mean raw prob, clamped to `[0.02f, 0.99f]`,
+  called only inside `recalibrate_now` / `maybe_recalibrate`. Added `calibrate_prob(float raw)` with
+  piecewise-linear interpolation (returns `raw` unchanged when disabled). Applied calibrated probs before
+  `plan_solo` and `plan_multi`. Changed both `set_min_conf` sites to pass `0.0f` for `SpecPilotScheduler`
+  (`E.sp_sched != nullptr`) while preserving `cum_nc` for `StaticKSpecScheduler`.
+- **G10 / G10b / G12 (`drafter_adapter.hpp`, `dflash2_adapter.hpp/cpp`).** Added `DraftSampling` and
+  `DraftStepDist` and defaulted virtual `IDrafterAdapter::step_dist(stream_id, step)` returning `nullptr`
+  (keeping `draft_finish`'s pure-virtual signature frozen; `NgramSuffixAdapter` untouched). Snapshotted all
+  7 rows x 16 pairs per `stream_id` inside `Dflash2Adapter::draft_finish` (cleared on `unbind_stream`,
+  `invalidate_stream`, `invalidate_all`, and `open`) so `step_dist` never reads live single-buffered
+  `h_out_`.
+- **G13 (`hybrid_drafter_adapter.hpp/cpp`, `hydragen_serve.cpp`).** `HybridDrafterAdapter::step_dist`
+  returns `nullptr` when `st.source != RoundSource::kNeural` or `st.chained_len > 0 && step >= st.neural_prefix_len`.
+  Confirmed every `draft_launch` entry path passes through the resets at the top of `draft_launch`
+  (`source`, `ngram_ids`, `ngram_probs`, `offer_tier`, `neural_prefix_len`, `chained_len`) and that
+  `invalidate_stream` / `invalidate_all` clear the same fields. In `verify_spec_step`, when `q_dist` is
+  non-null with `q(draft_tok) <= 0.0`, the step falls back to deterministic `q = 1.0` (never `1e-12`).
+- **MTP (`mtp_adapter.hpp/cpp`).** Kept T <= 0 byte-identical (`argmax_rows` / greedy `sample_tokens` +
+  `row_top_prob(_split)`). At T > 0, extracts top-64 via `v2k::logits_topk64_rows`, caps proposal support to
+  16 so `DraftStepDist` stores `q` losslessly, samples with splitmix64 keyed by `in.sampling.seed`, uploads
+  the pick to `st.out_ids_dev`, and retains raw T=1.0 `row_top_prob(_split)` in `st.probs_dev`.
+- **G11 (`hydragen_v2_core_test.cpp`, `test_v046_leviathan_spec_sampling.py`).** Added CPU-only 50,000-trial
+  `test_v046_leviathan_spec_sampling()` registered right after `test_v046_c1b_consolidation()` asserting TV
+  distance < 0.015 and empirical acceptance within < 0.015 across T=0.6, T=1.0, skewed q, divergent q,
+  deterministic q=1 ngram, and G13 q=0 fallback, plus PAV monotonicity/clamping. Added offline contract suite
+  `engine/serve/test_v046_leviathan_spec_sampling.py`.
+
+### 8.2 Measured Gates (Windows, compile and link only)
+
+- **Build gate** (vcvars64 + cmake Release/Ninja/86-real/T=16/tests=ON/v2_kernels=ON + ninja of
+  `hydragen_serve`, `hydragen_v2_core`, `hydragen_v2_core_test`), exit code `0`:
+  - `[3/5] Linking CXX executable hydragen_serve.exe`
+  - `[4/5] Building CXX object CMakeFiles\hydragen_v2_core_test.dir\src\hydragen\hydragen_v2_core_test.cpp.obj`
+  - `[5/5] Linking CXX executable hydragen_v2_core_test.exe`
+- **Python gate A** (8 modules, PYTHONPATH cleared): `Ran 151 tests in 64.088s`, `OK (skipped=2)`, `GATE_A_EXIT=0`.
+- **Python gate B** (9 modules, adding `serve.test_v046_leviathan_spec_sampling`): `Ran 161 tests in 63.587s`,
+  `OK (skipped=2)`, `GATE_B_EXIT=0`.
+- **Fence test**: `EXPECTED_M19Y_FILES` extended with the 9 Stage C2 paths so it equals `27238757..HEAD`.
+- **Hygiene**: byte-wise diff audit across all touched paths reported `HYGIENE_OK=True` (0 non-ASCII, 0 CJK,
+  0 banned tokens added; authored suite fully ASCII, CJK-free, banned-token-free).
+
+### 8.3 Explicitly NOT Measured (deferred to Stage C3)
+
+- `hydragen_v2_core_test` execution (including the 50,000-trial `test_v046_leviathan_spec_sampling` block)
+  is compile-only on this box per box law.
+- No GPU binary was executed; no service or process was stopped, restarted, or signaled.
+- On-device C3 certification with `HG_SPEC_SAMPLING=1` and `HG_SPEC_SAMPLING=0` legs remains deferred.
+
+### 8.4 Deviations From the Stage Spec
+
+1. **`EXPECTED_M19Y_FILES` extended in `engine/serve/test_v046_multiturn_coalesce_and_c2_xover.py`.** That
+   file was outside the numbered 17-path list, but Gate 4 explicitly required extending the module-level
+   `EXPECTED_M19Y_FILES` data constant to match `27238757..HEAD` (matching Stage C1b deviation 2). No test
+   method in that file was touched.
+2. **MTP T > 0 proposal support capped to 16.** `v2k::logits_topk64_rows` yields 64 candidates, while
+   `DraftStepDist` stores 16 `(tok, q)` pairs. To avoid dropping probability mass or misreporting `q`, the
+   MTP T > 0 path caps `want` to `min(avail, min(16, top_k > 0 ? min(top_k, 16) : 16))` and keeps the raw
+   T=1.0 `row_top_prob(_split)` in `st.probs_dev`.
+3. **MTP raw probability semantics.** On MTP T > 0 steps, `row_top_prob(_split)` writes the raw T=1.0
+   probability of the sampled `st.out_ids_dev` token rather than the argmax peak, reusing the existing
+   kernel path without an extra launch or header edit.
+4. **Accept-ratio helper naming.** Named `verify_spec_step` in `hydragen_serve.cpp` (with `build_target_dist_topk64`
+   and `build_target_dist_full`), as permitted by G13.
+5. **Solo/multi `set_min_conf` dispatch predicate.** Used `E.sp_sched ? 0.0f : cum_nc` rather than
+   `E.specpilot`, because `E.sp_sched` is non-null iff `E.spec_sched` is a `SpecPilotScheduler` and null
+   iff it is a `StaticKSpecScheduler`.

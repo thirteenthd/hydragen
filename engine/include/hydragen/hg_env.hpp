@@ -155,6 +155,10 @@ inline bool hg_specpilot_on() { return hg_env_bool("HG_SPECPILOT", false); }
 // grade the same predicate.
 inline bool hg_specpilot_miss_gate() { return hg_env_bool("HG_SPECPILOT_MISS_GATE", true); }
 
+// v0.4.6 Stage C2: engine-side kill switch for T > 0 Leviathan/Chen stochastic speculative sampling.
+// Default ON; HG_SPEC_SAMPLING=0 restores the pre-C2 greedy-match verify at both solo and multi sites.
+inline bool hg_spec_sampling_on() { return hg_env_bool("HG_SPEC_SAMPLING", true); }
+
 // §v0.3.3 Stage B: the MTP adapter's routed-expert residency posture - "auto" (default: host when
 // the card's free VRAM does not cover the routed bytes plus a 1 GiB headroom), "1" (force VRAM),
 // "0" (force host).  Declared HERE so the unit suite and the adapter grade the same predicate
