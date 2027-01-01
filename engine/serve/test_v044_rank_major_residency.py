@@ -123,9 +123,9 @@ class TestV044RankMajorResidency(unittest.TestCase):
         self.assertIn('ck_drain_res(E, "pre_decode");', serve_src)
         self.assertIn("pp_refresh_b(E);", serve_src)
 
-        # Discrete-GPU near_full_vram band.
-        self.assertIn("E.decode_hit_ewma >= 0.82", serve_src)
-        self.assertIn("E.sp_pool_ms_per_row_ewma < 2.2", serve_src)
+        # Discrete-GPU near_full_vram band deleted by Stage C1.3/C1.4 (the empirical crossover replaces it).
+        self.assertNotIn("near_full_vram", serve_src)
+        self.assertNotIn("E.decode_hit_ewma >= 0.82", serve_src)
         self.assertEqual(serve_src.count("serve_ensure_vram_headroom(E, "), 7)
 
         # Version pin bumped to 0.4.4 for the v0.4.4 release cut.

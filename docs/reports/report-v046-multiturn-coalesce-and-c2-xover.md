@@ -217,6 +217,20 @@ release are held pending Phase 2 device certification.
   tokens in serve, `configure(xover_auto, xover_max_c, false, E.pp_min_t)`, the three probe counters declared
   in the header and zeroed in `configure`, and the re-probe backoff pin kept verbatim. The other 14 test
   methods are untouched; the hygiene and fence tests are not weakened.
+- Reconciled two older contract suites to the C1.3 / C1.4 deletion (no runtime code changed, so the compiled
+  binaries stay valid). In `engine/serve/test_v043_spec_verify_and_residency.py` the three bypass tokens
+  (`near_full_vram`, `E.decode_hit_ewma >= 0.93`, `E.sp_pool_ms_per_row_ewma < 1.5`) become two absence checks
+  plus a presence pin on `E.spec_sched->plan_solo(`; in `engine/serve/test_v044_rank_major_residency.py` the two
+  discrete-GPU band tokens (`E.decode_hit_ewma >= 0.82`, `E.sp_pool_ms_per_row_ewma < 2.2`) become absence checks
+  on `near_full_vram` and the 0.82 comparison. Every other assertion in both methods is kept verbatim, both
+  files stay pure ASCII, and the fence grows to 23 paths to cover them and `engine/serve/test_parallel.py`.
+- Amended `FAKE_BATCH` in `engine/serve/test_parallel.py` to speak the coalesced-prefill wire: it stages a
+  `BCO <slot> ... <ids>` prompt in `co_staged` (60 s expiry, `BCOK <slot> <(n // 64) * 64>` once 64 ids are held,
+  silent on an out-of-range or already-held slot, never `ERR`), and a `BGEN` landing on a staged slot adopts when
+  the ids match or refuses with `ERR BGEN: slot <slot> is busy (--batch <slots>)` when they do not - the same law
+  `hydragen_serve.cpp` applies at its co_hold sites. `FakeEngineCase` keeps its `COALESCE_PREFILL = 0` pin, so
+  `test_parallel` still measures the non-coalesced arm while `test_stream_ownership.BatchOwnership` now grades the
+  shipped `COALESCE_PREFILL = 4` wave instead of desyncing on a line the fake could not answer.
 
 ### 7.4 Measured on Windows (this stage)
 

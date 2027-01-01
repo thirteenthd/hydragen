@@ -45,6 +45,11 @@ EXPECTED_M19Y_FILES = {
     "engine/include/hydragen/mtp_adapter.hpp",
     "engine/src/hydragen/mtp_adapter.cpp",
     "engine/serve/test_v046_leviathan_spec_sampling.py",
+    # Stage C2 follow-up: contract-pin reconciliation for the deleted near_full_vram band, and the FAKE_BATCH
+    # BCO / BCOK staging arm that lets the stream-ownership suite grade the shipped coalesce wave.
+    "engine/serve/test_v043_spec_verify_and_residency.py",
+    "engine/serve/test_v044_rank_major_residency.py",
+    "engine/serve/test_parallel.py",
 }
 
 

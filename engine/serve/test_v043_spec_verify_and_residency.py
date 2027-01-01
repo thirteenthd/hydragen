@@ -65,9 +65,10 @@ class TestV043SpecVerifyAndResidency(unittest.TestCase):
         serve_src = (REPO_ROOT / "engine/src/hydragen/hydragen_serve.cpp").read_text(encoding="utf-8")
         cmake_src = (REPO_ROOT / "engine/CMakeLists.txt").read_text(encoding="utf-8")
 
-        self.assertIn("near_full_vram", serve_src)
-        self.assertIn("E.decode_hit_ewma >= 0.93", serve_src)
-        self.assertIn("E.sp_pool_ms_per_row_ewma < 1.5", serve_src)
+        # Stage C1.4 deleted the near_full_vram static bypass: the solo planner is now unconditional.
+        self.assertNotIn("near_full_vram", serve_src)
+        self.assertNotIn("E.decode_hit_ewma >= 0.93", serve_src)
+        self.assertIn("E.spec_sched->plan_solo(", serve_src)
         self.assertEqual(
             serve_src.count("0.08 + 1.60 * (1.0 - E.decode_hit_ewma)"),
             2,

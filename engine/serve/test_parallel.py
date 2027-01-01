@@ -63,6 +63,10 @@ stopped = set()      # BSTOPped slots: they end "cancel"
 # #879: a prompt with NFSOLO / NFADMIT ends its first GEN / BGEN with DONE ... nonfinite (nothing emitted); one with
 # NFSLOT ends its slot with BDONE ... nonfinite after its second token
 fired, nf_slots = set(), set()
+co_staged = {}         # slot -> (ids, when): a BCO-staged follower prompt awaiting the BGEN that names it
+def co_expire():       # a staged hold whose request never arrives is dropped, as the engine's own expiry does
+    for s in [k for k, (_, t) in co_staged.items() if time.monotonic() - t > 60.0]:
+        del co_staged[s]
 def window():        # one batch window: every active slot one token
     if fail and len(active) >= 2:     # as the engine: the reason on stdout, then exit code 1
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
@@ -110,11 +114,28 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
+    if line.startswith("BCO "):                # coalesced prefill: stage a waiting prompt, and never answer BCO with ERR
+        co_expire()
+        f = line.split()
+        b = int(f[1])
+        cids = f[-1].split(",")                # f[2:-1] may carry lora= / loop_passes= keys; the ids come last
+        if 0 <= b < slots and b not in active and b not in co_staged:
+            co_staged[b] = (cids, time.monotonic())
+            if len(cids) >= 64:
+                print(f"BCOK {b} {(len(cids) // 64) * 64}", flush=True)
+        continue
     if line.startswith(("GEN ", "BGEN ")):
         f = line.split()
         slot = int(f[1]) if f[0] == "BGEN" else None
         max_new = int(f[2] if f[0] == "BGEN" else f[1])
         ids = f[-1].split(",")
+        if slot is not None and slot in co_staged:      # a BGEN on a co-held slot adopts the staged prompt, or refuses
+            co_expire()
+            if co_staged[slot][0] == ids:
+                del co_staged[slot]
+            else:
+                print(f"ERR BGEN: slot {slot} is busy (--batch {slots})", flush=True)
+                continue
         if bytes(int(x) & 255 for x in ids).find(b"REFUSEME") >= 0:   # #1059: refused up front, then idle (no DONE)
             print("ERR refused: images are not enabled", flush=True)
             continue
