@@ -22,7 +22,7 @@ Cert build: `~/c3-src` (tip) -> `~/hydragen-data/c3_cert/build-cert`, Release, m
 
 - Candidate engine `build-cert/hydragen_serve`: 264,981,624 bytes, md5 `99d96ef1581d618788ec30796069591f`, `NEEDED libcudart.so.13 libcublas.so.13`, `RUNPATH $ORIGIN:$ORIGIN/lib`.
 - Serve unit, repeated twice: `U1_RC=0 U2_RC=0 UNIT_REP_DIFF=0` (the two reports are byte-identical).
-- `ctest -L cpu`: 96% passed, 6 failed of 162, 8 skipped. Failures: `native_expert_parity_base`, `native_expert_parity_q5_1_min` (SegFault), `native_expert_parity_v31_a`, `native_expert_parity_bf16_embd`, `native_expert_parity_new_a`, `native_expert_parity_new_b`. Each aborts in the harness's own staging (`quantize_q8_1_rows: invalid argument`, `iq_embed_rows: invalid argument`, `quantize_q8_1_rows: out of memory`) after printing green parity numbers (e.g. `width invariance (1 vs 3 tokens): gate/up 0, down 0 rows differ`, `q4_K gate rows, AVX2 multi-token vs ggml vec_dot: 0 of 36 token-sets differ in any bit`). Attribution check by diff: `engine/src/kernels/cpu/native_expert_parity.cpp` is not in `git diff --name-only 27238757..HEAD`, and the 6 hunks the branch makes in `hydragen_v2_core_test.cpp` contain no line matching `native_expert_parity`, `quantize_q8_1_rows` or `iq_embed_rows`. Not reproduced on a base cert build - open item 3.
+- `ctest -L cpu`: 96% passed, 6 failed of 162, 8 skipped. Failures: `native_expert_parity_base`, `native_expert_parity_q5_1_min` (SegFault), `native_expert_parity_v31_a`, `native_expert_parity_bf16_embd`, `native_expert_parity_new_a`, `native_expert_parity_new_b`. Each aborts in the harness's own staging (`quantize_q8_1_rows: invalid argument`, `iq_embed_rows: invalid argument`, `quantize_q8_1_rows: out of memory`) after printing green parity numbers (e.g. `width invariance (1 vs 3 tokens): gate/up 0, down 0 rows differ`, `q4_K gate rows, AVX2 multi-token vs ggml vec_dot: 0 of 36 token-sets differ in any bit`). Attribution check by diff: `engine/src/kernels/native_expert_parity.cpp` (the harness that defines these six tests) is not in `git diff --name-only 27238757..HEAD`, and the 6 hunks the branch makes in `hydragen_v2_core_test.cpp` contain no added line matching `native_expert_parity`, `quantize_q8_1_rows` or `iq_embed_rows`. Not reproduced on a base cert build - open item 3.
 - Gate 1 (`gate1_run.sh --full-slow-kernel`): census `registered=282 gpu=120 cpu=162 slow_kernel=16 gpu_and_cpu=0 unlabeled=0`, `serial=44 parallel=238 serial_and_parallel=0 unscheduled=0`. Pass A `-L serial -j 1`: `rc=0 wall=793s`, `44/44`, skips `241 prefill_fused_iq_test_ws`, `281 cuda_spill_guard`. Pass B `-L parallel -j 8`: `rc=8 wall=75s`, `144 ple_parity (Failed)` as the known-fail law expects. Total 868 s. Verdict `GATE1 RC=1` on one clause: `GATE1 FAIL: known-failing tests that did not fail (green, or never ran): cuda_spill_guard` - that test is `***Skipped 0.03 sec` on this box, and `KNOWN_FAIL="ple_parity cuda_spill_guard"` requires a known-failer to actually fail. Open item 1.
 
 ### Spill guard (CPU-only, on the prod rig)
@@ -57,12 +57,14 @@ Legs and their laws (`c3_gate3_verdict.py`, one rc):
 
 Passes (pre-arm control: v045 turn1 53.02 / turn2 48.87 tok/s, banked once at pass 3):
 
-| pass | unit | posture | start | G1 turn2 tok/s | G1 turn1 tok/s | G2 `bco_cmds` | G3 NEW leaks | G4 `max(R-O)` | verdict |
+| pass | unit | posture | start | G1 turn2 tok/s | G1 turn1 tok/s | G2 `bco_cmds` | G3 | G4 `max(R-O)` | verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `c3b-arm` | ON | 14:38:41Z | 49.92 -> 55.72 | 52.4 -> 59.04 | 1 vs {} | n/a (no control yet) | no observations | RED, rolled back |
-| 3 | `c3b-arm3` | ON (shipped) | 15:04Z | 48.87 -> 57.30 | 53.02 -> 58.90 | 1 vs {} | `[]` (armed 3 = control 3) | 0 (1 obs, slots 5839) | GREEN, held |
-| 5 | `c3b-arm5` | `HG_SPEC_SAMPLING=0` | 15:44:52Z | 48.87 -> 58.50 | 53.02 -> 62.03 | 1 vs {} | `[]` (armed 3 = control 3) | 0 (1 obs, slots 5836) | GREEN, held |
-| 6 | `c3b-arm6` | ON (shipped, repeat) | 15:51Z | 48.87 -> 56.78 | 53.02 -> 61.27 | 1 vs {} | `[]` (armed 2, control 3) | 0 (1 obs, slots 5872) | GREEN, held |
+| 1 | `c3b-arm` | ON | 14:38:41Z | 49.92 -> 55.72 | 52.4 -> 59.04 | 1 vs {} | FAIL (3 leaks, no control banked yet) | no observations (rc 1) | RED, rolled back |
+| 2 | `c3b-arm2` | ON | 14:56:57Z | 47.99 -> 57.23 | 52.22 -> 60.07 | 1 vs {} | FAIL (`cases=26` - append duplication) | no observations (rc 1) | RED, rolled back |
+| 3 | `c3b-arm3` | ON (shipped) | 15:05:47Z | 48.87 -> 57.30 | 53.02 -> 58.90 | 1 vs {} | PASS (`NEW=[]`, armed 3 = control 3) | 0 (1 obs, slots 5839) | GREEN, held |
+| 4 | `c3b-arm4` | `HG_SPEC_SAMPLING=0` | 15:19:42Z | - | - | - | - | - | aborted at the identity gate, no verdict block |
+| 5 | `c3b-arm5` | `HG_SPEC_SAMPLING=0` | 15:44:52Z | 48.87 -> 58.50 | 53.02 -> 62.03 | 1 vs {} | PASS (`NEW=[]`, armed 3 = control 3) | 0 (1 obs, slots 5836) | GREEN, held |
+| 6 | `c3b-arm6` | ON (shipped, repeat) | 15:50:21Z | 48.87 -> 56.78 | 53.02 -> 61.27 | 1 vs {} | PASS (`NEW=[]`, armed 2, control 3) | 0 (1 obs, slots 5872) | GREEN, held |
 
 Pass 1 was RED for two harness defects, both fixed before pass 3:
 
@@ -77,14 +79,16 @@ Disclosed near-miss: pass 4 (aborted at the identity gate) re-copied the live qu
 
 `c3_crossover_probe.py`: mode A fires two concurrent requests carrying the same long prefix (coalescable), mode B two concurrent requests carrying different prefixes of the same size (nothing to coalesce). Prefixes are salted per row and per mode so the serve's own prefix cache cannot answer one mode from the other; `max_tokens=64` so prefill dominates.
 
-| target tokens | shared wall | disjoint wall | ratio | coalesce delta (shared) |
-| --- | --- | --- | --- | --- |
-| 2000 | 4.73 s | 6.51 s | 0.727 | `bco_cmds: 1` |
-| 6000 | 7.29 s | 11.89 s | 0.613 | `bco_cmds: 1` |
-| 12000 | 12.88 s | 23.70 s | 0.543 | `bco_cmds: 1` |
-| 20000 | 19.80 s | 37.22 s | 0.532 | `{}` (no wave admitted) |
+| target tokens | prompt tokens (shared / disjoint) | shared wall | disjoint wall | ratio | BCO admitted (shared / disjoint) |
+| --- | --- | --- | --- | --- | --- |
+| 2000 | 2410, 2409 / 2408, 2409 | 4.731 s | 6.511 s | 0.727 | yes / yes |
+| 6000 | 7138, 7137 / 7139, 7137 | 7.288 s | 11.895 s | 0.613 | yes / yes |
+| 12000 | 14637, 14636 / 14641, 14641 | 12.882 s | 23.704 s | 0.543 | yes / no |
+| 20000 | 24441, 24440 / 24435, 24435 | 19.795 s | 37.223 s | 0.532 | no / no |
 
-No crossover inside the ladder: the shared-prefix wave is faster at every rung and the margin widens with prefix size. At 20000 (24,441 prompt tokens per request) no BCO was admitted - two requests of that size exceed the coalesce token budget - yet shared was still 1.88x faster; the mechanism for that row is not established and is not credited to coalescing.
+Correction to the first reading of this capture, from the raw jsonl: the probe deltas only one counter, `coalesce.bco_cmds`, and that counter moved on **both** modes at 2000 and 6000 - a BCO wave was admitted for the disjoint pair as well. The shared-prefix advantage at those two rungs therefore cannot be credited to coalescing. Mode A also shares a prefix *within* the pair, which is what `coprefill_dedup_tokens` measures, and the probe does not capture that counter.
+
+What the capture does support: no crossover inside the ladder (the shared wave is faster at every rung, margin widening from 1.38x to 1.88x), and the BCO admission boundary sits between 12000 and 20000 target tokens - at 24,441 prompt tokens per request neither mode admitted a wave, consistent with the `COALESCE_TOKENS` budget on estimated uncached tokens. Attribution of the wall gap is open item 7.
 
 ## 5. Held state
 
@@ -107,12 +111,13 @@ md5sum ~/.config/containers/systemd/hydragen.container   # 1eb5fe5556335b9a046c6
 4. Posture of the held arm. The cert rig is serving the branch tip. Keep it, or restore v045 now that certification is green.
 5. Prod-rig driver stack. Still awaiting owner sudo for the reload/reboot. On return, re-pin `PIN_BOOT` in the clamp script to the new boot id with the 595.112.13 + 260W/1650MHz clamp constants verified and disclosed here.
 6. Housekeeping. 11 exited `c3-*` helper containers remain on the cert rig (`podman rm` is blocked in unattended turns): `podman rm $(podman ps -aq --filter name=c3- --filter status=exited)`.
+7. Crossover attribution. The capture in section 4 cannot separate BCO coalescing from within-pair prefill dedup, because it deltas only `coalesce.bco_cmds` and that counter moved on both modes at the two smallest rungs. A re-run needs to delta `coprefill_dedup_tokens`, `coalesce_passes`, `coalesce_segs` and `coalesce_rows` per mode, and to add a mode C (same prefix, `COALESCE_PREFILL=0`) so the dedup contribution is measurable with coalescing switched off.
 
 ## 7. Artifacts
 
 Cert rig, under `~/hydragen-data/c3_cert`:
 
-- windows: `c3b_arm.sh`, `c3a_gate1.sh`, logs `legs_c3b_arm{,2,3,5,6}.out`, `legs_c3a_gate1.out`
+- windows: `c3b_arm.sh`, `c3a_gate1.sh`, logs `legs_c3b_arm{,2,3,4,5,6}.out`, `legs_c3a_gate1.out`
 - probes: `probe/{c3_multiturn_probe,c3_coalesce_probe,m19x_toolcall_probe,c3_residency_check,c3_gate3_verdict,c3_crossover_probe}.py`
 - leg outputs: `legs/{prearm,armed}_{c1,c2}.{json,txt}`, `legs/{prearm,armed}_toolcall.{jsonl,txt}`, `legs/armed_residency.{json,txt}`, `legs/gate3_verdict.{json,txt}`, `legs/crossover_armed.jsonl`, `legs/gate1/gate1-pass{A,B}.log`, `legs/ctest_cpu2.txt`
 - quadlet: `hydragen.container.pre-c3.bak` (pristine, 726 B), `hydragen.container.armed`
