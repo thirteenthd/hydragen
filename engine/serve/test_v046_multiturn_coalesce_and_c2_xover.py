@@ -31,6 +31,8 @@ EXPECTED_M19Y_FILES = {
     "engine/src/hydragen/hydragen_v2_core_test.cpp",
     "engine/serve/test_v046_multiturn_coalesce_and_c2_xover.py",
     "docs/reports/report-v046-multiturn-coalesce-and-c2-xover.md",
+    # Stage C3 on-device certification receipt (cert rig, both HG_SPEC_SAMPLING legs).
+    "docs/reports/report-v046-c3-ondevice-certification.md",
     # v0.4.5 Stage C1b: branched-LCP ring retention (C1.2) and its host-side contract suite.
     "engine/src/hydragen/dflash2_drafter.cpp",
     "engine/include/hydragen/dflash2_drafter.hpp",
@@ -196,6 +198,7 @@ class TestV046MultiturnCoalesceContracts(unittest.TestCase):
         new_files = (
             "engine/serve/test_v046_multiturn_coalesce_and_c2_xover.py",
             "docs/reports/report-v046-multiturn-coalesce-and-c2-xover.md",
+            "docs/reports/report-v046-c3-ondevice-certification.md",
         )
         for rel in new_files:
             path = REPO_ROOT / rel
