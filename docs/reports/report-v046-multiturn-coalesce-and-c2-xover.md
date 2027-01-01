@@ -362,6 +362,10 @@ of `272ad6684678dd08bee33de8e3a8a3e5c95fc40d` while keeping `engine/CMakeLists.t
    kernel path without an extra launch or header edit.
 4. **Accept-ratio helper naming.** Named `verify_spec_step` in `hydragen_serve.cpp` (with `build_target_dist_topk64`
    and `build_target_dist_full`), as permitted by G13.
-5. **Solo/multi `set_min_conf` dispatch predicate.** Used `E.sp_sched ? 0.0f : cum_nc` rather than
-   `E.specpilot`, because `E.sp_sched` is non-null iff `E.spec_sched` is a `SpecPilotScheduler` and null
-   iff it is a `StaticKSpecScheduler`.
+5. **WITHDRAWN - Solo/multi `set_min_conf` dispatch predicate.** The earlier edit changed both
+   `set_min_conf(cum_nc)` sites (`hydragen_serve.cpp:6108` and `:6615`) to
+   `set_min_conf(E.sp_sched ? 0.0f : cum_nc)`. That edit was not gated by `HG_SPEC_SAMPLING` or by
+   `temperature`, so it would alter the `temperature=0` and `HG_SPEC_SAMPLING=0` baseline legs in Stage C3.
+   Both sites are restored to `set_min_conf(cum_nc)` in the follow-up commit; any SpecPilot conf-floor
+   removal is deferred to its own stage with dedicated bench evidence. (Deviations 1, 2, and 3 stand as
+   accepted; 2 and 3 become Stage C3 certification items.)

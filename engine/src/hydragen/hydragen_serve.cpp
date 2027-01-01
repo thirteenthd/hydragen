@@ -6105,7 +6105,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             const float cum_nc = E.conf_tuner.scheduler_cum_conf();
             E.o.draft_conf = cum_nc;
             if (E.drafter) E.drafter->set_draft_conf(cum_nc);
-            if (E.spec_sched) E.spec_sched->set_min_conf(E.sp_sched ? 0.0f : cum_nc);
+            if (E.spec_sched) E.spec_sched->set_min_conf(cum_nc);
         }
     }
     if (E.sp_xover.enabled() && E.sp_sched) E.sp_xover.note_solo_w1(E.sp_sched->W_solo()[1]);
@@ -6612,7 +6612,7 @@ int run_spec_window_multi(Engine& E) {
                     const float cum_nc = E.conf_tuner.scheduler_cum_conf();
                     E.o.draft_conf = cum_nc;
                     if (E.drafter) E.drafter->set_draft_conf(cum_nc);
-                    if (E.spec_sched) E.spec_sched->set_min_conf(E.sp_sched ? 0.0f : cum_nc);
+                    if (E.spec_sched) E.spec_sched->set_min_conf(cum_nc);
                 }
             }
         }
