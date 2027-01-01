@@ -359,7 +359,9 @@ of `272ad6684678dd08bee33de8e3a8a3e5c95fc40d` while keeping `engine/CMakeLists.t
 - `hydragen_v2_core_test` execution (including the 50,000-trial `test_v046_leviathan_spec_sampling` block)
   is compile-only on this box per box law.
 - No GPU binary was executed; no service or process was stopped, restarted, or signaled.
-- On-device C3 certification with `HG_SPEC_SAMPLING=1` and `HG_SPEC_SAMPLING=0` legs remains deferred.
+- On-device C3 certification with `HG_SPEC_SAMPLING=1` and `HG_SPEC_SAMPLING=0` legs was deferred
+  here; it has since been run on the 12 GB certification rig - see
+  `docs/reports/report-v046-c3-ondevice-certification.md`.
 
 ### 8.4 Deviations From the Stage Spec
 
