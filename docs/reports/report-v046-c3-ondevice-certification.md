@@ -109,9 +109,10 @@ md5sum ~/.config/containers/systemd/hydragen.container   # 1eb5fe5556335b9a046c6
 2. `select_sampled_kernel` and the spill table. The branch's two new kernels carry STACK 128 (sm_120) / 256 (sm_80/86/89/90) with LOCAL 0 and have no `ALLOWED` entry, so they fail the guard on name alone. The pre-branch build already fails the same run because the table has no sm_80/sm_89/sm_90 entries for existing dflash2 kernels. Options: add per-arch `ALLOWED` entries for the new kernels and extend coverage/baselines to sm_80/sm_89/sm_90, or narrow the cert build's arch set to the covered archs.
 3. Six `native_expert_parity_*` failures on the cert build. Not attributable to the branch by diff (see section 2), not yet reproduced on a base cert build. Needs a base-tree cert build on a box with headroom; deliberately not run on the prod rig (14 GB available against a live serve, and the harness aborts with `out of memory`).
 4. Posture of the held arm. The cert rig is serving the branch tip. Keep it, or restore v045 now that certification is green.
-5. Prod-rig driver stack. Still awaiting owner sudo for the reload/reboot. On return, re-pin `PIN_BOOT` in the clamp script to the new boot id with the 595.112.13 + 260W/1650MHz clamp constants verified and disclosed here.
-6. Housekeeping. 11 exited `c3-*` helper containers remain on the cert rig (`podman rm` is blocked in unattended turns): `podman rm $(podman ps -aq --filter name=c3- --filter status=exited)`.
+5. Prod-rig driver stack. CLOSED: the owner rebooted the box (kernel `7.0.0-56-generic`, boot id `0454a0e8-50f1-4427-a3be-dd05c698d204`, driver `595.112.07` -> `595.112.13`). Clamp re-pin, Gate 2 `8/8` and the `:8080` arm are in section 8.
+6. Housekeeping. CLOSED: the 11 exited `c3-*` helper containers were removed; `podman ps -a --filter name=c3-` now returns 0 (section 9).
 7. Crossover attribution. The capture in section 4 cannot separate BCO coalescing from within-pair prefill dedup, because it deltas only `coalesce.bco_cmds` and that counter moved on both modes at the two smallest rungs. A re-run needs to delta `coprefill_dedup_tokens`, `coalesce_passes`, `coalesce_segs` and `coalesce_rows` per mode, and to add a mode C (same prefix, `COALESCE_PREFILL=0`) so the dedup contribution is measurable with coalescing switched off.
+8. Residency census line is deployment-conditional. The engine emits `hydragen serve warmup: complete filled_slots=... resident=.../...` only on the async-warmup path, so the live bijection leg of Gate 3 is observable only on a box running `host_experts=hybrid`. On `host_experts=arena` deployments the leg has no signal source and should be graded by the unit-test `verify_bijection` plus the engine's own fill failure path (a failed synchronous fill is a hard start error). Worth deciding whether the census line should be printed on both fill paths so the leg is portable.
 
 ## 7. Artifacts
 
@@ -123,4 +124,59 @@ Cert rig, under `~/hydragen-data/c3_cert`:
 - quadlet: `hydragen.container.pre-c3.bak` (pristine, 726 B), `hydragen.container.armed`
 - units used: `c3a-g1{b,c,d}`, `c3a-cpu2`, `c3b-arm`, `c3b-arm2`, `c3b-arm3`, `c3b-arm4`, `c3b-arm5`, `c3b-arm6`, `c3b-xover`
 
-Prod rig (CPU-only reads): `/var/tmp/c3_spill_guard_ms01.txt`, `/var/tmp/c3_spill_guard_base.txt`, `/var/tmp/d_{base,cand}.txt`.
+Prod rig (CPU-only reads): `c3_spill_guard_ms01.txt`, `c3_spill_guard_base.txt`, `d_{base,cand}.txt` under the scratch dir.
+
+## 8. Prod-rig completion: clamp re-pin, Gate 2 `8/8`, `:8080` armed and held
+
+Owner reboot closed item 5. Transition, measured before anything ran:
+
+| item | pre-reboot | post-reboot |
+| --- | --- | --- |
+| kernel | (prior) | `7.0.0-56-generic` |
+| boot id | `b4e6096a-7a12-4466-a9f0-023e7da31bb0` | `0454a0e8-50f1-4427-a3be-dd05c698d204` |
+| driver | `595.112.07` (as recorded in the pre-arm clamp receipts) | `595.112.13`, and `dpkg` `nvidia-driver-595-server 595.112.13-0ubuntu0.26.04.1` matches `/sys/module/nvidia/version` |
+| CUDA toolkit | 13.1 path used by the spill guard | `nvcc` reports CUDA 13.2 |
+| power law | `power.limit` 260.00 W, `gpu-management.service` active | unchanged; SM clock read 1650 MHz under load, 260.00 W limit, 210 MHz idle |
+| unattended-upgrades pin | absent | `51unattended-upgrades-nvidia-pin` present (96 B, 09:23Z) |
+
+Clamp re-pin (pre-authorized): `PIN_BOOT` set to the new boot id, script md5 `b3aefc98b7761b72984db4c5059ea616` -> `31a8301d5e0ed4d6bd9d10e842387680`, pre-repin copy kept beside it as `g365_clamp.sh.pre-repin-20270101`. Only the `PIN_BOOT` line changed. The guard ran `CLAMP OK` before the window and before each of the eight Gate 2 arms.
+
+Stop window (authorized by the ruling on item 5). Census taken before the stop: one serve process, `/metrics` `live.state=idle` with nothing queued, no other GPU holder on the box, the benchmark lock free, and the four live prod files byte-identical to the banked backup (`742a449e157437a5d364428981fd48f4` binary, `85ae16a2ecbaf9473274c85a7c492aa1` server, `9ea10b53d3b5d7d54b69986f85f613ed` frontend, `d8ba8285ad7321b0b8bef43208234089` config). After the stop: zero serve processes, 9 MiB device memory used.
+
+Gate 2, 8/8, on the cert-built binary (`99d96ef1581d618788ec30796069591f`, asserted before and after every arm), banked pins unchanged:
+
+| arm | reps | secs per rep | sha256 over the 128 output-token lines | bank |
+| --- | --- | --- | --- | --- |
+| `x_pin` (C2 on, prior 0.8) | 2 | 48.4, 48.4 | `a0a9b69306c00841f9d886f7b14837039be9bfb75984f2920160952cb436f3bc` | match |
+| `x_up` (C2 on, prior 0.0) | 2 | 47.3, 47.3 | `d174232a8a03538ba607f17982340505c08cfeb95c41726e2c5a4343a1594860` | match |
+| `l_pin` (C2 off, prior 0.8) | 2 | 47.9, 47.9 | `a0a9b69306c00841f9d886f7b14837039be9bfb75984f2920160952cb436f3bc` | match |
+| `l_up` (C2 off, prior 0.0) | 2 | 47.6, 47.6 | `d174232a8a03538ba607f17982340505c08cfeb95c41726e2c5a4343a1594860` | match |
+
+Every rep: `n_T=128`, `prompts_done=4`, `nan=0`, leak/spin counters all zero, `refused=0`, `clearing_lines=0`, and the posture line `batch_auto=0 pingpong=0 state_io=0 basinkv=0 host_experts=arena coalesce_prefill=0`. Verdict `G2-VERDICT: PASS (8/8)`, `G2_RC=0` at 19:58:29Z. The prior output dir was preserved, not overwritten.
+
+Arm at 19:58:29Z, serving again at 20:00:41Z: the cert-built binary and the branch `server.py` were installed over the prod pair; the frontend and the config were left in place. Five-identity receipt read off the live process, not the file tree:
+
+1. `/proc/<engine pid>/exe` -> prod binary path, md5 `99d96ef1581d618788ec30796069591f`
+2. `/proc/<server pid>/cmdline` -> `server.py --engine hydragen --config .../hydragen.json --port 8080`, file md5 `36015bcdf4a11ee99454b495d9808fcd`
+3. `engine/serve/frontend.py` md5 `9ea10b53d3b5d7d54b69986f85f613ed` (unchanged)
+4. `hydragen.json` md5 `d8ba8285ad7321b0b8bef43208234089` (unchanged)
+5. the systemd user unit md5 `c72609dc34b488fc2b981f26221c06b3` (untouched by this work)
+
+Quick Gate 3 on the armed prod endpoint (`qwen3.8-flash-next-iq3_xxs`, 131072 context, `--drafter hybrid`, `--specpilot auto`, `T=0.6`):
+
+- C=1 branched multi-turn, 1024 max tokens: Turn 1 49.40 tok/s (prompt 99), branched Turn 2 50.94 tok/s (prompt 647, `reused=64`, drafts 637/854, hit 0.590).
+- C=2 shared-prefix Turn 2: census delta `{"bco_cmds": 1}` - Turn-2 coalescing admitted on the prod rig. Both sessions' Turn 2 ran 28.32 and 29.89 tok/s against Turn 1 22.92 and 24.07 tok/s; four requests in 39.7 s wall.
+- 13-case tool-call truncation control: 0/13 markup leaks (the frontend carrying the fix was already live on this box).
+- Residency bijection: not observable on this deployment, and the absence is a posture fact rather than a result. The engine prints the warmup census line only when async warmup is on (`hydragen_serve.cpp:8219` sets it from `hg_async_warmup_mode(has_expert_ranking, host_expert_mode == kHybrid, ...)`); this deployment runs `host_experts=arena` with `expert_slots=4109`, so the synchronous `fill_expert_tier()` path runs and a failed fill aborts start with `ERR expert tier fill`. The unit journal for this service contains zero warmup lines and zero `the GPU expert cache is not fully filled` refusals across both the pre-arm build and the armed build, so the probe saw `observations=0` on both. The law itself is graded by the unit-test bijection check (section 2, green twice with `UNIT_REP_DIFF=0`) and by the live observation on the cert rig (section 3, 5,872/5,872, `max(R-O)=0`). Raised as item 8.
+- Held state at write-up: service active, one serve process, `/health` `loaded=true`, 510 MiB free, driver `595.112.13`, 260.00 W, 1650 MHz. Restore recipe if the owner wants prod back on the previous release: copy the four banked files back over the live pair and restart the user service; the backup's md5s are the four listed above.
+- No pre-arm control was taken on this box, and one cannot be taken now at 510 MiB free: the prod tok/s figures above are absolute, not deltas. The A/B for the perf claims stays on the cert rig (section 3).
+
+## 9. Cert rig: frontend bind-mount and housekeeping, still armed
+
+- Third read-only bind-mount added to the armed quadlet: the staged `frontend.py` (`9ea10b53d3b5d7d54b69986f85f613ed`) onto the in-container serve frontend path. Quadlet md5 `9f033d2a4f39eaa0c8a2945a34623a98` -> `37665f4b6d40b2324149fe7504d1d942` (five `Volume=` lines); the pre-mount state was written once to `hydragen.container.bak-pre-c3-frontend`, gated on the armed md5 before copying, so the pristine pre-cert backup stayed untouched.
+- In-container identities after the restart: binary `99d96ef1581d618788ec30796069591f`, `server.py` `36015bcdf4a11ee99454b495d9808fcd`, `frontend.py` `9ea10b53d3b5d7d54b69986f85f613ed`.
+- 13-case tool-call control after the mount: 0/13 markup leaks. The same build with only the server mount leaked 3/13 (classes `auto-mid-tag`, `auto-24`, `auto-18-thinking-on`), as did the pre-arm previous release, so the mount is what closes the class on this box.
+- Greedy 256-token smoke: deterministic (both turns hash equal under greedy), branched Turn 2 58.87 tok/s.
+- The 11 exited `c3-*` helper containers were removed by name-filtered `podman rm`; `podman ps -a --filter name=c3-` returns 0.
+- The cert rig is still armed and serving the branch tip, as ruled.
+
