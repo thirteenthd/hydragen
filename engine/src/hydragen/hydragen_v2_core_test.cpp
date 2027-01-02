@@ -20518,6 +20518,46 @@ static void test_v046_c41b_stateio_expiry() {
     if (g_failures == f0) OK("v0.4.6 Stage C4.1-B: StateIO zombie-RAM expiry + hot grace + dedup pin");
 }
 
+static void test_v046_c41c_host_streaming_slice() {
+    std::printf("[v046 c41c_host_streaming_slice]\n");
+    const int f0 = g_failures;
+    using hydragen::v2_compute_auto_interleave_slice_tokens;
+
+    // Partial residency (host_streaming = true): cold seed 2048, bounds [2048..4096], base_burst_ms 2200.
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 0.0, 0.0, 40.0, 4032, 24576) == 2048,
+          "c41c host_streaming cold seed must be 2048");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 1536, 64, 1, 0.0, 0.0, 40.0, 4032, 24576) == 1536,
+          "c41c host_streaming cold seed clamps to chunk=1536");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 25.0, 0.2, 40.0, 4032, 24576) == 4096,
+          "c41c host_streaming fast prefill clamps to hi=4096");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 80.0, 2.0, 40.0, 4032, 24576) == 2048,
+          "c41c host_streaming slow prefill clamps to lo=2048");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 25.0, 0.83, 40.0, 4032, 24576) == 2624,
+          "c41c host_streaming base_burst_ms=2200 at 0.83 ms/tok must yield 2624");
+    const int64_t hs_40 = v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 40.0, 0.5, 40.0, 4032, 24576);
+    const int64_t hs_55 = v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 55.0, 0.5, 40.0, 4032, 24576);
+    const int64_t hs_80 = v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 80.0, 0.5, 40.0, 4032, 24576);
+    CHECK(hs_40 > hs_55 && hs_55 > hs_80 && hs_80 >= 2048 && hs_40 <= 4096,
+          "c41c host_streaming must shrink monotonically in [2048..4096]: %lld > %lld > %lld",
+          (long long) hs_40, (long long) hs_55, (long long) hs_80);
+
+    // Full residency or no residency (host_streaming = false): existing [512..2048] / 280.0 / 1024 law.
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 0.0, 0.0, 40.0, 24576, 24576) == 1024,
+          "c41c full residency cold seed must stay 1024");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 0.0, 0.0, 40.0, 0, 24576) == 1024,
+          "c41c no residency cold seed must stay 1024");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 0.0, 0.0, 40.0, 0, 0) == 1024,
+          "c41c dense cold seed must stay 1024");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 25.0, 0.05, 40.0, 24576, 24576) == 2048,
+          "c41c full residency clamps to hi=2048");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 80.0, 1.0, 40.0, 24576, 24576) == 512,
+          "c41c full residency clamps to lo=512");
+    CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 25.0, 0.2, 40.0, 24576, 24576) == 1344,
+          "c41c full residency base_burst_ms=280 at 0.2 ms/tok must yield 1344");
+
+    if (g_failures == f0) OK("v0.4.6 Stage C4.1-C: host_streaming auto-slice [2048..4096]/2200 vs [512..2048]/280");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -20609,6 +20649,7 @@ int unit_tests() {
     test_v046_c4_phase1b();                    // v0.4.6 Stage C4 Phase 1b: B1-B3 behavioral unit tests
     test_v046_c41a_reclaim_and_prefix();       // v0.4.6 Stage C4.1-A: zero-need KV reclaim + prefix floor
     test_v046_c41b_stateio_expiry();           // v0.4.6 Stage C4.1-B: zombie-RAM expiry + dedup pin
+    test_v046_c41c_host_streaming_slice();     // v0.4.6 Stage C4.1-C: host_streaming auto-slice bounds
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

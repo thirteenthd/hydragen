@@ -562,24 +562,26 @@ int64_t v2_compute_auto_interleave_slice_tokens(int64_t env_slice_tokens, bool e
                                                 double pre_ms_per_tok_ewma, double target_tpot_ms,
                                                 int64_t vram_expert_slots,
                                                 int64_t total_routed_experts) {
-    (void) vram_expert_slots;
-    (void) total_routed_experts;
     if (env_set && env_slice_tokens > 0) return env_slice_tokens;
     const int64_t chunk = prefill_chunk > 0 ? prefill_chunk : 7168;
     const int64_t pt = page_tokens > 0 ? page_tokens : 64;
     if (n_decoders <= 0) return chunk;
     const double live_tpot = (win_ms_ewma > 0.0) ? (win_ms_ewma / (double) n_decoders) : 25.0;
     const double sla_tpot = (target_tpot_ms > 0.0) ? target_tpot_ms : 40.0;
-    const double base_burst_ms = 280.0;
+    const bool host_streaming =
+        (vram_expert_slots > 0 && total_routed_experts > 0 && vram_expert_slots < total_routed_experts);
+    const double base_burst_ms = host_streaming ? 2200.0 : 280.0;
+    const double min_burst_ms = host_streaming ? 1100.0 : 140.0;
     const double eff_burst_ms = (live_tpot > 0.875 * sla_tpot)
-        ? std::clamp(base_burst_ms * (0.875 * sla_tpot) / live_tpot, 140.0, base_burst_ms)
+        ? std::clamp(base_burst_ms * (0.875 * sla_tpot) / live_tpot, min_burst_ms, base_burst_ms)
         : base_burst_ms;
+    const int64_t cold_seed = std::min<int64_t>(chunk, host_streaming ? 2048 : 1024);
     if (pre_ms_per_tok_ewma <= 0.0) {
-        return std::min<int64_t>(chunk, std::max<int64_t>(pt, (1024 / pt) * pt));
+        return std::min<int64_t>(chunk, std::max<int64_t>(pt, (cold_seed / pt) * pt));
     }
     int64_t want = (int64_t) (eff_burst_ms / std::max(0.02, pre_ms_per_tok_ewma));
-    const int64_t lo = std::min<int64_t>(chunk, std::max<int64_t>(512, pt));
-    const int64_t hi = std::min<int64_t>(chunk, 2048);
+    const int64_t lo = std::min<int64_t>(chunk, std::max<int64_t>(host_streaming ? 2048 : 512, pt));
+    const int64_t hi = std::min<int64_t>(chunk, host_streaming ? 4096 : 2048);
     want = std::clamp(want, lo, hi);
     want = (want / pt) * pt;
     const int64_t min_aligned = std::min<int64_t>(chunk, pt);
@@ -798,9 +800,9 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     const char* min_rows_env = hg_env("HG_PF_FUSED_MIN_ROWS");
     const bool min_rows_explicit = (min_rows_env != nullptr && min_rows_env[0] != '\0');
     const bool borrow_mode = pf_env_on("HG_PF_BORROW", true);
-    // When borrowing from ExpertCache without an explicit override, chunks under 2,048 rows take
-    // the Step 2 routed-only wave arm so the cross-layer ring borrow is saved with zero sweep amplification.
-    const int64_t default_min_rows = borrow_mode ? 2048 : 1024;
+    // Restore the 1,024-row fused ring crossover; sized_fring below right-sizes the ring borrow
+    // proportionally for chunks under 4,096 rows so concurrent slices stay on the fused ring.
+    const int64_t default_min_rows = 1024;
     pf_fused_min_rows_ = min_rows_explicit ? std::atoll(min_rows_env) : default_min_rows;
     pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HG_PF_FUSED_WAVE", false)
                      && max_rows >= pf_fused_min_rows_;

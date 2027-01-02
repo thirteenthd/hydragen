@@ -185,7 +185,8 @@ class TestV046C4ModularAutotuners(unittest.TestCase):
         serve = (REPO_ROOT / "engine/src/hydragen/hydragen_serve.cpp").read_text(encoding="utf-8")
         self.assertIn("hg_interleave_chunk_tokens_env(", env)
         self.assertIn("v2_compute_auto_interleave_slice_tokens(", bp)
-        self.assertIn("const int64_t default_min_rows = borrow_mode ? 2048 : 1024;", bp)
+        self.assertIn("const int64_t default_min_rows = 1024;", bp)
+        self.assertNotIn("const int64_t default_min_rows = borrow_mode ? 2048 : 1024;", bp)
         self.assertIn("sized_fring = ((base_fring * std::max<int64_t>(256, max_rows)) + 4095) / 4096;", bp)
         self.assertIn("bool il_env_explicit = false;", serve)
         self.assertGreaterEqual(serve.count("v2_compute_auto_interleave_slice_tokens("), 3)
@@ -257,8 +258,8 @@ class TestV046C4ModularAutotuners(unittest.TestCase):
         self.assertIn("int64_t bulk_rows_executed_total = 0;", serve)
         self.assertIn("E.bulk_rows_executed_total += (take + tail);", serve)
         self.assertIn("for (const auto& sg : bs) E.bulk_rows_executed_total += sg.n;", serve)
-        self.assertIn("const double base_burst_ms = 280.0;", bp)
-        self.assertIn("return std::min<int64_t>(chunk, std::max<int64_t>(pt, (1024 / pt) * pt));", bp)
+        self.assertIn("const double base_burst_ms = host_streaming ? 2200.0 : 280.0;", bp)
+        self.assertIn("const int64_t cold_seed = std::min<int64_t>(chunk, host_streaming ? 2048 : 1024);", bp)
         # B2: boot and recalibrate clear both scheduler and drafter conf cutoffs when conf_tuner is enabled.
         self.assertGreaterEqual(serve.count("set_min_conf(0.0f)"), 3)
         self.assertGreaterEqual(serve.count("E.drafter->set_draft_conf(0.0f)"), 3)
@@ -309,6 +310,22 @@ class TestV046C4ModularAutotuners(unittest.TestCase):
         self.assertIn("release_job_pins(job, /*disk_locked=*/false);", cpp)
         self.assertIn("static void test_v046_c41b_stateio_expiry()", core_t)
         self.assertIn("test_v046_c41b_stateio_expiry();", core_t)
+
+    def test_c41c_pf_fused_min_rows_and_host_streaming_slice(self) -> None:
+        bp = (REPO_ROOT / "engine/src/hydragen/bulk_prefill.cpp").read_text(encoding="utf-8")
+        core_t = (REPO_ROOT / "engine/src/hydragen/hydragen_v2_core_test.cpp").read_text(encoding="utf-8")
+        self.assertIn("const int64_t default_min_rows = 1024;", bp)
+        self.assertNotIn("const int64_t default_min_rows = borrow_mode ? 2048 : 1024;", bp)
+        self.assertIn(
+            "(vram_expert_slots > 0 && total_routed_experts > 0 && vram_expert_slots < total_routed_experts);",
+            bp,
+        )
+        self.assertIn("const double base_burst_ms = host_streaming ? 2200.0 : 280.0;", bp)
+        self.assertIn("const double min_burst_ms = host_streaming ? 1100.0 : 140.0;", bp)
+        self.assertIn("const int64_t lo = std::min<int64_t>(chunk, std::max<int64_t>(host_streaming ? 2048 : 512, pt));", bp)
+        self.assertIn("const int64_t hi = std::min<int64_t>(chunk, host_streaming ? 4096 : 2048);", bp)
+        self.assertIn("static void test_v046_c41c_host_streaming_slice()", core_t)
+        self.assertIn("test_v046_c41c_host_streaming_slice();", core_t)
 
     def test_p4_atomic_bco_bgen_single_write_behavior(self) -> None:
         old_min = server.COALESCE_MIN_REQS
