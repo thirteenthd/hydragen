@@ -2112,13 +2112,18 @@ void state_io_reap(Engine& E) {
 int64_t reclaim_idle_slot_kv_for_vram(Engine& E, int64_t want_bytes) {
     if (!E.pending_basin_spills.empty()) reap_basin_spills(E, true);
     state_io_reap(E);
+    if (want_bytes <= 0) return 0;
     E.radix.prune(E.kv);
     const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
     const int64_t free_cached = E.kv.slots_free_cached();
-    const int64_t want_pages = want_bytes > 0 ? (want_bytes + page_bytes - 1) / page_bytes : free_cached;
-    const int64_t ev = E.kv.evict_cached(std::min<int64_t>(free_cached, std::max<int64_t>(want_pages, free_cached)));
+    int64_t ev_want = 0, rel_unused = 0;
+    hydragen::v2_reclaim_kv_targets(want_bytes, page_bytes, free_cached, 0, ev_want, rel_unused);
+    const int64_t ev = E.kv.evict_cached(ev_want);
     const auto ps = E.pool.stats();
-    const int64_t rel = E.pool.release_free(ps.free_chunks * ps.chunk_bytes);
+    int64_t ev_unused = 0, rel_cap = 0;
+    hydragen::v2_reclaim_kv_targets(want_bytes, page_bytes, 0, ps.free_chunks * ps.chunk_bytes,
+                                    ev_unused, rel_cap);
+    const int64_t rel = E.pool.release_free(rel_cap);
     return ev * page_bytes + rel;
 }
 
@@ -4666,7 +4671,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
         const auto ps_pre = E.pool.stats();
         const int64_t kv_need_pre = std::max<int64_t>(0,
             want_open * E.geo.bytes_per_token_all_layers() - ps_pre.free_chunks * ps_pre.chunk_bytes);
-        reclaim_idle_slot_kv_for_vram(E, kv_need_pre);
+        if (kv_need_pre > 0) reclaim_idle_slot_kv_for_vram(E, kv_need_pre);
     }
     want_open = v2_pf_borrow_want_open(want_open, E.mc.experts().bytes());
     // §336-C2 (3): bulk_open releases the expert tier to fit its buffers, so a residency batch still writing
@@ -5439,7 +5444,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_to
         const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
         const int64_t kv_need =
             std::max<int64_t>(0, total_need * E.geo.bytes_per_token_all_layers() - pool_free);
-        reclaim_idle_slot_kv_for_vram(E, kv_need);
+        if (kv_need > 0) reclaim_idle_slot_kv_for_vram(E, kv_need);
         if (!serve_ensure_vram_headroom(E, (512ll << 20) + kv_need, gerr))
             std::fprintf(stderr, "v2 vram guard (coalesce wave): shrink failed: %s\n", gerr.c_str());
         pp_refresh_b(E);   // §351 refresh point (c)

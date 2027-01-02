@@ -279,6 +279,21 @@ class TestV046C4ModularAutotuners(unittest.TestCase):
         self.assertIn("static void test_v046_c4_phase1b()", core_t)
         self.assertIn("test_v046_c4_phase1b();", core_t)
 
+    def test_c41a_zero_need_reclaim_and_prefix_floor(self) -> None:
+        env = (REPO_ROOT / "engine/include/hydragen/hg_env.hpp").read_text(encoding="utf-8")
+        serve = (REPO_ROOT / "engine/src/hydragen/hydragen_serve.cpp").read_text(encoding="utf-8")
+        core_t = (REPO_ROOT / "engine/src/hydragen/hydragen_v2_core_test.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (want_bytes <= 0) return 0;", serve)
+        self.assertIn("v2_reclaim_kv_targets(", serve)
+        self.assertIn("if (kv_need_pre > 0) reclaim_idle_slot_kv_for_vram(E, kv_need_pre);", serve)
+        self.assertIn("if (kv_need > 0) reclaim_idle_slot_kv_for_vram(E, kv_need);", serve)
+        self.assertNotIn("std::max<int64_t>(want_pages, free_cached)", serve)
+        self.assertIn("const int64_t single_conv_floor = std::max<int64_t>(16384LL, spill_aligned);", env)
+        self.assertNotIn("if (active_c <= 2 && live_expert_slots >= admit_floor_slots)", env)
+        self.assertNotIn("spill_floor / 2", env)
+        self.assertIn("static void test_v046_c41a_reclaim_and_prefix()", core_t)
+        self.assertIn("test_v046_c41a_reclaim_and_prefix();", core_t)
+
     def test_p4_atomic_bco_bgen_single_write_behavior(self) -> None:
         old_min = server.COALESCE_MIN_REQS
         old_wait = server.COALESCE_WAIT_MS

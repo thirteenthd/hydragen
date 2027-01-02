@@ -16660,7 +16660,8 @@ static void test_v042_autotune_and_park() {
         CHECK(p12_c3 >= 32768 && (p12_c3 & 63) == 0,
               "v042(a) 12GB C=3 auto prefix=%lld", (long long) p12_c3);
 
-        // Pressure band: C=4 and live_expert_slots < admit_floor_slots = (alloc * 3) / 4.
+        // Pressure band: C=4 still clamps to [min(hi_p, single_conv_floor), hi_p]; C<=2 with low
+        // live_expert_slots stays in the single-conv band (never locked out after a C=16 bind).
         const int64_t p24_c4 = hydragen::v2_resolve_serve_auto_prefix_tokens(
             24576, kv_bpt, 24576, 4, 8931, 9168, slot_bytes, 0, 0);
         const int64_t p24_low = hydragen::v2_resolve_serve_auto_prefix_tokens(
@@ -16669,14 +16670,14 @@ static void test_v042_autotune_and_park() {
             12288, kv_bpt, 37440, 4, 3950, 4080, slot_bytes, 0, 0);
         const int64_t p12_low = hydragen::v2_resolve_serve_auto_prefix_tokens(
             12288, kv_bpt, 37440, 1, 2000, 4080, slot_bytes, 0, 0);
-        CHECK(p24_c4 >= 16384 && p24_c4 <= 65536 && (p24_c4 & 63) == 0,
+        CHECK(p24_c4 >= 24576 && p24_c4 <= 65536 && (p24_c4 & 63) == 0,
               "v042(a) 24GB C=4 pressure prefix=%lld", (long long) p24_c4);
-        CHECK(p24_low >= 16384 && p24_low <= 65536 && (p24_low & 63) == 0,
-              "v042(a) 24GB low-slots pressure prefix=%lld", (long long) p24_low);
-        CHECK(p12_c4 >= 16384 && p12_c4 <= 32768 && (p12_c4 & 63) == 0,
+        CHECK(p24_low >= 98304 && p24_low <= 131072 && (p24_low & 63) == 0,
+              "v042(a) 24GB C=1 low-slots prefix=%lld", (long long) p24_low);
+        CHECK(p12_c4 == 32768 && (p12_c4 & 63) == 0,
               "v042(a) 12GB C=4 pressure prefix=%lld", (long long) p12_c4);
-        CHECK(p12_low >= 16384 && p12_low <= 32768 && (p12_low & 63) == 0,
-              "v042(a) 12GB low-slots pressure prefix=%lld", (long long) p12_low);
+        CHECK(p12_low >= 37440 && p12_low <= 65536 && (p12_low & 63) == 0,
+              "v042(a) 12GB C=1 low-slots prefix=%lld", (long long) p12_low);
     }
 
     // Part (b): hg_pool_auto_tasks_for_pool_threads(int64_t pool_threads).
@@ -20262,6 +20263,94 @@ static void test_v046_c4_phase1b() {
     if (g_failures == f0) OK("v0.4.6 Stage C4 Phase 1b: auto slice cold/TPOT law, SpecPilot kd=1 exploration, StateIO working-set retention");
 }
 
+static void test_v046_c41a_reclaim_and_prefix() {
+    std::printf("[v046 c41a_reclaim_and_prefix]\n");
+    const int f0 = g_failures;
+
+    // Zero-need KV reclaim preserves the free pool; positive need bounds both eviction and release.
+    {
+        int64_t ev_p = -1, rel_b = -1;
+        hydragen::v2_reclaim_kv_targets(0, 71680, 500, 64LL * MiB, ev_p, rel_b);
+        CHECK(ev_p == 0 && rel_b == 0, "c41a want_bytes=0 must yield 0/0, got %lld/%lld",
+              (long long) ev_p, (long long) rel_b);
+        hydragen::v2_reclaim_kv_targets(-1024, 71680, 500, 64LL * MiB, ev_p, rel_b);
+        CHECK(ev_p == 0 && rel_b == 0, "c41a want_bytes<0 must yield 0/0, got %lld/%lld",
+              (long long) ev_p, (long long) rel_b);
+        hydragen::v2_reclaim_kv_targets(100000, 71680, 500, 64LL * MiB, ev_p, rel_b);
+        CHECK(ev_p == 2 && rel_b == 100000, "c41a want_bytes=100000 must bound to 2 pages / 100000 B, got %lld/%lld",
+              (long long) ev_p, (long long) rel_b);
+        hydragen::v2_reclaim_kv_targets(100LL * MiB, 71680, 10, 8LL * MiB, ev_p, rel_b);
+        CHECK(ev_p == 10 && rel_b == 8LL * MiB, "c41a must cap at free_cached / pool_free, got %lld/%lld",
+              (long long) ev_p, (long long) rel_b);
+    }
+    {
+        std::string err;
+        const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+        CHECK(err.empty(), "c41a geometry: %s", err.c_str());
+        if (err.empty()) {
+            VramPool pool;
+            CHECK(pool.open(128 * MiB, 0, err), "c41a pool open: %s", err.c_str());
+            PagedKvPool kv;
+            CHECK(kv.open(geo, pool, 4096, err), "c41a kv open: %s", err.c_str());
+            std::vector<strata::core::VmmChunk> parked;
+            for (int i = 0; i < 4; ++i) parked.push_back(pool.take(Consumer::Kv));
+            for (auto c : parked) pool.give(c, Consumer::Kv);
+            const auto ps0 = pool.stats();
+            const int64_t free0 = ps0.free_chunks * ps0.chunk_bytes;
+            CHECK(free0 == 8 * MiB, "c41a expected 8 MiB free pool, got %lld", (long long) free0);
+
+            int64_t ev_w = 0, rel_w = 0;
+            hydragen::v2_reclaim_kv_targets(0, geo.page_bytes, kv.slots_free_cached(), free0, ev_w, rel_w);
+            const int64_t rel0 = pool.release_free(rel_w);
+            const auto ps1 = pool.stats();
+            CHECK(rel0 == 0 && ps1.free_chunks * ps1.chunk_bytes == free0,
+                  "c41a want_bytes=0 must preserve free pool");
+
+            const int64_t want = 3 * MiB;
+            hydragen::v2_reclaim_kv_targets(want, geo.page_bytes, kv.slots_free_cached(), free0, ev_w, rel_w);
+            const int64_t rel1 = pool.release_free(rel_w);
+            CHECK(rel1 <= want && rel1 > 0, "c41a release_free must stay bounded by want=%lld, got %lld",
+                  (long long) want, (long long) rel1);
+            const auto ps2 = pool.stats();
+            CHECK(ps2.free_chunks * ps2.chunk_bytes == free0 - rel1,
+                  "c41a remaining free pool mismatch");
+            CHECK(kv.close() == 0, "c41a kv close");
+            CHECK(pool.close() == 0, "c41a pool close");
+        }
+    }
+
+    // Post-C=16 stream-bind case: live_expert_slots < admit_floor_slots must still stay >= single_conv_floor.
+    {
+        const int64_t spill_after = 31168LL;
+        const int64_t p_c1_low = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, 13440, spill_after, 1, 1000, 9168, 256LL * 1024, 0, 0);
+        const int64_t p_c2_low = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, 13440, spill_after, 2, 1000, 9168, 256LL * 1024, 0, 0);
+        const int64_t p_c3_low = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, 13440, spill_after, 3, 1000, 9168, 256LL * 1024, 0, 0);
+        const int64_t p_c4 = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            24576, 13440, spill_after, 4, 8000, 9168, 256LL * 1024, 0, 0);
+        const int64_t p_c1_unaligned = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            12288, 13440, 31170, 2, 500, 4080, 256LL * 1024, 0, 0);
+        CHECK(p_c1_low >= spill_after && p_c1_low >= 98304 && (p_c1_low & 63) == 0,
+              "c41a C=1 low-slots prefix=%lld", (long long) p_c1_low);
+        CHECK(p_c2_low >= spill_after && p_c2_low >= 98304 && (p_c2_low & 63) == 0,
+              "c41a C=2 low-slots prefix=%lld", (long long) p_c2_low);
+        CHECK(p_c3_low >= spill_after && (p_c3_low & 63) == 0,
+              "c41a C=3 low-slots prefix=%lld", (long long) p_c3_low);
+        CHECK(p_c4 >= spill_after && p_c4 <= 65536 && (p_c4 & 63) == 0,
+              "c41a C=4 prefix must never collapse to 16384, got %lld", (long long) p_c4);
+        CHECK(p_c1_unaligned >= 32768 && (p_c1_unaligned & 63) == 0,
+              "c41a unaligned spill_after C=2 low-slots prefix=%lld", (long long) p_c1_unaligned);
+        const int64_t p_c4_12g = hydragen::v2_resolve_serve_auto_prefix_tokens(
+            12288, 13440, 31168, 4, 3000, 4080, 256LL * 1024, 0, 0);
+        CHECK(p_c4_12g >= 31168 && p_c4_12g <= 32768 && (p_c4_12g & 63) == 0,
+              "c41a 12GB C=4 prefix=%lld", (long long) p_c4_12g);
+    }
+
+    if (g_failures == f0) OK("v0.4.6 Stage C4.1-A: zero-need KV reclaim + 16K..31K prefix dead-zone fix");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -20351,6 +20440,7 @@ int unit_tests() {
     test_v046_c1b_consolidation();             // v0.4.5 Stage C1b: guard-2 crossover probe, solo planner seeding + re-anchor, branched-LCP retention
     test_v046_leviathan_spec_sampling();       // v0.4.6 Stage C2: T > 0 Leviathan/Chen MC exactness + PAV isotonic calibration
     test_v046_c4_phase1b();                    // v0.4.6 Stage C4 Phase 1b: B1-B3 behavioral unit tests
+    test_v046_c41a_reclaim_and_prefix();       // v0.4.6 Stage C4.1-A: zero-need KV reclaim + prefix floor
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

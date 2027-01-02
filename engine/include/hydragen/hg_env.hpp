@@ -512,19 +512,35 @@ inline int64_t v2_resolve_serve_auto_prefix_tokens(
         std::max<int64_t>(0, pool_free_bytes) + std::max<int64_t>(0, pinned_kv_bytes) + elastic_tier_bytes;
     const int64_t bpt = std::max<int64_t>(1, kv_bytes_per_tok);
     const int64_t half_toks = (eff_kv_bytes / (2 * bpt)) & ~63LL;
-    const int64_t spill_floor = std::max<int64_t>(16384LL, basin_spill_after & ~63LL);
-    if (active_c <= 2 && live_expert_slots >= admit_floor_slots) {
+    const int64_t spill_aligned = (basin_spill_after > 0) ? ((basin_spill_after + 63LL) & ~63LL) : 16384LL;
+    const int64_t single_conv_floor = std::max<int64_t>(16384LL, spill_aligned);
+    if (active_c <= 2) {
         const int64_t hi = (total_vram_mib >= 20000) ? 131072LL : 65536LL;
         const int64_t base_lo = (total_vram_mib >= 20000) ? 98304LL : 32768LL;
-        const int64_t lo = std::min<int64_t>(std::max<int64_t>(base_lo, spill_floor), hi);
+        const int64_t lo = std::min<int64_t>(hi, std::max<int64_t>(base_lo, single_conv_floor));
         return std::min<int64_t>(hi, std::max<int64_t>(lo, half_toks)) & ~63LL;
     }
     if (active_c == 3 && live_expert_slots >= admit_floor_slots) {
-        return ((total_vram_mib >= 20000) ? std::max<int64_t>(65536LL, spill_floor)
-                                          : std::max<int64_t>(32768LL, spill_floor)) & ~63LL;
+        return ((total_vram_mib >= 20000) ? std::max<int64_t>(65536LL, single_conv_floor)
+                                          : std::max<int64_t>(32768LL, single_conv_floor)) & ~63LL;
     }
     const int64_t hi_p = (total_vram_mib >= 20000) ? 65536LL : 32768LL;
-    return std::min<int64_t>(hi_p, std::max<int64_t>(16384LL, std::max<int64_t>(spill_floor / 2, half_toks))) & ~63LL;
+    const int64_t lo_p = std::min<int64_t>(hi_p, single_conv_floor);
+    return std::min<int64_t>(hi_p, std::max<int64_t>(lo_p, half_toks)) & ~63LL;
+}
+
+inline void v2_reclaim_kv_targets(int64_t want_bytes, int64_t page_bytes, int64_t free_cached,
+                                  int64_t pool_free_bytes, int64_t& out_evict_pages,
+                                  int64_t& out_release_bytes) {
+    if (want_bytes <= 0) {
+        out_evict_pages = 0;
+        out_release_bytes = 0;
+        return;
+    }
+    const int64_t pb = page_bytes > 0 ? page_bytes : 1;
+    const int64_t want_pages = (want_bytes + pb - 1) / pb;
+    out_evict_pages = std::min<int64_t>(std::max<int64_t>(0, free_cached), want_pages);
+    out_release_bytes = std::min<int64_t>(want_bytes, std::max<int64_t>(0, pool_free_bytes));
 }
 
 inline int hg_mtp_max_steps_cap(bool experts_in_vram) {
