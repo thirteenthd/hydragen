@@ -110,6 +110,10 @@ const KqDown& kqdown_info() {
 bool is_kq_down_pair(int gu_type, int d_type) {
     return (gu_type == T_Q4_K || gu_type == T_Q5_K) && (d_type == T_Q5_K || d_type == T_Q6_K);
 }
+bool is_iq3s_down_pair(int gu_type, int d_type) {
+    return strata::prefill::down_ext::is_iq3s_down_pair(
+        gu_type, d_type, T_IQ3_S, D_ROWS_K, T_Q2_0, T_Q8_0, T_Q6_K, T_NVFP4, is_tq(gu_type));
+}
 }  // namespace
 
 bool native_supported_ext(int gu_type, int d_type) {
@@ -120,6 +124,7 @@ bool native_supported_ext(int gu_type, int d_type) {
 #else
     if (is_kq_down_pair(gu_type, d_type)) return native_supported(gu_type, T_Q5_1) && kqdown_info().ok;
 #endif
+    if (is_iq3s_down_pair(gu_type, d_type)) return native_supported(gu_type, d_type);
     return native_supported(gu_type, d_type);
 }
 

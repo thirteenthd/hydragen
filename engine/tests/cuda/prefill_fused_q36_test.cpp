@@ -599,8 +599,10 @@ int main(int argc, char** argv) {
         // the formats the Qwen3.6 engine sets up for itself (src/qwen35/q36_engine.cu, main): the K-quant, Q6_K and Q8_0 gate/up kernels
 #ifdef _WIN32
         _putenv_s("STRATA_PF_FUSED", "1");
+        _putenv_s("STRATA_PF_FUSED_IQ3S_DOWN", "1");
 #else
         setenv("STRATA_PF_FUSED", "1", 1);
+        setenv("STRATA_PF_FUSED_IQ3S_DOWN", "1", 1);
         setenv("STRATA_PF_FUSED_KQ", "1", 1);
         setenv("STRATA_PF_FUSED_Q6K", "1", 1);
         setenv("STRATA_PF_FUSED_Q8GU", "1", 1);
@@ -630,7 +632,10 @@ int main(int argc, char** argv) {
             {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, "Q4_K / Q5_K", true},
             {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K", true},
             {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K", true},
-            {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, "Q5_K / Q5_K", true}};
+            {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, "Q5_K / Q5_K", true},
+            // Modular IQ3_S down-projection extension (K = 512 is two 256-value super-blocks; opt-in STRATA_PF_FUSED_IQ3S_DOWN=1)
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ3_S / IQ3_S", true},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, "IQ4_XS / IQ3_S", true}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         bool timing = true, ref = true;
         std::vector<int> chunks = {2048, 8192};   // --chunks=A,B: the timing part's chunk sizes
