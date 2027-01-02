@@ -61,7 +61,7 @@ class TestM13Lane2Contracts(unittest.TestCase):
         # for every lever below; that parser, not this test, is what keeps the escape hatch honest.
         self.assertIn('hg_env_bool("HG_PREFILL_INTERLEAVE", true)', self.serve)
         self.assertIn('hg_env_f64("HG_QASPLIT_SMIN", 0.25)', self.serve)
-        self.assertIn('hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0)', self.serve)
+        self.assertIn('hg_interleave_chunk_tokens_env(il_env_slice)', self.serve)
         self.assertIn('hg_env_bool("HG_BASINKV_ASYNC_SPILL", true)', self.serve)
         self.assertIn('hg_env_i64("HG_PF_SM_RESERVE", 0)', self.serve)
         self.assertNotIn('hg_env_bool("HG_PREFILL_INTERLEAVE", false)', self.serve)
@@ -275,12 +275,12 @@ class TestM13Lane2Contracts(unittest.TestCase):
         self.assertIn("vram_expert_slots * 100 >= total_routed_experts * 85", law)
         self.assertIn("return chunk;", law)
         # serve() asks once, only after the expert tier is open, and feeds it live residency.
-        self.assertIn('const int64_t il_env_slice = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0);', self.serve)
+        self.assertIn('E.il_env_explicit = hydragen::hg_interleave_chunk_tokens_env(il_env_slice);', self.serve)
         self.assertIn("E.mc.expert_slots_live(),", self.serve)
         self.assertIn("(int64_t) il_geo.n_layers * (int64_t) il_geo.n_expert);", self.serve)
         self.assertLess(
             self.serve.index("E.mc.open_expert_tier(budget, reserve, E.err,"),
-            self.serve.index("hydragen::v2_resolve_interleave_slice_tokens("),
+            self.serve.index("hydragen::v2_compute_auto_interleave_slice_tokens("),
         )
         # The unit pins both sides of the boundary, the operator override, and the measured boot.
         self.assertIn("v2_resolve_interleave_slice_tokens(0, false, 7168, 4032, 24576) == 7168", self.core_test)

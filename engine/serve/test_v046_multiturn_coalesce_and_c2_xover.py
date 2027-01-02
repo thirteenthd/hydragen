@@ -52,6 +52,17 @@ EXPECTED_M19Y_FILES = {
     "engine/serve/test_v043_spec_verify_and_residency.py",
     "engine/serve/test_v044_rank_major_residency.py",
     "engine/serve/test_parallel.py",
+    # Stage C4 Phase 1 / Phase 1b: Track M IQ3_S down extension, Track P autotuners, and reconciled pins.
+    "engine/src/prefill/moe_fused_iq.cu",
+    "engine/src/prefill/moe_fused_iq_down_ext.cuh",
+    "engine/src/prefill/moe_fused_iq_q36.cu",
+    "engine/tests/cuda/prefill_fused_q36_test.cpp",
+    "engine/include/hydragen/state_io_service.hpp",
+    "engine/src/hydragen/state_io_service.cpp",
+    "engine/src/hydragen/bulk_prefill.cpp",
+    "engine/serve/test_v046_c4_modular_autotuners.py",
+    "engine/serve/test_v040_m13_interleave.py",
+    "engine/serve/test_v042_autotune_and_park.py",
 }
 
 

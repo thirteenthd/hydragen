@@ -48,6 +48,14 @@ TRACK_P_FILES = set(TRACK_P_CPP_FILES) | {
     "engine/serve/test_v046_c4_modular_autotuners.py",
 }
 
+RECONCILED_CONTRACT_FILES = {
+    "engine/serve/test_v040_m13_interleave.py",
+    "engine/serve/test_v042_autotune_and_park.py",
+    "engine/serve/test_v046_leviathan_spec_sampling.py",
+    "engine/serve/test_v046_multiturn_coalesce_and_c2_xover.py",
+    "engine/src/hydragen/hydragen_v2_core_test.cpp",
+}
+
 MODEL_TOKEN_PATTERN = (
     r"(?:"
     + "T_" + "IQ3_S"
@@ -106,7 +114,7 @@ class TestV046C4ModularAutotuners(unittest.TestCase):
             text=True,
             check=True,
         )
-        allowed = TRACK_M_FILES | TRACK_P_FILES
+        allowed = TRACK_M_FILES | TRACK_P_FILES | RECONCILED_CONTRACT_FILES
         outside = [rel for rel in diff.stdout.split() if rel not in allowed]
         self.assertEqual(outside, [], f"files outside Track M / Track P fence changed: {outside}")
 
@@ -223,7 +231,44 @@ class TestV046C4ModularAutotuners(unittest.TestCase):
         self.assertIn("const double tick_ms =", co_body)
         self.assertIn("if (all_co_hold && (now_ms() - oldest_co_since) < 50.0)", serve)
         self.assertIn("(co_defer_on() || E.co_defer_auto || E.il_on) && pend.size() >= 2", serve)
-        self.assertIn("if (bulk_err || (did_bulk && (co_defer_on() || il_slice_cap > 0))) continue;", serve)
+        self.assertIn("if (bulk_err || (did_bulk && (co_defer_on() || E.co_defer_auto || il_slice_cap > 0))) continue;", serve)
+
+    def test_phase1b_runtime_bug_fixes_and_unit_tests(self) -> None:
+        bp = (REPO_ROOT / "engine/src/hydragen/bulk_prefill.cpp").read_text(encoding="utf-8")
+        serve = (REPO_ROOT / "engine/src/hydragen/hydragen_serve.cpp").read_text(encoding="utf-8")
+        sio_h = (REPO_ROOT / "engine/include/hydragen/state_io_service.hpp").read_text(encoding="utf-8")
+        sio_c = (REPO_ROOT / "engine/src/hydragen/state_io_service.cpp").read_text(encoding="utf-8")
+        ext = (REPO_ROOT / "engine/src/prefill/moe_fused_iq_down_ext.cuh").read_text(encoding="utf-8")
+        q36 = (REPO_ROOT / "engine/src/prefill/moe_fused_iq_q36.cu").read_text(encoding="utf-8")
+        q36_t = (REPO_ROOT / "engine/tests/cuda/prefill_fused_q36_test.cpp").read_text(encoding="utf-8")
+        core_t = (REPO_ROOT / "engine/src/hydragen/hydragen_v2_core_test.cpp").read_text(encoding="utf-8")
+        # B1: true per-row prefill and single-window decode EWMAs + cold 1024 seed.
+        self.assertIn("double il_pre_ms_per_tok_ewma = 0.0;", serve)
+        self.assertIn("double il_win_ms_ewma = 0.0;", serve)
+        self.assertIn("int64_t bulk_rows_executed_total = 0;", serve)
+        self.assertIn("E.bulk_rows_executed_total += (take + tail);", serve)
+        self.assertIn("for (const auto& sg : bs) E.bulk_rows_executed_total += sg.n;", serve)
+        self.assertIn("const double base_burst_ms = 280.0;", bp)
+        self.assertIn("return std::min<int64_t>(chunk, std::max<int64_t>(pt, (1024 / pt) * pt));", bp)
+        # B2: boot and recalibrate clear both scheduler and drafter conf cutoffs when conf_tuner is enabled.
+        self.assertGreaterEqual(serve.count("set_min_conf(0.0f)"), 3)
+        self.assertGreaterEqual(serve.count("E.drafter->set_draft_conf(0.0f)"), 3)
+        # B3: pre-put_page bypass and epoch/hit carry-forward across turns.
+        self.assertIn("uint64_t spill_epoch_ = 0;", sio_h)
+        self.assertIn("uint64_t last_touch_epoch = 0;", sio_h)
+        self.assertIn("bool StateIOService::should_bypass_ram_for_new_spill(", sio_c)
+        self.assertIn("inherited_hits = std::max(inherited_hits, kv.second.restore_hits);", sio_c)
+        self.assertIn("it->second.last_touch_epoch = spill_epoch_;", sio_c)
+        # B4: single-window co_deferred and E.co_defer_auto continue guard.
+        self.assertIn("std::clamp(E.il_win_ms_ewma, 8.0, 35.0)", serve)
+        self.assertIn("E.co_defer_auto || il_slice_cap > 0", serve)
+        # B5: default-ON IQ3_S down capability and down_ok wiring + IQ3_XXS test pair.
+        self.assertIn("v == nullptr || v[0] == '\\0' || v[0] != '0'", ext)
+        self.assertIn("is_iq3s_down_pair(gu_type, d_type)", q36)
+        self.assertIn("IQ3_XXS / IQ3_S", q36_t)
+        # Behavioral C++ tests present and registered in unit_tests().
+        self.assertIn("static void test_v046_c4_phase1b()", core_t)
+        self.assertIn("test_v046_c4_phase1b();", core_t)
 
     def test_p4_atomic_bco_bgen_single_write_behavior(self) -> None:
         old_min = server.COALESCE_MIN_REQS

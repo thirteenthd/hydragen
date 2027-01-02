@@ -90,7 +90,8 @@ class TestV046LeviathanSpecSamplingContracts(unittest.TestCase):
         self.assertIn("std::clamp((float) (blk[k].h / blk[k].w), 0.02f, 0.99f)", ac)
         self.assertIn("E.conf_tuner.calibrate_prob(p[j])", serve)
         self.assertIn("E.conf_tuner.calibrate_prob((float) prob[i][j])", serve)
-        self.assertEqual(serve.count("set_min_conf(cum_nc)"), 2)
+        self.assertGreaterEqual(serve.count("set_min_conf(0.0f)"), 3)
+        self.assertEqual(serve.count("set_min_conf(cum_nc)"), 0)
 
     def test_g2_python_reference_leviathan_math(self) -> None:
         p = [0.45, 0.30, 0.15, 0.10]

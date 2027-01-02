@@ -156,7 +156,7 @@ class TestV042AutotuneAndPark(unittest.TestCase):
 
         for sym in (
             "v2_resolve_serve_auto_prefix_tokens",
-            "scheduler_cum_conf",
+            "calibrate_prob",
             "note_solo_context_pos",
             "set_solo_miss_rate",
             "update_decode_hit_ewma",

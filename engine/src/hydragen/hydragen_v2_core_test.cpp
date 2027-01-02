@@ -107,6 +107,12 @@ int64_t v2_interleave_slice_tokens(int64_t prefill_chunk, int64_t env_slice_toke
 int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set, int64_t prefill_chunk,
                                           int64_t vram_expert_slots,
                                           int64_t total_routed_experts);                 // v0.4.0 M13 Lane 2c
+int64_t v2_compute_auto_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set,
+                                                int64_t prefill_chunk, int64_t page_tokens,
+                                                int n_decoders, double win_ms_ewma,
+                                                double pre_ms_per_tok_ewma, double target_tpot_ms,
+                                                int64_t vram_expert_slots,
+                                                int64_t total_routed_experts);           // v0.4.6 Stage C4 P1
 int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
 bool mtp_unit_get_stream_state(int64_t stream_id, int64_t& ring_last, int64_t& ring_valid, int64_t& pre_base,
                                int64_t& pre_last, bool& feed_dirty, std::vector<int32_t>& transcript);
@@ -20055,6 +20061,187 @@ static void test_v046_leviathan_spec_sampling() {
     if (g_failures == f0) OK("v046 leviathan_spec_sampling: 50k MC TV/acceptance exactness and PAV calibration passed");
 }
 
+static void test_v046_c4_phase1b() {
+    std::printf("[v046 c4_phase1b]\n");
+    const int f0 = g_failures;
+
+    // Part (a): B1 v2_compute_auto_interleave_slice_tokens unit checks.
+    {
+        using hydragen::v2_compute_auto_interleave_slice_tokens;
+        // Cold prefill with active decoder must seed at 1024 tokens, never full 7168 chunk.
+        CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 0.0, 0.0, 40.0, 0, 24576) == 1024,
+              "c4(a) cold pre_ms<=0 chunk=7168 dec=1 must return 1024");
+        CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 4096, 64, 2, 50.0, 0.0, 40.0, 0, 24576) == 1024,
+              "c4(a) cold pre_ms<=0 chunk=4096 dec=2 must return 1024");
+        // Solo prefill (no active decoders) runs full uninterrupted chunk.
+        CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 0, 30.0, 0.2, 40.0, 0, 24576) == 7168,
+              "c4(a) solo dec=0 must return chunk=7168");
+        CHECK(v2_compute_auto_interleave_slice_tokens(0, false, 4096, 64, 0, 30.0, 0.2, 40.0, 0, 24576) == 4096,
+              "c4(a) solo dec=0 must return chunk=4096");
+        // Rising live TPOT above 35 ms (0.875 * 40 ms SLA) must shrink slice width monotonically.
+        const int64_t s_25 = v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 25.0, 0.2, 40.0, 0, 24576);
+        const int64_t s_40 = v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 40.0, 0.2, 40.0, 0, 24576);
+        const int64_t s_55 = v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 55.0, 0.2, 40.0, 0, 24576);
+        const int64_t s_80 = v2_compute_auto_interleave_slice_tokens(0, false, 7168, 64, 1, 80.0, 0.2, 40.0, 0, 24576);
+        CHECK(s_25 > s_40 && s_40 > s_55 && s_55 > s_80,
+              "c4(a) expected strict shrink with rising TPOT: %lld > %lld > %lld > %lld",
+              (long long) s_25, (long long) s_40, (long long) s_55, (long long) s_80);
+        // Operator env_set override wins unconditionally.
+        CHECK(v2_compute_auto_interleave_slice_tokens(2048, true, 7168, 64, 2, 90.0, 0.5, 40.0, 0, 24576) == 2048,
+              "c4(a) env_set override must win");
+    }
+
+    // Part (b): P2 SpecPilotScheduler::plan_solo mandatory kd=1 exploration when seen_solo(1) && !seen_solo(2).
+    {
+        hydragen::SpecPilotScheduler sp(8, 0.0f);
+        sp.note_window(1, 1, 25.0);
+        CHECK(sp.seen_solo(1) && !sp.seen_solo(2), "c4(b) expected seen_solo(1) && !seen_solo(2)");
+        const float low_probs[4] = {0.01f, 0.01f, 0.01f, 0.01f};
+        CHECK(sp.plan_solo(low_probs, 4, 4) == 1,
+              "c4(b) mandatory kd=1 exploration when seen_solo(1) && !seen_solo(2)");
+        sp.note_window(1, 2, 100.0);
+        CHECK(sp.seen_solo(2), "c4(b) expected seen_solo(2) after T=2 observation");
+        CHECK(sp.plan_solo(low_probs, 4, 4) == 0,
+              "c4(b) after observing expensive T=2, low probs must stop forcing kd=1");
+    }
+
+    // Part (c): B3 StateIOService working-set retention across 16 conversations x 3 turns with 8-conv budget.
+    {
+        namespace fs = std::filesystem;
+        const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp = fs::temp_directory_path() / ("hg-v046-c4-p1b-" + std::to_string(stamp));
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+
+        std::string err;
+        const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+        CHECK(err.empty(), "c4(c) geometry: %s", err.c_str());
+        if (err.empty()) {
+            const int64_t Q = geo.n_qsa_layers;
+            const int64_t P = geo.page_tokens;
+            const int64_t packed = geo.page_bytes;
+
+            constexpr int kConvs = 16;
+            constexpr int kRamConvs = 8;
+            constexpr int64_t kTurnPages[3] = {6, 7, 8};
+            constexpr int64_t kStateBytes = 256;
+            const int64_t conv_t3_bytes = kTurnPages[2] * Q * packed + kTurnPages[2] * Q * 8 + kStateBytes;
+
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            VramPool pool;
+            const int64_t pool_bytes = std::max<int64_t>(256ll << 20, (int64_t) free_b - (640ll << 20));
+            CHECK(pool.open(pool_bytes, 0, err), "c4(c) pool open: %s", err.c_str());
+            PagedKvPool kv;
+            CHECK(kv.open(geo, pool, 65536, err), "c4(c) kv open: %s", err.c_str());
+            cudaStream_t stream = nullptr;
+            CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
+                  "c4(c) cudaStreamCreateWithFlags");
+
+            auto reap_retired = [](StateIOService& sio, PagedKvPool* kv_ptr) {
+                std::vector<PageId> rpages;
+                std::vector<StateIOService::RetiredBlock> rblocks;
+                if (sio.take_retired(rpages, rblocks)) {
+                    if (kv_ptr) for (PageId rp : rpages) kv_ptr->release_page(rp);
+                    for (const auto& b : rblocks) {
+                        if (b.pinned) cudaFreeHost(b.p); else std::free(b.p);
+                    }
+                }
+            };
+
+            const fs::path park_dir = tmp / "park";
+            StateIOService sio;
+            StateIOService::Config c;
+            c.enabled = true;
+            c.park_dir = park_dir.string();
+            c.max_ram_manifests = kRamConvs;
+            c.max_disk_manifests = 64;
+            c.host_budget_bytes = (int64_t) kRamConvs * conv_t3_bytes + (64ll << 10);
+            c.park_budget_bytes = std::max<int64_t>(256ll << 20, (int64_t) kConvs * conv_t3_bytes * 4);
+            c.park_min_tokens = 1;
+            c.write_through = false;
+            CHECK(sio.open(geo, c, err), "c4(c) sio open: %s", err.c_str());
+
+            std::vector<std::vector<int32_t>> conv_toks(kConvs);
+            std::vector<uint64_t> conv_seeds(kConvs);
+            for (int i = 0; i < kConvs; ++i) {
+                conv_seeds[i] = 0xC41B0000ull + (uint64_t) i;
+                conv_toks[i] = make_tokens(kTurnPages[2] * P + 1, 0xC4200000ull + (uint64_t) i * 1009ull);
+            }
+
+            std::vector<uint8_t> pat;
+            auto spill_turn = [&](int conv_i, int64_t n_logical) {
+                const uint64_t seed = conv_seeds[conv_i];
+                const auto& toks = conv_toks[conv_i];
+                std::vector<PageId> pages;
+                std::vector<uint64_t> keys;
+                pages.reserve((size_t) (n_logical * Q));
+                keys.reserve((size_t) (n_logical * Q));
+                uint64_t parent = seed;
+                for (int64_t lp = 0; lp < n_logical; ++lp) {
+                    parent = PrefixRadixIndex::seal_key(parent, toks.data() + lp * P, P);
+                    for (int64_t q = 0; q < Q; ++q) {
+                        const PageId p = kv.alloc_page((int) q);
+                        CHECK(p != kNoPage, "c4(c) alloc conv=%d lp=%lld q=%lld", conv_i, (long long) lp, (long long) q);
+                        if (p == kNoPage) break;
+                        const int64_t stride = geo.comp_stride[kCompK];
+                        pat.assign((size_t) stride, (uint8_t) ((conv_i * 13 + lp * 7 + q) & 0xFF));
+                        CHECK(cudaMemcpy(kv.comp_addr(p, kCompK), pat.data(), (size_t) stride,
+                                         cudaMemcpyHostToDevice) == cudaSuccess,
+                              "c4(c) H2D fill conv=%d lp=%lld q=%lld", conv_i, (long long) lp, (long long) q);
+                        pages.push_back(p);
+                        keys.push_back(parent);
+                    }
+                }
+                char* sblk = (char*) std::malloc((size_t) kStateBytes);
+                CHECK(sblk != nullptr, "c4(c) state malloc conv=%d", conv_i);
+                if (sblk) std::memset(sblk, (conv_i + 1) & 0xFF, (size_t) kStateBytes);
+                CHECK(sio.spill_checkpoint(kv, stream, pages, keys, n_logical * P,
+                                           sblk, kStateBytes, false, n_logical * P),
+                      "c4(c) spill conv=%d lp=%lld", conv_i, (long long) n_logical);
+                sio.drain();
+                reap_retired(sio, &kv);
+                for (PageId p : pages) kv.release_page(p);
+            };
+
+            for (int turn = 0; turn < 3; ++turn) {
+                for (int i = 0; i < kConvs; ++i) {
+                    if (turn > 0) {
+                        StateIOService::Restore rs;
+                        const int64_t prev_pages = kTurnPages[turn - 1];
+                        const bool hit = sio.lookup_prefix(conv_toks[i], prev_pages * P, rs, conv_seeds[i]);
+                        CHECK(hit && rs.logical_pages == prev_pages,
+                              "c4(c) turn=%d conv=%d lookup hit=%d pages=%lld want=%lld",
+                              turn + 1, i, (int) hit, (long long) rs.logical_pages, (long long) prev_pages);
+                        if (hit) {
+                            std::vector<PageId> fresh;
+                            CHECK(sio.restore_pages(kv, rs, stream, fresh, 0),
+                                  "c4(c) turn=%d conv=%d restore_pages", turn + 1, i);
+                            for (PageId p : fresh) kv.release_page(p);
+                        }
+                    }
+                    spill_turn(i, kTurnPages[turn]);
+                }
+            }
+            CHECK(sio.census().restores_host >= 16,
+                  "c4(c) expected restores_host >= 16 (working set preserved), got %lld",
+                  (long long) sio.census().restores_host);
+            CHECK(sio.census().restores_disk >= 16,
+                  "c4(c) expected restores_disk >= 16 (overflow routed to disk), got %lld",
+                  (long long) sio.census().restores_disk);
+            sio.close();
+            CHECK(sio.census().leaks == 0, "c4(c) sio close leaks=%lld", (long long) sio.census().leaks);
+            if (stream) cudaStreamDestroy(stream);
+            CHECK(kv.close() == 0, "c4(c) kv.close leaks");
+            pool.close();
+        }
+        fs::remove_all(tmp, ec);
+    }
+
+    if (g_failures == f0) OK("v0.4.6 Stage C4 Phase 1b: auto slice cold/TPOT law, SpecPilot kd=1 exploration, StateIO working-set retention");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -20143,6 +20330,7 @@ int unit_tests() {
     test_v046_residency_collapse_fix();        // v0.4.6 M19-X: slot_owner_ bijection, sync_hole_refill, slow_ewma_ bound, miss-spike wakeup
     test_v046_c1b_consolidation();             // v0.4.5 Stage C1b: guard-2 crossover probe, solo planner seeding + re-anchor, branched-LCP retention
     test_v046_leviathan_spec_sampling();       // v0.4.6 Stage C2: T > 0 Leviathan/Chen MC exactness + PAV isotonic calibration
+    test_v046_c4_phase1b();                    // v0.4.6 Stage C4 Phase 1b: B1-B3 behavioral unit tests
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
