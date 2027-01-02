@@ -94,6 +94,7 @@ public:
 
     /// Pin/unpin pages referenced by live RamManifests so LRU eviction never removes a page
     /// out from under an active manifest.
+    bool pin_page(const Hash64PageKey& k);
     void pin_pages(const std::vector<Hash64PageKey>& keys);
     void unpin_pages(const std::vector<Hash64PageKey>& keys);
     int64_t unpinned_bytes_held() const;
@@ -278,6 +279,8 @@ private:
         // manifest), which is what keeps the worker from ever touching the arena (the thread-safety law).
         std::vector<uint8_t*> host_blocks;            // owned by the job once accepted
         std::vector<Hash64PageKey> host_block_keys;   // parallel
+        std::vector<Hash64PageKey> pinned_host_keys;  // temp RAM pins for deduped pages across the queue
+        std::vector<Hash64PageKey> pinned_disk_keys;  // temp disk_page_refs_ pins for deduped pages
         std::vector<uint64_t> all_keys;               // the manifest's interleaved key list
         int64_t n_logical = 0, n_qsa = 0, pos_next = 0;
         char* state_block = nullptr;                  // owned once the spill is accepted
@@ -288,6 +291,7 @@ private:
 
     void worker_main();
     bool process_job(SpillJob& job);                  // D2H through the ring, file, release claims
+    void release_job_pins(SpillJob& job, bool disk_locked = false);
     void index_park_dir();                            // M10-A3: scan pre-existing park-disk/{pages,ckpt} on open()
     void flush_evicted_pages(std::vector<HostPagePool::EvictedPage>& evicted);
     void flush_ram_to_disk();                         // M10-A3: graceful close() flush of remaining RAM tier to disk

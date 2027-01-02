@@ -339,6 +339,14 @@ void HostPagePool::release_held(const Hash64PageKey& k) {
     }
 }
 
+bool HostPagePool::pin_page(const Hash64PageKey& k) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = pages_.find(k);
+    if (it == pages_.end()) return false;
+    ++it->second.pin_count;
+    return true;
+}
+
 void HostPagePool::pin_pages(const std::vector<Hash64PageKey>& keys) {
     if (keys.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
@@ -746,6 +754,7 @@ void StateIOService::close() {
     host_.set_evict_callback(nullptr, nullptr);
     // Anything the worker never saw (a stop raced with a push) is unwound here: claims back, blocks free.
     for (SpillJob& job : queue_) {
+        release_job_pins(job, /*disk_locked=*/false);
         for (size_t i = 0; i < job.pages.size(); ++i) {
             if (job.pool) job.pool->release_page(job.pages[i]);
             std::free(job.blocks[i]);
@@ -834,7 +843,8 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
     if ((int64_t) pages.size() % Q != 0) { free_hb(host_blocks); return false; }
     if (logical_tokens < cfg_.park_min_tokens) { free_hb(host_blocks); return false; }   // --park-min-tokens floor
     const int64_t n_logical = (int64_t) pages.size() / Q;
-    auto drop_all = [&](SpillJob& j) {
+    auto drop_all = [&](SpillJob& j, bool disk_locked = false) {
+        release_job_pins(j, disk_locked);
         for (size_t jx = 0; jx < j.pages.size(); ++jx) {
             kv.release_page(j.pages[jx]);
             std::free(j.blocks[jx]);
@@ -872,29 +882,47 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
                 // host/disk dedup skip that VRAM pages enforce below so repeated >24K evictions never re-write
                 // already-parked pages to SSD; skipped entries stay in rem_hb and are freed by free_rest().
                 if (i < host_blocks.size() && host_blocks[i]) {
-                    const bool in_host = host_.has_page(k);
+                    const bool in_host = host_.pin_page(k);
                     const bool on_disk = disk_on_ && disk_pages_.count(k) != 0;
                     if ((in_host && (!disk_on_ || !cfg_.write_through || on_disk)) ||
                         (!in_host && on_disk)) {
+                        if (in_host) job.pinned_host_keys.push_back(k);
+                        if (on_disk) {
+                            ++disk_page_refs_[k];
+                            job.pinned_disk_keys.push_back(k);
+                        }
                         ++census_.pages_dedup_host;
                         continue;
                     }
+                    if (in_host) host_.unpin_pages({k});
                     job.host_blocks.push_back(host_blocks[i]);
                     job.host_block_keys.push_back(k);
                     rem_hb[i] = nullptr;                       // the job owns it from here
                 }
                 continue;
             }
-            if (host_.has_page(k) && (!disk_on_ || !cfg_.write_through || disk_pages_.count(k))) {
+            const bool in_host = host_.pin_page(k);
+            const bool on_disk = disk_on_ && disk_pages_.count(k) != 0;
+            if (in_host && (!disk_on_ || !cfg_.write_through || on_disk)) {
+                job.pinned_host_keys.push_back(k);
+                if (on_disk) {
+                    ++disk_page_refs_[k];
+                    job.pinned_disk_keys.push_back(k);
+                }
                 ++census_.pages_dedup_host; continue;             // already held (in RAM, or both tiers under write-through)
             }
-            if (disk_on_ && disk_pages_.count(k)) continue;       // already on the disk tier
+            if (in_host) host_.unpin_pages({k});
+            if (on_disk) {
+                ++disk_page_refs_[k];
+                job.pinned_disk_keys.push_back(k);
+                continue;       // already on the disk tier
+            }
             if (!kv.claim(pages[i])) continue;                    // not resident/mappable: skip the page
             uint8_t* blk = nullptr;
             const int64_t packed = host_.packed_bytes();
             if (packed <= 0 || (blk = (uint8_t*) std::malloc((size_t) packed)) == nullptr) {
                 kv.release_page(pages[i]);
-                drop_all(job);
+                drop_all(job, /*disk_locked=*/true);
                 free_rest();                       // the tail this loop never reached is still ours
                 return false;
             }
@@ -991,6 +1019,31 @@ void StateIOService::drain() {
         if (waited >= 30 && waited % 10 == 0)
             std::fprintf(stderr, "state_io drain-watch: waited_s=%d queue=%zu busy=%d\n",
                          waited, queue_.size(), (int) busy_);
+    }
+}
+
+void StateIOService::release_job_pins(SpillJob& job, bool disk_locked) {
+    if (!job.pinned_host_keys.empty()) {
+        host_.unpin_pages(job.pinned_host_keys);
+        job.pinned_host_keys.clear();
+    }
+    if (!job.pinned_disk_keys.empty()) {
+        auto dec_locked = [&]() {
+            for (const Hash64PageKey& k : job.pinned_disk_keys) {
+                auto rit = disk_page_refs_.find(k);
+                if (rit != disk_page_refs_.end()) {
+                    --rit->second;
+                    if (rit->second <= 0) disk_page_refs_.erase(rit);
+                }
+            }
+            job.pinned_disk_keys.clear();
+        };
+        if (disk_locked) {
+            dec_locked();
+        } else {
+            std::lock_guard<std::mutex> lk(disk_mu_);
+            dec_locked();
+        }
     }
 }
 
@@ -1134,6 +1187,10 @@ bool StateIOService::process_job(SpillJob& job) {
             }
         }
     }
+
+    // Release temporary dedup pins after remember_manifest / write_manifest_file_internal
+    // has registered permanent refs (or on error paths).
+    release_job_pins(job, /*disk_locked=*/false);
 
     // §358 (c): every D2H that read these slots has completed, but PagedKvPool is NOT thread-safe and the main
     // thread mutates it concurrently - the shipped line released on THIS thread and raced the pool.  Hand the
@@ -1616,16 +1673,29 @@ bool StateIOService::evict_oldest_ram_manifest_for_space(uint64_t protect_key, i
             std::lock_guard<std::mutex> lk(manifest_mu_);
             if (pinned + manifest_bytes_held_ + need <= host_budget) return true;
             if (manifest_lru_.empty()) return false;
-            // Working-set victim selection: prefer evicting an unhit (restore_hits == 0) entry
-            // before displacing a resident conversation that has already scored RAM restore hits.
+            // Working-set victim selection: prefer evicting expired entries (age >= grace) first,
+            // then live unhit (restore_hits == 0) entries, before live restore_hits > 0 entries.
+            const uint64_t cold_grace = std::max<uint64_t>(16, (uint64_t) manifests_.size() * 2);
+            const uint64_t hot_grace  = std::max<uint64_t>(32, (uint64_t) manifests_.size() * 4);
             auto it = manifest_lru_.end();
+            int best_tier = 3;
             for (auto cand = manifest_lru_.begin(); cand != manifest_lru_.end(); ++cand) {
                 if (*cand == protect_key) continue;
-                if (it == manifest_lru_.end()) it = cand;
                 auto cmit = manifests_.find(*cand);
-                if (cmit != manifests_.end() && cmit->second.restore_hits == 0) {
+                int tier = 0;
+                if (cmit != manifests_.end()) {
+                    const uint64_t age = (spill_epoch_ >= cmit->second.last_touch_epoch)
+                        ? (spill_epoch_ - cmit->second.last_touch_epoch)
+                        : 0;
+                    const uint64_t grace = (cmit->second.restore_hits > 0) ? hot_grace : cold_grace;
+                    if (age >= grace) tier = 0;
+                    else if (cmit->second.restore_hits == 0) tier = 1;
+                    else tier = 2;
+                }
+                if (tier < best_tier) {
+                    best_tier = tier;
                     it = cand;
-                    break;
+                    if (best_tier == 0) break;
                 }
             }
             if (it == manifest_lru_.end()) return false;
@@ -1693,8 +1763,10 @@ bool StateIOService::should_bypass_ram_for_new_spill(uint64_t ck_key,
         const uint64_t age = (spill_epoch_ >= fit->second.last_touch_epoch)
             ? (spill_epoch_ - fit->second.last_touch_epoch)
             : 0;
-        const uint64_t hot_window = std::max<uint64_t>(16, (uint64_t) manifests_.size() * 2);
-        if (fit->second.restore_hits == 0 || age < hot_window) {
+        const uint64_t cold_grace = std::max<uint64_t>(16, (uint64_t) manifests_.size() * 2);
+        const uint64_t hot_grace  = std::max<uint64_t>(32, (uint64_t) manifests_.size() * 4);
+        const uint64_t grace = (fit->second.restore_hits > 0) ? hot_grace : cold_grace;
+        if (age < grace) {
             ++spill_epoch_;
             return true;
         }
@@ -1766,8 +1838,9 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
                 }
             }
             // Working-Set Thrash Guard: when inserting a brand-new overflow conversation while RAM is
-            // already at cap/budget and the LRU front has restore_hits == 0, bypass straight to disk
-            // instead of churning resident RAM manifests.  Never bypass an already-RAM-resident
+            // already at cap/budget and the LRU front is still within its age grace window, bypass straight
+            // to disk instead of churning resident RAM manifests.  Expired entries (age >= grace) are
+            // always evictable so cold zombies never lock out RAM.  Never bypass an already-RAM-resident
             // conversation advancing to its next turn (ancestors non-empty).
             bool bypass_to_disk = false;
             if (is_new_entry && ancestors.empty() && disk_on_ && !cfg_.write_through && !manifest_lru_.empty() &&
@@ -1775,8 +1848,17 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
                  (host_budget > 0 && manifest_bytes_held_ + entry_bytes > manifest_cap))) {
                 const uint64_t front_key = manifest_lru_.front();
                 auto fit = manifests_.find(front_key);
-                if (fit != manifests_.end() && fit->second.restore_hits == 0) {
-                    bypass_to_disk = true;
+                if (fit != manifests_.end()) {
+                    const uint64_t age = (spill_epoch_ >= fit->second.last_touch_epoch)
+                        ? (spill_epoch_ - fit->second.last_touch_epoch)
+                        : 0;
+                    const uint64_t cold_grace = std::max<uint64_t>(16, (uint64_t) manifests_.size() * 2);
+                    const uint64_t hot_grace  = std::max<uint64_t>(32, (uint64_t) manifests_.size() * 4);
+                    const uint64_t grace = (fit->second.restore_hits > 0) ? hot_grace : cold_grace;
+                    if (age < grace) {
+                        ++spill_epoch_;
+                        bypass_to_disk = true;
+                    }
                 }
             }
             if (bypass_to_disk) {

@@ -294,6 +294,22 @@ class TestV046C4ModularAutotuners(unittest.TestCase):
         self.assertIn("static void test_v046_c41a_reclaim_and_prefix()", core_t)
         self.assertIn("test_v046_c41a_reclaim_and_prefix();", core_t)
 
+    def test_c41b_stateio_expiry_and_dedup_pin(self) -> None:
+        hdr = (REPO_ROOT / "engine/include/hydragen/state_io_service.hpp").read_text(encoding="utf-8")
+        cpp = (REPO_ROOT / "engine/src/hydragen/state_io_service.cpp").read_text(encoding="utf-8")
+        core_t = (REPO_ROOT / "engine/src/hydragen/hydragen_v2_core_test.cpp").read_text(encoding="utf-8")
+        self.assertIn("bool pin_page(const Hash64PageKey& k);", hdr)
+        self.assertIn("std::vector<Hash64PageKey> pinned_host_keys;", hdr)
+        self.assertIn("std::vector<Hash64PageKey> pinned_disk_keys;", hdr)
+        self.assertIn("void release_job_pins(SpillJob& job, bool disk_locked = false);", hdr)
+        self.assertGreaterEqual(cpp.count("const uint64_t cold_grace = std::max<uint64_t>(16,"), 3)
+        self.assertGreaterEqual(cpp.count("const uint64_t hot_grace  = std::max<uint64_t>(32,"), 3)
+        self.assertNotIn("fit->second.restore_hits == 0 || age < hot_window", cpp)
+        self.assertNotIn("if (fit != manifests_.end() && fit->second.restore_hits == 0) {", cpp)
+        self.assertIn("release_job_pins(job, /*disk_locked=*/false);", cpp)
+        self.assertIn("static void test_v046_c41b_stateio_expiry()", core_t)
+        self.assertIn("test_v046_c41b_stateio_expiry();", core_t)
+
     def test_p4_atomic_bco_bgen_single_write_behavior(self) -> None:
         old_min = server.COALESCE_MIN_REQS
         old_wait = server.COALESCE_WAIT_MS

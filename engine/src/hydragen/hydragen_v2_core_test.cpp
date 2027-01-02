@@ -20351,6 +20351,173 @@ static void test_v046_c41a_reclaim_and_prefix() {
     if (g_failures == f0) OK("v0.4.6 Stage C4.1-A: zero-need KV reclaim + 16K..31K prefix dead-zone fix");
 }
 
+static void test_v046_c41b_stateio_expiry() {
+    std::printf("[v046 c41b_stateio_expiry]\n");
+    const int f0 = g_failures;
+
+    namespace fs = std::filesystem;
+    const uint64_t stamp = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path tmp = fs::temp_directory_path() / ("hg-v046-c41b-" + std::to_string(stamp));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "c41b geometry: %s", err.c_str());
+    if (err.empty()) {
+        const int64_t Q = geo.n_qsa_layers;
+        const int64_t P = geo.page_tokens;
+        const int64_t packed = geo.page_bytes;
+        constexpr int kRamMax = 8;
+        constexpr int64_t kLogical = 2;
+        constexpr int64_t kStateBytes = 256;
+        const int64_t conv_bytes = kLogical * Q * packed + kLogical * Q * 8 + kStateBytes;
+
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        VramPool pool;
+        const int64_t pool_bytes = std::max<int64_t>(256ll << 20, (int64_t) free_b - (640ll << 20));
+        CHECK(pool.open(pool_bytes, 0, err), "c41b pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 65536, err), "c41b kv open: %s", err.c_str());
+        cudaStream_t stream = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
+              "c41b cudaStreamCreateWithFlags");
+
+        auto reap_retired = [](StateIOService& sio, PagedKvPool* kv_ptr) {
+            std::vector<PageId> rpages;
+            std::vector<StateIOService::RetiredBlock> rblocks;
+            if (sio.take_retired(rpages, rblocks)) {
+                if (kv_ptr) for (PageId rp : rpages) kv_ptr->release_page(rp);
+                for (const auto& b : rblocks) {
+                    if (b.pinned) cudaFreeHost(b.p); else std::free(b.p);
+                }
+            }
+        };
+
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+        c.park_dir = (tmp / "park").string();
+        c.max_ram_manifests = kRamMax;
+        c.max_disk_manifests = 128;
+        c.host_budget_bytes = (int64_t) kRamMax * conv_bytes + (64ll << 10);
+        c.park_budget_bytes = std::max<int64_t>(256ll << 20, conv_bytes * 128);
+        c.park_min_tokens = 1;
+        c.write_through = false;
+        CHECK(sio.open(geo, c, err), "c41b sio open: %s", err.c_str());
+
+        auto spill_conv = [&](int conv_id, std::vector<int32_t>& toks_out, uint64_t seed_base) {
+            const uint64_t seed = seed_base + (uint64_t) conv_id;
+            toks_out = make_tokens(kLogical * P + 1, seed_base + (uint64_t) conv_id * 997ull);
+            std::vector<PageId> pages;
+            std::vector<uint64_t> keys;
+            pages.reserve((size_t) (kLogical * Q));
+            keys.reserve((size_t) (kLogical * Q));
+            uint64_t parent = seed;
+            std::vector<uint8_t> pat;
+            for (int64_t lp = 0; lp < kLogical; ++lp) {
+                parent = PrefixRadixIndex::seal_key(parent, toks_out.data() + lp * P, P);
+                for (int64_t q = 0; q < Q; ++q) {
+                    const PageId p = kv.alloc_page((int) q);
+                    CHECK(p != kNoPage, "c41b alloc conv=%d lp=%lld q=%lld", conv_id, (long long) lp, (long long) q);
+                    if (p == kNoPage) break;
+                    const int64_t stride = geo.comp_stride[kCompK];
+                    pat.assign((size_t) stride, (uint8_t) ((conv_id * 17 + lp * 5 + q) & 0xFF));
+                    CHECK(cudaMemcpy(kv.comp_addr(p, kCompK), pat.data(), (size_t) stride,
+                                     cudaMemcpyHostToDevice) == cudaSuccess,
+                          "c41b H2D fill");
+                    pages.push_back(p);
+                    keys.push_back(parent);
+                }
+            }
+            char* sblk = (char*) std::malloc((size_t) kStateBytes);
+            if (sblk) std::memset(sblk, (conv_id + 1) & 0xFF, (size_t) kStateBytes);
+            CHECK(sio.spill_checkpoint(kv, stream, pages, keys, kLogical * P,
+                                       sblk, kStateBytes, false, kLogical * P),
+                  "c41b spill conv=%d", conv_id);
+            sio.drain();
+            reap_retired(sio, &kv);
+            for (PageId p : pages) kv.release_page(p);
+        };
+
+        // Phase 1: cold zombie expiry (restore_hits == 0 expires after cold_grace = 16).
+        std::vector<std::vector<int32_t>> toks(48);
+        for (int i = 0; i < kRamMax; ++i) spill_conv(i, toks[i], 0xC41B1000ull);
+        const int64_t disk_before_grace = sio.census().spills_disk;
+        // 8 arrivals while age < 16 must bypass to disk.
+        for (int i = kRamMax; i < kRamMax + 8; ++i) spill_conv(i, toks[i], 0xC41B1000ull);
+        CHECK(sio.census().spills_disk > disk_before_grace,
+              "c41b cold entries within cold_grace must bypass new spills to disk");
+        // Push past cold_grace (16): the expired zombie manifest must be evicted so new spills enter RAM.
+        for (int i = kRamMax + 8; i < kRamMax + 12; ++i) spill_conv(i, toks[i], 0xC41B1000ull);
+        {
+            StateIOService::Restore rs;
+            const int newest = kRamMax + 11;
+            const bool hit = sio.lookup_prefix(toks[newest], kLogical * P, rs, 0xC41B1000ull + (uint64_t) newest);
+            CHECK(hit && rs.from_host_pages == kLogical * Q && rs.from_disk_pages == 0,
+                  "c41b post-cold_grace spill %d must enter RAM (hit=%d host=%lld disk=%lld)",
+                  newest, (int) hit, (long long) rs.from_host_pages, (long long) rs.from_disk_pages);
+        }
+
+        // Phase 2: hot manifest (restore_hits > 0) survives past cold_grace (16) up to hot_grace (32),
+        // then expires once age >= hot_grace.
+        const int hot_idx = kRamMax + 11;
+        // Touch hot_idx FIRST, then the other 7 resident entries so hot_idx sits at manifest_lru_.front()
+        // with restore_hits >= 1 and last_touch_epoch == spill_epoch_.
+        auto touch_ram = [&](int idx) {
+            StateIOService::Restore rs;
+            const bool hit = sio.lookup_prefix(toks[idx], kLogical * P, rs, 0xC41B1000ull + (uint64_t) idx);
+            CHECK(hit && rs.from_host_pages == kLogical * Q, "c41b touch_ram idx=%d", idx);
+        };
+        touch_ram(hot_idx);
+        for (int idx : {3, 4, 5, 6, 7, kRamMax + 9, kRamMax + 10}) touch_ram(idx);
+        // Advance 20 epochs (past cold_grace=16, still below hot_grace=32): hot_idx must survive in RAM.
+        int next_id = 0;
+        for (int step = 0; step < 20; ++step) {
+            std::vector<int32_t> tmp_toks;
+            spill_conv(next_id++, tmp_toks, 0xC41B2000ull);
+        }
+        {
+            StateIOService::Restore rs;
+            const bool hit = sio.lookup_prefix(toks[hot_idx], kLogical * P, rs, 0xC41B1000ull + (uint64_t) hot_idx);
+            CHECK(hit && rs.from_host_pages == kLogical * Q && rs.from_disk_pages == 0,
+                  "c41b hot entry must survive past cold_grace while < hot_grace (hit=%d host=%lld disk=%lld)",
+                  (int) hit, (long long) rs.from_host_pages, (long long) rs.from_disk_pages);
+        }
+        // Re-place hot_idx at the front by advancing past hot_grace (32): now it must expire to disk.
+        // Touch the other 7 resident entries so hot_idx stays at the front, then spill until age >= 32.
+        for (int idx : {3, 4, 5, 6, 7, kRamMax + 9, kRamMax + 10}) touch_ram(idx);
+        // After the lookup above hot_idx's age is 20 (since lookup updated last_touch_epoch to spill_epoch_).
+        // Touching the other 7 did not bump spill_epoch_, so spill 33 new entries to cross hot_grace=32.
+        std::vector<int32_t> evictor_toks;
+        for (int step = 0; step < 33; ++step) {
+            spill_conv(next_id++, evictor_toks, 0xC41B3000ull);
+        }
+        {
+            StateIOService::Restore rs;
+            const bool hit = sio.lookup_prefix(evictor_toks, kLogical * P, rs,
+                                               0xC41B3000ull + (uint64_t) (next_id - 1));
+            CHECK(hit && rs.from_host_pages == kLogical * Q && rs.from_disk_pages == 0,
+                  "c41b post-hot_grace spill must enter RAM after evicting expired hot entry");
+        }
+
+        // Phase 3: deduped spill sharing pages across queue finishes cleanly with zero leaks.
+        std::vector<int32_t> shared_toks;
+        spill_conv(0, shared_toks, 0xC41B9000ull);
+        spill_conv(0, shared_toks, 0xC41B9000ull);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "c41b sio close leaks=%lld", (long long) sio.census().leaks);
+        if (stream) cudaStreamDestroy(stream);
+        CHECK(kv.close() == 0, "c41b kv close leaks");
+        pool.close();
+    }
+    fs::remove_all(tmp, ec);
+
+    if (g_failures == f0) OK("v0.4.6 Stage C4.1-B: StateIO zombie-RAM expiry + hot grace + dedup pin");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -20441,6 +20608,7 @@ int unit_tests() {
     test_v046_leviathan_spec_sampling();       // v0.4.6 Stage C2: T > 0 Leviathan/Chen MC exactness + PAV isotonic calibration
     test_v046_c4_phase1b();                    // v0.4.6 Stage C4 Phase 1b: B1-B3 behavioral unit tests
     test_v046_c41a_reclaim_and_prefix();       // v0.4.6 Stage C4.1-A: zero-need KV reclaim + prefix floor
+    test_v046_c41b_stateio_expiry();           // v0.4.6 Stage C4.1-B: zombie-RAM expiry + dedup pin
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
