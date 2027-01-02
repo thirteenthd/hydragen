@@ -6312,7 +6312,10 @@ static void test_m10_state_io_ssd_wear() {
         CHECK(sio.lookup_prefix(toksA, geo.page_tokens, rA) && rA.from_host_pages == Q && rA.from_disk_pages == 0,
               "A must be served from RAM before eviction");
 
-        // (2) Spill B -> overflows 1-page HostPagePool budget -> evicts A's pages to park-disk!
+        // (2) Spill B -> C4 working-set thrash guard: RAM is at budget and the LRU front
+        // (A) is still inside the hot window (age 0 < max(16, 2*n) = 16; A carries one
+        // restore hit from the lookup above), so B bypasses straight to park-disk instead
+        // of churning A out of RAM (should_bypass_ram_for_new_spill).
         char* stB = (char*) std::malloc(128);
         std::memset(stB, 0xBB, 128);
         CHECK(sio.spill_checkpoint(kv, nullptr, holes, keysB, geo.page_tokens, stB, 128, false,
@@ -6320,20 +6323,29 @@ static void test_m10_state_io_ssd_wear() {
         sio.drain();
         const int64_t bytes_after_evict = sio.census().disk_write_bytes;
         CHECK(bytes_after_evict > 0 && sio.census().spills_disk >= 1,
-              "HostPagePool eviction did not flush A to park-disk (disk_write_bytes=%lld)",
+              "C4 bypass spill wrote nothing to park-disk (disk_write_bytes=%lld)",
               (long long) bytes_after_evict);
-        // B's pages are still in RAM, so B's page files should NOT exist on disk yet!
+        // B's bypassed pages + manifest MUST exist on disk (durable, require_pages_on_disk).
         {
             std::ifstream fB(sio.page_file_path(keyB, 0), std::ios::binary);
-            CHECK(!fB.good(), "B's page was eagerly written to disk before eviction or close()");
+            CHECK(fB.good(), "B's bypassed page missing from park-disk (C4 thrash guard)");
         }
-        // A's evicted pages MUST exist on disk now!
+        // A is the protected working-set resident: retained in RAM, NOT churned to disk,
+        // and still served from host after B's spill.
         {
             std::ifstream fA(sio.page_file_path(keyA, 0), std::ios::binary);
-            CHECK(fA.good(), "A's evicted page missing from park-disk");
+            CHECK(!fA.good(), "A was evicted to park-disk instead of being retained in RAM (C4)");
+        }
+        {
+            StateIOService::Restore rA2;
+            CHECK(sio.lookup_prefix(toksA, geo.page_tokens, rA2) &&
+                      rA2.from_host_pages == Q && rA2.from_disk_pages == 0,
+                  "A must still be served from RAM after C4 bypass spill (host=%lld disk=%lld)",
+                  (long long) rA2.from_host_pages, (long long) rA2.from_disk_pages);
         }
 
-        // (3) Graceful close() flushes remaining RAM pages (B) + manifests (A & B) to park-disk.
+        // (3) Graceful close() flushes the remaining RAM pages (A's resident pages) +
+        // any manifests still missing from park-disk.
         sio.close();
         CHECK(sio.census().leaks == 0, "sio1 close leaks=%lld", (long long) sio.census().leaks);
         CHECK(sio.census().disk_write_bytes > bytes_after_evict,
@@ -14438,6 +14450,13 @@ static void test_m16_chain_corpus_specpilot() {
                   "M16(d) unvisited cliff at T=%d: step=%.3f (W=%g -> %g)",
                   t, step, sched.W_solo()[t - 1], sched.W_solo()[t]);
         }
+        // C4 contract ([v046 c4_phase1b] part b): while seen_solo(1) && !seen_solo(2),
+        // plan_solo forces one mandatory kd=1 probe; production runs it as a rows=2
+        // window and reports the outcome via note_window(1, 2, ms), which releases the
+        // forcing. Model that probe here (neutral cost; placed after the cliff loop so
+        // the table above verifies the pure extrapolation state) so the confidence-driven
+        // assertions below exercise the steady-state planner, not the exploration pin.
+        sched.note_window(1, 2, 11.5);
         const float hi_p[5] = {0.85f, 0.80f, 0.75f, 0.70f, 0.65f};
         const int kd_hi = sched.plan_solo(hi_p, 5, 8);
         CHECK(kd_hi >= 3, "M16(d) high-conf plan_solo kd=%d (want >= 3)", kd_hi);
@@ -18194,12 +18213,20 @@ static void test_v045_stateio_and_tier_retention() {
                       ci, (long long) rs.logical_pages, (long long) n_total);
                 CHECK(rs.state_block == conv_state[(size_t) ci], "v045(b) conv %d state parity", ci);
                 if (ci == 0) {
-                    CHECK(rs.from_disk_pages > 0, "v045(b) oldest conv A expected from_disk_pages > 0, got %lld",
-                          (long long) rs.from_disk_pages);
+                    // C4 working-set contract: the first-spilled conversation is the RAM
+                    // resident; later conversations bypass to disk instead of churning it
+                    // out (should_bypass_ram_for_new_spill), so A is fully host-served.
+                    CHECK(rs.from_host_pages == n_total * Q && rs.from_disk_pages == 0,
+                          "v045(b) oldest conv A expected full RAM residency, host=%lld disk=%lld",
+                          (long long) rs.from_host_pages, (long long) rs.from_disk_pages);
                     rs_a = rs;
                 } else if (ci == 3) {
-                    CHECK(rs.from_host_pages == n_total * Q && rs.from_disk_pages == 0,
-                          "v045(b) newest conv D expected full RAM hit, host=%lld disk=%lld",
+                    // C4 dedup contract: the shared prefix resolves from the resident
+                    // working set (deduped against A's host pages); only the unique
+                    // suffix was written to disk by the bypass path. Every page must
+                    // resolve on exactly one tier (full restorability).
+                    CHECK(rs.from_host_pages == n_shared * Q && rs.from_disk_pages == n_suffix * Q,
+                          "v045(b) newest conv D expected prefix-from-RAM + suffix-from-disk, host=%lld disk=%lld",
                           (long long) rs.from_host_pages, (long long) rs.from_disk_pages);
                     rs_d = rs;
                 }
