@@ -128,6 +128,12 @@ int64_t v2_pf_sm_reserve_cap_rows(int64_t chunk_rows, int sm_total, int sm_reser
 // both known; the [m13 qasplit_interleave] unit grades the same definition the boot runs.
 int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set, int64_t prefill_chunk,
                                            int64_t vram_expert_slots, int64_t total_routed_experts);
+int64_t v2_compute_auto_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set,
+                                                int64_t prefill_chunk, int64_t page_tokens,
+                                                int n_decoders, double ewma_dec_ms,
+                                                double ewma_pre_ms, double target_tpot_ms,
+                                                int64_t vram_expert_slots,
+                                                int64_t total_routed_experts);
 }  // namespace hydragen
 
 namespace {
@@ -1235,7 +1241,8 @@ struct Engine {
     // getenv on the decode side of a 57 ms window is a host cost the lever exists to remove elsewhere.
     bool il_on = false;                  // HG_PREFILL_INTERLEAVE (default ON; serve() resolves it)
     double il_smin = 0.25;               // HG_QASPLIT_SMIN: the decode tenant's floor share of device time
-    int64_t il_slice_tokens = 1536;      // HG_INTERLEAVE_CHUNK_TOKENS: resolved at boot by the residency law
+    int64_t il_slice_tokens = 1536;      // HG_INTERLEAVE_CHUNK_TOKENS: resolved at boot / live EWMA budget
+    bool il_env_explicit = false;        // true when operator pinned HG_INTERLEAVE_CHUNK_TOKENS > 0
     int pf_sm_reserve = 0;               // HG_PF_SM_RESERVE: SMs held back from a prefill wave (0 = off)
     int device_sms = 0;                  // cudaDevAttrMultiProcessorCount, queried only when pf_sm_reserve > 0
     double il_ewma_dec_ms = 0.0;         // the decode tenant's measured window EWMA (0 = never measured)
@@ -4652,6 +4659,12 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
             pp_refresh_b(E);   // §351 refresh point (c)
         }
     }
+    if (vram_guard()) {
+        const auto ps_pre = E.pool.stats();
+        const int64_t kv_need_pre = std::max<int64_t>(0,
+            want_open * E.geo.bytes_per_token_all_layers() - ps_pre.free_chunks * ps_pre.chunk_bytes);
+        reclaim_idle_slot_kv_for_vram(E, kv_need_pre);
+    }
     want_open = v2_pf_borrow_want_open(want_open, E.mc.experts().bytes());
     // §336-C2 (3): bulk_open releases the expert tier to fit its buffers, so a residency batch still writing
     // tier slots has to land before it.  This is also where a bulk pass stops the async pipeline for its own
@@ -5113,19 +5126,23 @@ bool co_deferred(const Engine& E, const Slot& r) {
     // bulk-ready slot hits DEFER_MS, all of them release into the same pass together.  The r.co_hold
     // early return is gone: a staged slot is a bulk-ready slot like any other, and holding it separately
     // is exactly the split this fix removes.
-    const int64_t budget = env_i64("HG_COALESCE_DEFER_TOKS", 32);
     const int64_t ms = E.co_defer_auto ? E.co_defer_auto_ms : env_i64("HG_COALESCE_DEFER_MS", 1500);
-    bool any_near_done = false, all_within = true;
+    // 1-decode-tick wave-level micro-batching: wait at most one measured decode tick when any peer
+    // is actively decoding (no EOS-blind max_new - produced check, no per-slot co_hold split).
+    const double tick_ms = (E.il_ewma_dec_ms > 0.0)
+        ? std::min<double>((double) ms, std::max<double>(4.0, E.il_ewma_dec_ms))
+        : (double) ms;
+    bool any_decoding = false, all_within = true;
     for (const auto& p : E.slots) {
         if (!p.active) continue;
         if (p.pos >= p.prompt_tokens) {
-            if (p.max_new - p.produced <= budget) any_near_done = true;
+            any_decoding = true;
         } else if (p.prompt_tokens - p.pos > 256 && p.pos % E.geo.page_tokens == 0 && p.cur.empty()) {
             const double since = p.t_admission ? p.t_admission : p.t_start;
-            if (now_ms() - since >= ms) all_within = false;
+            if (now_ms() - since >= tick_ms) all_within = false;
         }
     }
-    return any_near_done && all_within;
+    return any_decoding && all_within;
 }
 
 // §349 M3-3 (ruling 360): `announce` is v2_wave_may_announce() for the wave this chunk belongs to.  A
@@ -5417,6 +5434,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend, int64_t slice_cap_to
         const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
         const int64_t kv_need =
             std::max<int64_t>(0, total_need * E.geo.bytes_per_token_all_layers() - pool_free);
+        reclaim_idle_slot_kv_for_vram(E, kv_need);
         if (!serve_ensure_vram_headroom(E, (512ll << 20) + kv_need, gerr))
             std::fprintf(stderr, "v2 vram guard (coalesce wave): shrink failed: %s\n", gerr.c_str());
         pp_refresh_b(E);   // §351 refresh point (c)
@@ -5641,7 +5659,6 @@ void df_begin(Engine& E, Slot& r, int ring = 0) {
 int df_draft(Engine& E, Slot& r, int32_t* out) {
     if (!E.drafter || !E.spec_sched) return 0;
     const int64_t pos0 = r.pos;
-    if (r.produced == 0 && E.sp_sched) E.sp_sched->note_solo_context_pos(pos0);
     if (!r.df_started) df_begin(E, r);
     const TapSpec ts = E.drafter->taps();
     const bool token_only = ts.token_only();
@@ -5740,8 +5757,15 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     E.spec_sched->note_draft_ms(false, now_ms() - t0);
     if (kd < 1) {
         E.drafter->on_commit_rollback(r.id, 0, 0, nullptr, 0, 0, 0);
-        if (E.specpilot && E.o.cli_specpilot_mode != 2 && row_cap >= 2) {
-            if (++r.sp_zero_streak >= 2) r.sp_cool = 4;
+        if (E.specpilot && row_cap >= 2) {
+            if (E.o.cli_specpilot_mode != 2) {
+                if (++r.sp_zero_streak >= 2) r.sp_cool = 4;
+            } else if (E.sp_sched && E.sp_sched->seen_solo(2)) {
+                if (++r.sp_zero_streak >= 2) {
+                    const int step = std::min(2, r.sp_zero_streak - 2);
+                    r.sp_cool = 4 << step;  // geometric cooldown: 4 -> 8 -> 16
+                }
+            }
         }
         return 0;
     }
@@ -6047,7 +6071,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     if (E.specpilot) {
         if (E.o.cli_specpilot_mode != 2 && n_keep <= 1) {
             if (++r.sp_zero_streak >= 2) r.sp_cool = 4;
-        } else {
+        } else if (n_keep > 1) {
             r.sp_zero_streak = 0;
             r.sp_cool = 0;
         }
@@ -6102,10 +6126,9 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             w2 = w1 + std::clamp(min_dw, 0.5, std::max(0.5, max_dw));
         }
         if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
-            const float cum_nc = E.conf_tuner.scheduler_cum_conf();
-            E.o.draft_conf = cum_nc;
-            if (E.drafter) E.drafter->set_draft_conf(cum_nc);
-            if (E.spec_sched) E.spec_sched->set_min_conf(cum_nc);
+            // Single-objective calibrated control: probability calibration runs solely through
+            // calibrate_prob(p[j]); do not double-gate via cumulative confidence push.
+            if (E.spec_sched) E.spec_sched->set_min_conf(0.0f);
         }
     }
     if (E.sp_xover.enabled() && E.sp_sched) E.sp_xover.note_solo_w1(E.sp_sched->W_solo()[1]);
@@ -6609,10 +6632,9 @@ int run_spec_window_multi(Engine& E) {
                     w2 = w1 + std::clamp(min_dw, 0.5, std::max(0.5, max_dw));
                 }
                 if (E.conf_tuner.maybe_recalibrate(w1, w2)) {
-                    const float cum_nc = E.conf_tuner.scheduler_cum_conf();
-                    E.o.draft_conf = cum_nc;
-                    if (E.drafter) E.drafter->set_draft_conf(cum_nc);
-                    if (E.spec_sched) E.spec_sched->set_min_conf(cum_nc);
+                    // Single-objective calibrated control: probability calibration runs solely through
+                    // calibrate_prob(p[j]); do not double-gate via cumulative confidence push.
+                    if (E.spec_sched) E.spec_sched->set_min_conf(0.0f);
                 }
             }
         }
@@ -8463,10 +8485,7 @@ int main(int argc, char** argv) {
         const bool xover_auto = E.pingpong && E.specpilot && E.draft_on &&
                                 hg_specpilot_crossover_auto(o.cli_specpilot_mode == 2);
         const int64_t total_routed = (int64_t) E.rg.n_layers * (int64_t) E.rg.n_expert;
-        const bool hi_vram = total_routed > 0 && (E.mc.expert_slots_live() * 100 >= total_routed * 85);
-        const int xover_max_c = (E.drafter && E.drafter->taps().token_only())
-                                    ? (hi_vram ? 6 : 3)
-                                    : (hi_vram ? 4 : 3);
+        const int xover_max_c = (E.drafter && E.drafter->taps().token_only()) ? 6 : 4;
         // v0.4.5 Stage C1.3: the crossover controller is pure-empirical now - high_vram_ only seeds
         // the pp_win_prior fallback for a C with no ping-pong samples yet, and the guard-2 probe
         // measures that C on hardware instead.  The startup figure no longer latches the selector.
@@ -8477,10 +8496,12 @@ int main(int argc, char** argv) {
         if (E.sp_sched) E.sp_sched->set_solo_miss_rate(1.0 - E.decode_hit_ewma);
     }
     {
-        const int64_t il_env_slice = hg_env_i64("HG_INTERLEAVE_CHUNK_TOKENS", 0);
+        int64_t il_env_slice = 0;
+        E.il_env_explicit = hydragen::hg_interleave_chunk_tokens_env(il_env_slice);
         const auto& il_geo = E.mc.runtime_geometry();
-        E.il_slice_tokens = hydragen::v2_resolve_interleave_slice_tokens(
-            il_env_slice, il_env_slice > 0, E.o.prefill_chunk, E.mc.expert_slots_live(),
+        E.il_slice_tokens = hydragen::v2_compute_auto_interleave_slice_tokens(
+            il_env_slice, E.il_env_explicit, E.o.prefill_chunk, E.geo.page_tokens,
+            0, E.il_ewma_dec_ms, E.il_ewma_pre_ms, 0.0, E.mc.expert_slots_live(),
             (int64_t) il_geo.n_layers * (int64_t) il_geo.n_expert);
     }
     // M13-B Lane 2b: wire HG_PF_SM_RESERVE (default 0 = off).  Off costs nothing: the SM-count attribute is
@@ -8801,6 +8822,9 @@ int main(int argc, char** argv) {
             if (src.eof && lines.empty() && !any) break;
         }
         for (const auto& l : lines) if (!handle_line(E, l, rng)) break;
+        // Recompute `any` after handle_line so newly activated or closed slots take effect this tick.
+        any = false;
+        for (auto& r : E.slots) if (r.active) { any = true; break; }
         if (g_stop_run) break;
         if (E.pending_reload) {
             const std::string rp = E.pending_reload_path;
@@ -8876,6 +8900,13 @@ int main(int argc, char** argv) {
                         const double tpot_ms = E.il_ewma_dec_ms / (double) std::max(1, n_active_decoders);
                         E.il_smin = hydragen::v2_compute_auto_qasplit_smin(tpot_ms, 40.0);
                     }
+                    if (!E.il_env_explicit) {
+                        const double tpot_ms = E.il_ewma_dec_ms / (double) std::max(1, n_active_decoders);
+                        E.il_slice_tokens = hydragen::v2_compute_auto_interleave_slice_tokens(
+                            0, false, E.o.prefill_chunk, E.geo.page_tokens,
+                            n_active_decoders, E.il_ewma_dec_ms, E.il_ewma_pre_ms, tpot_ms,
+                            E.mc.expert_slots_live(), (int64_t) E.rg.n_layers * (int64_t) E.rg.n_expert);
+                    }
                     if (v2_qasplit_should_decode(n_active_decoders, (int) pend.size(),
                                                  E.il_ewma_dec_ms, E.il_ewma_pre_ms,
                                                  E.il_smin, E.il_bulk_last)) {
@@ -8891,8 +8922,21 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (!il_yield_to_decode && !pend.empty()) {
+                bool all_co_hold = true;
+                double oldest_co_since = now_ms();
+                for (Slot* r : pend) {
+                    if (!r->co_hold) { all_co_hold = false; break; }
+                    if (r->co_since > 0.0 && r->co_since < oldest_co_since) oldest_co_since = r->co_since;
+                }
+                if (all_co_hold && (now_ms() - oldest_co_since) < 50.0) {
+                    std::unique_lock<std::mutex> g(src.m);
+                    if (src.q.empty() && !src.eof) src.cv.wait_for(g, std::chrono::milliseconds(1));
+                    continue;
+                }
+            }
             const double f3_bulk_t0 = (pend.empty() || il_yield_to_decode) ? 0.0 : now_ms();
-            if (!il_yield_to_decode && (any_co || (co_defer_on() && pend.size() >= 2))) {
+            if (!il_yield_to_decode && (any_co || ((co_defer_on() || E.co_defer_auto || E.il_on) && pend.size() >= 2))) {
                 // §347 round 5 (A3, ledger 7499feaf): with the defer guard on, >= 2 slots released together
                 // ride ONE shared wave even when none is BCO-staged - the wave predicate no longer depends
                 // on server.py emitting BCO lines (bco_cmds becomes report-only for round 5).

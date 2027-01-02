@@ -422,6 +422,20 @@ inline bool hg_coalesce_defer_auto() {
     return raw && hg_env_detail::to_lower_ascii(raw) == "auto";
 }
 
+// Explicit operator interleave slice override (returns true only for a positive integer).
+inline bool hg_interleave_chunk_tokens_env(int64_t& out_explicit_tokens) {
+    out_explicit_tokens = 0;
+    const char* raw = hg_env("HG_INTERLEAVE_CHUNK_TOKENS");
+    if (!raw || !*raw) return false;
+    if (hg_env_detail::to_lower_ascii(raw) == "auto") return false;
+    const long long val = std::atoll(raw);
+    if (val > 0) {
+        out_explicit_tokens = static_cast<int64_t>(val);
+        return true;
+    }
+    return false;
+}
+
 inline int hg_pool_auto_tasks_min_rows() {
     const char* raw = hg_env("HG_POOL_AUTO_TASKS");
     if (!raw || !*raw) return 0;

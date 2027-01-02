@@ -134,7 +134,7 @@ public:
         int64_t park_min_tokens = 1024;    // --park-min-tokens: skip spilling boundaries below this
         bool write_through = false;        // M10-A3: false = lazy write-back (eviction + close); true = HG_PARK_WRITE_THROUGH=1
         uint64_t schedule_seed = 0;        // M12-A: 0 for identity schedule (unchanged geo_hash); non-zero for looped schedules
-        int64_t max_ram_manifests = 16;    // v0.3.6 S1: cap on RAM-resident checkpoint manifests
+        int64_t max_ram_manifests = 32;    // v0.3.6 S1 / C4 P3: cap on RAM-resident checkpoint manifests
         int64_t max_disk_manifests = 64;   // v0.3.6 S2: cap on --park disk checkpoint manifests
         bool auto_host_budget = false;     // M19-S: closed-loop MemAvailable/ullAvailPhys host-RAM elasticity
         int64_t total_host_ram_mib = 0;    // M19-S: detected/configured total host RAM in MiB
@@ -315,6 +315,7 @@ private:
         std::vector<uint64_t> page_keys;
         std::vector<uint8_t> state;
         uint64_t seq = 0;
+        int64_t restore_hits = 0;
     };
 
     Config cfg_{};

@@ -552,6 +552,35 @@ int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_se
     return chunk;                                                   // host-streaming MoE: chunk-boundary slicing
 }
 
+// Burst-time-budgeted interleave slice computation (model-agnostic, measured EWMAs + TPOT).
+// Replaces static VRAM-ratio heuristics: before prefill/decode timings are measured, routed models
+// keep chunk-boundary slices to avoid unmeasured cold-expert sweep amplification; once measured,
+// slice width is budgeted from ewma_pre_ms, ewma_dec_ms, and target TPOT, aligned to page_tokens.
+int64_t v2_compute_auto_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set,
+                                                int64_t prefill_chunk, int64_t page_tokens,
+                                                int n_decoders, double ewma_dec_ms,
+                                                double ewma_pre_ms, double target_tpot_ms,
+                                                int64_t vram_expert_slots,
+                                                int64_t total_routed_experts) {
+    (void) vram_expert_slots;
+    if (env_set && env_slice_tokens > 0) return env_slice_tokens;
+    const int64_t chunk = prefill_chunk > 0 ? prefill_chunk : 7168;
+    const int64_t pt = page_tokens > 0 ? page_tokens : 64;
+    if (total_routed_experts <= 0) return std::min<int64_t>(chunk, 1536);
+    if (n_decoders <= 0 || ewma_pre_ms <= 0.0 || ewma_dec_ms <= 0.0) return chunk;
+    const double tpot_ms = (target_tpot_ms > 0.0) ? target_tpot_ms
+                                                  : (ewma_dec_ms / (double) std::max(1, n_decoders));
+    const double pre_ms_per_tok = std::max(1e-4, ewma_pre_ms / (double) chunk);
+    const double budget_ms = std::clamp(std::max(tpot_ms, ewma_dec_ms) * 2.0, 20.0, 200.0);
+    int64_t want = (int64_t) (budget_ms / pre_ms_per_tok);
+    const int64_t floor_tok = std::max<int64_t>(256, pt);
+    if (want < floor_tok) want = floor_tok;
+    if (want > chunk) want = chunk;
+    want = (want / pt) * pt;
+    if (want < pt) want = pt;
+    return std::min<int64_t>(want, chunk);
+}
+
 /// v0.2.1 F5: stage one QSA layer's BasinKV host-spilled pages into an existing idle VRAM scratch region
 /// (0 extra cudaMalloc) and build a remapped granule page_table into a caller-owned PINNED host slice
 /// `pinned_pt_host[0..n_granules-1]` for genuinely non-blocking cudaMemcpyAsync.
@@ -760,14 +789,28 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // fused ring competed with ~45 cudaMallocs for the tier's room; with the §336-B1 zero-copy tail borrow funding
     // the pass, the 3-arm board made the ring arm strictly dominant at every width (PRIME 1,859.4 tok/s, C4 wall
     // 138.0 s, gaps 12.82 pct, expert_rate 83.44), so chunks below 4,096 now take the ring too.
-    pf_fused_min_rows_ = pf_env_i64("HG_PF_FUSED_MIN_ROWS", 1024);
+    const char* min_rows_env = hg_env("HG_PF_FUSED_MIN_ROWS");
+    const bool min_rows_explicit = (min_rows_env != nullptr && min_rows_env[0] != '\0');
+    const bool borrow_mode = pf_env_on("HG_PF_BORROW", true);
+    // When borrowing from ExpertCache without an explicit override, chunks under 2,048 rows take
+    // the Step 2 routed-only wave arm so the cross-layer ring borrow is saved with zero sweep amplification.
+    const int64_t default_min_rows = borrow_mode ? 2048 : 1024;
+    pf_fused_min_rows_ = min_rows_explicit ? std::atoll(min_rows_env) : default_min_rows;
     pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HG_PF_FUSED_WAVE", false)
                      && max_rows >= pf_fused_min_rows_;
     if (pf_fused_covered_all() && !pf_fused_ring_ && pf_fused_min_rows_ > 0)
         fprintf(stderr, "pf fused arm: rows %lld below min_rows %lld - this pass takes the Step 2 wave arm\n",
                 (long long) max_rows, (long long) pf_fused_min_rows_);
+    const char* fring_env = hg_env("HG_PF_FRING");
+    const bool fring_explicit = (fring_env != nullptr && fring_env[0] != '\0');
+    const int64_t base_fring = fring_explicit ? std::atoll(fring_env) : 512;
+    int64_t sized_fring = base_fring;
+    if (!fring_explicit && borrow_mode && max_rows < 4096) {
+        sized_fring = ((base_fring * std::max<int64_t>(256, max_rows)) + 4095) / 4096;
+        sized_fring = (sized_fring + 31) & ~31LL;
+    }
     pf_fring_slots_ = pf_fused_ring_
-        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HG_PF_FRING", 512)))
+        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, sized_fring))
         : 0;
     pf_f_free_copy_ = pf_fring_slots_ > 0 && pf_probe_ && pf_env_on("HG_PF_FREECOPY", false);
     // §406(d): a non-arena host tier stages unpinned blobs through the fused ring's pinned twin; taking the

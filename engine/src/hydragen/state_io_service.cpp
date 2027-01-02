@@ -1278,8 +1278,8 @@ void StateIOService::disk_register_ckpt_locked(uint64_t key, int64_t sz, const s
     disk_ckpt_page_keys_[key] = page_keys;
     disk_ckpt_pages_[key] = std::move(new_pages);
 
-    // Disk ancestor supersession: keep at most kMaxKeptAncestors = 1 immediate proper prefix ancestor on disk.
-    // Supersession is cleanup, NOT counted as drops_disk.
+    // Adaptive disk ancestor supersession: keep at most 1 immediate proper prefix ancestor on disk,
+    // dropping to 0 under >50% park budget pressure.  Supersession is cleanup, NOT counted as drops_disk.
     struct DiskAncRec { uint64_t key; size_t n_keys; };
     std::vector<DiskAncRec> ancestors;
     for (const auto& kv : disk_ckpt_page_keys_) {
@@ -1288,11 +1288,13 @@ void StateIOService::disk_register_ckpt_locked(uint64_t key, int64_t sz, const s
             ancestors.push_back({kv.first, kv.second.size()});
         }
     }
-    constexpr size_t kMaxKeptAncestors = 1;
-    if (ancestors.size() > kMaxKeptAncestors) {
+    const bool disk_high_pressure =
+        cfg_.park_budget_bytes > 0 && (disk_bytes_held_ + disk_ckpt_bytes_total_) * 2 > cfg_.park_budget_bytes;
+    const size_t max_kept_disk_ancestors = disk_high_pressure ? 0 : 1;
+    if (ancestors.size() > max_kept_disk_ancestors) {
         std::sort(ancestors.begin(), ancestors.end(),
                   [](const DiskAncRec& a, const DiskAncRec& b) { return a.n_keys < b.n_keys; });
-        const size_t n_drop = ancestors.size() - kMaxKeptAncestors;
+        const size_t n_drop = ancestors.size() - max_kept_disk_ancestors;
         for (size_t i = 0; i < n_drop; ++i) {
             disk_remove_ckpt_locked(ancestors[i].key, /*unlink_file=*/true, /*count_drop=*/false);
         }
@@ -1586,8 +1588,18 @@ bool StateIOService::evict_oldest_ram_manifest_for_space(uint64_t protect_key, i
             std::lock_guard<std::mutex> lk(manifest_mu_);
             if (pinned + manifest_bytes_held_ + need <= host_budget) return true;
             if (manifest_lru_.empty()) return false;
-            auto it = manifest_lru_.begin();
-            while (it != manifest_lru_.end() && *it == protect_key) ++it;
+            // Working-set victim selection: prefer evicting an unhit (restore_hits == 0) entry
+            // before displacing a resident conversation that has already scored RAM restore hits.
+            auto it = manifest_lru_.end();
+            for (auto cand = manifest_lru_.begin(); cand != manifest_lru_.end(); ++cand) {
+                if (*cand == protect_key) continue;
+                if (it == manifest_lru_.end()) it = cand;
+                auto cmit = manifests_.find(*cand);
+                if (cmit != manifests_.end() && cmit->second.restore_hits == 0) {
+                    it = cand;
+                    break;
+                }
+            }
             if (it == manifest_lru_.end()) return false;
             old_key = *it;
             manifest_lru_.erase(it);
@@ -1670,6 +1682,32 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
             held_after = manifest_bytes_held_;
         } else {
             auto it = manifests_.find(key);
+            const bool is_new_entry = (it == manifests_.end());
+            const size_t max_ram = (size_t) std::max<int64_t>(1, cfg_.max_ram_manifests);
+            const int64_t manifest_cap = host_budget > 0
+                ? std::max<int64_t>(entry_bytes, host_budget / 2)
+                : 0;
+            // Working-Set Thrash Guard: when inserting a brand-new overflow conversation while RAM is
+            // already at cap/budget and the LRU front has restore_hits == 0, bypass straight to disk
+            // instead of churning resident RAM manifests.
+            bool bypass_to_disk = false;
+            if (is_new_entry && disk_on_ && !cfg_.write_through && !manifest_lru_.empty() &&
+                (manifests_.size() + 1 > max_ram ||
+                 (host_budget > 0 && manifest_bytes_held_ + entry_bytes > manifest_cap))) {
+                const uint64_t front_key = manifest_lru_.front();
+                auto fit = manifests_.find(front_key);
+                if (fit != manifests_.end() && fit->second.restore_hits == 0) {
+                    bypass_to_disk = true;
+                }
+            }
+            if (bypass_to_disk) {
+                RamManifest m;
+                m.pos_next = pos_next;
+                m.page_keys = page_keys;
+                if (actual_state_bytes > 0) m.state.assign(state, state + actual_state_bytes);
+                evicted.push_back(EvictedManifest{key, std::move(m), new_pages});
+                held_after = manifest_bytes_held_;
+            } else {
             if (it != manifests_.end()) {
                 manifest_bytes_held_ -= (int64_t) (it->second.page_keys.size() * 8 + it->second.state.size());
                 if (manifest_bytes_held_ < 0) manifest_bytes_held_ = 0;
@@ -1697,8 +1735,8 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
             }
             ram_ckpt_pages_[key] = new_pages;
 
-            // Linear ancestor supersession: keep at most kMaxKeptAncestors = 1 immediate (deepest)
-            // proper prefix ancestor in RAM; drop shallower ancestors without flushing them to disk.
+            // Adaptive RAM ancestor supersession: keep at most 1 immediate proper prefix ancestor,
+            // dropping to 0 under >50% host budget pressure.
             struct AncRec { uint64_t key; size_t n_keys; };
             std::vector<AncRec> ancestors;
             for (const auto& kv : manifests_) {
@@ -1707,11 +1745,13 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
                     ancestors.push_back({kv.first, kv.second.page_keys.size()});
                 }
             }
-            constexpr size_t kMaxKeptAncestors = 1;
-            if (ancestors.size() > kMaxKeptAncestors) {
+            const bool ram_high_pressure =
+                host_budget > 0 && (host_.bytes_held() + manifest_bytes_held_) * 2 > host_budget;
+            const size_t max_kept_ancestors = ram_high_pressure ? 0 : 1;
+            if (ancestors.size() > max_kept_ancestors) {
                 std::sort(ancestors.begin(), ancestors.end(),
                           [](const AncRec& a, const AncRec& b) { return a.n_keys < b.n_keys; });
-                const size_t n_drop = ancestors.size() - kMaxKeptAncestors;
+                const size_t n_drop = ancestors.size() - max_kept_ancestors;
                 for (size_t i = 0; i < n_drop; ++i) {
                     const uint64_t ak = ancestors[i].key;
                     auto ait = manifests_.find(ak);
@@ -1730,10 +1770,6 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
                 }
             }
 
-            const size_t max_ram = (size_t) std::max<int64_t>(1, cfg_.max_ram_manifests);
-            const int64_t manifest_cap = host_budget > 0
-                ? std::max<int64_t>(entry_bytes, host_budget / 3)
-                : 0;
             while (!manifest_lru_.empty() &&
                    (manifests_.size() > max_ram ||
                     (host_budget > 0 && manifest_bytes_held_ > manifest_cap))) {
@@ -1760,6 +1796,7 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
                 }
             }
             held_after = manifest_bytes_held_;
+            }
         }
     }
 
@@ -1971,6 +2008,15 @@ bool StateIOService::lookup_prefix(const std::vector<int32_t>& tokens, int64_t u
         Restore cand;
         if (in_ram) {
             if (try_build_candidate(k, bkey, pos_next, page_keys, state, cand)) {
+                {
+                    std::lock_guard<std::mutex> lk(manifest_mu_);
+                    auto it = manifests_.find(bkey);
+                    if (it != manifests_.end()) {
+                        ++it->second.restore_hits;
+                        erase_from_deque(manifest_lru_, bkey);
+                        manifest_lru_.push_back(bkey);
+                    }
+                }
                 out = std::move(cand);
                 return true;
             }

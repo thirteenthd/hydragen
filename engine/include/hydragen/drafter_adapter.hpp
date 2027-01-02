@@ -587,6 +587,9 @@ public:
     int plan_solo(const float* probs, int nd, int row_cap) override {
         const int T_cap = std::min(max_t_, 8);
         if (row_cap < 2 || nd <= 0) return 0;
+        // Mandatory 1-window kd=1 exploration: when solo T=1 has been measured but T=2 has never
+        // been observed, probe one kd=1 window so the cost model is calibrated instead of censored.
+        if (seen_solo_[1] && !seen_solo_[2] && nd >= 1 && row_cap >= 2) return 1;
         double sp_p[4][7] = {};
         int sp_avail[4] = {1, 1, 1, 1};
         int sp_cap[4] = {1, 1, 1, 1};
@@ -722,6 +725,7 @@ public:
 
     const double* W_solo() const { return W_solo_; }
     const double* W_multi() const { return W_multi_; }
+    bool seen_solo(int t) const { return (t >= 1 && t <= 8) ? seen_solo_[t] : false; }
     double D_solo() const { return D_solo_; }
     double D_multi() const { return D_multi_; }
     void set_min_conf(float c) override { draft_conf_ = std::clamp(c, 0.0f, 1.0f); }
