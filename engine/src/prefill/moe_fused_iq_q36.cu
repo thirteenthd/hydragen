@@ -140,7 +140,8 @@ bool native_layer_ext(int gu_type, int d_type) {
     (void) sm40_env;
     return strata::prefill::fused_tile::q36_takes_gfx12(env, d.w12, true);
 #else
-    const bool down_ok = sw_on(d_type, false) || d_type == T_IQ4_NL || d_type == T_Q2_0;
+    const bool down_ok = sw_on(d_type, false) || d_type == T_IQ4_NL || d_type == T_Q2_0 ||
+                         is_iq3s_down_pair(gu_type, d_type);
     return strata::prefill::fused_tile::q36_takes(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, sw_on(gu_type, true), down_ok, true);
 #endif
 }

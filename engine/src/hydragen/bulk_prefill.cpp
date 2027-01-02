@@ -553,31 +553,37 @@ int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_se
 }
 
 // Burst-time-budgeted interleave slice computation (model-agnostic, measured EWMAs + TPOT).
-// Replaces static VRAM-ratio heuristics: before prefill/decode timings are measured, routed models
-// keep chunk-boundary slices to avoid unmeasured cold-expert sweep amplification; once measured,
-// slice width is budgeted from ewma_pre_ms, ewma_dec_ms, and target TPOT, aligned to page_tokens.
+// Uses true per-window decode ms EWMA (win_ms_ewma) and true per-row bulk prefill ms/token EWMA
+// (pre_ms_per_tok_ewma) rather than decaying time-share accumulators.  Cold concurrent slices seed
+// at 1,024 tokens so active decoders never stall for a full chunk pass.
 int64_t v2_compute_auto_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set,
                                                 int64_t prefill_chunk, int64_t page_tokens,
-                                                int n_decoders, double ewma_dec_ms,
-                                                double ewma_pre_ms, double target_tpot_ms,
+                                                int n_decoders, double win_ms_ewma,
+                                                double pre_ms_per_tok_ewma, double target_tpot_ms,
                                                 int64_t vram_expert_slots,
                                                 int64_t total_routed_experts) {
     (void) vram_expert_slots;
+    (void) total_routed_experts;
     if (env_set && env_slice_tokens > 0) return env_slice_tokens;
     const int64_t chunk = prefill_chunk > 0 ? prefill_chunk : 7168;
     const int64_t pt = page_tokens > 0 ? page_tokens : 64;
-    if (total_routed_experts <= 0) return std::min<int64_t>(chunk, 1536);
-    if (n_decoders <= 0 || ewma_pre_ms <= 0.0 || ewma_dec_ms <= 0.0) return chunk;
-    const double tpot_ms = (target_tpot_ms > 0.0) ? target_tpot_ms
-                                                  : (ewma_dec_ms / (double) std::max(1, n_decoders));
-    const double pre_ms_per_tok = std::max(1e-4, ewma_pre_ms / (double) chunk);
-    const double budget_ms = std::clamp(std::max(tpot_ms, ewma_dec_ms) * 2.0, 20.0, 200.0);
-    int64_t want = (int64_t) (budget_ms / pre_ms_per_tok);
-    const int64_t floor_tok = std::max<int64_t>(256, pt);
-    if (want < floor_tok) want = floor_tok;
-    if (want > chunk) want = chunk;
+    if (n_decoders <= 0) return chunk;
+    const double live_tpot = (win_ms_ewma > 0.0) ? (win_ms_ewma / (double) n_decoders) : 25.0;
+    const double sla_tpot = (target_tpot_ms > 0.0) ? target_tpot_ms : 40.0;
+    const double base_burst_ms = 280.0;
+    const double eff_burst_ms = (live_tpot > 0.875 * sla_tpot)
+        ? std::clamp(base_burst_ms * (0.875 * sla_tpot) / live_tpot, 140.0, base_burst_ms)
+        : base_burst_ms;
+    if (pre_ms_per_tok_ewma <= 0.0) {
+        return std::min<int64_t>(chunk, std::max<int64_t>(pt, (1024 / pt) * pt));
+    }
+    int64_t want = (int64_t) (eff_burst_ms / std::max(0.02, pre_ms_per_tok_ewma));
+    const int64_t lo = std::min<int64_t>(chunk, std::max<int64_t>(512, pt));
+    const int64_t hi = std::min<int64_t>(chunk, 2048);
+    want = std::clamp(want, lo, hi);
     want = (want / pt) * pt;
-    if (want < pt) want = pt;
+    const int64_t min_aligned = std::min<int64_t>(chunk, pt);
+    if (want < min_aligned) want = min_aligned;
     return std::min<int64_t>(want, chunk);
 }
 

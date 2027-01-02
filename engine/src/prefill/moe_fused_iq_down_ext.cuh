@@ -6,9 +6,9 @@
 // does not pull device headers into any host or SYCL translation unit.
 //
 // Scope: IQ3_S down-projection eligibility on geometries whose down K dimension is a whole multiple
-// of the 256-value super-block (e.g. n_ff = 512 in the Qwen3.6 copy; Flash-Next's n_ff = 640 is
-// excluded at compile time because 640 % 256 != 0).  Opt-in via STRATA_PF_FUSED_IQ3S_DOWN=1 so the
-// default path remains byte-identical.
+// of the 256-value super-block (e.g. n_ff = 512; geometries with n_ff = 640 are
+// excluded at compile time because 640 % 256 != 0).  Default ON where geometry permits; opt out
+// via STRATA_PF_FUSED_IQ3S_DOWN=0.
 #pragma once
 
 #include <cstdlib>
@@ -49,11 +49,11 @@ STRATA_DOWN_EXT_HD constexpr bool is_iq3s_down_pair(int gu_type, int d_type, int
            iq3s_down_gu_ok(gu_type, q20_type, q80_type, q6k_type, nvfp4_type, is_tq_gu);
 }
 
-/// Opt-in capability gate: STRATA_PF_FUSED_IQ3S_DOWN=1.  Default OFF preserves prior behavior.
+/// Capability gate: default ON where geometry permits; STRATA_PF_FUSED_IQ3S_DOWN=0 opts out.
 inline bool iq3s_down_env_requested() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_IQ3S_DOWN");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
     }();
     return on;
 }

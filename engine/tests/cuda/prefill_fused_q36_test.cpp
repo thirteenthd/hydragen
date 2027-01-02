@@ -633,8 +633,9 @@ int main(int argc, char** argv) {
             {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K", true},
             {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K", true},
             {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, "Q5_K / Q5_K", true},
-            // Modular IQ3_S down-projection extension (K = 512 is two 256-value super-blocks; opt-in STRATA_PF_FUSED_IQ3S_DOWN=1)
+            // Modular IQ3_S down-projection extension (K = 512 is two 256-value super-blocks; default ON where geometry permits)
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ3_S / IQ3_S", true},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S", true},
             {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, "IQ4_XS / IQ3_S", true}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         bool timing = true, ref = true;

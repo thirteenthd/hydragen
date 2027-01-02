@@ -307,6 +307,9 @@ private:
     void maybe_recalibrate_host_budget();
     static int64_t probe_os_avail_ram_mib();
     bool page_present(const Hash64PageKey& k);   // takes disk_mu_ itself: callers must NOT hold it   // RAM or disk file (no read)
+    bool should_bypass_ram_for_new_spill(uint64_t ck_key, const std::vector<uint64_t>& all_keys,
+                                        int64_t incoming_page_bytes, int64_t state_bytes,
+                                        int64_t host_budget);
     void remember_manifest(uint64_t key, int64_t pos_next, const std::vector<uint64_t>& page_keys,
                            const uint8_t* state, int64_t state_bytes);
 
@@ -316,6 +319,7 @@ private:
         std::vector<uint8_t> state;
         uint64_t seq = 0;
         int64_t restore_hits = 0;
+        uint64_t last_touch_epoch = 0;
     };
 
     Config cfg_{};
@@ -352,6 +356,7 @@ private:
     std::deque<uint64_t> manifest_lru_;
     int64_t manifest_bytes_held_ = 0;
     uint64_t manifest_seq_ = 0;
+    uint64_t spill_epoch_ = 0;
 
     // M19-S: runtime elastic host-RAM budget state (worker thread updates, readers use atomic load).
     std::atomic<int64_t> live_host_budget_bytes_{0};

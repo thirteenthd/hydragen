@@ -130,8 +130,8 @@ int64_t v2_resolve_interleave_slice_tokens(int64_t env_slice_tokens, bool env_se
                                            int64_t vram_expert_slots, int64_t total_routed_experts);
 int64_t v2_compute_auto_interleave_slice_tokens(int64_t env_slice_tokens, bool env_set,
                                                 int64_t prefill_chunk, int64_t page_tokens,
-                                                int n_decoders, double ewma_dec_ms,
-                                                double ewma_pre_ms, double target_tpot_ms,
+                                                int n_decoders, double win_ms_ewma,
+                                                double pre_ms_per_tok_ewma, double target_tpot_ms,
                                                 int64_t vram_expert_slots,
                                                 int64_t total_routed_experts);
 }  // namespace hydragen
@@ -1245,8 +1245,11 @@ struct Engine {
     bool il_env_explicit = false;        // true when operator pinned HG_INTERLEAVE_CHUNK_TOKENS > 0
     int pf_sm_reserve = 0;               // HG_PF_SM_RESERVE: SMs held back from a prefill wave (0 = off)
     int device_sms = 0;                  // cudaDevAttrMultiProcessorCount, queried only when pf_sm_reserve > 0
-    double il_ewma_dec_ms = 0.0;         // the decode tenant's measured window EWMA (0 = never measured)
-    double il_ewma_pre_ms = 0.0;         // the prefill tenant's measured bulk-tick wall EWMA
+    double il_ewma_dec_ms = 0.0;         // decaying time-share accumulator for v2_qasplit_should_decode
+    double il_ewma_pre_ms = 0.0;         // decaying time-share accumulator for v2_qasplit_should_decode
+    int64_t bulk_rows_executed_total = 0; // actual rows executed by bulk_prefill / bulk_prefill_multi
+    double il_pre_ms_per_tok_ewma = 0.0;  // measured bulk wall ms per executed row (0 = cold)
+    double il_win_ms_ewma = 0.0;          // measured single run_window(E) wall ms EWMA (0 = cold)
     bool il_bulk_last = false;           // the alternation guard: a slice ended mid-prompt on the last bulk tick
     int64_t il_slices = 0, il_slice_rows = 0;             // slices run, and the rows they read
     int64_t il_decode_ticks = 0, il_bulk_ticks = 0;      // the two answers QaSplit gave
@@ -4945,6 +4948,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r, int64_t slice_cap_tok = 0) {
             emit_slot_err(E, r, "bulk_prefill: %s", E.err.c_str());
             return false;
         }
+        E.bulk_rows_executed_total += (take + tail);
         // §337 (1): the pass wrote indexer block keys into the arena (and into the dense copy for the rows it
         // ran), so the dense `idx_pooled` the window path reads is only as wide as the pass made it.  Mark the
         // stream's copy dirty so the next window re-gathers the sealed blocks from the arena the pages name.
@@ -5129,8 +5133,8 @@ bool co_deferred(const Engine& E, const Slot& r) {
     const int64_t ms = E.co_defer_auto ? E.co_defer_auto_ms : env_i64("HG_COALESCE_DEFER_MS", 1500);
     // 1-decode-tick wave-level micro-batching: wait at most one measured decode tick when any peer
     // is actively decoding (no EOS-blind max_new - produced check, no per-slot co_hold split).
-    const double tick_ms = (E.il_ewma_dec_ms > 0.0)
-        ? std::min<double>((double) ms, std::max<double>(4.0, E.il_ewma_dec_ms))
+    const double tick_ms = E.co_defer_auto
+        ? ((E.il_win_ms_ewma > 0.0) ? std::clamp(E.il_win_ms_ewma, 8.0, 35.0) : 20.0)
         : (double) ms;
     bool any_decoding = false, all_within = true;
     for (const auto& p : E.slots) {
@@ -5268,6 +5272,7 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         }
         return false;
     }
+    for (const auto& sg : bs) E.bulk_rows_executed_total += sg.n;
     for (size_t i = 0; i < chunk.size(); ++i) {
         Slot& r = *chunk[i];
         const int64_t pos = r.pos, take = takes[i];
@@ -6129,6 +6134,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             // Single-objective calibrated control: probability calibration runs solely through
             // calibrate_prob(p[j]); do not double-gate via cumulative confidence push.
             if (E.spec_sched) E.spec_sched->set_min_conf(0.0f);
+            if (E.drafter) E.drafter->set_draft_conf(0.0f);
         }
     }
     if (E.sp_xover.enabled() && E.sp_sched) E.sp_xover.note_solo_w1(E.sp_sched->W_solo()[1]);
@@ -6635,6 +6641,7 @@ int run_spec_window_multi(Engine& E) {
                     // Single-objective calibrated control: probability calibration runs solely through
                     // calibrate_prob(p[j]); do not double-gate via cumulative confidence push.
                     if (E.spec_sched) E.spec_sched->set_min_conf(0.0f);
+                    if (E.drafter) E.drafter->set_draft_conf(0.0f);
                 }
             }
         }
@@ -7800,6 +7807,10 @@ int main(int argc, char** argv) {
         }
         const bool conf_auto = E.draft_on && hg_draft_conf_auto(o.draft_conf_auto);
         E.conf_tuner.configure(conf_auto, o.draft_conf);
+        if (E.conf_tuner.enabled()) {
+            if (E.spec_sched) E.spec_sched->set_min_conf(0.0f);
+            if (E.drafter) E.drafter->set_draft_conf(0.0f);
+        }
         const hydragen::SpecCensus dcen = E.drafter->census();
         E.draft_vocab_head = dcen.vocab_head_active;
         std::fprintf(stderr, "hydragen serve draft: %s layers=%d hidden=%lld vram=%lld MiB head=%s "
@@ -8501,7 +8512,7 @@ int main(int argc, char** argv) {
         const auto& il_geo = E.mc.runtime_geometry();
         E.il_slice_tokens = hydragen::v2_compute_auto_interleave_slice_tokens(
             il_env_slice, E.il_env_explicit, E.o.prefill_chunk, E.geo.page_tokens,
-            0, E.il_ewma_dec_ms, E.il_ewma_pre_ms, 0.0, E.mc.expert_slots_live(),
+            0, E.il_win_ms_ewma, E.il_pre_ms_per_tok_ewma, 40.0, E.mc.expert_slots_live(),
             (int64_t) il_geo.n_layers * (int64_t) il_geo.n_expert);
     }
     // M13-B Lane 2b: wire HG_PF_SM_RESERVE (default 0 = off).  Off costs nothing: the SM-count attribute is
@@ -8897,14 +8908,15 @@ int main(int argc, char** argv) {
                         return ra != rb ? ra < rb : a->id < b->id;
                     });
                     if (E.il_smin_auto) {
-                        const double tpot_ms = E.il_ewma_dec_ms / (double) std::max(1, n_active_decoders);
+                        const double tpot_ms = (E.il_win_ms_ewma > 0.0)
+                            ? (E.il_win_ms_ewma / (double) std::max(1, n_active_decoders))
+                            : 25.0;
                         E.il_smin = hydragen::v2_compute_auto_qasplit_smin(tpot_ms, 40.0);
                     }
                     if (!E.il_env_explicit) {
-                        const double tpot_ms = E.il_ewma_dec_ms / (double) std::max(1, n_active_decoders);
                         E.il_slice_tokens = hydragen::v2_compute_auto_interleave_slice_tokens(
                             0, false, E.o.prefill_chunk, E.geo.page_tokens,
-                            n_active_decoders, E.il_ewma_dec_ms, E.il_ewma_pre_ms, tpot_ms,
+                            n_active_decoders, E.il_win_ms_ewma, E.il_pre_ms_per_tok_ewma, 40.0,
                             E.mc.expert_slots_live(), (int64_t) E.rg.n_layers * (int64_t) E.rg.n_expert);
                     }
                     if (v2_qasplit_should_decode(n_active_decoders, (int) pend.size(),
@@ -8935,6 +8947,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
+            const int64_t bulk_rows_t0 = E.bulk_rows_executed_total;
             const double f3_bulk_t0 = (pend.empty() || il_yield_to_decode) ? 0.0 : now_ms();
             if (!il_yield_to_decode && (any_co || ((co_defer_on() || E.co_defer_auto || E.il_on) && pend.size() >= 2))) {
                 // §347 round 5 (A3, ledger 7499feaf): with the defer guard on, >= 2 slots released together
@@ -9019,6 +9032,13 @@ int main(int argc, char** argv) {
                 // v0.2.1 F3: charge the full bulk_prefill + bulk_close stall to every already-admitted slot
                 // that sat paused while peers ran prefill.
                 const double f3_bulk_wall = now_ms() - f3_bulk_t0;
+                const int64_t bulk_rows_done = E.bulk_rows_executed_total - bulk_rows_t0;
+                if (bulk_rows_done > 0 && f3_bulk_wall > 0.0) {
+                    const double sample = f3_bulk_wall / (double) bulk_rows_done;
+                    E.il_pre_ms_per_tok_ewma = (E.il_pre_ms_per_tok_ewma > 0.0)
+                        ? (0.70 * E.il_pre_ms_per_tok_ewma + 0.30 * sample)
+                        : sample;
+                }
                 if (f3_bulk_wall > 0.0) {
                     for (auto& s_r : E.slots)
                         if (s_r.active && s_r.admission_done) s_r.bulk_pause_ms += f3_bulk_wall;
@@ -9037,7 +9057,7 @@ int main(int argc, char** argv) {
             // here - the shipped fall-through into run_window dripped prompt cells from the slots that were
             // NOT in this pass right after the wave, re-staggering the peers the defer guard exists to
             // align.  Gated on co_defer_on(): with coalesce off this is the shipped `if (bulk_err)`.
-            if (bulk_err || (did_bulk && (co_defer_on() || il_slice_cap > 0))) continue;
+            if (bulk_err || (did_bulk && (co_defer_on() || E.co_defer_auto || il_slice_cap > 0))) continue;
         }
         // §336-A amendment: enter every decode window with >= 512 MiB card free, so iq_embed_rows and the
         // T=4 decode scratch can never OOM.  The guard waits for the device before it shrinks, and it is a
@@ -9049,10 +9069,15 @@ int main(int argc, char** argv) {
             pp_refresh_b(E);   // §351 refresh point (c)
         }
         if (!E.hook.tier_released()) pump_async_warmup_slice(E);
+        const double win_t0 = now_ms();
         if (!run_window(E)) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
             continue;
         }
+        const double win_ms = std::max(0.0, now_ms() - win_t0);
+        E.il_win_ms_ewma = (E.il_win_ms_ewma > 0.0)
+            ? (0.80 * E.il_win_ms_ewma + 0.20 * win_ms)
+            : win_ms;
         if (il_did_decode) {
             const double dw = std::max(0.0, now_ms() - il_win_t0);
             E.il_ewma_dec_ms = E.il_ewma_dec_ms * 0.85 + dw;
