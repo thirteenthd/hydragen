@@ -5765,7 +5765,7 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         if (E.specpilot && row_cap >= 2) {
             if (E.o.cli_specpilot_mode != 2) {
                 if (++r.sp_zero_streak >= 2) r.sp_cool = 4;
-            } else if (E.sp_sched && E.sp_sched->seen_solo(2)) {
+            } else if (E.sp_sched && E.sp_sched->any_solo_multi_seen()) {
                 if (++r.sp_zero_streak >= 2) {
                     const int step = std::min(2, r.sp_zero_streak - 2);
                     r.sp_cool = 4 << step;  // geometric cooldown: 4 -> 8 -> 16

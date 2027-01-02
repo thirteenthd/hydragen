@@ -194,13 +194,22 @@ class TestV046C4ModularAutotuners(unittest.TestCase):
     def test_p2_calibrated_control_and_exploration(self) -> None:
         hdr = (REPO_ROOT / "engine/include/hydragen/drafter_adapter.hpp").read_text(encoding="utf-8")
         serve = (REPO_ROOT / "engine/src/hydragen/hydragen_serve.cpp").read_text(encoding="utf-8")
-        self.assertIn("if (seen_solo_[1] && !seen_solo_[2] && nd >= 1 && row_cap >= 2) return 1;", hdr)
+        # Architect ruling 2027-01-02: the kd=1 exploration probe must NOT sit at the top of
+        # plan_solo (it capped calibrated high-confidence turns down to kd=1).  It fires only
+        # after specpilot_allocate, only when the planner itself saw no value (kd == 0), only
+        # while uncalibrated (draft_conf_ <= 0), and only until any solo-multi window is seen.
+        self.assertNotIn(
+            "if (seen_solo_[1] && !seen_solo_[2] && nd >= 1 && row_cap >= 2) return 1;", hdr)
+        self.assertIn("const int kd = std::max(0, pl.k[0] - 1);", hdr)
+        self.assertIn("if (kd == 0 && seen_solo_[1] && !any_solo_multi_seen() && nd >= 1 && row_cap >= 2 &&", hdr)
+        self.assertIn("draft_conf_ <= 0.0f) {", hdr)
+        self.assertIn("bool any_solo_multi_seen() const", hdr)
         self.assertIn("bool seen_solo(int t) const", hdr)
         self.assertEqual(serve.count("note_solo_context_pos("), 1)
         self.assertNotIn("scheduler_cum_conf()", serve)
         self.assertIn("if (E.spec_sched) E.spec_sched->set_min_conf(0.0f);", serve)
         self.assertIn("r.sp_cool = 4 << step;", serve)
-        self.assertIn("E.sp_sched->seen_solo(2)", serve)
+        self.assertIn("E.sp_sched->any_solo_multi_seen()", serve)
 
     def test_p3_working_set_memory_tier_arbitration(self) -> None:
         hdr = (REPO_ROOT / "engine/include/hydragen/state_io_service.hpp").read_text(encoding="utf-8")

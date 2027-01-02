@@ -14450,13 +14450,6 @@ static void test_m16_chain_corpus_specpilot() {
                   "M16(d) unvisited cliff at T=%d: step=%.3f (W=%g -> %g)",
                   t, step, sched.W_solo()[t - 1], sched.W_solo()[t]);
         }
-        // C4 contract ([v046 c4_phase1b] part b): while seen_solo(1) && !seen_solo(2),
-        // plan_solo forces one mandatory kd=1 probe; production runs it as a rows=2
-        // window and reports the outcome via note_window(1, 2, ms), which releases the
-        // forcing. Model that probe here (neutral cost; placed after the cliff loop so
-        // the table above verifies the pure extrapolation state) so the confidence-driven
-        // assertions below exercise the steady-state planner, not the exploration pin.
-        sched.note_window(1, 2, 11.5);
         const float hi_p[5] = {0.85f, 0.80f, 0.75f, 0.70f, 0.65f};
         const int kd_hi = sched.plan_solo(hi_p, 5, 8);
         CHECK(kd_hi >= 3, "M16(d) high-conf plan_solo kd=%d (want >= 3)", kd_hi);

@@ -587,9 +587,6 @@ public:
     int plan_solo(const float* probs, int nd, int row_cap) override {
         const int T_cap = std::min(max_t_, 8);
         if (row_cap < 2 || nd <= 0) return 0;
-        // Mandatory 1-window kd=1 exploration: when solo T=1 has been measured but T=2 has never
-        // been observed, probe one kd=1 window so the cost model is calibrated instead of censored.
-        if (seen_solo_[1] && !seen_solo_[2] && nd >= 1 && row_cap >= 2) return 1;
         double sp_p[4][7] = {};
         int sp_avail[4] = {1, 1, 1, 1};
         int sp_cap[4] = {1, 1, 1, 1};
@@ -602,7 +599,16 @@ public:
         const SpecPilotPlan pl =
             specpilot_allocate(1, sp_p, sp_avail, sp_cap, W_solo_, T_cap, conf_floor, D_solo_,
                                kSoloNoMissScale, eff_solo_dw_floor(W_solo_[1]));
-        return std::max(0, pl.k[0] - 1);
+        const int kd = std::max(0, pl.k[0] - 1);
+        // kd=1 exploration probe (C4 Phase 1b, placement fix): fires only when the planner
+        // itself saw no value (kd == 0), only while uncalibrated (draft_conf_ <= 0), and only
+        // until any solo-multi window has been observed.  A calibrated planner is trusted from
+        // the first window instead of being capped down to kd=1.
+        if (kd == 0 && seen_solo_[1] && !any_solo_multi_seen() && nd >= 1 && row_cap >= 2 &&
+            draft_conf_ <= 0.0f) {
+            return 1;
+        }
+        return kd;
     }
 
     SpecPilotPlan plan_multi(int C, const double p[4][7], const int avail_rows[4],
@@ -726,6 +732,10 @@ public:
     const double* W_solo() const { return W_solo_; }
     const double* W_multi() const { return W_multi_; }
     bool seen_solo(int t) const { return (t >= 1 && t <= 8) ? seen_solo_[t] : false; }
+    bool any_solo_multi_seen() const {
+        for (int t = 2; t <= 8; ++t) if (seen_solo_[t]) return true;
+        return false;
+    }
     double D_solo() const { return D_solo_; }
     double D_multi() const { return D_multi_; }
     void set_min_conf(float c) override { draft_conf_ = std::clamp(c, 0.0f, 1.0f); }
