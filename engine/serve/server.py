@@ -2888,24 +2888,44 @@ class StrataEngine:
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
         recent = seen()
-        follower_ready = False
-        with self.slot_cv:
+        lead_line = getattr(cancel, "_strata_co_lead_line", None)
+        if lead_line is not None:
+            cancel._strata_co_lead_line = None
+        def has_follower() -> bool:
             for e in self.wait_lens:
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
                 if (prompt is not None and rq is not None and rq is not cancel and
                         getattr(rq, "_strata_preslot", None) is None and not getattr(rq, "_strata_co", False)):
-                    follower_ready = True
-                    break
+                    return True
+            return False
+        follower_ready = False
+        other_busy = 0
+        with self.slot_cv:
+            other_busy = sum(1 for i, b in enumerate(self.slot_busy) if b and i != lead_slot)
+            follower_ready = has_follower()
+            if other_busy >= 1 and (not follower_ready):
+                # Wait briefly (<= 25 ms) for a follower to arrive before falling back to a solo send.
+                wait_deadline = time.monotonic() + 0.025
+                while not follower_ready:
+                    rem = wait_deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self.slot_cv.wait(timeout=rem)
+                    follower_ready = has_follower()
         if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0 and not follower_ready:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
         if recent < COALESCE_MIN_REQS and not follower_ready:
+            if lead_line is not None:
+                self._send(lead_line)
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
         if COALESCE_WAIT_MS > 0 and not follower_ready:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
             if self.engine_full:
+                if lead_line is not None:
+                    self._send(lead_line)
                 return      # 487 M7-C: the engine has refused admissions: pre-filling would read prompts the
                 #           engine's own gate is refusing anyway.  (M19-Y: a queue behind that refusal no longer
                 #           blocks the wave, but a request queued BEHIND the queue's head is skipped per candidate.)
@@ -2938,10 +2958,17 @@ class StrataEngine:
                 read_tokens += len(prompt)
                 picked.append((slot, prompt, getattr(rq, "_strata_lora", None),
                                getattr(rq, "_strata_loop_passes", None)))
+        bco_lines = []
         for slot, prompt, lora_name, loop_p in picked:
             lkey = f" lora={lora_name}" if lora_name else ""
             pkey = f" loop_passes={loop_p}" if isinstance(loop_p, int) and not isinstance(loop_p, bool) and loop_p >= 1 else ""
-            self._send(f"BCO {slot}{lkey}{pkey} {','.join(str(int(t)) for t in prompt)}")
+            bco_lines.append(f"BCO {slot}{lkey}{pkey} {','.join(str(int(t)) for t in prompt)}")
+        if lead_line is not None:
+            # Atomic single write: deliver BCO follower lines and the lead BGEN together on stdin.
+            self._send("\n".join(bco_lines + [lead_line]))
+        else:
+            for line in bco_lines:
+                self._send(line)
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({read_tokens} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -3252,9 +3279,12 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    lead_line = f"{head} {','.join(str(int(t)) for t in prompt)}"
                     if COALESCE_PREFILL > 1 and not embeddings:
+                        cancel._strata_co_lead_line = lead_line
                         self._coalesce(cancel, prompt, lead_slot=slot)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    else:
+                        self._send(lead_line)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
